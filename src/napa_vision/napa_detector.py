@@ -24,6 +24,7 @@ _TAG_SHAPES = {"tall": 1, "wide": 2}  # napa_core.h NAPA_TAG_SHAPE_*
 _MAX_THREADS = 16  # napa_core.c NAPA_MAX_THREADS
 _OPTION_SOFT_DECODE = 1
 _OPTION_ALIGN_CORNERS = 2
+_OPTION_RECOVER_SMALL_TAGS = 4
 _LENS_MODELS = {"brown_conrady": 1, "fisheye": 2}  # napa_core.h NAPA_LENS_*
 
 
@@ -293,6 +294,10 @@ class NapaDetector:
     which removes most of the corner error a distorting lens causes; the image is never remapped and corners stay in
     the frame's own pixels. Use the calibration made at this resolution; see the detection guide.
 
+    ``recover_small_tags=True`` retries undersized tag36h11 candidates that already have a first fit.
+    It appends guarded reads with up to two bit corrections and requires ``max_hamming >= 2``.
+    This option is experimental and off by default.
+
     ``align_corners=True`` (experimental, tag36h11 only, off by default) moves the corners of blurred tags onto
     their own picture after decoding. It mainly helps motion blur, costs time on every blurred tag, and has no check
     on a real camera; see the detection guide.
@@ -320,6 +325,7 @@ class NapaDetector:
         shadow_min_tag_px: int | None = None,
         soft_decode: bool = False,
         align_corners: bool = False,
+        recover_small_tags: bool = False,
         camera_gamma: float | None = None,
         tag_shape: str | None = None,
         regrow_small_tags: bool = False,
@@ -361,6 +367,10 @@ class NapaDetector:
             raise ValueError("soft_decode must be True or False")
         if soft_decode and family != "tag36h11":
             raise ValueError("soft_decode is calibrated for tag36h11 only")
+        if not isinstance(recover_small_tags, bool):
+            raise ValueError("recover_small_tags must be True or False")
+        if recover_small_tags and family != "tag36h11":
+            raise ValueError("recover_small_tags is calibrated for tag36h11 only")
         if not isinstance(align_corners, bool):
             raise ValueError("align_corners must be True or False")
         if not isinstance(regrow_small_tags, bool):
@@ -399,12 +409,16 @@ class NapaDetector:
                 raise NativeLibraryError("shadow_min_tag_px requires an updated native library; rebuild napa-vision")
             self._detect = library.napa_detect_shadows_configured
             self._shadow_args = (shadow_min_tag_px,)
-        if soft_decode or align_corners:
+        if soft_decode or align_corners or recover_small_tags:
             if not hasattr(library, "napa_detect_options"):
                 raise NativeLibraryError(
-                    "soft_decode and align_corners require an updated native library; rebuild napa-vision"
+                    "detector options require an updated native library; rebuild napa-vision"
                 )
-            options = (_OPTION_SOFT_DECODE if soft_decode else 0) | (_OPTION_ALIGN_CORNERS if align_corners else 0)
+            options = (
+                (_OPTION_SOFT_DECODE if soft_decode else 0)
+                | (_OPTION_ALIGN_CORNERS if align_corners else 0)
+                | (_OPTION_RECOVER_SMALL_TAGS if recover_small_tags else 0)
+            )
             self._shadow_args = (int(recover_shadows), shadow_min_tag_px or 0, options)
             self._detect = library.napa_detect_options
         if not isinstance(family, str) or family not in families():
@@ -469,6 +483,7 @@ class NapaDetector:
         self.shadow_min_tag_px = shadow_min_tag_px
         self.soft_decode = soft_decode
         self.align_corners = align_corners
+        self.recover_small_tags = recover_small_tags
         self.camera_gamma = camera_gamma
         self.tag_shape = tag_shape
         self.regrow_small_tags = regrow_small_tags

@@ -92,6 +92,7 @@ for poses.
 | `shadow_min_tag_px` | `None` | Sampling floor for that search only. Bigger = faster, less sensitive. |
 | `soft_decode` | `False` | Read tiny or patched-over tags as whole pictures. tag36h11, experimental. |
 | `align_corners` | `False` | Re-fit blurred tags' corners onto their picture. tag36h11, experimental. |
+| `recover_small_tags` | `False` | Retry undersized fits and append guarded tag36h11 detections. Experimental. |
 | `camera_gamma` | `None` | Fit corners in linear light for gamma-encoded cameras. tag36h11 only. |
 | `tag_shape` | `None` | `"tall"`/`"wide"`: halve sampled rows/columns for turned tags. Needs `min_tag_px` ≤ 31. |
 | `regrow_small_tags` | `False` | Regrow small fragmented candidates at full resolution and try them again. Bounded to 32 attempts per pass. |
@@ -225,6 +226,14 @@ But it can invent tags: 1 and 4 false reports across two sets of ~70,000 random-
 It also reads tags with a flat patch over part of the payload, at any size (43% → 62% found on patched renders; a
 pattern built to fool it still produced ~7 false tags per 100,000 squares). Real-camera corner accuracy is unmeasured.
 Typical cost under 0.1 ms/frame, up to ~56 ms on frames full of tiny tags.
+
+### Recover undersized tags
+
+`recover_small_tags=True` retries undersized tag36h11 candidates that reached a first fit in the ordinary search.
+It leaves the detections from the other enabled modes intact and appends non-overlapping recoveries.
+The corrected reads require a strong dark border and agreement among the sharpening and threshold settings that
+produce a match. Strongly slanted corrected reads also require two nearby detections of similar size and aspect.
+The retry runs only when `max_hamming` allows at least two corrections, and it may add incorrect IDs.
 
 ### Corner alignment
 

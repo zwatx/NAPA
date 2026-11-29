@@ -530,6 +530,11 @@ struct napa_detector {
     soft_candidate *soft_candidates;
     size_t soft_count, soft_capacity;
     int soft_capturing, soft_failed;
+    struct recovery_fit *recovery_fits;
+    size_t recovery_count, recovery_capacity;
+    int recovery_capture, recovery_failed;
+    const napa_detection *recovery_support;
+    int recovery_support_count; /* ordinary results only, before shadow and soft reads */
     int ssse3, popcnt; /* the CPU supports SSSE3, POPCNT (x86 only; read once at creation) */
 
     uint8_t *level; /* owned scratch, even when the finest gray pixels are borrowed */
@@ -965,6 +970,7 @@ void napa_destroy(napa_detector *det) {
     free(det->shrunk);
     free(det->soft);
     free(det->soft_candidates);
+    free(det->recovery_fits);
     free_family(&det->fam);
     free(det->runs);
     free(det->parent);
@@ -5209,6 +5215,40 @@ static void border_side_levels(const family_layout *L, const double *grid, doubl
     for (int k = 0; k < 4; k++) side_level[k] = (side_level[k] / (W - 2) - black) / (white - black);
 }
 
+static void recovery_geometry(const vec2 q[4], double *aspect, double *side, vec2 *center) {
+    double length[4];
+    center->x = center->y = 0;
+    for (int k = 0; k < 4; k++) {
+        int j = (k + 1) & 3;
+        length[k] = vec_length(q[j].x - q[k].x, q[j].y - q[k].y);
+        center->x += q[k].x * .25, center->y += q[k].y * .25;
+    }
+    double a = .5 * (length[0] + length[2]), b = .5 * (length[1] + length[3]);
+    *aspect = a > b ? a / b : b / a;
+    *side = (a + b) * .5;
+}
+
+static int recovery_supported(const napa_detector *det, const vec2 q[4]) {
+    double aspect, side;
+    vec2 center;
+    recovery_geometry(q, &aspect, &side, &center);
+    if (aspect <= 1.5) return 1;
+    /* Strongly slanted reads need two similarly sized, similarly slanted
+     * ordinary detections nearby. Recoveries never corroborate each other. */
+    int support = 0;
+    for (int i = 0; i < det->recovery_support_count; i++) {
+        const napa_detection *d = &det->recovery_support[i];
+        vec2 v[4], other;
+        double other_aspect, other_side;
+        for (int k = 0; k < 4; k++) v[k].x = d->corners[2 * k], v[k].y = d->corners[2 * k + 1];
+        recovery_geometry(v, &other_aspect, &other_side, &other);
+        const double distance = vec_length(center.x - other.x, center.y - other.y);
+        if (distance <= 8 * side && other_side >= 0.67 * side && other_side <= 1.5 * side &&
+            other_aspect >= 0.72 * aspect && other_aspect <= 1.38 * aspect && ++support == 2) return 1;
+    }
+    return 0;
+}
+
 /* Decode the tag inside quad q (reordered in place to a consistent winding). `slack` loosens the
  * border and Hamming limits, for a cheap early decode on unrefined corners. Optionally reports each
  * side's border level (side_level), the tag's black and white levels, and its matched code in q's
@@ -5272,8 +5312,10 @@ static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
     }
     /* Sharpen the cell samples, as upstream AprilTag does, to undo blur between neighbouring cells. */
     double unsharpened[256];
-    if (params->sharpening_x100 > 0) {
+    const int guarded = det->recovery_support != NULL;
+    if (params->sharpening_x100 > 0 || guarded)
         memcpy(unsharpened, grid, sizeof(double) * (size_t)(G * G));
+    if (params->sharpening_x100 > 0) {
         double k = params->sharpening_x100 / 100.0;
         for (int r = 0; r < G; r++) {
             for (int c = 0; c < G; c++) {
@@ -5317,6 +5359,42 @@ static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
             }
             if (worst_wrong >= best_right) bi = -1;
         }
+    }
+    /* Ignore settings with no match. All settings that match must agree on
+     * the code and orientation. Retain the read with the fewest corrections. */
+    if (guarded && (bi < 0 || best > 0)) {
+        if (dark < 26 || !recovery_supported(det, q)) return 0;
+        const double gains[] = {.15,.40}, fractions[] = {.46,.34};
+        int agreed = -1, agreed_bits = 3;
+        for (int a = 0; a < 2; a++) {
+            double values[64];
+            for (int r = 0; r < 8; r++) for (int c = 0; c < 8; c++) {
+                double x = unsharpened[r*8+c], lap = 4*x;
+                lap -= r > 0 ? unsharpened[(r-1)*8+c] : x;
+                lap -= r < 7 ? unsharpened[(r+1)*8+c] : x;
+                lap -= c > 0 ? unsharpened[r*8+c-1] : x;
+                lap -= c < 7 ? unsharpened[r*8+c+1] : x;
+                values[r*8+c] = x + gains[a]*lap;
+            }
+            for (int b = 0; b < 2; b++) {
+                double threshold = black + fractions[b]*(white-black);
+                uint64_t candidate = 0;
+                for (int k = 0; k < L->nbits; k++)
+                    candidate = (candidate << 1) | (values[L->cell[k]] > threshold);
+                int errors;
+                int index = nearest_code(det, candidate, 2, &errors);
+                if (index < 0) continue;
+                if (agreed >= 0 && index != agreed) return 0;
+                agreed = index;
+                if (errors < agreed_bits) {
+                    agreed_bits = errors;
+                    code = candidate;
+                    thr = threshold;
+                    memcpy(grid, values, sizeof values);
+                }
+            }
+        }
+        bi = agreed, best = agreed_bits;
     }
     if (bi < 0) return 0;
     /* Three corrected bits are accepted only when the wrong cells touch (8-connected): real damage,
@@ -6979,6 +7057,32 @@ typedef struct {
     int frame_sides;
     napa_detection early;
 } candidate_fit;
+
+/* Only the parts set by the first fit are needed for a second read. */
+typedef struct recovery_fit {
+    vec2 fine[4];
+    double reach, edge_w;
+    int frame_sides;
+} recovery_fit;
+
+static void remember_recovery_fit(napa_detector *det, const candidate_fit *fit) {
+    if (det->recovery_count == det->recovery_capacity) {
+        size_t cap = det->recovery_capacity ? 2 * det->recovery_capacity : 128;
+        if (cap < det->recovery_capacity || cap > SIZE_MAX / sizeof(recovery_fit)) {
+            det->recovery_failed = 1;
+            return;
+        }
+        recovery_fit *next = (recovery_fit *)realloc(det->recovery_fits, cap * sizeof *next);
+        if (!next) {
+            det->recovery_failed = 1;
+            return;
+        }
+        det->recovery_fits = next, det->recovery_capacity = cap;
+    }
+    recovery_fit *saved = &det->recovery_fits[det->recovery_count++];
+    memcpy(saved->fine, fit->fine, sizeof saved->fine);
+    saved->reach = fit->reach, saved->edge_w = fit->edge_w, saved->frame_sides = fit->frame_sides;
+}
 
 typedef struct {
     const napa_params *params, *decode_params;
@@ -9050,6 +9154,11 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             continue;
         }
         decode_policy policy = {params, decode_params, shadow, piece, bit_limit};
+        /* Capture in the ordered loop, including worker-prepared candidates,
+         * after the ordinary coverage and failure-cache checks. */
+        const int retry = det->recovery_capture && !det->recovery_failed && undersized_whole && !shadow;
+        candidate_fit initial;
+        if (retry) memcpy(&initial, &fit, sizeof initial);
         candidate_outcome computed;
         const candidate_outcome *outcome = &computed;
         if (mm && mm->ahead && (view.lens == NULL || take_lens_replay(det, mm->replay, 0))) {
@@ -9063,6 +9172,8 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
                                      timer) < 0) {
             return -2;
         }
+        if (retry && (!outcome->decoded || outcome->refined != REFINE_ACCEPTED))
+            remember_recovery_fit(det, &initial);
         if (!outcome->decoded) {
             if (view.lens && outcome != &computed) LENS_REPLAY_COUNT(det, 7);
             TRACE(8);
@@ -9306,6 +9417,7 @@ static int detect_ordinary(napa_detector *det, const uint8_t *img, int width, in
         n = detect_pass(det, img, width, height, stride, &split, out, max_out, 0, 0);
         det->split_from_necks = 0;
     }
+    if (det->recovery_capture && n >= 0) det->recovery_support_count = n;
     return n;
 }
 
@@ -9600,8 +9712,8 @@ static double convex_area(const vec2 q[4]) {
     return area;
 }
 
-/* Intersection over union of two convex quads, each wound positively. */
-static double quad_overlap(const vec2 a[4], const vec2 b[4]) {
+/* Twice the intersection area of two convex quads, each wound positively. */
+static double quad_intersection(const vec2 a[4], const vec2 b[4]) {
     vec2 poly[12], next[12];
     int n = 4;
     memcpy(poly, a, 4 * sizeof *poly);
@@ -9624,7 +9736,12 @@ static double quad_overlap(const vec2 a[4], const vec2 b[4]) {
     if (n < 3) return 0;
     double overlap = 0;
     for (int i = 0; i < n; i++) overlap += poly[i].x * poly[(i + 1) % n].y - poly[(i + 1) % n].x * poly[i].y;
-    overlap = fabs(overlap);
+    return fabs(overlap);
+}
+
+/* Intersection over union of two convex quads, each wound positively. */
+static double quad_overlap(const vec2 a[4], const vec2 b[4]) {
+    const double overlap = quad_intersection(a, b);
     const double total = convex_area(a) + convex_area(b) - overlap;
     return total > 0 ? overlap / total : 0;
 }
@@ -10129,23 +10246,82 @@ int napa_border_bias_cells(napa_detector *det, const uint8_t *img, int width, in
     return 0;
 }
 
+/* An addition may not replace an ordinary tag, even if their decoded IDs
+ * differ. Check the intersection against the smaller footprint. */
+static int recovery_duplicate(const napa_detection *out, int n, const napa_detection *d) {
+    vec2 q[4], center;
+    double aspect, side;
+    if (!detection_quad(d, q)) return 1;
+    recovery_geometry(q, &aspect, &side, &center);
+    const double area = convex_area(q);
+    for (int i = 0; i < n; i++) {
+        vec2 other[4], other_center;
+        if (!detection_quad(&out[i], other)) continue;
+        recovery_geometry(other, &aspect, &side, &other_center);
+        const double dx = center.x - other_center.x, dy = center.y - other_center.y;
+        if (d->id == out[i].id && dx * dx + dy * dy <= 4) return 1;
+        const double other_area = convex_area(other);
+        if (quad_intersection(q, other) >= 0.5 * (area < other_area ? area : other_area)) return 1;
+    }
+    return 0;
+}
+
+static int replay_small_candidates(napa_detector *det, const image_view *view, const napa_params *params,
+                                   napa_detection *out, int n, int max_out) {
+    if (!det->recovery_count || n >= max_out) return n;
+    napa_params retry_params = *params;
+    retry_params.max_hamming = 2;
+    if (retry_params.min_border_cells < 22) retry_params.min_border_cells = 22;
+    const decode_policy policy = {params, &retry_params, 0, 0, 2};
+    det->recovery_support = out;
+    for (size_t i = 0; i < det->recovery_count && n < max_out; i++) {
+        const recovery_fit *saved = &det->recovery_fits[i];
+        candidate_fit fit;
+        memcpy(fit.fine, saved->fine, sizeof fit.fine);
+        fit.reach = saved->reach, fit.edge_w = saved->edge_w, fit.frame_sides = saved->frame_sides;
+        candidate_outcome result;
+        pass_timer timer = {0};
+        /* The first fit already exists. A retry does not regrow a component. */
+        if (decode_and_refine(det, view, &policy, &fit, saved->fine, 0, &result, &timer) < 0) {
+            n = -2;
+            break;
+        }
+        if (result.decoded && result.refined == REFINE_ACCEPTED && result.d.hamming <= 2 &&
+            !recovery_duplicate(out, n, &result.d)) out[n++] = result.d;
+    }
+    det->recovery_support = NULL;
+    return n;
+}
+
 int napa_detect_options(napa_detector *det, const uint8_t *img, int width, int height, int stride,
                         const napa_params *params, napa_detection *out, int max_out, int recover_shadows,
                         int shadow_min_tag_px, unsigned options) {
-    if (det == NULL || (recover_shadows != 0 && recover_shadows != 1) || (options & ~(unsigned)(NAPA_OPTION_SOFT_DECODE | NAPA_OPTION_ALIGN_CORNERS)) != 0 ||
+    const unsigned known = NAPA_OPTION_SOFT_DECODE | NAPA_OPTION_ALIGN_CORNERS | NAPA_OPTION_RECOVER_SMALL_TAGS;
+    if (det == NULL || (recover_shadows != 0 && recover_shadows != 1) || (options & ~known) != 0 ||
         strcmp(det->fam.f->name, "tag36h11") != 0) return -1;
     const int soft = (options & NAPA_OPTION_SOFT_DECODE) != 0;
-    det->align_corners = (options & NAPA_OPTION_ALIGN_CORNERS) != 0;
+    const int recover_small = (options & NAPA_OPTION_RECOVER_SMALL_TAGS) != 0 &&
+        params != NULL && params->max_hamming >= 2 && max_out > 0;
+    const int align = (options & NAPA_OPTION_ALIGN_CORNERS) != 0;
+    det->align_corners = align;
     det->soft_count = 0, det->blocked_count = 0, det->soft_failed = 0, det->soft_capturing = soft;
-    const int n = recover_shadows ? napa_detect_shadows_configured(det, img, width, height, stride, params, out, max_out, shadow_min_tag_px)
-                                  : napa_detect(det, img, width, height, stride, params, out, max_out);
-    det->soft_capturing = 0, det->align_corners = 0;
-    if (n < 0) return n;
-    if (det->soft_failed) return -2;
-    if (!soft) return n;
+    det->recovery_count = 0, det->recovery_failed = 0, det->recovery_capture = recover_small;
+    int n = recover_shadows ? napa_detect_shadows_configured(det, img, width, height, stride, params, out, max_out, shadow_min_tag_px)
+                            : napa_detect(det, img, width, height, stride, params, out, max_out);
+    det->soft_capturing = 0, det->recovery_capture = 0, det->align_corners = 0;
     const image_view view = {img, width, height, stride, 0, det->lens.model ? &det->lens : NULL};
-    const int with_soft = soft_pass(det, &view, out, n, max_out);
-    return with_soft < 0 ? with_soft : blocked_pass(det, &view, params, out, with_soft, max_out);
+    if (n >= 0 && (det->soft_failed || det->recovery_failed)) n = -2;
+    if (n >= 0 && soft) {
+        n = soft_pass(det, &view, out, n, max_out);
+        if (n >= 0) n = blocked_pass(det, &view, params, out, n, max_out);
+    }
+    if (n >= 0 && recover_small) {
+        det->align_corners = align;
+        n = replay_small_candidates(det, &view, params, out, n, max_out);
+        det->align_corners = 0;
+    }
+    det->recovery_support_count = 0;
+    return n;
 }
 
 int napa_detect_soft(napa_detector *det, const uint8_t *img, int width, int height, int stride,

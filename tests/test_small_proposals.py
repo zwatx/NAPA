@@ -1,5 +1,7 @@
 """Small whole outlines supplement ordinary detections under stricter decode limits."""
 
+from contextlib import closing
+
 import numpy as np
 import pytest
 
@@ -133,3 +135,35 @@ def test_small_additions_keep_the_callers_exact_limit(threads: int) -> None:
     finally:
         exact.close()
         one.close()
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize("calibrated", [False, True])
+def test_guarded_small_recovery_appends_and_respects_limits(threads: int, calibrated: bool) -> None:
+    cv2 = pytest.importorskip("cv2")
+    image, _ = _small_scene((480, 640))
+    image[97:99, 123:125] ^= 255
+    image[101:104, 129:131] ^= 255
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
+    image[240:312, 300:372] = cv2.aruco.generateImageMarker(dictionary, 5, 72)
+    camera = None
+    if calibrated:
+        camera = (np.array([[650, 0, 320], [0, 650, 240], [0, 0, 1]]), np.array([-0.07, 0.01, 0, 0, 0]))
+    settings = dict(min_tag_px=32, camera=camera, threads=threads)
+    with closing(NapaDetector(**settings)) as baseline:
+        [ordinary] = baseline.detect(image)
+    with closing(NapaDetector(**settings, recover_small_tags=True)) as detector:
+        first, added = detector.detect(image)
+        assert detector.detect(np.full_like(image, 255)) == []
+        _, repeated = detector.detect(image)
+    with closing(NapaDetector(**settings, recover_small_tags=True, max_hamming=1)) as limited:
+        assert [o.tag_id for o in limited.detect(image)] == [5]
+    with closing(NapaDetector(**settings, recover_small_tags=True, max_detections=1)) as capped:
+        with pytest.warns(RuntimeWarning, match="max_detections"):
+            assert [o.tag_id for o in capped.detect(image)] == [5]
+    assert (first.tag_id, first.hamming, first.decision_margin) == (
+        ordinary.tag_id, ordinary.hamming, ordinary.decision_margin
+    )
+    np.testing.assert_array_equal(first.corners, ordinary.corners)
+    assert (added.tag_id, added.hamming) == (424, 2)
+    np.testing.assert_array_equal(repeated.corners, added.corners)
