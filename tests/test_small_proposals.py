@@ -162,7 +162,9 @@ def test_guarded_small_recovery_appends_and_respects_limits(threads: int, calibr
         with pytest.warns(RuntimeWarning, match="max_detections"):
             assert [o.tag_id for o in capped.detect(image)] == [5]
     assert (first.tag_id, first.hamming, first.decision_margin) == (
-        ordinary.tag_id, ordinary.hamming, ordinary.decision_margin
+        ordinary.tag_id,
+        ordinary.hamming,
+        ordinary.decision_margin,
     )
     np.testing.assert_array_equal(first.corners, ordinary.corners)
     assert (added.tag_id, added.hamming) == (424, 2)

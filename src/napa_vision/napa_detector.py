@@ -411,9 +411,7 @@ class NapaDetector:
             self._shadow_args = (shadow_min_tag_px,)
         if soft_decode or align_corners or recover_small_tags:
             if not hasattr(library, "napa_detect_options"):
-                raise NativeLibraryError(
-                    "detector options require an updated native library; rebuild napa-vision"
-                )
+                raise NativeLibraryError("detector options require an updated native library; rebuild napa-vision")
             options = (
                 (_OPTION_SOFT_DECODE if soft_decode else 0)
                 | (_OPTION_ALIGN_CORNERS if align_corners else 0)
