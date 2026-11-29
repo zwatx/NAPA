@@ -5571,6 +5571,19 @@ static void comp_flush_two(component *c, int y, int x0t, int x1t, int x0b, int x
 /* Fold the pending row pair into the extremes: its top row, then its bottom row, as comp_add_run's
  * flushes would. A negative x1 is -x1 - 1 of a union run whose last dark sample is still to find. */
 static void comp_flush_pair(component *c, const uint64_t *bits, int stride) {
+    if (c->work.rows.pair_y == -2) {
+        /* The runs read so far fill a rectangle across the component's width.
+         * Its first or last row supplies each exact extremum. */
+        const int bottom = c->work.rows.y;
+        for (int k = 0; k < 16; k++) {
+            const int dx = comp_dirs[k][0], dy = comp_dirs[k][1];
+            const int x = dx > 0 ? c->maxx : c->minx;
+            const int y = dy > 0 ? bottom : c->miny;
+            c->ext[k][0] = x, c->ext[k][1] = y, c->extv[k] = dx * x + dy * y;
+        }
+        c->work.rows.pair_y = -1;
+        return;
+    }
     if (c->work.rows.pair_y < 0) return;
     const uint64_t *t = bits + (size_t)c->work.rows.pair_y * stride;
     const int y = c->work.rows.pair_y;
@@ -5596,6 +5609,20 @@ static void comp_flush_pair(component *c, const uint64_t *bits, int stride) {
  * row arrive in two sweeps, so its extents take the outermost. */
 static NAPA_FORCE_INLINE void comp_add_pair_run(component *c, const napa_run *r, const uint64_t *bits, int stride) {
     const int pair_y = r->y & ~1;
+    if (c->count == 0 || c->work.rows.pair_y == -2) {
+        const int first_y = r->y + (r->rows == 2);
+        const int expected_y = c->count ? c->work.rows.y + 1 : c->miny;
+        if (first_y == expected_y && r->x0 == c->minx && r->x1 == c->maxx) {
+            const int width = r->x1 - r->x0 + 1;
+            const uint64_t *top = bits + (size_t)r->y * stride;
+            if (r->rows != 3 || bits_count_both(top, top + stride, r->x0, r->x1) == width) {
+                c->count += r->rows == 3 ? 2 * width : width;
+                c->work.rows.y = first_y + (r->rows == 3);
+                c->work.rows.pair_y = -2;
+                return;
+            }
+        }
+    }
     if (pair_y != c->work.rows.pair_y) {
         comp_flush_pair(c, bits, stride);
         c->work.rows.pair_y = pair_y, c->work.rows.top_x0 = c->work.rows.bot_x0 = -1;
