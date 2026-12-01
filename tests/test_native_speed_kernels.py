@@ -77,7 +77,7 @@ def _run_native_kernels(tmp_path: Path, scalar: bool, source_name: str, small_st
     if not (root / "src/napa_vision/_native/napa_core.c").is_file():
         pytest.skip("private C kernel checks require a source checkout")
     executable = tmp_path / "kernels"
-    command = [compiler, "-std=c99", "-O2", "-fno-wrapv", "-pthread"]
+    command = [compiler, "-std=c99", "-O2", "-fno-wrapv", "-ffp-contract=off", "-pthread"]
     if scalar:
         command.append("-DNAPA_NO_SIMD")
     if source_name == "native_shape_storage.c":

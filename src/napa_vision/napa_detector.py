@@ -295,7 +295,7 @@ class NapaDetector:
     the frame's own pixels. Use the calibration made at this resolution; see the detection guide.
 
     ``recover_small_tags=True`` retries undersized tag36h11 candidates that already have a first fit.
-    It appends guarded reads with up to two bit corrections and requires ``max_hamming >= 2``.
+    It appends guarded reads with up to two bit corrections. Below ``max_hamming=2``, it has no effect.
     This option is experimental and off by default.
 
     ``align_corners=True`` (experimental, tag36h11 only, off by default) moves the corners of blurred tags onto
@@ -429,6 +429,14 @@ class NapaDetector:
             raise ValueError(f"tag_shape needs fine sampling: min_tag_px from 8 to {limit} for {family}")
         # The family's default keeps chance matches as rare as tag36h11's at 3 bits; larger values are capped.
         max_hamming = layout.recommended_hamming if max_hamming is None else min(max_hamming, layout.max_hamming)
+        self._params = _Params(
+            min_tag_px,
+            max_hamming,
+            min_contrast,
+            min_border_cells,
+            round(float(sharpening) * 100),
+            2 if split_touching == "auto" else int(split_touching),
+        )
         handle = library.napa_create_family(family.encode())
         if not handle:
             raise MemoryError("napa_create_family failed")
@@ -436,6 +444,17 @@ class NapaDetector:
         self._library = library
         self._handle = ctypes.c_void_p(handle)
         try:
+            if recover_small_tags:
+                # Older cores may export napa_detect_options without recognizing the recovery flag.
+                # A one-pixel, zero-capacity call validates the flags without searching an image.
+                pixel = ctypes.c_uint8()
+                status = self._detect(
+                    self._handle, ctypes.byref(pixel), 1, 1, 1, self._params, None, 0, *self._shadow_args
+                )
+                if status != 0:
+                    raise NativeLibraryError(
+                        "recover_small_tags requires an updated native library; rebuild napa-vision"
+                    )
             if camera_gamma is not None:
                 if not hasattr(library, "napa_set_camera_gamma"):
                     raise NativeLibraryError("camera_gamma requires an updated native library; rebuild napa-vision")
@@ -464,14 +483,6 @@ class NapaDetector:
             library.napa_destroy(self._handle)
             raise
         self._finalizer = weakref.finalize(self, library.napa_destroy, self._handle)
-        self._params = _Params(
-            min_tag_px,
-            max_hamming,
-            min_contrast,
-            min_border_cells,
-            round(float(sharpening) * 100),
-            2 if split_touching == "auto" else int(split_touching),
-        )
         self._results = (_Detection * max_detections)()
         self._rows = np.ctypeslib.as_array(self._results)  # a numpy view of the same buffer
         self.min_tag_px = min_tag_px

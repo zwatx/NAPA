@@ -114,6 +114,41 @@ typedef struct napa_pool {
     unsigned generation;
 } napa_pool;
 
+#if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+#define NAPA_ATOMIC_POOL 1
+#endif
+
+#ifdef NAPA_ATOMIC_POOL
+/* The first job is published under the mutex. An extension publishes its additional
+ * indices after its caller has filled the context those indices will see. */
+static int pool_claim(napa_pool *pool) {
+    for (;;) {
+        int index = __atomic_load_n(&pool->next, __ATOMIC_RELAXED);
+        const int jobs = __atomic_load_n(&pool->jobs, __ATOMIC_ACQUIRE);
+        if (index >= jobs) return -1;
+        if (__atomic_compare_exchange_n(&pool->next, &index, index + 1, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return index;
+    }
+}
+
+/* Keep at least one claimed index unreported until this worker stops claiming.
+ * The caller can't replace the job while an earlier drain still has its context. */
+static void pool_drain(napa_pool *pool, int worker) {
+    int index = pool_claim(pool);
+    if (index < 0) return;
+    void (*fn)(void *, int, int) = pool->fn;
+    void *ctx = pool->ctx;
+    int completed = 0;
+    napa_mutex_unlock(&pool->lock);
+    do {
+        fn(ctx, index, worker);
+        completed++;
+        index = pool_claim(pool);
+    } while (index >= 0);
+    napa_mutex_lock(&pool->lock);
+    pool->done += completed;
+    if (pool->done == pool->jobs) napa_cond_broadcast(&pool->done_cond);
+}
+#else
 /* Run indices of the current job until none are left. Called with the lock held; returns with it held. */
 static void pool_drain(napa_pool *pool, int worker) {
     while (pool->next < pool->jobs) {
@@ -126,6 +161,8 @@ static void pool_drain(napa_pool *pool, int worker) {
         if (++pool->done == pool->jobs) napa_cond_broadcast(&pool->done_cond);
     }
 }
+
+#endif
 
 #if defined(_WIN32)
 static DWORD WINAPI pool_worker(LPVOID arg) {
@@ -253,7 +290,11 @@ static int pool_extend(napa_pool *pool, const void *ctx, int n) {
     const int on_pool = pool->ctx == ctx && pool->done < pool->jobs;
     if (on_pool) {
         /* Workers that ran out of indices sleep until the generation changes: start a new one so they take part. */
+#ifdef NAPA_ATOMIC_POOL
+        __atomic_store_n(&pool->jobs, pool->jobs + n, __ATOMIC_RELEASE);
+#else
         pool->jobs += n;
+#endif
         pool->generation++;
         napa_cond_broadcast(&pool->work);
     }
@@ -365,6 +406,7 @@ typedef struct {
     code_index index3, index5; /* for up to 3 and up to 5 wrong bits */
     uint32_t *stamp;
     uint32_t stamp_now;
+    double cell_center[18]; /* normalized grid coordinates plus one extra cell at each end */
 } family_layout;
 
 typedef struct {
@@ -682,7 +724,10 @@ static int build_index(code_index *ix, const uint64_t *codes, int n, int nbits, 
 static int nearest_code(napa_detector *det, uint64_t code, int max_bits, int *distance) {
     family_layout *L = &det->fam;
     const code_index *ix = max_bits <= 3 ? &L->index3 : &L->index5;
-    if (++L->stamp_now == 0) {
+    /* Wider buckets repeat enough reads to justify stamping. In the unique-match
+     * path or with narrow probe buckets, repeating a popcount is cheaper. */
+    const int use_stamp = max_bits > L->max_hamming && !ix->probe;
+    if (use_stamp && ++L->stamp_now == 0) {
         memset(L->stamp, 0, sizeof(uint32_t) * (size_t)L->nrot);
         L->stamp_now = 1;
     }
@@ -695,8 +740,10 @@ static int nearest_code(napa_detector *det, uint64_t code, int max_bits, int *di
             uint64_t v = flip < 0 ? v0 : v0 ^ ((uint64_t)1 << flip);
             for (uint32_t e = st[v]; e < st[v + 1]; e++) {
                 uint32_t i = ls[e];
-                if (L->stamp[i] == L->stamp_now) continue;
-                L->stamp[i] = L->stamp_now;
+                if (use_stamp) {
+                    if (L->stamp[i] == L->stamp_now) continue;
+                    L->stamp[i] = L->stamp_now;
+                }
                 int d = napa_popcount64(code ^ L->codes[i]);
                 if (d <= L->max_hamming && d <= max_bits) {
                     *distance = d;
@@ -745,6 +792,8 @@ static int init_layout(family_layout *L, const napa_family *f, int8_t perm[64]) 
     }
     L->outer = -lo, L->grid = hi - lo + 1;
     if (L->outer != hi - (f->width - 1) || L->grid > 16 || f->nbits > 64) return -1; /* not symmetric */
+    for (int i = 0; i < L->grid + 2; i++)
+        L->cell_center[i] = (i - L->outer - 0.5) / L->cells;
     for (int k = 0; k < f->nbits; k++) {
         int gx = f->x[k] + L->outer, gy = f->y[k] + L->outer;
         L->cell[k] = (int8_t)(gy * L->grid + gx);
@@ -828,10 +877,11 @@ static int load_family(family_layout *L, const napa_family *f) {
     int dark_cells = 4 * (f->width - 1) + max_dark;
     L->fill_limit = 0.95 + ((double)dark_cells / (f->width * f->width) - 54.0 / 64.0);
     if (build_index(&L->index3, L->codes, L->nrot, f->nbits, 4, 0) != 0) return -1;
-    /* Up to 5 wrong bits: six exact blocks, or for large families three blocks probed with one changed bit
-     * each (five errors leave some block with at most one), whose buckets are far smaller. */
-    int large = L->nrot > 4096;
-    if (build_index(&L->index5, L->codes, L->nrot, f->nbits, large ? 3 : 6, large) != 0) return -1;
+    /* For wider codes or larger tables, probe three blocks including every one-bit change.
+     * Five errors leave at least one block with at most one wrong bit. Narrower codes
+     * use six exact blocks, where one block must be unchanged. */
+    const int probe = L->nrot > 4096 || f->nbits >= 36;
+    if (build_index(&L->index5, L->codes, L->nrot, f->nbits, probe ? 3 : 6, probe) != 0) return -1;
     return 0;
 }
 
@@ -2188,6 +2238,7 @@ static NAPA_FORCE_INLINE uint64_t boundary_word(const label_context *ctx, int lw
     const uint64_t u = up[w], d = dn[w], ul = u << 1 | (uint64_t)(*carry & 1), dl = d << 1 | (uint64_t)(*carry >> 1);
     *carry = (int)(u >> 63) | (int)(d >> 63) << 1;
     uint64_t win = (u | ul) & (d | dl);
+    if (!win) return 0;
     /* Bit x of u2 / d2: column x - 2 of up / dn; of u1 / d1: column x + 1 (rows end in a zero padding word). A
      * diagonal at window x touches columns x - 1 and x; separate_bit_contact keeps it only when the dark sample
      * before it and the one after it are dark too, so it is called for no other. */
@@ -2226,6 +2277,17 @@ static NAPA_FORCE_INLINE int index_pair(const label_context *ctx, int lw, int lh
     int count = 0, boundary = 0;
     for (int w = 0; w < words; w++) {
         const uint64_t t = top[w], b = has_bottom ? bot[w] : 0, x = t | b;
+        if (!x) {
+            /* Only a run from the previous word can end here. */
+            mask[w] = carry;
+            count += (int)carry;
+            prefix[w] = count;
+            ft[w] = ct;
+            fb[w] = cb;
+            carry = ct = cb = 0;
+            if (up) junction[w] = boundary_word(ctx, lw, lh, factor, up, top, w, y, &boundary);
+            continue;
+        }
         /* Bit x: the rows meet only diagonally between columns x and x + 1 (a row's word past its end
          * is the zero padding word). */
         const uint64_t tn = t >> 1 | top[w + 1] << 63, bn = has_bottom ? b >> 1 | bot[w + 1] << 63 : 0;
@@ -2843,7 +2905,8 @@ static int threshold_banded(napa_detector *det, int lw, int lh, int factor, int 
         det->bands[k].offset = n;
         n += det->bands[k].n;
     }
-    pool_run(det->pool, band_place, &job, bands - 1);
+    /* Copying small batches costs less than handing them back to the workers. */
+    pool_run(n >= 16384 ? det->pool : NULL, band_place, &job, bands - 1);
     n = 0;
     label_context ctx = label_context_for(det);
     for (int k = 0; k < bands; k++) {
@@ -3093,6 +3156,15 @@ static void fit_curve_side(curve_side *s, vec2 a, vec2 b, const double *px, cons
     double det = m[0] * m[2] - m[1] * m[1];
     double line[2] = {(v[0] * m[2] - v[1] * m[1]) / det,
                       (v[1] * m[0] - v[0] * m[1]) / det};
+    /* Reject the common nearly straight side before solving the larger system. */
+    double sse1 = 0;
+    for (int i = 0; i < n; i++) {
+        const double u = us[i], y = ys[i];
+        const double r1 = y - line[0] - line[1] * u;
+        sse1 += wt[i] * r1 * r1;
+    }
+    if (!isfinite(sse1) || sse1 < 0.01 * m[0]) return;
+
     double A[3][4];
     for (int j = 0; j < 3; j++) {
         for (int k = 0; k < 3; k++) A[j][k] = m[j + k] / m[0];
@@ -3120,16 +3192,14 @@ static void fit_curve_side(curve_side *s, vec2 a, vec2 b, const double *px, cons
         s->c[j] = A[j][3];
         if (!isfinite(s->c[j])) return;
     }
-    double sse1 = 0, sse2 = 0;
+    double sse2 = 0;
     for (int i = 0; i < n; i++) {
         const double u = us[i], y = ys[i];
-        double r1 = y - line[0] - line[1] * u;
-        double r2 = y - s->c[0] - u * (s->c[1] + u * s->c[2]);
-        sse1 += wt[i] * r1 * r1;
+        const double r2 = y - s->c[0] - u * (s->c[1] + u * s->c[2]);
         sse2 += wt[i] * r2 * r2;
     }
-    /* Avoid fitting small sampling variations: at least 0.1 px RMS, with 75% less residual energy. */
-    s->qualified = isfinite(sse1) && isfinite(sse2) && sse1 >= 0.01 * m[0] && sse2 <= 0.25 * sse1;
+    /* Require 75% less residual energy. */
+    s->qualified = isfinite(sse2) && sse2 <= 0.25 * sse1;
 }
 
 static void curve_value(const curve_side *s, double lx, double ly, double dx, double dy,
@@ -4980,12 +5050,12 @@ static void grow_quad(const vec2 q[4], double d, vec2 out[4]) {
 static int read_border(const family_layout *L, const image_view *im, const double H[9], int min_contrast,
                        double *grid, double *border, double *black_out, double *white_out, double *ring_out) {
     const int W = L->width, o = L->outer, G = L->grid;
-    const double cells = L->cells;
+    const double *center = L->cell_center + o + 1;
     double ring[4 * 16 + 4], u[4 * 16 + 4], v[4 * 16 + 4];
     int nb = 0, nr = 0;
     for (int r = 0; r < W; r++) {
         for (int c = 0; c < W; c += (r == 0 || r == W - 1) ? 1 : W - 1) {
-            u[nb] = (c + 0.5) / cells, v[nb] = (r + 0.5) / cells;
+            u[nb] = center[c], v[nb] = center[r];
             nb++;
         }
     }
@@ -4993,12 +5063,12 @@ static int read_border(const family_layout *L, const image_view *im, const doubl
     for (int r = 0, k = 0; r < W; r++)
         for (int c = 0; c < W; c += (r == 0 || r == W - 1) ? 1 : W - 1) grid[(r + o) * G + c + o] = border[k++];
     for (int i = 0; i < W + 2; i++) {
-        u[nr] = (i - 0.5) / cells, v[nr++] = -0.5 / cells;
-        u[nr] = (i - 0.5) / cells, v[nr++] = (W + 0.5) / cells;
+        u[nr] = center[i - 1], v[nr++] = center[-1];
+        u[nr] = center[i - 1], v[nr++] = center[W];
     }
     for (int i = 1; i < W + 1; i++) {
-        u[nr] = -0.5 / cells, v[nr++] = (i - 0.5) / cells;
-        u[nr] = (W + 0.5) / cells, v[nr++] = (i - 0.5) / cells;
+        u[nr] = center[-1], v[nr++] = center[i - 1];
+        u[nr] = center[W], v[nr++] = center[i - 1];
     }
     sample_points(im, H, u, v, nr, ring);
     if (ring_out != NULL) memcpy(ring_out, ring, (size_t)nr * sizeof(double));
@@ -5101,6 +5171,8 @@ static void edge_light_model(const family_layout *L, const double H[9], const ve
         for (int i = 0; i < nw; i++) values[i] = wp[i][2];
         qsort(values, (size_t)nw, sizeof *values, compare_doubles);
         levels->white = 0.5 * (values[(nw - 1) / 2] + values[nw / 2]);
+        /* Round-off in two independently fitted planes can turn identical levels into a false contrast. */
+        if (!(levels->white - levels->black > 1e-9)) return;
     }
     if (light_plane(bp, nb, 0, b) && light_plane(wp, nw, 1, w)) {
         for (int k = 0; k < 3; k++) if (!isfinite(b[k]) || !isfinite(w[k])) return;
@@ -5263,6 +5335,7 @@ static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
         q[1] = q[3];
         q[3] = t;
     }
+    const double *center = L->cell_center + o + 1;
     double H[9];
     square_to_quad(q, H);
     double grid[256];
@@ -5284,7 +5357,7 @@ static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
             for (int c = 1 - o; c < W - 1 + o; c++) {
                 if (o > 0 && r >= 0 && r < W && c >= 0 && c < W && (r == 0 || r == W - 1 || c == 0 || c == W - 1))
                     continue; /* a border cell, already read */
-                u[n] = (c + 0.5) / L->cells, v[n] = (r + 0.5) / L->cells, at[n++] = (r + o) * G + c + o;
+                u[n] = center[c], v[n] = center[r], at[n++] = (r + o) * G + c + o;
             }
         }
         sample_points(im, H, u, v, n, val);
@@ -5294,7 +5367,7 @@ static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
         /* The grid's outermost ring, outside the quiet ring. */
         for (int r = -o; r < W + o; r++) {
             for (int c = -o; c < W + o; c += (r == -o || r == W + o - 1) ? 1 : W + 2 * o - 1) {
-                vec2 p = project(H, (c + 0.5) / L->cells, (r + 0.5) / L->cells);
+                vec2 p = project(H, center[c], center[r]);
                 grid[(r + o) * G + c + o] = sample_bilinear(im, p.x, p.y);
             }
         }
@@ -7013,7 +7086,10 @@ static NAPA_NOINLINE int quiet_zone_passes(const image_view *view, const vec2 ro
             double du = side == 1 ? half_cell : side == 3 ? -half_cell : 0;
             double dv = side == 2 ? half_cell : side == 0 ? -half_cell : 0;
             vec2 white = project(H, u + du, v + dv), black = project(H, u - du, v - dv);
-            contrast_sum += sample_bilinear(view, white.x, white.y) - sample_bilinear(view, black.x, black.y);
+            const double x[2] = {white.x, black.x}, y[2] = {white.y, black.y};
+            double value[2];
+            sample_at(view, x, y, 2, value);
+            contrast_sum += value[0] - value[1];
         }
         good_sides += contrast_sum >= min_contrast * 0.25;
         all_sides += contrast_sum;
@@ -7205,6 +7281,7 @@ typedef struct memo_job {
     struct next_level_job *next; /* index 0 samples and labels the next level instead (sample_next_level), else NULL */
     const struct pass_config *config;
     int ordinary_jobs; /* the indices after these (and after next) each take a deferred fine whole (decode_whole_ahead) */
+    int whole_base;    /* first deferred fine whole the terminal job still needs */
     int wholes_now;    /* set-aside candidates are worked out now, into dmemo[det->whole_index[ci]] */
     component *cands;  /* the level's candidate set (cand_set_swap) */
     struct cand_memo *memo;
@@ -7373,7 +7450,7 @@ static void memo_candidates(void *ctx, int index, int worker) {
         return;
     }
     if (index >= j->ordinary_jobs) { /* decoding ahead implies a detector per pool thread (can_decode_ahead) */
-        decode_whole_ahead(j, thread_detector(det, worker), det->dmemo_ready + index - j->ordinary_jobs);
+        decode_whole_ahead(j, thread_detector(det, worker), j->whole_base + index - j->ordinary_jobs);
         return;
     }
     const int chunk = j->ahead || j->fit_only ? 1 : MEMO_CHUNK;
@@ -7702,11 +7779,14 @@ static void correct_border_geometry(napa_detector *det, const image_view *rview,
         const int samples = border_bias(&det->fam, rview, q->finer, q->final_lv.black, q->final_lv.white, &c->bias_estimate, &disagreement);
         const double delta = c->bias_estimate;
         const int clipped = q->final_lv.white >= 250 || q->final_lv.black <= 4;
-        /* How much of the correction to apply: all of it when the sides clearly agree and the bias is clearly there. */
-        double share = samples >= 4 && fabs(delta) < 1.5
-            ? (1 - fade(disagreement, 1 - NAPA_FADE_AGREEMENT, 1 + NAPA_FADE_AGREEMENT)) *
-              (clipped ? fade(fabs(delta), 0.02 - NAPA_FADE_CLIPPED_BIAS, 0.02 + NAPA_FADE_CLIPPED_BIAS) : fade(delta, 0.1 - NAPA_FADE_BIAS_STEP, 0.1 + NAPA_FADE_BIAS_STEP))
+        const double enough_bias = samples >= 4 && fabs(delta) < 1.5
+            ? (clipped ? fade(fabs(delta), 0.02 - NAPA_FADE_CLIPPED_BIAS, 0.02 + NAPA_FADE_CLIPPED_BIAS)
+                       : fade(delta, 0.1 - NAPA_FADE_BIAS_STEP, 0.1 + NAPA_FADE_BIAS_STEP))
             : 0;
+        double share = enough_bias * (1 - fade(disagreement, 1 - NAPA_FADE_AGREEMENT, 1 + NAPA_FADE_AGREEMENT));
+        /* Bright clipping can shrink black regions by different amounts on different pixel phases.
+         * Independent payload edges can corroborate the outward correction even when the sides disagree. */
+        const int check_clipped_payload = q->final_lv.white >= 250 && q->final_lv.black > 4 && delta > 0 && enough_bias > 0;
         /* The border also looks narrow when the artwork's border simply is not one cell wide. A real tone bias
          * shows up at the payload's edges by the same amount; keep the correction only as far as they agree. */
         double payload_delta = 0;
@@ -7719,9 +7799,10 @@ static void correct_border_geometry(napa_detector *det, const image_view *rview,
             const double span = vec_length(bowed[k].x - q->finer[k].x, bowed[k].y - q->finer[k].y);
             if (span > bow) bow = span;
         }
-        if (share > 0 && bow < NAPA_CURVED_TAG_MIN && payload_bias(&det->fam, rview, q->finer, q->final_lv.black, q->final_lv.white, &payload_delta)) {
+        if ((share > 0 || check_clipped_payload) && bow < NAPA_CURVED_TAG_MIN &&
+            payload_bias(&det->fam, rview, q->finer, q->final_lv.black, q->final_lv.white, &payload_delta)) {
             const double agreement = fade(payload_delta / delta, 0.25, 0.75);
-            share *= agreement;
+            share = (check_clipped_payload ? enough_bias : share) * agreement;
             if (!clipped) c->payload_agreement = agreement;
         }
         if (share > 0) {
@@ -8395,7 +8476,6 @@ static void keep_uncovered(napa_detector *det, const pass_config *config, const 
         kj.job.ahead = 1;
         kj.list = list;
         prepare_workers(det);
-        if (config->view.lens) reset_lens_replays(det, 0);
         pool_run(det->pool, decode_kept, &kj, nk);
     }
 }
@@ -8445,7 +8525,9 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     /* With threads, the candidates' extremes may be left to the pre-pass: thread each component's runs into a
      * circular list in run order as they resolve (next run in cand_runs; the tail in the box's count, which only
      * splitting reads), for each candidate's job to walk (memo_candidates). */
-    const int listed = paired && level_pre_pass_possible(det, &config->view, level) && reserve_run_lists(det, level->nruns);
+    /* A short level can add the extrema as it scans, without building and following run lists. */
+    const int listed = paired && level->nruns >= 256 && level_pre_pass_possible(det, &config->view, level) &&
+        reserve_run_lists(det, level->nruns);
     int32_t *next_run = det->cand_runs;
     if (listed) {
         for (int i = 0; i < level->nruns; i++) {
@@ -8551,6 +8633,10 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         c->minx = t_minx, c->maxx = t_maxx, c->miny = t_miny, c->maxy = t_maxy;
         if (listed) det->cand_run_end[level->ncand] = B[i].count;
         det->slot[i] = level->ncand++;
+    }
+    if (!level->ncand && !level->npieces) {
+        PROF_MARK(PROF_BLOBS);
+        return 0;
     }
     if (listed) for (int i = 0; i < nroots; i++) B[i].count = 0;
     /* Extreme points only for the candidates: one more pass over the runs. */
@@ -8969,9 +9055,9 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             }
             if (level->extremes_deferred) job.runs = det->runs;
             job.bits = det->level_bits, job.bit_stride = (level->lw + 63) / 64 + 1;
-            job.next = next, job.wholes_now = wholes_now;
+            job.next = next, job.wholes_now = wholes_now, job.whole_base = det->dmemo_ready;
             job.ordinary_jobs = ahead ? ncand : (ncand + MEMO_CHUNK - 1) / MEMO_CHUNK;
-            const int jobs = (next != NULL) + job.ordinary_jobs + (last ? det->dmemo_n - det->dmemo_ready : 0);
+            const int jobs = (next != NULL) + job.ordinary_jobs + (last ? det->dmemo_n - job.whole_base : 0);
             /* The terminal level next, with nothing deferred to its pre-pass: assemble it and work out its pre-pass
              * in this pool too (sample_next_level), in the spare candidate set. */
             const int early = next != NULL && ahead && wholes_all && next->level->last && view.lens == NULL;
@@ -10273,6 +10359,10 @@ static int replay_small_candidates(napa_detector *det, const image_view *view, c
     retry_params.max_hamming = 2;
     if (retry_params.min_border_cells < 22) retry_params.min_border_cells = 22;
     const decode_policy policy = {params, &retry_params, 0, 0, 2};
+    /* Keep the ordinary pass's lens memo for the next frame. Recovery can replace it with
+     * a nearby candidate whose straightness decision would then affect ordinary detection. */
+    lens_memo ordinary_lens;
+    if (view->lens) ordinary_lens = det->lens_cache;
     det->recovery_support = out;
     for (size_t i = 0; i < det->recovery_count && n < max_out; i++) {
         const recovery_fit *saved = &det->recovery_fits[i];
@@ -10290,6 +10380,7 @@ static int replay_small_candidates(napa_detector *det, const image_view *view, c
             !recovery_duplicate(out, n, &result.d)) out[n++] = result.d;
     }
     det->recovery_support = NULL;
+    if (view->lens) det->lens_cache = ordinary_lens;
     return n;
 }
 

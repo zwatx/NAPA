@@ -231,8 +231,9 @@ Typical cost under 0.1 ms/frame, up to ~56 ms on frames full of tiny tags.
 
 `recover_small_tags=True` retries undersized tag36h11 candidates that reached a first fit in the ordinary search.
 It leaves the detections from the other enabled modes intact and appends non-overlapping recoveries.
-The corrected reads require a strong dark border and agreement among the sharpening and threshold settings that
-produce a match. Strongly slanted corrected reads also require two nearby detections of similar size and aspect.
+For a corrected read, at least one of four sharpening and threshold combinations must match, and every matching
+combination must return the same ID and orientation. Corrected reads also need a strong dark border. Strongly
+slanted corrected reads require two nearby detections of similar size and aspect. Exact reads skip these extra checks.
 The retry runs only when `max_hamming` allows at least two corrections, and it may add incorrect IDs.
 
 ### Corner alignment

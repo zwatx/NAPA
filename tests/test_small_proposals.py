@@ -5,7 +5,7 @@ from contextlib import closing
 import numpy as np
 import pytest
 
-from napa_vision import NapaDetector
+from napa_vision import NapaDetector, napa_detector
 
 
 def _small_scene(shape: tuple[int, int], phase: tuple[int, int] = (0, 0)) -> tuple[np.ndarray, np.ndarray]:
@@ -169,3 +169,25 @@ def test_guarded_small_recovery_appends_and_respects_limits(threads: int, calibr
     np.testing.assert_array_equal(first.corners, ordinary.corners)
     assert (added.tag_id, added.hamming) == (424, 2)
     np.testing.assert_array_equal(repeated.corners, added.corners)
+
+
+def test_small_recovery_rejects_a_library_that_only_supports_older_options(monkeypatch) -> None:
+    library = napa_detector._library()
+    destroyed = []
+
+    class OlderOptions:
+        def __getattr__(self, name):
+            return getattr(library, name)
+
+        def napa_detect_options(self, *args):
+            assert args[-1] == napa_detector._OPTION_RECOVER_SMALL_TAGS
+            return -1
+
+        def napa_destroy(self, handle):
+            destroyed.append(handle)
+            library.napa_destroy(handle)
+
+    monkeypatch.setattr(napa_detector, "_library", lambda: OlderOptions())
+    with pytest.raises(napa_detector.NativeLibraryError, match="recover_small_tags.*rebuild"):
+        NapaDetector(recover_small_tags=True)
+    assert len(destroyed) == 1

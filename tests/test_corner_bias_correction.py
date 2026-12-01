@@ -52,6 +52,17 @@ def test_sharp_printed_border_width_does_not_move_corners(border: float) -> None
     assert _worst_corner_error(found[0].corners, corners) < 0.05
 
 
+def test_clipped_highlights_keep_the_outer_edge_when_payload_confirms_the_shift() -> None:
+    image, corners = _scene(42, 48, angle_deg=23.0, size=(260, 200))
+    light = cv2.GaussianBlur(image.astype(np.float32), (0, 0), 0.25)
+    clipped = np.clip(25 + 1.65 * light, 0, 255).astype(np.uint8)
+
+    [tag] = NapaDetector().detect(clipped)
+
+    assert tag.tag_id == 42
+    assert _worst_corner_error(tag.corners, corners) < 0.06
+
+
 def _outward_shift(actual: np.ndarray, expected: np.ndarray) -> float:
     best = min((np.roll(actual, shift, axis=0) for shift in range(4)), key=lambda q: float(np.abs(q - expected).sum()))
     center = expected.mean(axis=0)

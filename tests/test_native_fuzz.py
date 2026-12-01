@@ -3,6 +3,7 @@
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -21,7 +22,16 @@ def test_fuzz_driver(tmp_path: Path, scalar: bool, driver: str) -> None:
         pytest.skip("the fuzz driver requires a source checkout")
     executable = tmp_path / "napa_fuzz"
     sources = [str(ROOT / "tests" / driver), str(ROOT / "src/napa_vision/_native/napa_core.c")]
-    command = [compiler, "-std=c99", "-g", "-O1", "-pthread", "-fno-wrapv", *(["-DNAPA_NO_SIMD"] if scalar else [])]
+    command = [
+        compiler,
+        "-std=c99",
+        "-g",
+        "-O1",
+        "-pthread",
+        "-fno-wrapv",
+        "-ffp-contract=off",
+        *(["-DNAPA_NO_SIMD"] if scalar else []),
+    ]
     # Sanitizers where the toolchain has them (CI's native-sanitizers job always does); a plain build still checks
     # the API contract. A toolchain without them fails on a trivial program too, so the probe tells the two apart.
     probe = tmp_path / "probe.c"
@@ -30,7 +40,8 @@ def test_fuzz_driver(tmp_path: Path, scalar: bool, driver: str) -> None:
     flags = SANITIZE if sanitizers.returncode == 0 else []
     built = subprocess.run([*command, *flags, *sources, "-lm", "-o", str(executable)], capture_output=True, text=True)
     assert built.returncode == 0, built.stderr[-4000:]
-    options = {"ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1", "UBSAN_OPTIONS": "print_stacktrace=1"}
+    leak_check = int(sys.platform != "darwin")
+    options = {"ASAN_OPTIONS": f"detect_leaks={leak_check}:abort_on_error=1", "UBSAN_OPTIONS": "print_stacktrace=1"}
     result = subprocess.run([str(executable), "150"], capture_output=True, text=True, env={**os.environ, **options})
     assert result.returncode == 0, result.stderr[-4000:]
     if driver == "fuzz/napa_fuzz.c":
