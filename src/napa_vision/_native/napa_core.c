@@ -4029,10 +4029,7 @@ static int initial_plateau_peak(const int64_t *prof, const int64_t *g, int K, do
 static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in, int min_edge,
                      int outermost, int max_points, double *edge_width, edge_levels *levels, double cells,
                      vec2 alternate[4], vec2 curved[4], vec2 est_lens[4], int *est_ok, double *width_ratio,
-                     int *frame_sides, vec2 centred[4], int reduce_initial_profiles) {
-#ifndef NAPA_LINUX_AARCH64
-    (void)reduce_initial_profiles;
-#endif
+                     int *frame_sides, vec2 centred[4]) {
     const uint8_t *img = im->p;
     const int w = im->w, h = im->h, stride = im->stride;
     double width_sum = 0;
@@ -4098,12 +4095,6 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
         if (np < 6) np = 6;
         if (np > max_points) np = max_points;
         if (np > MAXP) np = MAXP;
-#ifdef NAPA_LINUX_AARCH64
-        /* Long sides with room for the whole window retain wide profile spacing. */
-        if (reduce_initial_profiles && im->lens == NULL &&
-            !im->invert && cells == 8.0 && !partial_possible &&
-            len >= 16.0 && len >= 2.5 * (r_out + r_in)) np = 5;
-#endif
         double px[MAXP], py[MAXP], wt[MAXP];
         double apx[MAXP], apy[MAXP], awt[MAXP];
         double cpx[MAXP], cpy[MAXP];
@@ -4456,12 +4447,12 @@ retake:
 static int fit_sides(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in, int min_edge,
                      int outermost, int max_points, double *edge_width, edge_levels *levels, double cells, int *frame_sides) {
     return fit_sides_impl(im, in, out, r_out, r_in, min_edge, outermost, max_points, edge_width, levels, cells,
-                          NULL, NULL, NULL, NULL, NULL, frame_sides, NULL, 0);
+                          NULL, NULL, NULL, NULL, NULL, frame_sides, NULL);
 }
 
 static int fit_initial_sides(const image_view *im, const vec2 in[4], vec2 out[4],
                              double r_out, double r_in, int min_edge, double *width,
-                             double cells, int *frame_sides, int reduce_profiles) {
+                             double cells, int *frame_sides) {
     /* A short later side will fail the same fit after sampling earlier sides.
      * Check those lengths before spending profiles; side zero is checked first
      * by the fitter itself. Failed initial-fit outputs are never consumed. */
@@ -4470,7 +4461,7 @@ static int fit_initial_sides(const image_view *im, const vec2 in[4], vec2 out[4]
         if (x * x + y * y < 36.0) return 0;
     }
     return fit_sides_impl(im, in, out, r_out, r_in, min_edge, 1, INITIAL_SIDE_POINTS, width, NULL, cells,
-                          NULL, NULL, NULL, NULL, NULL, frame_sides, NULL, reduce_profiles);
+                          NULL, NULL, NULL, NULL, NULL, frame_sides, NULL);
 }
 
 /* fit_sides with the alternatives the final fit weighs. est_lens / est_ok: near the frame and without a calibrated
@@ -4480,7 +4471,7 @@ static int fit_initial_sides(const image_view *im, const vec2 in[4], vec2 out[4]
 static int fit_sides_alternate(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in, int min_edge,
                      int outermost, int max_points, double *edge_width, edge_levels *levels, double cells, vec2 alternate[4], vec2 curved[4], vec2 est_lens[4], int *est_ok, double *width_ratio, int *frame_sides, vec2 centred[4]) {
     return fit_sides_impl(im, in, out, r_out, r_in, min_edge, outermost, max_points, edge_width, levels, cells,
-                          alternate, curved, est_lens, est_ok, width_ratio, frame_sides, centred, 0);
+                          alternate, curved, est_lens, est_ok, width_ratio, frame_sides, centred);
 }
 
 /* The shared-white model denoises geometry after a tag already decodes.
@@ -7328,9 +7319,9 @@ static int rough_screen_mode(int s, int last, int shadow, int piece, int undersi
 }
 
 static int fit_initial_from_level(const image_view *view, const vec2 rough[4], vec2 fine[4], int s, double scale,
-                                   int min_contrast, double *width, double cells, int *frame_sides, int reduce_profiles) {
+                                   int min_contrast, double *width, double cells, int *frame_sides) {
     return fit_initial_sides(view, rough, fine, 1.5 * s * scale + 1.0, 0.5 * s * scale + 1.0,
-                             min_contrast, width, cells, frame_sides, reduce_profiles);
+                             min_contrast, width, cells, frame_sides);
 }
 
 /* Geometry passed from the early decode into final fitting. It owns no component or queue pointers. */
@@ -7641,8 +7632,7 @@ static void memo_first_fit(const memo_job *j, cand_memo *m, const vec2 rough[4],
     m->frame_sides = 0;
     m->edge_w = 0;
     m->fit = (signed char)fit_initial_from_level(j->view, rough, m->fine, j->s, j->smax,
-                                                j->params->min_contrast, &m->edge_w, j->cells, &m->frame_sides,
-                                                !piece && !j->shadow && !undersized_whole && !j->shaped && j->base == 2);
+                                                j->params->min_contrast, &m->edge_w, j->cells, &m->frame_sides);
 }
 
 /* One index of the pre-pass, for the ordinary candidates (det->cands), as the candidate loop treats them: MEMO_CHUNK
@@ -8956,7 +8946,7 @@ static int regrow_and_fit(napa_detector *det, const image_view *view, const napa
     for (int k = 0; k < 4; k++) quad[k].x = pick[k][0] + ox, quad[k].y = pick[k][1] + oy;
     *edge_width = 0;
     return fit_initial_sides(view, quad, fitted, 2.5, 1.5, params->min_contrast, edge_width,
-                             det->fam.cells, NULL, 0);
+                             det->fam.cells, NULL);
 }
 
 static int decode_initial_candidate(napa_detector *det, const image_view *view, const napa_params *params,
@@ -9069,8 +9059,7 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
         }
     } else {
         first_fit = fit_initial_from_level(&view, rough, fit.fine, s, smax,
-            params->min_contrast, &fit.edge_w, cells, &fit.frame_sides,
-            !piece && !shadow && !undersized_whole && !shaped && base == 2);
+            params->min_contrast, &fit.edge_w, cells, &fit.frame_sides);
     }
     if (!first_fit && !piece && !shadow && !extended_shape) {
         int supported_pick[4][2];
@@ -9085,7 +9074,7 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
             if (quiet_zone_passes(&view, supported, 0.5 * s * smax, cells, params->min_contrast, 1, 0)) {
                 fit.edge_w = 0, fit.frame_sides = 0;
                 first_fit = fit_initial_from_level(&view, supported, fit.fine, s, smax,
-                    params->min_contrast, &fit.edge_w, cells, &fit.frame_sides, 0);
+                    params->min_contrast, &fit.edge_w, cells, &fit.frame_sides);
                 if (first_fit) memcpy(rough, supported, sizeof supported);
             }
         }
