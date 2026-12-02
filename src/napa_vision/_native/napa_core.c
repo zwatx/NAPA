@@ -98,6 +98,11 @@ typedef pthread_cond_t napa_cond_t;
 #define napa_cond_broadcast(c) pthread_cond_broadcast(c)
 #endif
 
+/* Sampling and dispatch tuned for Linux on AArch64. */
+#if defined(__linux__) && defined(__aarch64__)
+#define NAPA_LINUX_AARCH64 1
+#endif
+
 #define NAPA_MAX_THREADS 16
 #define NAPA_MAX_SIDE 30000 /* the largest image width or height accepted */
 
@@ -629,7 +634,7 @@ struct napa_detector {
     int runs_swapped;
     /* contrast_floors_raked left the finest level's other rows to rake (rake_rows), alongside the threshold bands */
     const uint8_t *rake_img;
-    int rake_stride, rake_s, rake_invert, rake_deferred;
+    int rake_width, rake_stride, rake_s, rake_invert, rake_deferred;
     int *rake_done; /* per chunk, set once raked */
     int rake_next, rake_floors_left; /* the next chunk to rake; floor jobs not yet done */
     size_t rake_done_capacity;
@@ -670,7 +675,11 @@ struct napa_detector {
 
 /* The fewest samples a level (or frame) must have before its labelling, noise floors, row gathering or colour
  * conversion is split across threads: below it, handing work to the threads costs more than it saves. */
+#ifdef NAPA_LINUX_AARCH64
+#define NAPA_THREAD_MIN_SAMPLES (48 * 1024)
+#else
 #define NAPA_THREAD_MIN_SAMPLES (96 * 1024)
+#endif
 
 /* The detector's thread pool for work over `samples` samples, or NULL to run it on the calling thread. */
 static napa_pool *pool_for(const napa_detector *det, size_t samples) {
@@ -961,7 +970,7 @@ napa_detector *napa_create_family(const char *family) {
 
 static void band_free(napa_detector *det);
 static void scratch_free(label_scratch *s);
-/* Each worker owns its code stamps and replay arrays. prepare_workers borrows the shared decode tables. */
+/* Each worker owns its code stamps and replay arrays and borrows the immutable family tables. */
 static void free_workers(napa_detector *det) {
     for (int w = 0; w < det->worker_count; w++) {
         free(det->workers[w].fam.stamp);
@@ -978,6 +987,8 @@ static void make_workers(napa_detector *det, int n) {
     if (w == NULL) return;
     det->workers = w;
     for (int i = 0; i < n; i++) {
+        w[i].fam = det->fam;
+        w[i].fam.stamp_now = 0;
         w[i].fam.stamp = (uint32_t *)calloc((size_t)det->fam.nrot, sizeof(uint32_t));
         if (w[i].fam.stamp == NULL) {
             free_workers(det);
@@ -1193,16 +1204,35 @@ static inline float64x2_t sample_bilinear_pair(const image_view *im, float64x2_t
     const uint8_t *img = im->p;
     const int stride = im->stride;
     const float64x2_t zero = vdupq_n_f64(0), xmax = vdupq_n_f64(im->w - 1.001), ymax = vdupq_n_f64(im->h - 1.001);
+#ifdef NAPA_LINUX_AARCH64
+    x = vbslq_f64(vcgeq_f64(x, zero), x, zero); /* !(x >= 0): also clears NaNs */
+    y = vbslq_f64(vcgeq_f64(y, zero), y, zero);
+    x = vminq_f64(x, xmax);
+    y = vminq_f64(y, ymax);
+#else
     x = vbslq_f64(vcgeq_f64(x, zero), x, zero); /* !(x >= 0): 0 */
     y = vbslq_f64(vcgeq_f64(y, zero), y, zero);
     x = vbslq_f64(vcleq_f64(x, xmax), x, xmax); /* !(x <= w - 1.001): w - 1.001 */
     y = vbslq_f64(vcleq_f64(y, ymax), y, ymax);
+#endif
     const int64x2_t xi = vcvtq_s64_f64(x), yi = vcvtq_s64_f64(y);
     const uint8_t *pa = img + (size_t)vgetq_lane_s64(yi, 0) * stride + vgetq_lane_s64(xi, 0);
     const uint8_t *pb = img + (size_t)vgetq_lane_s64(yi, 1) * stride + vgetq_lane_s64(xi, 1);
+#if defined(NAPA_LINUX_AARCH64) && defined(__AARCH64EL__)
+    uint16_t u0, u1, l0, l1;
+    memcpy(&u0, pa, 2), memcpy(&u1, pb, 2);
+    memcpy(&l0, pa + stride, 2), memcpy(&l1, pb + stride, 2);
+    const int64x2_t top = {u0, u1}, bottom = {l0, l1};
+    const int64x2_t low = vdupq_n_s64(255);
+    const int64x2_t a0 = vandq_s64(top, low), a1 = vshrq_n_s64(top, 8);
+    const int64x2_t b0 = vandq_s64(bottom, low), b1 = vshrq_n_s64(bottom, 8);
+    const float64x2_t p0 = vcvtq_f64_s64(a0), d01 = vcvtq_f64_s64(vsubq_s64(a1, a0));
+    const float64x2_t p2 = vcvtq_f64_s64(b0), d23 = vcvtq_f64_s64(vsubq_s64(b1, b0));
+#else
     const float64x2_t p0 = {pa[0], pb[0]}, d01 = {pa[1] - pa[0], pb[1] - pb[0]};
     const float64x2_t p2 = {pa[stride], pb[stride]};
     const float64x2_t d23 = {(pa + stride)[1] - pa[stride], (pb + stride)[1] - pb[stride]};
+#endif
     const float64x2_t fx = vsubq_f64(x, vcvtq_f64_s64(xi)), fy = vsubq_f64(y, vcvtq_f64_s64(yi));
     const float64x2_t a = vaddq_f64(p0, vmulq_f64(d01, fx)), b = vaddq_f64(p2, vmulq_f64(d23, fx));
     const float64x2_t val = vaddq_f64(a, vmulq_f64(vsubq_f64(b, a), fy));
@@ -1528,6 +1558,20 @@ static void gather_row(uint8_t *dst, const uint8_t *src, int n, int s, int ssse3
     for (; x < n; x++) dst[x] = src[(size_t)x * s];
 }
 
+/* Full-width source rows, including the last row, have exactly width valid bytes.
+ * When the last stride-two sample has a following byte, use the full vectors. */
+static inline void gather_image_row(uint8_t *dst, const uint8_t *src, int n, int s, int width, int ssse3) {
+#ifdef NAPA_LINUX_AARCH64
+    if (s == 2 && n <= width / 2) {
+        gather2(dst, src, n);
+        return;
+    }
+#else
+    (void)width;
+#endif
+    gather_row(dst, src, n, s, ssse3);
+}
+
 /* The sums of `count` adjacent blocks of `kernel` bytes (2, 4, 8 or 16), reading each byte once. */
 static void block_sums(const uint8_t *row, uint16_t *sum, int count, int kernel) {
     int i = 0;
@@ -1585,6 +1629,46 @@ static void block_sums(const uint8_t *row, uint16_t *sum, int count, int kernel)
         sum[i] = (uint16_t)total;
     }
 }
+
+#if defined(NAPA_LINUX_AARCH64) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+/* Each two-by-two average is independent, so the rows need no shared scratch. */
+static void box_rake2_rows(uint8_t *level, int lw, const uint8_t *img, int w, int h, int stride, int begin, int end) {
+    const int whole = w / 2;
+    for (int y = begin; y < end; y++) {
+        const int yy = 2 * y;
+        const uint8_t *a = img + (size_t)yy * stride;
+        const uint8_t *b = yy + 1 < h ? a + stride : a;
+        uint8_t *out = level + (size_t)y * lw;
+        int x = 0;
+        for (; x + 16 <= whole; x += 16) {
+            const uint8_t *pa = a + x * 2, *pb = b + x * 2;
+            const uint16x8_t lo = vpadalq_u8(vpaddlq_u8(vld1q_u8(pa)), vld1q_u8(pb));
+            const uint16x8_t hi = vpadalq_u8(vpaddlq_u8(vld1q_u8(pa + 16)), vld1q_u8(pb + 16));
+            vst1q_u8(out + x, vcombine_u8(vrshrn_n_u16(lo, 2), vrshrn_n_u16(hi, 2)));
+        }
+        for (; x < whole; x++)
+            out[x] = (uint8_t)((a[2 * x] + a[2 * x + 1] + b[2 * x] + b[2 * x + 1] + 2) / 4);
+        if (x < lw) out[x] = (uint8_t)((a[2 * x] + b[2 * x] + 1) / 2);
+    }
+}
+
+enum { BOX_RAKE_ROWS = 64 };
+
+typedef struct {
+    uint8_t *level;
+    const uint8_t *img;
+    int lw, lh, w, h, stride;
+} box_rake2_job;
+
+static void box_rake2_part(void *arg, int k, int worker) {
+    (void)worker;
+    const box_rake2_job *job = (const box_rake2_job *)arg;
+    const int begin = k * BOX_RAKE_ROWS;
+    int end = begin + BOX_RAKE_ROWS;
+    if (end > job->lh) end = job->lh;
+    box_rake2_rows(job->level, job->lw, job->img, job->w, job->h, job->stride, begin, end);
+}
+#endif
 
 /* The averaging rake: level[y][x] = mean of the s x s image block centred on (x * s, y * s), clipped
  * to the image. Each sample stands for its whole block, so sensor noise drops by a factor of s, and a
@@ -2802,9 +2886,18 @@ enum { RAKE_CHUNK = 32 }; /* rows the raker marks done at a time */
  * have. */
 static void rake_rows(napa_detector *det, int lw, int y0, int y1) {
     for (int y = y0; y < y1; y++) {
+#if defined(NAPA_LINUX_AARCH64) && (defined(__GNUC__) || defined(__clang__)) && !defined(NAPA_NO_SIMD)
+        const int next = y + 2;
+        if (next < y1 && (next & 7)) {
+            const uint8_t *ahead = det->rake_img + (size_t)next * det->rake_s * det->rake_stride;
+            int n = (lw - 1) * det->rake_s + 1;
+            if (n > 6 * 64) n = 6 * 64;
+            for (int x = 0; x < n; x += 64) __builtin_prefetch(ahead + x, 0, 0);
+        }
+#endif
         if (!(y & 7)) continue;
         uint8_t *row = det->level + (size_t)y * lw;
-        gather_row(row, det->rake_img + (size_t)y * det->rake_s * det->rake_stride, lw, det->rake_s, det->ssse3);
+        gather_image_row(row, det->rake_img + (size_t)y * det->rake_s * det->rake_stride, lw, det->rake_s, det->rake_width, det->ssse3);
         if (det->rake_invert) invert_bytes(row, (size_t)lw);
     }
 }
@@ -2926,9 +3019,17 @@ static int threshold_level(napa_detector *det, int lw, int lh, int factor, int s
 }
 
 
+enum { INITIAL_PROFILE_POINTS = 11, REFINEMENT_PROFILE_POINTS = 15 };
+
 /* Bilinear profiles at 16.16 positions, returned at 40.24 precision. The caller checks image bounds and pads
  * prof to a multiple of four: the SIMD path writes all four lanes of the final group, even past K. */
-static void profile_fixed(const uint8_t *img, int stride, int32_t fxp, int32_t fyp, int32_t ixp, int32_t iyp, int K,
+#if defined(NAPA_LINUX_AARCH64) && defined(__GNUC__) && !defined(__clang__)
+#define NAPA_PROFILE_INLINE NAPA_FORCE_INLINE
+#else
+#define NAPA_PROFILE_INLINE
+#endif
+
+static NAPA_PROFILE_INLINE void profile_fixed(const uint8_t *img, int stride, int32_t fxp, int32_t fyp, int32_t ixp, int32_t iyp, int K,
                           int64_t *prof) {
 #ifdef NAPA_SSE2
     /* Vectors are built in registers, not stored point by point and loaded back four at a time: a load
@@ -3011,6 +3112,20 @@ static void profile_fixed(const uint8_t *img, int stride, int32_t fxp, int32_t f
     }
 #endif
 }
+
+#if defined(NAPA_LINUX_AARCH64) && defined(__GNUC__) && !defined(__clang__)
+/* Keep both lengths specialized without spilling the surrounding fit state. */
+static NAPA_NOINLINE void profile_fixed_at_edge(const uint8_t *img, int stride, int32_t x, int32_t y,
+                                                int32_t dx, int32_t dy, int count, int64_t *prof) {
+    if (count == INITIAL_PROFILE_POINTS)
+        profile_fixed(img, stride, x, y, dx, dy, INITIAL_PROFILE_POINTS, prof);
+    else profile_fixed(img, stride, x, y, dx, dy, REFINEMENT_PROFILE_POINTS, prof);
+}
+#else
+#define profile_fixed_at_edge profile_fixed
+#endif
+
+#undef NAPA_PROFILE_INLINE
 
 /* ---------------------------------------------------------------- geometry */
 
@@ -3914,16 +4029,19 @@ static int initial_plateau_peak(const int64_t *prof, const int64_t *g, int K, do
 static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in, int min_edge,
                      int outermost, int max_points, double *edge_width, edge_levels *levels, double cells,
                      vec2 alternate[4], vec2 curved[4], vec2 est_lens[4], int *est_ok, double *width_ratio,
-                     int *frame_sides, vec2 centred[4]) {
+                     int *frame_sides, vec2 centred[4], int reduce_initial_profiles) {
+#ifndef NAPA_LINUX_AARCH64
+    (void)reduce_initial_profiles;
+#endif
     const uint8_t *img = im->p;
     const int w = im->w, h = im->h, stride = im->stride;
     double width_sum = 0;
     int width_n = 0;
     double reach = 0.5 * (r_out + r_in);
-    enum { MAXP = NAPA_SIDE_SAMPLES, KMAX = 15 };
+    enum { MAXP = NAPA_SIDE_SAMPLES, KMAX = REFINEMENT_PROFILE_POINTS };
     /* The first (outermost) pass only has to land within a fraction of a cell for the early
      * decode, so it uses a shorter profile. */
-    const int K = outermost ? 11 : KMAX;
+    const int K = outermost ? INITIAL_PROFILE_POINTS : KMAX;
     vec2 cen = {0, 0};
     for (int k = 0; k < 4; k++) {
         cen.x += in[k].x * 0.25;
@@ -3980,6 +4098,12 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
         if (np < 6) np = 6;
         if (np > max_points) np = max_points;
         if (np > MAXP) np = MAXP;
+#ifdef NAPA_LINUX_AARCH64
+        /* Long sides with room for the whole window retain wide profile spacing. */
+        if (reduce_initial_profiles && im->lens == NULL &&
+            !im->invert && cells == 8.0 && !partial_possible &&
+            len >= 16.0 && len >= 2.5 * (r_out + r_in)) np = 5;
+#endif
         double px[MAXP], py[MAXP], wt[MAXP];
         double apx[MAXP], apy[MAXP], awt[MAXP];
         double cpx[MAXP], cpy[MAXP];
@@ -4040,7 +4164,7 @@ retake:
                 inside = endx >= 0 && endy >= 0 && endx < ((int64_t)(w - 1) << 16) && endy < ((int64_t)(h - 1) << 16);
             }
             if (inside) {
-                profile_fixed(img, stride, fxp, fyp, pixp, piyp, K, prof);
+                profile_fixed_at_edge(img, stride, fxp, fyp, pixp, piyp, K, prof);
                 if (im->invert)
                     for (int j = 0; j < K; j++) prof[j] = ((int64_t)255 << 24) - prof[j];
             } else {
@@ -4061,6 +4185,10 @@ retake:
                 }
             }
             if (outermost) {
+#ifdef NAPA_LINUX_AARCH64
+                /* The plateau can choose only a peak from the gradient above. */
+                if ((double)best < min_g) continue;
+#endif
                 bj = initial_plateau_peak(prof, g, K, min_g);
                 if (bj >= 0) best = g[bj];
             }
@@ -4328,12 +4456,12 @@ retake:
 static int fit_sides(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in, int min_edge,
                      int outermost, int max_points, double *edge_width, edge_levels *levels, double cells, int *frame_sides) {
     return fit_sides_impl(im, in, out, r_out, r_in, min_edge, outermost, max_points, edge_width, levels, cells,
-                          NULL, NULL, NULL, NULL, NULL, frame_sides, NULL);
+                          NULL, NULL, NULL, NULL, NULL, frame_sides, NULL, 0);
 }
 
 static int fit_initial_sides(const image_view *im, const vec2 in[4], vec2 out[4],
                              double r_out, double r_in, int min_edge, double *width,
-                             double cells, int *frame_sides) {
+                             double cells, int *frame_sides, int reduce_profiles) {
     /* A short later side will fail the same fit after sampling earlier sides.
      * Check those lengths before spending profiles; side zero is checked first
      * by the fitter itself. Failed initial-fit outputs are never consumed. */
@@ -4342,7 +4470,7 @@ static int fit_initial_sides(const image_view *im, const vec2 in[4], vec2 out[4]
         if (x * x + y * y < 36.0) return 0;
     }
     return fit_sides_impl(im, in, out, r_out, r_in, min_edge, 1, INITIAL_SIDE_POINTS, width, NULL, cells,
-                          NULL, NULL, NULL, NULL, NULL, frame_sides, NULL);
+                          NULL, NULL, NULL, NULL, NULL, frame_sides, NULL, reduce_profiles);
 }
 
 /* fit_sides with the alternatives the final fit weighs. est_lens / est_ok: near the frame and without a calibrated
@@ -4352,7 +4480,7 @@ static int fit_initial_sides(const image_view *im, const vec2 in[4], vec2 out[4]
 static int fit_sides_alternate(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in, int min_edge,
                      int outermost, int max_points, double *edge_width, edge_levels *levels, double cells, vec2 alternate[4], vec2 curved[4], vec2 est_lens[4], int *est_ok, double *width_ratio, int *frame_sides, vec2 centred[4]) {
     return fit_sides_impl(im, in, out, r_out, r_in, min_edge, outermost, max_points, edge_width, levels, cells,
-                          alternate, curved, est_lens, est_ok, width_ratio, frame_sides, centred);
+                          alternate, curved, est_lens, est_ok, width_ratio, frame_sides, centred, 0);
 }
 
 /* The shared-white model denoises geometry after a tag already decodes.
@@ -4409,7 +4537,7 @@ static inline vec2 project(const double H[9], double u, double v) {
 
 /* Project/sample two points with the scalar operation order and NaN-safe clamps.
  * All families, including inverted families, retain the same floating-point values. */
-static void sample_points_impl(const image_view *im, const double H[9], double *u, double *v, int n,
+static void sample_points_impl(const image_view *im, const double H[9], const double *u, const double *v, int n,
                                double *out, vec2 *rawcoords) {
     int i = 0;
 #ifdef NAPA_SSE2
@@ -4454,7 +4582,7 @@ static void sample_points_impl(const image_view *im, const double H[9], double *
     }
 }
 
-static void sample_points(const image_view *im, const double H[9], double *u, double *v, int n, double *out) {
+static void sample_points(const image_view *im, const double H[9], const double *u, const double *v, int n, double *out) {
     sample_points_impl(im, H, u, v, n, out, NULL);
 }
 
@@ -5043,6 +5171,46 @@ static void grow_quad(const vec2 q[4], double d, vec2 out[4]) {
     }
 }
 
+#ifdef NAPA_LINUX_AARCH64
+/* Cell centres of the standard 8-by-8 grid, in border, ring and payload order. */
+static const double grid8_border_u[64] = {
+    0.0625, 0.1875, 0.3125, 0.4375, 0.5625, 0.6875, 0.8125, 0.9375, 0.0625, 0.9375, 0.0625, 0.9375,
+    0.0625, 0.9375, 0.0625, 0.9375, 0.0625, 0.9375, 0.0625, 0.9375, 0.0625, 0.1875, 0.3125, 0.4375,
+    0.5625, 0.6875, 0.8125, 0.9375, -0.0625, -0.0625, 0.0625, 0.0625, 0.1875, 0.1875, 0.3125, 0.3125,
+    0.4375, 0.4375, 0.5625, 0.5625, 0.6875, 0.6875, 0.8125, 0.8125, 0.9375, 0.9375, 1.0625, 1.0625,
+    -0.0625, 1.0625, -0.0625, 1.0625, -0.0625, 1.0625, -0.0625, 1.0625, -0.0625, 1.0625, -0.0625, 1.0625,
+    -0.0625, 1.0625, -0.0625, 1.0625,
+};
+static const double grid8_border_v[64] = {
+    0.0625, 0.0625, 0.0625, 0.0625, 0.0625, 0.0625, 0.0625, 0.0625, 0.1875, 0.1875, 0.3125, 0.3125,
+    0.4375, 0.4375, 0.5625, 0.5625, 0.6875, 0.6875, 0.8125, 0.8125, 0.9375, 0.9375, 0.9375, 0.9375,
+    0.9375, 0.9375, 0.9375, 0.9375, -0.0625, 1.0625, -0.0625, 1.0625, -0.0625, 1.0625, -0.0625, 1.0625,
+    -0.0625, 1.0625, -0.0625, 1.0625, -0.0625, 1.0625, -0.0625, 1.0625, -0.0625, 1.0625, -0.0625, 1.0625,
+    0.0625, 0.0625, 0.1875, 0.1875, 0.3125, 0.3125, 0.4375, 0.4375, 0.5625, 0.5625, 0.6875, 0.6875,
+    0.8125, 0.8125, 0.9375, 0.9375,
+};
+static const uint8_t grid8_border_index[28] = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 23,
+    24, 31, 32, 39, 40, 47, 48, 55, 56, 57, 58, 59,
+    60, 61, 62, 63,
+};
+static const double grid8_payload_u[36] = {
+    0.1875, 0.3125, 0.4375, 0.5625, 0.6875, 0.8125, 0.1875, 0.3125, 0.4375, 0.5625, 0.6875, 0.8125,
+    0.1875, 0.3125, 0.4375, 0.5625, 0.6875, 0.8125, 0.1875, 0.3125, 0.4375, 0.5625, 0.6875, 0.8125,
+    0.1875, 0.3125, 0.4375, 0.5625, 0.6875, 0.8125, 0.1875, 0.3125, 0.4375, 0.5625, 0.6875, 0.8125,
+};
+static const double grid8_payload_v[36] = {
+    0.1875, 0.1875, 0.1875, 0.1875, 0.1875, 0.1875, 0.3125, 0.3125, 0.3125, 0.3125, 0.3125, 0.3125,
+    0.4375, 0.4375, 0.4375, 0.4375, 0.4375, 0.4375, 0.5625, 0.5625, 0.5625, 0.5625, 0.5625, 0.5625,
+    0.6875, 0.6875, 0.6875, 0.6875, 0.6875, 0.6875, 0.8125, 0.8125, 0.8125, 0.8125, 0.8125, 0.8125,
+};
+static const uint8_t grid8_payload_index[36] = {
+    9, 10, 11, 12, 13, 14, 17, 18, 19, 20, 21, 22,
+    25, 26, 27, 28, 29, 30, 33, 34, 35, 36, 37, 38,
+    41, 42, 43, 44, 45, 46, 49, 50, 51, 52, 53, 54,
+};
+#endif
+
 /* Read the square's border cells (into grid and border) and the quiet ring half a cell outside them, for
  * the square mapped by H: 28 and 36 samples for an 8-cell square. Black and white are their medians.
  * Returns how many border cells are darker than the midpoint, or -1 if white - black is under
@@ -5052,6 +5220,23 @@ static int read_border(const family_layout *L, const image_view *im, const doubl
     const int W = L->width, o = L->outer, G = L->grid;
     const double *center = L->cell_center + o + 1;
     double ring[4 * 16 + 4], u[4 * 16 + 4], v[4 * 16 + 4];
+#ifdef NAPA_LINUX_AARCH64
+    if (W == 8 && G == 8 && L->cells == 8.0) {
+        double values[64];
+        sample_points(im, H, grid8_border_u, grid8_border_v, 64, values);
+        const double black = median_even(values, 28), white = median_even(values + 28, 36);
+        *black_out = black, *white_out = white;
+        if (ring_out != NULL) memcpy(ring_out, values + 28, 36 * sizeof(double));
+        memcpy(border, values, 28 * sizeof(double));
+        if (white - black < min_contrast) return -1;
+        const double threshold = 0.5 * (black + white);
+        int dark = 0;
+        for (int i = 0; i < 28; i++) dark += values[i] < threshold;
+        if (grid != NULL)
+            for (int i = 0; i < 28; i++) grid[grid8_border_index[i]] = values[i];
+        return dark;
+    }
+#endif
     int nb = 0, nr = 0;
     for (int r = 0; r < W; r++) {
         for (int c = 0; c < W; c += (r == 0 || r == W - 1) ? 1 : W - 1) {
@@ -5350,6 +5535,13 @@ static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
     if (dark < min_border(L, params->min_border_cells) - slack) return 0;
     /* Every other cell of the grid: the payload, and for families with data outside the quiet ring,
      * that ring and the data around it. */
+#ifdef NAPA_LINUX_AARCH64
+    if (W == 8 && G == 8 && L->cells == 8.0) {
+        double val[36];
+        sample_points(im, H, grid8_payload_u, grid8_payload_v, 36, val);
+        for (int k = 0; k < 36; k++) grid[grid8_payload_index[k]] = val[k];
+    } else
+#endif
     {
         double u[256], v[256], val[256];
         int at[256], n = 0;
@@ -5390,6 +5582,22 @@ static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
         memcpy(unsharpened, grid, sizeof(double) * (size_t)(G * G));
     if (params->sharpening_x100 > 0) {
         double k = params->sharpening_x100 / 100.0;
+#ifdef NAPA_LINUX_AARCH64
+        if (W == 8 && G == 8) {
+            /* Both 36-bit families keep the entire payload inside the border. */
+            for (int r = 1; r < 7; r++)
+                for (int c = 1; c < 7; c++) {
+                    const int i = r * 8 + c;
+                    const double v = unsharpened[i];
+                    double lap = 4 * v;
+                    lap -= unsharpened[i - 8];
+                    lap -= unsharpened[i + 8];
+                    lap -= unsharpened[i - 1];
+                    lap -= unsharpened[i + 1];
+                    grid[i] = v + k * lap;
+                }
+        } else
+#endif
         for (int r = 0; r < G; r++) {
             for (int c = 0; c < G; c++) {
                 double v = unsharpened[r * G + c], lap = 4 * v;
@@ -6147,7 +6355,7 @@ static void invert_bytes(uint8_t *p, size_t n);
 typedef struct gather_job {
     napa_detector *det;
     const uint8_t *img;
-    int stride, lw, lh, s, invert;
+    int width, stride, lw, lh, s, invert;
 } gather_job;
 
 /* Chunk k (64 rows) of the rows the noise floors skipped (all but every 8th); inverted for reversed families. */
@@ -6166,7 +6374,7 @@ static void gather_rest(void *arg, int k, int worker) {
     for (int y = k * 64; y < y1; y++) {
         uint8_t *row = job->det->level + (size_t)y * job->lw;
         if (y + 1 < job->lh) ROW_PREFETCH(job->img + (size_t)(y + 1) * job->s * job->stride);
-        if (y & 7) gather_row(row, job->img + (size_t)y * job->s * job->stride, job->lw, job->s, job->det->ssse3);
+        if (y & 7) gather_image_row(row, job->img + (size_t)y * job->s * job->stride, job->lw, job->s, job->width, job->det->ssse3);
         if (job->invert) invert_bytes(row, (size_t)job->lw);
     }
 }
@@ -6194,7 +6402,7 @@ static void floor_rake_job(void *arg, int ry, int worker) {
     }
     const int y0 = ry * NAPA_REGION, y1 = y0 + NAPA_REGION < job->lh ? y0 + NAPA_REGION : job->lh;
     for (int y = y0; y < y1; y += 8)
-        gather_row(g->det->level + (size_t)y * g->lw, g->img + (size_t)y * g->s * g->stride, g->lw, g->s, g->det->ssse3);
+        gather_image_row(g->det->level + (size_t)y * g->lw, g->img + (size_t)y * g->s * g->stride, g->lw, g->s, g->width, g->det->ssse3);
     floor_row_regions(arg, ry, worker);
     if (g->invert)
         for (int y = y0; y < y1; y += 8) invert_bytes(g->det->level + (size_t)y * g->lw, (size_t)g->lw);
@@ -6235,7 +6443,7 @@ static int contrast_floors_raked(napa_detector *det, const uint8_t *L, int lw, i
             det->rake_done = p, det->rake_done_capacity = (size_t)chunks;
         }
         memset(det->rake_done, 0, (size_t)chunks * sizeof(int));
-        det->rake_img = rake->img, det->rake_stride = rake->stride, det->rake_s = rake->s, det->rake_invert = rake->invert;
+        det->rake_img = rake->img, det->rake_width = rake->width, det->rake_stride = rake->stride, det->rake_s = rake->s, det->rake_invert = rake->invert;
         det->rake_next = 0, det->rake_floors_left = rows;
         det->rake_deferred = 1;
         pool_run(det->pool, floor_rake_job, &job, rows + 1); /* index 0 rakes ahead (floor_rake_job) */
@@ -7120,9 +7328,9 @@ static int rough_screen_mode(int s, int last, int shadow, int piece, int undersi
 }
 
 static int fit_initial_from_level(const image_view *view, const vec2 rough[4], vec2 fine[4], int s, double scale,
-                                   int min_contrast, double *width, double cells, int *frame_sides) {
+                                   int min_contrast, double *width, double cells, int *frame_sides, int reduce_profiles) {
     return fit_initial_sides(view, rough, fine, 1.5 * s * scale + 1.0, 0.5 * s * scale + 1.0,
-                             min_contrast, width, cells, frame_sides);
+                             min_contrast, width, cells, frame_sides, reduce_profiles);
 }
 
 /* Geometry passed from the early decode into final fitting. It owns no component or queue pointers. */
@@ -7433,7 +7641,8 @@ static void memo_first_fit(const memo_job *j, cand_memo *m, const vec2 rough[4],
     m->frame_sides = 0;
     m->edge_w = 0;
     m->fit = (signed char)fit_initial_from_level(j->view, rough, m->fine, j->s, j->smax,
-                                                j->params->min_contrast, &m->edge_w, j->cells, &m->frame_sides);
+                                                j->params->min_contrast, &m->edge_w, j->cells, &m->frame_sides,
+                                                !piece && !j->shadow && !undersized_whole && !j->shaped && j->base == 2);
 }
 
 /* One index of the pre-pass, for the ordinary candidates (det->cands), as the candidate loop treats them: MEMO_CHUNK
@@ -7514,16 +7723,11 @@ static int can_decode_ahead(napa_detector *det) {
 #endif
 }
 
-/* The pool threads' detectors: the family tables (with their own code stamps) and the settings that decoding and
- * refining read. */
+/* Camera gamma disables decode-ahead. The remaining per-frame settings are scalar. */
 static void prepare_workers(napa_detector *det) {
     for (int w = 0; w < det->worker_count; w++) {
         napa_detector *wd = &det->workers[w];
-        uint32_t *stamp = wd->fam.stamp;
-        const uint32_t now = wd->fam.stamp_now;
-        wd->fam = det->fam, wd->fam.stamp = stamp, wd->fam.stamp_now = now;
         wd->align_corners = det->align_corners, wd->tone_blur = det->tone_blur;
-        memcpy(wd->linearize, det->linearize, sizeof wd->linearize);
     }
 }
 
@@ -7544,9 +7748,13 @@ static int memo_reserve(napa_detector *det, int ncand) {
 /* log2 of a candidate's box area, largest first. */
 static int area_rank(const component *c) {
     unsigned a = (unsigned)(c->maxx - c->minx + 1) * (unsigned)(c->maxy - c->miny + 1);
-    int b = 0;
-    while (a > 1 && b < 31) a >>= 1, b++;
-    return 31 - b;
+#if defined(__GNUC__) || defined(__clang__)
+    return napa_clz64((uint64_t)a | 1) - 32;
+#else
+    int log = 0;
+    while (a > 1) a >>= 1, log++;
+    return 31 - log;
+#endif
 }
 
 static int params_valid(const napa_params *params) {
@@ -8218,7 +8426,8 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
              * threshold's raker finishes (contrast_floors_raked, threshold_banded). */
             if (lazy_rows && pool_for(det, pixels) != NULL) lazy_rows = 2;
             else for (int y = 0; y < level->lh; y += lazy_rows ? 8 : 1)
-                gather_row(det->level + (size_t)y * level->lw, pimg + (size_t)y * level->s * pstride, level->lw, level->s, det->ssse3);
+                gather_image_row(det->level + (size_t)y * level->lw, pimg + (size_t)y * level->s * pstride,
+                                 level->lw, level->s, pw, det->ssse3);
             if (view.invert && !lazy_rows) invert_bytes(det->level, pixels);
             sampling->gray = det->level;
         }
@@ -8241,24 +8450,33 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
         sampling->floor_stride = level->s;
         double sigmas = level->s == 1 && !level->last ? 7.0 : NAPA_FLOOR_SIGMAS;
         int cap = level->s == 1 && !level->last ? 255 : NAPA_FLOOR_CAP;
-        const gather_job rake = {det, pimg, pstride, level->lw, level->lh, level->s, view.invert};
+        const gather_job rake = {det, pimg, pw, pstride, level->lw, level->lh, level->s, view.invert};
         sampling->contrast = contrast_floors_raked(det, sampling->gray, level->lw, level->lh, params->min_contrast, sigmas, cap,
                                                    lazy_rows == 2 ? &rake : NULL);
         if (lazy_rows == 1 && !(sampling->contrast > NAPA_NOISY_FLOOR && level->s > 1 && level->s <= 16)) {
-            gather_job job = {det, pimg, pstride, level->lw, level->lh, level->s, view.invert};
+            gather_job job = {det, pimg, pw, pstride, level->lw, level->lh, level->s, view.invert};
             pool_run(pool_for(det, pixels), gather_rest, &job, (level->lh + 63) / 64);
         }
         /* A noisy frame: rake again, averaging each sample's block, and re-measure the noise. */
         if (sampling->contrast > NAPA_NOISY_FLOOR && level->s > 1 && level->s <= 16) {
-            if ((size_t)pw > det->box_capacity) {
-                uint16_t *p = (uint16_t *)realloc(det->box_rows, sizeof(uint16_t) * 2 * (size_t)pw);
-                if (p == NULL) return -2;
-                det->box_rows = p;
-                det->box_capacity = (size_t)pw;
-            }
             det->rake_deferred = 0; /* the box rake replaces every row */
             sampling->boxed = 1;
-            box_rake(det->level, level->lw, level->lh, pimg, pw, ph, pstride, level->s, base == 1 && level->s == 2 ? 3 : level->s, det->box_rows, det->box_rows + pw);
+#if defined(NAPA_LINUX_AARCH64) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+            if (level->s == 2 && base != 1) {
+                box_rake2_job job = {det->level, pimg, level->lw, level->lh, pw, ph, pstride};
+                pool_run(pool_for(det, pixels), box_rake2_part, &job, (level->lh + BOX_RAKE_ROWS - 1) / BOX_RAKE_ROWS);
+            } else
+#endif
+            {
+                if ((size_t)pw > det->box_capacity) {
+                    uint16_t *p = (uint16_t *)realloc(det->box_rows, sizeof(uint16_t) * 2 * (size_t)pw);
+                    if (p == NULL) return -2;
+                    det->box_rows = p;
+                    det->box_capacity = (size_t)pw;
+                }
+                box_rake(det->level, level->lw, level->lh, pimg, pw, ph, pstride, level->s,
+                         base == 1 && level->s == 2 ? 3 : level->s, det->box_rows, det->box_rows + pw);
+            }
             if (view.invert) invert_bytes(det->level, pixels);
             /* Stride-two 3x3 means share one column: their difference measures sqrt(2/3)
              * times their noise sigma. Disjoint averaging blocks need no correction. */
@@ -8738,7 +8956,7 @@ static int regrow_and_fit(napa_detector *det, const image_view *view, const napa
     for (int k = 0; k < 4; k++) quad[k].x = pick[k][0] + ox, quad[k].y = pick[k][1] + oy;
     *edge_width = 0;
     return fit_initial_sides(view, quad, fitted, 2.5, 1.5, params->min_contrast, edge_width,
-                             det->fam.cells, NULL);
+                             det->fam.cells, NULL, 0);
 }
 
 static int decode_initial_candidate(napa_detector *det, const image_view *view, const napa_params *params,
@@ -8754,7 +8972,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
     /* The blob can include the white quiet zone when that margin is darker than the
      * background around it (a grey card on a bright wall): then this quad is the margin's
      * outline and the black square is its inner 8/10. Refit there and try once more. */
-    int rescued = 0, rescue_sides = 0;
+    int rescue_sides = 0;
     /* A small candidate may be a fragment of a tag sampled every other pixel (or row): regrow it at full
      * resolution, fit that, and read again. */
     if (regrow_extent > 0) {
@@ -8765,32 +8983,34 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
             memcpy(probe, finer, sizeof probe);
             if (decode_quad(det, view, probe, decode_params, 2, &fit->early, NULL, &fit->lv, NULL)) {
                 memcpy(fit->fine, finer, sizeof fit->fine);
-                fit->edge_w = grown_width, fit->reach = 2.0, rescued = 1, fit->frame_sides = 0;
+                fit->edge_w = grown_width, fit->reach = 2.0, fit->frame_sides = 0;
+                return 1;
             }
         }
     }
-    double Hq[9], perim = 0;
+    double perim = 0;
+    for (int k = 0; k < 4; k++) perim += vec_length(fit->fine[(k + 1) & 3].x - fit->fine[k].x, fit->fine[(k + 1) & 3].y - fit->fine[k].y);
+    double r = 0.45 * perim / (4.0 * (W + 2)); /* 0.45 of a cell, if the quad spans W + 2 cells */
+    if (!(r >= 1.5)) return 0;
+    double Hq[9];
     square_to_quad(fit->fine, Hq);
     double m0 = 1.0 / (W + 2), m1 = (W + 1.0) / (W + 2);
     vec2 inner[4] = {project(Hq, m0, m0), project(Hq, m1, m0), project(Hq, m1, m1), project(Hq, m0, m1)};
-    for (int k = 0; k < 4; k++) perim += vec_length(fit->fine[(k + 1) & 3].x - fit->fine[k].x, fit->fine[(k + 1) & 3].y - fit->fine[k].y);
-    double r = 0.45 * perim / (4.0 * (W + 2)); /* 0.45 of a cell, if the quad spans W + 2 cells */
     /* Most failed decodes aren't tags at all. Refit only if the unfitted inner square already
      * shows a dark border inside a lighter margin, with loose limits (half the contrast, six
      * more light border cells): this skips 86% of retries and kept every rescue tested. */
-    if (!rescued && r >= 1.5 &&
-        border_plausible(&det->fam, view, inner, params->min_contrast / 2,
+    if (border_plausible(&det->fam, view, inner, params->min_contrast / 2,
                          min_border(&det->fam, params->min_border_cells) - 6) &&
         fit_sides(view, inner, finer, r, r, params->min_contrast, 0, 8, &fit->edge_w, NULL, cells, &rescue_sides)) {
         memcpy(probe, finer, sizeof probe);
         if (decode_quad(det, view, probe, decode_params, 2, &fit->early, NULL, &fit->lv, NULL)) {
             memcpy(fit->fine, finer, sizeof fit->fine);
             fit->reach = r;
-            rescued = 1;
             fit->frame_sides = rescue_sides;
+            return 1;
         }
     }
-    return rescued;
+    return 0;
 }
 
 /* decode_initial_candidate, then refine_decoded_candidate if it decoded, updating *fit as they do. Returns -2 when out
@@ -8849,7 +9069,8 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
         }
     } else {
         first_fit = fit_initial_from_level(&view, rough, fit.fine, s, smax,
-            params->min_contrast, &fit.edge_w, cells, &fit.frame_sides);
+            params->min_contrast, &fit.edge_w, cells, &fit.frame_sides,
+            !piece && !shadow && !undersized_whole && !shaped && base == 2);
     }
     if (!first_fit && !piece && !shadow && !extended_shape) {
         int supported_pick[4][2];
@@ -8864,7 +9085,7 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
             if (quiet_zone_passes(&view, supported, 0.5 * s * smax, cells, params->min_contrast, 1, 0)) {
                 fit.edge_w = 0, fit.frame_sides = 0;
                 first_fit = fit_initial_from_level(&view, supported, fit.fine, s, smax,
-                    params->min_contrast, &fit.edge_w, cells, &fit.frame_sides);
+                    params->min_contrast, &fit.edge_w, cells, &fit.frame_sides, 0);
                 if (first_fit) memcpy(rough, supported, sizeof supported);
             }
         }

@@ -418,7 +418,14 @@ def _aprilgrid(ids, *, columns: int, tag_px: int, angle_deg: float, size=(1280, 
 
 @pytest.mark.parametrize(
     ("tag_px", "angle", "min_tag_px", "at_least"),
-    [(48, 0.0, 32, 36), (48, 0.0, 16, 36), (48, 12.0, 16, 33), (36, 8.0, 32, 30), (90, 25.0, 16, 24)],
+    [
+        (48, 0.0, 32, 36),
+        (48, 0.0, 16, 36),
+        (48, 12.0, 16, 33),
+        (48, 12.0, 22, 29),
+        (36, 8.0, 32, 30),
+        (90, 25.0, 16, 24),
+    ],
 )
 def test_split_touching_finds_aprilgrid_tags(tag_px: int, angle: float, min_tag_px: int, at_least: int) -> None:
     ids = list(range(100, 136))
@@ -468,7 +475,7 @@ def test_split_touching_finds_a_tag_touching_one_shape(shape: str, tag_px: int) 
 def test_split_touching_changes_nothing_without_touching_shapes() -> None:
     frames = [_scene(tag_id, side, angle_deg=angle)[0] for tag_id, side, angle in ((3, 40, 10.0), (77, 120, 33.0))]
     frames.append(cv2.GaussianBlur(np.random.default_rng(3).integers(0, 256, (480, 640), dtype=np.uint8), (3, 3), 0))
-    for min_tag_px in (16, 32):
+    for min_tag_px in (16, 22, 32):
         ordinary = NapaDetector(min_tag_px=min_tag_px, split_touching=False)
         split = NapaDetector(min_tag_px=min_tag_px, split_touching=True)
         for frame in frames:

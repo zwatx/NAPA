@@ -163,10 +163,12 @@ level is sampled and labelled, and when that is the coarsest level, its candidat
 level's tags are known, the candidates they cover are dropped and the rest are decoded across the threads.
 
 On a Raspberry Pi 5 with 1920x1080 FRC frames, four threads took the default from 1.66 to 0.89 ms per frame and
-`min_tag_px=16` from 3.40 to 1.90 ms. Search levels below about 100,000 samples, and `split_touching`'s labelling, run
-on one thread. Decoding ahead is off with `camera_gamma` or `soft_decode`, and with `regrow_small_tags`
-until the frame's regrowth budget is spent. With several cameras already keeping the cores busy, leave it at 1 and run
-one detector per camera instead.
+`min_tag_px=16` from 3.40 to 1.90 ms. Labelling runs on one thread in the `split_touching` pass.
+It also runs on one thread below about 50,000 samples on 64-bit ARM Linux and 100,000 samples on other builds.
+For 8×8 tags in uncalibrated images, the ordinary stride-two search on 64-bit ARM Linux uses five initial edge
+profiles on long sides that clear the frame edge. Split pieces and recovery fits use six.
+Decoding ahead is off with `camera_gamma` or `soft_decode`, and with `regrow_small_tags` until the frame's regrowth
+budget is spent. With several cameras already keeping the cores busy, leave it at 1 and run one detector per camera instead.
 
 ## Tag families
 
