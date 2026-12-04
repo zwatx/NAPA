@@ -4348,19 +4348,27 @@ retake:
                         if (alternate_crossing && cell_len >= NAPA_BALANCE_MIN_CELL) acj = balanced_crossing(prof, K, step, acj, mid);
                     }
                 }
-                /* The midpoint between the plateau levels half a cell either side of the centre of mass.
-                 * One reading: re-reading the levels around each new estimate was slower and found fewer
-                 * small tags. */
-                double pos0 = -r_out + cj * step, level[2]; /* white outside, black inside */
-                const double level_x[2] = {bx + pnx * (pos0 - half_cell), bx + pnx * (pos0 + half_cell)};
-                const double level_y[2] = {by + pny * (pos0 - half_cell), by + pny * (pos0 + half_cell)};
-                sample_at(im, level_x, level_y, 2, level);
-                double mid = 0.5 * (level[0] + level[1]) * 16777216.0;
-                double best_c = nearest_midpoint_crossing(prof, K, jl, jr, mid, cj);
-                if (best_c >= 0) {
+                /* The midpoint between the plateau levels half a cell either side of the estimate.
+                 * Up to three fixed-point iterations converge on blurred and oblique edges; small
+                 * tags also keep the pre-crossing centre-of-mass sides in centred[] for single-pass
+                 * decoding when half-cell probes pull into neighbouring payload cells. */
+                double last_mid = 0;
+                int crossed = 0;
+                for (int iter = 0; iter < 3; iter++) {
+                    double pos0 = -r_out + cj * step, level[2]; /* white outside, black inside */
+                    const double level_x[2] = {bx + pnx * (pos0 - half_cell), bx + pnx * (pos0 + half_cell)};
+                    const double level_y[2] = {by + pny * (pos0 - half_cell), by + pny * (pos0 + half_cell)};
+                    sample_at(im, level_x, level_y, 2, level);
+                    double mid = 0.5 * (level[0] + level[1]) * 16777216.0;
+                    double best_c = nearest_midpoint_crossing(prof, K, jl, jr, mid, cj);
+                    if (best_c < 0) break;
+                    const double move = fabs(best_c - cj);
                     cj = best_c;
-                    if (cell_len >= NAPA_BALANCE_MIN_CELL) cj = balanced_crossing(prof, K, step, cj, mid);
+                    last_mid = mid;
+                    crossed = 1;
+                    if (move < 1e-3) break;
                 }
+                if (crossed && cell_len >= NAPA_BALANCE_MIN_CELL) cj = balanced_crossing(prof, K, step, cj, last_mid);
             }
             width_sum += (jr - jl + 1) * step;
             width_n++;
@@ -7969,34 +7977,6 @@ static int side_end_levels(const family_layout *L, const image_view *im, const v
     return side_end_levels_whiter(L, im, q, min_contrast, 0, levels, NULL);
 }
 
-/* decode_quad reading one quad of a tag and reporting another: the decode's corners come from report, in the order the
- * decode gave read's. Both quads come from the same fit, so they share their winding (otherwise report is read). */
-static int decode_quad_reporting(napa_detector *det, const image_view *im, const vec2 read[4], vec2 report[4],
-                                 const napa_params *params, napa_detection *out, double side_level[4],
-                                 edge_levels *levels, uint64_t *code_out) {
-    vec2 r[4];
-    memcpy(r, read, sizeof r);
-    if (!(signed_area(r) * signed_area(report) > 0)) memcpy(r, report, sizeof r);
-    const int decoded = decode_quad(det, im, r, params, 0, out, side_level, levels, code_out);
-    if (signed_area(report) < 0) { vec2 t = report[1]; report[1] = report[3]; report[3] = t; } /* as decode_quad does */
-    if (!decoded) return 0;
-    if (memcmp(r, report, sizeof r) != 0 && (side_level != NULL || levels != NULL)) {
-        /* The levels later steps weigh are the reported quad's own, as if it had been decoded. A reported quad whose
-         * border can't be read (too little contrast) keeps the decoded quad's levels rather than undefined ones. */
-        const family_layout *L = &det->fam;
-        double H[9], grid[256], border[64], black, white;
-        square_to_quad(report, H);
-        if (read_border(L, im, H, params->min_contrast, grid, border, &black, &white, NULL) >= 0 && white > black) {
-            if (levels != NULL) levels->black = black, levels->white = white, levels->has_model = 0, levels->model_pending = 0;
-            if (side_level != NULL) border_side_levels(L, grid, black, white, side_level);
-        }
-    }
-    int first = 0;
-    for (int k = 0; k < 4; k++) if (r[k].x == out->corners[0] && r[k].y == out->corners[1]) first = k;
-    for (int k = 0; k < 4; k++) out->corners[2 * k] = report[(first + k) & 3].x, out->corners[2 * k + 1] = report[(first + k) & 3].y;
-    return 1;
-}
-
 /* The two side ends that meet at each corner, as (side, end) of side_end_levels: corner 0 is side 0's start and side
  * 3's start. */
 static const int corner_ends[4][2][2] = {{{0, 0}, {3, 0}}, {{0, 1}, {1, 0}}, {{1, 1}, {2, 1}}, {{2, 0}, {3, 1}}};
@@ -8392,6 +8372,7 @@ typedef struct {
     vec2 second;
     uint64_t code;
     refinement_result status;
+    int used_centred;
 } refine_attempt;
 
 /* Run the coarse-to-fine side refinement and confirming decode on one image view (either the raw frame or a
@@ -8421,8 +8402,9 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
         if (next > 0.45 * att->q.cell && 0.45 * att->q.cell >= 1.0) next = 0.45 * att->q.cell;
         if (pass > 0 && (next >= 0.9 * att->fit.reach || step <= 0.35)) break;
         att->fit.reach = next;
-        ok = fit_sides(rview, att->fit.fine, att->q.finer, att->fit.reach, att->fit.reach, policy->params->min_contrast,
-                       0, 8, &att->q.edge_w, &att->q.lv, cells, &att->fit.frame_sides);
+        ok = fit_sides(rview, att->fit.fine, att->q.finer, att->fit.reach, att->fit.reach,
+                       policy->params->min_contrast, 0, 8, &att->q.edge_w, &att->q.lv, cells,
+                       &att->fit.frame_sides);
         if (!ok) break;
         memcpy(att->fit.fine, att->q.finer, sizeof att->fit.fine);
     }
@@ -8430,13 +8412,17 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
     att->q.lens_ok = 0;
     att->q.side_widths_seen[0] = 1; att->q.side_widths_seen[1] = 0;
     att->q.accepted_blur = 0;
-    /* An undersized tag must decode (almost) exactly, so it reads its cells through its centre-of-mass sides (below). */
+    /* Undersized and small (<2 px/cell) tags keep the pre-crossing centre-of-mass sides from the same final pass:
+     * when half-cell crossing probes drift into neighbouring payload cells and fail to decode cleanly, reading
+     * through centred recovers both the decode and un-drifted corners without a second pass. */
     vec2 centred[4];
-    const int read_centred = policy->bit_limit >= 0;
+    const int undersized = policy->bit_limit >= 0;
+    const int read_centred = undersized || att->q.cell < 2.0;
     if (ok) ok = fit_sides_alternate(rview, att->fit.fine, att->q.finer, att->fit.reach, att->fit.reach,
-                                     policy->params->min_contrast, 0, NAPA_FINAL_POINTS, &att->q.edge_w, &att->q.lv,
-                                     cells, att->q.alternative, att->q.curved, att->q.lens_quad, &att->q.lens_ok,
-                                     att->q.side_widths_seen, &att->fit.frame_sides, read_centred ? centred : NULL);
+                                     policy->params->min_contrast, 0, NAPA_FINAL_POINTS, &att->q.edge_w,
+                                     &att->q.lv, cells, att->q.alternative, att->q.curved, att->q.lens_quad,
+                                     &att->q.lens_ok, att->q.side_widths_seen, &att->fit.frame_sides,
+                                     read_centred ? centred : NULL);
     PROF_MARK(PROF_REFINE);
     if (!ok) {
         att->status = REFINE_FIT_FAILED;
@@ -8447,39 +8433,74 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
     att->q.final_lv.has_model = 0; att->q.final_lv.model_pending = 0;
     att->code = 0;
     att->second = att->q.finer[1];
-    /* An undersized tag's cells are read through the centre-of-mass sides: on small tags the midpoint crossing's
-     * levels, read half a cell out, take in the neighbouring cell, so its sides move with the payload's colour and
-     * more of those tags miss the exact decode. The crossing sides remain the tag's corners. */
-    int decoded_ = read_centred
-        ? decode_quad_reporting(det, rview, centred, att->q.finer, policy->decode_params, &att->q.d,
-                                att->q.side_level, &att->q.final_lv, &att->code)
-        : decode_quad(det, rview, att->q.finer, policy->decode_params, 0, &att->q.d,
-                      att->q.side_level, &att->q.final_lv, &att->code);
+    att->used_centred = 0;
+    int decoded_ = decode_quad(det, rview, att->q.finer, policy->decode_params, 0, &att->q.d,
+                               att->q.side_level, &att->q.final_lv, &att->code);
     if (decoded_ && (!within_bit_limit(policy, att->q.d.hamming) ||
                      (policy->bit_limit == 1 && (att->q.d.hamming > 0 || att->fit.early.hamming == 0) &&
                       att->q.d.id != att->fit.early.id)))
         decoded_ = 0;
-    /* The ordinary fit may fail decoding because its edge levels were mixed by blur.
-     * Reuse the already-fitted alternate, with the same strict decode and path limits. */
-    if (!decoded_ && !att->fit.frame_sides && att->q.lv.has_model) {
-        /* Preserve independent-light recovery when ordinary decoding failed. */
-        int alternative_ok = rview->invert || fit_independent_alternate(rview, att->fit.fine, att->q.alternative,
+    /* The ordinary fit may fail decoding (or need a 1-bit correction on an undersized tag) because its edge levels
+     * were mixed by blur. Try the independent-light alternate before accepting a 1-bit or centre-of-mass decode. */
+    if ((!decoded_ || (undersized && att->q.d.hamming > 0)) && !att->fit.frame_sides && att->q.lv.has_model) {
+        vec2 alt_q[4];
+        memcpy(alt_q, att->q.alternative, sizeof alt_q);
+        int alternative_ok = rview->invert || fit_independent_alternate(rview, att->fit.fine, alt_q,
                                     att->fit.reach, policy->params->min_contrast, cells, &att->q.lv);
         if (alternative_ok) {
-            if (signed_area(att->q.alternative) < 0) {
-                vec2 t = att->q.alternative[1]; att->q.alternative[1] = att->q.alternative[3]; att->q.alternative[3] = t;
+            if (signed_area(alt_q) < 0) {
+                vec2 t = alt_q[1]; alt_q[1] = alt_q[3]; alt_q[3] = t;
             }
             double move = 0;
             for (int k = 0; k < 4; k++)
-                move += fabs(att->q.alternative[k].x - att->q.finer[k].x) + fabs(att->q.alternative[k].y - att->q.finer[k].y);
+                move += fabs(alt_q[k].x - att->q.finer[k].x) + fabs(alt_q[k].y - att->q.finer[k].y);
+            napa_detection alt_d;
+            double alt_side[4];
+            edge_levels alt_lv = att->q.final_lv;
+            uint64_t alt_code = 0;
             if (move > 0.02 &&
-                decode_quad(det, rview, att->q.alternative, policy->decode_params, 0, &att->q.d, att->q.side_level,
-                            &att->q.final_lv, &att->code) &&
-                att->q.d.id == att->fit.early.id && redecode_within_limits(det, policy, att->q.d.hamming)) {
+                decode_quad(det, rview, alt_q, policy->decode_params, 0, &alt_d, alt_side, &alt_lv, &alt_code) &&
+                alt_d.id == att->fit.early.id && redecode_within_limits(det, policy, alt_d.hamming) &&
+                (!decoded_ || alt_d.hamming < att->q.d.hamming)) {
+                att->q.d = alt_d;
+                memcpy(att->q.side_level, alt_side, sizeof alt_side);
+                att->q.final_lv = alt_lv;
+                att->code = alt_code;
                 att->q.accepted_blur = 1;
-                memcpy(att->q.finer, att->q.alternative, sizeof att->q.finer);
+                memcpy(att->q.finer, alt_q, sizeof att->q.finer);
+                memcpy(att->q.alternative, alt_q, sizeof att->q.alternative);
                 decoded_ = 1;
             }
+        }
+    }
+    /* On small/undersized tags where midpoint crossing did not yield a clean decode, decode the same pass's
+     * centre-of-mass sides instead. Non-undersized reads must confirm the early-decoded tag ID so loose hamming
+     * budgets cannot switch IDs. */
+    if (read_centred && (!decoded_ || (undersized && att->q.d.hamming > 0)) &&
+        memcmp(centred, att->q.finer, sizeof centred) != 0) {
+        napa_detection cd;
+        double cside[4];
+        edge_levels clv = att->q.final_lv;
+        uint64_t ccode = 0;
+        vec2 rep[4];
+        memcpy(rep, centred, sizeof rep);
+        int cok = decode_quad(det, rview, rep, policy->decode_params, 0, &cd, cside, &clv, &ccode);
+        if (cok && (!within_bit_limit(policy, cd.hamming) ||
+                    (!undersized && cd.id != att->fit.early.id) ||
+                    (policy->bit_limit == 1 && (cd.hamming > 0 || att->fit.early.hamming == 0) &&
+                     cd.id != att->fit.early.id)))
+            cok = 0;
+        if (cok && (!decoded_ || cd.hamming < att->q.d.hamming)) {
+            att->q.d = cd;
+            memcpy(att->q.side_level, cside, sizeof cside);
+            att->q.final_lv = clv;
+            att->code = ccode;
+            memcpy(att->q.finer, rep, sizeof att->q.finer);
+            memcpy(att->q.alternative, rep, sizeof att->q.alternative);
+            memcpy(att->q.curved, rep, sizeof att->q.curved);
+            att->q.lens_ok = 0;
+            decoded_ = 1;
+            att->used_centred = 1;
         }
     }
     PROF_MARK(PROF_DECODE2);
@@ -8542,15 +8563,19 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     if (try_linear) {
         refine_attempt lin_att;
         refine_view_attempt(det, &lin_view, policy, fit, &lin_att, timer);
-        /* Accept linearized directly unless it failed or (for undersized tags) needed a 1-bit correction, in which
-         * case also check whether the raw frame decodes exact (0 bits) before keeping the linearized 1-bit decode. */
-        if (lin_att.status == REFINE_ACCEPTED && !(policy->bit_limit == 1 && lin_att.q.d.hamming > 0)) {
+        /* Accept linearized directly when it decoded cleanly on the primary crossing fit. If it failed, needed bit
+         * corrections, or relied on the centre-of-mass read, compare against the raw frame and prefer fewer bit
+         * errors (or a primary raw fit over a centre-of-mass linearized decode at equal bit errors). */
+        if (lin_att.status == REFINE_ACCEPTED && lin_att.q.d.hamming == 0 && !lin_att.used_centred) {
             chosen = lin_att;
             rview = &lin_view;
         } else {
             refine_attempt raw_att;
             refine_view_attempt(det, view, policy, fit, &raw_att, timer);
-            if (raw_att.status == REFINE_ACCEPTED && (lin_att.status != REFINE_ACCEPTED || raw_att.q.d.hamming == 0)) {
+            if (raw_att.status == REFINE_ACCEPTED &&
+                (lin_att.status != REFINE_ACCEPTED ||
+                 raw_att.q.d.hamming < lin_att.q.d.hamming ||
+                 (raw_att.q.d.hamming == lin_att.q.d.hamming && !raw_att.used_centred && lin_att.used_centred))) {
                 chosen = raw_att;
                 rview = view;
             } else if (lin_att.status == REFINE_ACCEPTED) {
