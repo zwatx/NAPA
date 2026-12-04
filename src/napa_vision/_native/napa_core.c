@@ -1505,8 +1505,14 @@ static int napa_clz64(uint64_t x) {
 
 /* ---------------------------------------------------------------- rake */
 
+#ifdef _MSC_VER
+#define NAPA_RESTRICT __restrict
+#else
+#define NAPA_RESTRICT restrict
+#endif
+
 /* dst[x] = src[2x] for x < n. Coarser levels are every second sample of the level before. */
-static void gather2(uint8_t *dst, const uint8_t *src, int n) {
+static void gather2(uint8_t *NAPA_RESTRICT dst, const uint8_t *NAPA_RESTRICT src, int n) {
     int x = 0;
 #ifdef NAPA_SSE2
     const __m128i even = _mm_set1_epi16(0x00ff);
@@ -1520,6 +1526,24 @@ static void gather2(uint8_t *dst, const uint8_t *src, int n) {
 #endif
     for (; x < n; x++) dst[x] = src[2 * x];
 }
+
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+/* gather2 while streaming-prefetching a source row two steps ahead, one cache line per 32 output bytes. */
+static void gather2_pf(uint8_t *NAPA_RESTRICT dst, const uint8_t *NAPA_RESTRICT src,
+                       const uint8_t *ahead, int n) {
+    int x = 0;
+    for (; x + 32 <= n; x += 32) {
+        __builtin_prefetch(ahead + 2 * x, 0, 0);
+        const uint8_t *p = src + 2 * x;
+        uint8x16_t a0 = vld1q_u8(p), a1 = vld1q_u8(p + 16);
+        uint8x16_t b0 = vld1q_u8(p + 32), b1 = vld1q_u8(p + 48);
+        vst1q_u8(dst + x, vuzp1q_u8(a0, a1));
+        vst1q_u8(dst + x + 16, vuzp1q_u8(b0, b1));
+    }
+    for (; x + 16 <= n; x += 16) vst1q_u8(dst + x, vld2q_u8(src + 2 * x).val[0]);
+    for (; x < n; x++) dst[x] = src[2 * x];
+}
+#endif
 
 #ifdef NAPA_SSSE3_DISPATCH
 __attribute__((target("ssse3"))) static int gather3_ssse3(uint8_t *dst, const uint8_t *src, int n) {
@@ -1763,12 +1787,6 @@ static void box_rake(uint8_t *level, int lw, int lh, const uint8_t *img, int w, 
         }
     }
 }
-
-#ifdef _MSC_VER
-#define NAPA_RESTRICT __restrict
-#else
-#define NAPA_RESTRICT restrict
-#endif
 
 /* Bit x of bits[x / 64] is set where row[x] < thr[x], for x < lw; thr is zero (no sample is dark)
  * from lw up to the next multiple of 64, and both rows are readable that far. One compare and
@@ -3483,6 +3501,18 @@ enum { RAKE_CHUNK = 32 }; /* rows the raker marks done at a time */
  * have. */
 static void rake_rows(napa_detector *det, int lw, int y0, int y1) {
     for (int y = y0; y < y1; y++) {
+        if (!(y & 7)) continue;
+        uint8_t *row = det->level + (size_t)y * lw;
+#if defined(NAPA_LINUX_AARCH64) && defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+        if (det->rake_s == 2 && lw <= det->rake_width / 2) {
+            const int nxt = ((y + 2) & 7) ? y + 2 : y + 3;
+            const uint8_t *src = det->rake_img + (size_t)y * 2 * det->rake_stride;
+            if (nxt < y1) gather2_pf(row, src, det->rake_img + (size_t)nxt * 2 * det->rake_stride, lw);
+            else gather2(row, src, lw);
+            if (det->rake_invert) invert_bytes(row, (size_t)lw);
+            continue;
+        }
+#endif
 #if defined(NAPA_LINUX_AARCH64) && (defined(__GNUC__) || defined(__clang__)) && !defined(NAPA_NO_SIMD)
         const int next = y + 2;
         if (next < y1 && (next & 7)) {
@@ -3492,8 +3522,6 @@ static void rake_rows(napa_detector *det, int lw, int y0, int y1) {
             for (int x = 0; x < n; x += 64) __builtin_prefetch(ahead + x, 0, 0);
         }
 #endif
-        if (!(y & 7)) continue;
-        uint8_t *row = det->level + (size_t)y * lw;
         gather_image_row(row, det->rake_img + (size_t)y * det->rake_s * det->rake_stride, lw, det->rake_s, det->rake_width, det->ssse3);
         if (det->rake_invert) invert_bytes(row, (size_t)lw);
     }
@@ -3669,38 +3697,27 @@ static NAPA_PROFILE_INLINE void profile_fixed(const uint8_t *img, int stride, in
     int32x4_t px = vaddq_s32(vdupq_n_s32(fxp), vmulq_s32(vdupq_n_s32(ixp), vld1q_s32(lanes)));
     int32x4_t py = vaddq_s32(vdupq_n_s32(fyp), vmulq_s32(vdupq_n_s32(iyp), vld1q_s32(lanes)));
     const int32x4_t px4 = vdupq_n_s32(4 * ixp), py4 = vdupq_n_s32(4 * iyp);
-    int j = 0;
-    for (; j + 4 <= K; j += 4, px = vaddq_s32(px, px4), py = vaddq_s32(py, py4)) {
-        uint64_t u = 0, d = 0;
-        for (int k = 0; k < 4; k++, fxp += ixp, fyp += iyp) {
+    for (int j = 0; j < K; j += 4, px = vaddq_s32(px, px4), py = vaddq_s32(py, py4)) {
+        uint64_t u = 0, d = 0; /* lanes past K stay zero; their results are never read */
+        for (int k = 0; k < 4 && j + k < K; k++, fxp += ixp, fyp += iyp) {
             const uint8_t *q = img + (size_t)(fyp >> 16) * stride + (fxp >> 16);
             uint16_t a, b;
             memcpy(&a, q, 2), memcpy(&b, q + stride, 2);
             u |= (uint64_t)a << (16 * k), d |= (uint64_t)b << (16 * k);
         }
-        const uint16x8_t ub = vmovl_u8(vreinterpret_u8_u64(vcreate_u64(u)));
-        const uint16x8_t db = vmovl_u8(vreinterpret_u8_u64(vcreate_u64(d)));
-        /* Unzip the interleaved bytes: even lanes are each pair's left pixel, odd its right. */
-        const int32x4_t a0 = vreinterpretq_s32_u32(vmovl_u16(vuzp1_u16(vget_low_u16(ub), vget_high_u16(ub))));
-        const int32x4_t a1 = vreinterpretq_s32_u32(vmovl_u16(vuzp2_u16(vget_low_u16(ub), vget_high_u16(ub))));
-        const int32x4_t b0 = vreinterpretq_s32_u32(vmovl_u16(vuzp1_u16(vget_low_u16(db), vget_high_u16(db))));
-        const int32x4_t b1 = vreinterpretq_s32_u32(vmovl_u16(vuzp2_u16(vget_low_u16(db), vget_high_u16(db))));
-        const int32x4_t fx = vandq_s32(vshrq_n_s32(px, 4), frac), fy = vandq_s32(vshrq_n_s32(py, 4), frac);
-        const int32x4_t top = vaddq_s32(vshlq_n_s32(a0, 12), vmulq_s32(vsubq_s32(a1, a0), fx));
-        const int32x4_t bot = vaddq_s32(vshlq_n_s32(b0, 12), vmulq_s32(vsubq_s32(b1, b0), fx));
+        const uint8x8_t uv = vreinterpret_u8_u64(vcreate_u64(u));
+        const uint8x8_t dv = vreinterpret_u8_u64(vcreate_u64(d));
+        /* Unzip interleaved byte pairs across both rows: low half is top row, high half is bottom row. */
+        const uint8x8_t lo = vuzp1_u8(uv, dv), hi = vuzp2_u8(uv, dv);
+        const int16x8_t base = vreinterpretq_s16_u16(vmovl_u8(lo));
+        const int16x8_t dx = vreinterpretq_s16_u16(vsubl_u8(hi, lo));
+        const int16x4_t fx = vmovn_s32(vandq_s32(vshrq_n_s32(px, 4), frac));
+        const int32x4_t fy = vandq_s32(vshrq_n_s32(py, 4), frac);
+        const int32x4_t top = vmlal_s16(vshll_n_s16(vget_low_s16(base), 12), vget_low_s16(dx), fx);
+        const int32x4_t bot = vmlal_s16(vshll_n_s16(vget_high_s16(base), 12), vget_high_s16(dx), fx);
         const int32x4_t diff = vsubq_s32(bot, top);
-        vst1q_s64(prof + j, vaddq_s64(vshlq_n_s64(vmovl_s32(vget_low_s32(top)), 12),
-                                      vmull_s32(vget_low_s32(diff), vget_low_s32(fy))));
-        vst1q_s64(prof + j + 2, vaddq_s64(vshlq_n_s64(vmovl_s32(vget_high_s32(top)), 12),
-                                          vmull_s32(vget_high_s32(diff), vget_high_s32(fy))));
-    }
-    for (; j < K; j++, fxp += ixp, fyp += iyp) {
-        int x0 = fxp >> 16, y0 = fyp >> 16;
-        int32_t fx = (fxp >> 4) & 4095, fy = (fyp >> 4) & 4095;
-        const uint8_t *q = img + (size_t)y0 * stride + x0;
-        int32_t top = (q[0] << 12) + (q[1] - q[0]) * fx;
-        int32_t bot = (q[stride] << 12) + ((q + stride)[1] - q[stride]) * fx;
-        prof[j] = ((int64_t)top << 12) + (int64_t)(bot - top) * fy;
+        vst1q_s64(prof + j, vmlal_s32(vshll_n_s32(vget_low_s32(top), 12), vget_low_s32(diff), vget_low_s32(fy)));
+        vst1q_s64(prof + j + 2, vmlal_high_s32(vshll_high_n_s32(top, 12), diff, fy));
     }
 #else
     for (int j = 0; j < K; j++, fxp += ixp, fyp += iyp) {
@@ -7015,6 +7032,16 @@ static void gather_rest(void *arg, int k, int worker) {
     const int y1 = (k + 1) * 64 < job->lh ? (k + 1) * 64 : job->lh;
     for (int y = k * 64; y < y1; y++) {
         uint8_t *row = job->det->level + (size_t)y * job->lw;
+#if defined(NAPA_LINUX_AARCH64) && defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+        if ((y & 7) && job->s == 2 && (size_t)job->width * (size_t)job->lh >= 500000 && job->lw <= job->width / 2) {
+            const int nxt = ((y + 2) & 7) ? y + 2 : y + 3;
+            const uint8_t *src = job->img + (size_t)y * 2 * job->stride;
+            if (nxt < y1) gather2_pf(row, src, job->img + (size_t)nxt * 2 * job->stride, job->lw);
+            else gather2(row, src, job->lw);
+            if (job->invert) invert_bytes(row, (size_t)job->lw);
+            continue;
+        }
+#endif
         if (y + 1 < job->lh) ROW_PREFETCH(job->img + (size_t)(y + 1) * job->s * job->stride, job->width);
         if (y & 7) gather_image_row(row, job->img + (size_t)y * job->s * job->stride, job->lw, job->s, job->width, job->det->ssse3);
         if (job->invert) invert_bytes(row, (size_t)job->lw);
