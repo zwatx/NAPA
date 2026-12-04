@@ -485,12 +485,13 @@ typedef struct {
     uint8_t *tile_min, *tile_max; /* tile extrema: the level's, or a band's tile rows and one on each side */
     size_t tile_capacity;
     uint8_t *half; /* a level of half tiles (level_half): HALF_ROWS rows of row / 2 + 67 bytes, see threshold_index_impl */
+    uint8_t *calm; /* extreme-noise tile calm/pair-count rings: 8 rows of row / 4 + 1 bytes, see rescue_calm_tiles */
 } label_scratch;
 
 /* Bounded access for thresholding and run labelling; no detector, pool or candidate state. */
 typedef struct {
     const uint8_t *level, *floors, *level_extrema_in;
-    int borrowed, floor_cols, floor_rows, floor_uniform;
+    int borrowed, floor_cols, floor_rows, floor_uniform, floor_boxed;
     uint8_t level_contrast_min;
     uint8_t level_half; /* the detector's level_half */
     uint8_t *level_extrema_out;
@@ -589,7 +590,7 @@ struct napa_detector {
     saved_extrema saved[32]; /* by sampling step, for recovery to reuse where its samples are the same */
     uint8_t *level_extrema_out; /* where this level's extrema go, or NULL */
     const uint8_t *level_extrema_in; /* the saved extrema to reuse, or NULL */
-    int extrema_wanted, extrema_ready;
+    int extrema_wanted, extrema_ready, floor_boxed;
     uint8_t level_contrast_min;
     uint8_t level_half; /* this level's thresholds are also capped by half-tile neighbourhoods (threshold_index_impl) */
     label_scratch scratch;
@@ -1091,6 +1092,9 @@ static int scratch_reserve(label_scratch *s, size_t row, size_t tiles) {
         uint8_t *half = (uint8_t *)realloc(s->half, HALF_ROWS * (row / 2 + 67));
         if (half == NULL) return -1;
         s->half = half;
+        uint8_t *calm = (uint8_t *)realloc(s->calm, 8 * (row / 4 + 1));
+        if (calm == NULL) return -1;
+        s->calm = calm;
         s->row_capacity = row;
     }
     if (tiles > s->tile_capacity) {
@@ -1110,6 +1114,7 @@ static void scratch_free(label_scratch *s) {
     free(s->row_bits), free(s->row_edges), free(s->pair_rank);
     free(s->tile_min), free(s->tile_max);
     free(s->half);
+    free(s->calm);
 }
 
 static int ensure_buffers(napa_detector *det, size_t pixels, size_t tiles, size_t row, size_t max_runs) {
@@ -1976,6 +1981,7 @@ static label_context label_context_for(napa_detector *det) {
         .borrowed = det->level_view != NULL,
         .floors = det->floors,
         .floor_cols = det->floor_cols, .floor_rows = det->floor_rows, .floor_uniform = det->floor_uniform,
+        .floor_boxed = det->floor_boxed,
         .level_contrast_min = det->level_contrast_min, .level_half = det->level_half,
         .level_extrema_in = det->level_extrema_in, .level_extrema_out = det->level_extrema_out,
         .runs = det->runs, .parent = det->parent, .scratch = &det->scratch, .level_bits = det->level_bits,
@@ -2559,6 +2565,86 @@ static void join_band_rows(const label_context *ctx, int y, int c, int end) {
 /* Works over tile rows [ty0, ty1) of the level. Tile extrema come from level_extrema_in when saved; otherwise they are
  * computed here one tile row ahead, into ctx->scratch->tile_min and tile_max, which hold tile rows from `base`
  * on (a band keeps only its own rows and the one on each side). */
+/* Count disjoint horizontal and vertical pairs with |delta| <= 4 in each 4x4 tile of tile row ty (at most 16 per
+ * tile), and total pair counts in tot[tx]. Called only when a boxed level has region floor > NAPA_FLOOR_CAP to tell
+ * locally calm tags apart from extreme background noise or fine checkerboards. */
+static NAPA_NOINLINE void tile_row_calm(const uint8_t *L, int lw, int lh, int ty, int tw, uint8_t *calm, uint8_t *tot) {
+    const int y0 = ty * TILE;
+    const int y1 = y0 + TILE < lh ? y0 + TILE : lh;
+    const int h = y1 - y0, vpairs = h / 2;
+    for (int tx = 0; tx < tw; tx++) {
+        const int x0 = tx * TILE;
+        const int x1 = x0 + TILE < lw ? x0 + TILE : lw;
+        const int w = x1 - x0, hpairs = w / 2;
+        unsigned c = 0;
+        for (int y = y0; y < y1; y++) {
+            const uint8_t *row = L + (size_t)y * lw + x0;
+            for (int k = 0; k < hpairs; k++) {
+                const int d = row[2 * k + 1] - row[2 * k];
+                c += (unsigned)(d + 4) <= 8u;
+            }
+        }
+        for (int k = 0; k < vpairs; k++) {
+            const uint8_t *a = L + (size_t)(y0 + 2 * k) * lw + x0;
+            const uint8_t *b = a + lw;
+            for (int x = 0; x < w; x++) {
+                const int d = b[x] - a[x];
+                c += (unsigned)(d + 4) <= 8u;
+            }
+        }
+        calm[tx] = (uint8_t)c;
+        tot[tx] = (uint8_t)(h * hpairs + vpairs * w);
+    }
+}
+
+/* Rescue tiles in tile row ty suppressed by a boxed region floor > NAPA_FLOOR_CAP when their 3x3 tile neighbourhood
+ * is locally calm (at least a quarter of its disjoint H+V pairs have |delta| <= 4, corresponding to Q1 <= 4 and local
+ * floor <= 64). Pure Gaussian noise at sigma >= 30 and fine checkerboards fail this test; clean tags pass it. */
+static NAPA_NOINLINE int rescue_calm_tiles(const uint8_t *L, int lw, int lh, int ty, int tw, int th,
+                                           int shadow, uint8_t contrast_min,
+                                           const uint8_t *nlo, const uint8_t *nhi, uint8_t *fl, uint8_t *tt,
+                                           uint8_t *calm_ring, uint8_t *tot_ring, int *calm_valid) {
+    const int r_lo = ty > 0 ? ty - 1 : 0;
+    const int r_hi = ty + 1 < th ? ty + 1 : th - 1;
+    for (int r = r_lo; r <= r_hi; r++) {
+        if (calm_valid[r & 3] != r) {
+            tile_row_calm(L, lw, lh, r, tw, calm_ring + (size_t)(r & 3) * tw, tot_ring + (size_t)(r & 3) * tw);
+            calm_valid[r & 3] = r;
+        }
+    }
+    const uint8_t *c0 = calm_ring + (size_t)(r_lo & 3) * tw;
+    const uint8_t *c1 = calm_ring + (size_t)(ty & 3) * tw;
+    const uint8_t *c2 = calm_ring + (size_t)(r_hi & 3) * tw;
+    const uint8_t *t0 = tot_ring + (size_t)(r_lo & 3) * tw;
+    const uint8_t *t1 = tot_ring + (size_t)(ty & 3) * tw;
+    const uint8_t *t2 = tot_ring + (size_t)(r_hi & 3) * tw;
+    const int same_up = r_lo == ty, same_dn = r_hi == ty;
+    int rescued = 0;
+    for (int tx = 0; tx < tw; tx++) {
+        if (tt[tx] || fl[tx] <= NAPA_FLOOR_CAP) continue;
+        uint8_t l = nlo[tx + 1], h = nhi[tx + 1];
+        l = nlo[tx] < l ? nlo[tx] : l;
+        l = nlo[tx + 2] < l ? nlo[tx + 2] : l;
+        h = nhi[tx] > h ? nhi[tx] : h;
+        h = nhi[tx + 2] > h ? nhi[tx + 2] : h;
+        const uint8_t c = (uint8_t)(h - l);
+        if (c < NAPA_FLOOR_CAP || c < contrast_min) continue;
+        const int x_lo = tx > 0 ? tx - 1 : 0, x_hi = tx + 1 < tw ? tx + 1 : tw - 1;
+        unsigned cs = 0, ts = 0;
+        for (int x = x_lo; x <= x_hi; x++) {
+            cs += c1[x], ts += t1[x];
+            if (!same_up) cs += c0[x], ts += t0[x];
+            if (!same_dn) cs += c2[x], ts += t2[x];
+        }
+        if (ts >= 16 && cs * 4 >= ts) {
+            tt[tx] = (uint8_t)(shadow ? l + ((c + 2) >> 2) : (l + h + 1) >> 1);
+            fl[tx] = NAPA_FLOOR_CAP;
+            rescued = 1;
+        }
+    }
+    return rescued;
+}
+
 static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, const label_contacts *contacts,
                                                   int lw, int lh, int factor, const int split, int shadow, const int hw,
                                                   int ty0, int ty1, int base) {
@@ -2584,7 +2670,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
     /* A tile spans 4 * factor samples of the grid where the floors were measured. */
     int rows = ctx->floor_rows, cols = ctx->floor_cols;
     if (ctx->floor_uniform) memset(fl, ctx->floors[0], (size_t)tw);
-    int floor_row = -1;
+    int floor_row = -1, calm_valid[4] = {-1, -1, -1, -1};
     const uint8_t *saved = ctx->level_extrema_in;
     const size_t tile_count = (size_t)tw * th;
     if (saved) base = 0;
@@ -2641,7 +2727,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
         const uint8_t *hi_dn = tile_max + (size_t)((ty + 1 < th ? ty + 1 : ty) - base) * tw;
         min3_max3(nlo + 1, nhi + 1, lo_up, lo_mid, lo_dn, hi_up, hi_mid, hi_dn, tw);
         nlo[0] = nlo[1], nhi[0] = nhi[1], nlo[tw + 1] = nlo[tw], nhi[tw + 1] = nhi[tw];
-        uint8_t any = 0;
+        uint8_t any = 0, high_floor = 0;
         for (int tx = 0; tx < tw; tx++) {
             uint8_t l = nlo[tx + 1], h = nhi[tx + 1];
             l = nlo[tx] < l ? nlo[tx] : l;
@@ -2653,6 +2739,13 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
             uint8_t t = (uint8_t)(h - l) >= fl[tx] && (uint8_t)(h - l) >= contrast_min ? (uint8_t)(shadow ? l + ((h - l + 2) >> 2) : (l + h + 1) >> 1) : 0;
             tt[tx] = t;
             any |= t;
+            high_floor |= fl[tx] > NAPA_FLOOR_CAP;
+        }
+        int fl_dirty = 0;
+        if (ctx->floor_boxed && high_floor) {
+            fl_dirty = rescue_calm_tiles(L, lw, lh, ty, tw, th, shadow, contrast_min, nlo, nhi, fl, tt,
+                                         ctx->scratch->calm, ctx->scratch->calm + 4 * (size_t)tw, calm_valid);
+            if (fl_dirty) any = 1;
         }
         int y0 = ty * TILE;
         int y1 = y0 + TILE < lh ? y0 + TILE : lh;
@@ -2681,6 +2774,10 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
         } else {
             expand4(trow, tt, tw);
             memset(trow + lw, 0, (size_t)(4 * tw + 64 - lw)); /* nothing past the row is dark */
+        }
+        if (fl_dirty) {
+            if (ctx->floor_uniform) memset(fl, ctx->floors[0], (size_t)tw);
+            else floor_row = -1;
         }
         if (paired) {
             const int words = (lw + 63) / 64, stride = words + 1;
@@ -2981,8 +3078,12 @@ static int threshold_banded(napa_detector *det, int lw, int lh, int factor, int 
         const int chunks = (lh + RAKE_CHUNK - 1) / RAKE_CHUNK;
         int first[NAPA_MAX_THREADS * 3], need[NAPA_MAX_THREADS * 3];
         for (int k = 0; k < bands; k++) {
-            /* The rows a band reads: its tile rows and one either side (tile extrema), and a tile row more. */
-            const int r0 = (det->bands[k].ty0 - 1) * TILE, r1 = (det->bands[k].ty1 + 2) * TILE;
+            /* The rows a band reads: its tile rows and one either side (tile extrema), a tile row more, and for
+             * narrow levels (lw < 64) any following rows touched by dark_bits' rounded 64-byte load at the last row. */
+            const int r0 = (det->bands[k].ty0 - 1) * TILE, r1_ext = (det->bands[k].ty1 + 2) * TILE;
+            const int dark_end = det->bands[k].ty1 * TILE - 1 +
+                (int)(((((size_t)lw + 63) & ~(size_t)63) + (size_t)lw - 1) / (size_t)lw);
+            const int r1 = dark_end > r1_ext ? dark_end : r1_ext;
             first[k] = r0 > 0 ? r0 / RAKE_CHUNK : 0;
             need[k] = r1 < lh ? (r1 + RAKE_CHUNK - 1) / RAKE_CHUNK : chunks;
         }
@@ -3171,8 +3272,8 @@ static NAPA_NOINLINE void refresh_edge_light(const image_view *im, const vec2 q[
 
 enum { INITIAL_SIDE_POINTS = 6 };
 
-static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[], int good, double reach,
-                     double *lx, double *ly, double *dx, double *dy) {
+static NAPA_FORCE_INLINE int fit_side_line_impl(double px[], double py[], double wt[], int good, double reach,
+                     double *lx, double *ly, double *dx, double *dy, int *rejected) {
     /* Weighted total-least-squares line, then one pass dropping outliers. */
     for (int pass = 0; pass < 2; pass++) {
         double sw = 0, mx = 0, my = 0;
@@ -3214,6 +3315,7 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
                 double dist = fabs((px[i] - mx) * (-(*dy)) + (py[i] - my) * (*dx));
                 if (dist <= 1.0 + 0.1 * reach) kept++;
             }
+            if (rejected != NULL) *rejected = kept != good;
             /* Keep the original fit and samples unless enough inliers support a refit. */
             if (kept == good || kept < 3 || 2 * kept < good) break;
             kept = 0;
@@ -3230,6 +3332,11 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
         }
     }
     return 1;
+}
+
+static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[], int good, double reach,
+                     double *lx, double *ly, double *dx, double *dy) {
+    return fit_side_line_impl(px, py, wt, good, reach, lx, ly, dx, dy, NULL);
 }
 
 /* Final edge samples can follow a lens-curved border rather than a straight line.
@@ -4025,11 +4132,13 @@ static int initial_plateau_peak(const int64_t *prof, const int64_t *g, int K, do
 
 /* Fit each side to the outer border edge searched from r_out outside to r_in inside the given quad. Sides taken
  * from the frame edge instead are added to *frame_sides (bit k: side k, from in[k] to in[k + 1]); with frame_sides
- * NULL, a side with no edge fails the fit. */
+ * NULL, a side with no edge fails the fit. outermost: 0 refinement, 1 initial fit (linear weights), 2 initial fallback
+ * (squared weights on full 6-point sides). When strong_retry is non-NULL, it is set if any full initial side rejected
+ * an outlier while having >2x edge-strength disparity. */
 static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in, int min_edge,
                      int outermost, int max_points, double *edge_width, edge_levels *levels, double cells,
                      vec2 alternate[4], vec2 curved[4], vec2 est_lens[4], int *est_ok, double *width_ratio,
-                     int *frame_sides, vec2 centred[4]) {
+                     int *frame_sides, vec2 centred[4], int *strong_retry) {
     const uint8_t *img = im->p;
     const int w = im->w, h = im->h, stride = im->stride;
     double width_sum = 0;
@@ -4350,7 +4459,21 @@ retake:
             memcpy(cwt, wt, (size_t)good * sizeof(double));
             if (!fit_side_line(cpx, cpy, cwt, good, reach, &clx[k], &cly[k], &cdx[k], &cdy[k])) side_crossed = 0;
         }
-        if (!fit_side_line(px, py, wt, good, reach, &lx[k], &ly[k], &dx[k], &dy[k])) return 0;
+        if (outermost == 2 && good == INITIAL_SIDE_POINTS)
+            for (int i = 0; i < good; i++) wt[i] *= wt[i];
+        int rejected = 0;
+        double wlo = 0, whi = 0;
+        if (strong_retry != NULL && outermost == 1 && good == INITIAL_SIDE_POINTS) {
+            wlo = whi = wt[0];
+            for (int i = 1; i < good; i++) {
+                if (wt[i] < wlo) wlo = wt[i];
+                if (wt[i] > whi) whi = wt[i];
+            }
+        }
+        if (!fit_side_line_impl(px, py, wt, good, reach, &lx[k], &ly[k], &dx[k], &dy[k],
+                                strong_retry != NULL && outermost == 1 && good == INITIAL_SIDE_POINTS ? &rejected : NULL))
+            return 0;
+        if (rejected && whi > 2.0 * wlo) *strong_retry = 1;
         if (centred != NULL && !side_crossed) clx[k] = lx[k], cly[k] = ly[k], cdx[k] = dx[k], cdy[k] = dy[k];
         any_crossed |= side_crossed;
         if (alternate != NULL) {
@@ -4447,12 +4570,12 @@ retake:
 static int fit_sides(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in, int min_edge,
                      int outermost, int max_points, double *edge_width, edge_levels *levels, double cells, int *frame_sides) {
     return fit_sides_impl(im, in, out, r_out, r_in, min_edge, outermost, max_points, edge_width, levels, cells,
-                          NULL, NULL, NULL, NULL, NULL, frame_sides, NULL);
+                          NULL, NULL, NULL, NULL, NULL, frame_sides, NULL, NULL);
 }
 
-static int fit_initial_sides(const image_view *im, const vec2 in[4], vec2 out[4],
-                             double r_out, double r_in, int min_edge, double *width,
-                             double cells, int *frame_sides) {
+static int fit_initial_sides_mode(const image_view *im, const vec2 in[4], vec2 out[4],
+                                  double r_out, double r_in, int min_edge, double *width,
+                                  double cells, int *frame_sides, int strong_weights, int *strong_retry) {
     /* A short later side will fail the same fit after sampling earlier sides.
      * Check those lengths before spending profiles; side zero is checked first
      * by the fitter itself. Failed initial-fit outputs are never consumed. */
@@ -4460,8 +4583,14 @@ static int fit_initial_sides(const image_view *im, const vec2 in[4], vec2 out[4]
         double x = in[(k + 1) & 3].x - in[k].x, y = in[(k + 1) & 3].y - in[k].y;
         if (x * x + y * y < 36.0) return 0;
     }
-    return fit_sides_impl(im, in, out, r_out, r_in, min_edge, 1, INITIAL_SIDE_POINTS, width, NULL, cells,
-                          NULL, NULL, NULL, NULL, NULL, frame_sides, NULL);
+    return fit_sides_impl(im, in, out, r_out, r_in, min_edge, strong_weights ? 2 : 1, INITIAL_SIDE_POINTS, width, NULL,
+                          cells, NULL, NULL, NULL, NULL, NULL, frame_sides, NULL, strong_retry);
+}
+
+static int fit_initial_sides(const image_view *im, const vec2 in[4], vec2 out[4],
+                             double r_out, double r_in, int min_edge, double *width,
+                             double cells, int *frame_sides) {
+    return fit_initial_sides_mode(im, in, out, r_out, r_in, min_edge, width, cells, frame_sides, 0, NULL);
 }
 
 /* fit_sides with the alternatives the final fit weighs. est_lens / est_ok: near the frame and without a calibrated
@@ -4471,7 +4600,7 @@ static int fit_initial_sides(const image_view *im, const vec2 in[4], vec2 out[4]
 static int fit_sides_alternate(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in, int min_edge,
                      int outermost, int max_points, double *edge_width, edge_levels *levels, double cells, vec2 alternate[4], vec2 curved[4], vec2 est_lens[4], int *est_ok, double *width_ratio, int *frame_sides, vec2 centred[4]) {
     return fit_sides_impl(im, in, out, r_out, r_in, min_edge, outermost, max_points, edge_width, levels, cells,
-                          alternate, curved, est_lens, est_ok, width_ratio, frame_sides, centred);
+                          alternate, curved, est_lens, est_ok, width_ratio, frame_sides, centred, NULL);
 }
 
 /* The shared-white model denoises geometry after a tag already decodes.
@@ -6353,9 +6482,9 @@ typedef struct gather_job {
 /* On ARM, ask for the next source row while this one is gathered: on a wide frame each row is a fresh stretch of
  * memory. A prefetch is only a hint; it reads nothing and never faults. */
 #if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(NAPA_NO_SIMD)
-#define ROW_PREFETCH(p) (__builtin_prefetch((p), 0, 0), __builtin_prefetch((p) + 64, 0, 0))
+#define ROW_PREFETCH(p, n) do { __builtin_prefetch((p), 0, 0); if ((n) > 64) __builtin_prefetch((p) + 64, 0, 0); } while (0)
 #else
-#define ROW_PREFETCH(p) ((void)0)
+#define ROW_PREFETCH(p, n) ((void)0)
 #endif
 
 static void gather_rest(void *arg, int k, int worker) {
@@ -6364,7 +6493,7 @@ static void gather_rest(void *arg, int k, int worker) {
     const int y1 = (k + 1) * 64 < job->lh ? (k + 1) * 64 : job->lh;
     for (int y = k * 64; y < y1; y++) {
         uint8_t *row = job->det->level + (size_t)y * job->lw;
-        if (y + 1 < job->lh) ROW_PREFETCH(job->img + (size_t)(y + 1) * job->s * job->stride);
+        if (y + 1 < job->lh) ROW_PREFETCH(job->img + (size_t)(y + 1) * job->s * job->stride, job->width);
         if (y & 7) gather_image_row(row, job->img + (size_t)y * job->s * job->stride, job->lw, job->s, job->width, job->det->ssse3);
         if (job->invert) invert_bytes(row, (size_t)job->lw);
     }
@@ -7319,9 +7448,9 @@ static int rough_screen_mode(int s, int last, int shadow, int piece, int undersi
 }
 
 static int fit_initial_from_level(const image_view *view, const vec2 rough[4], vec2 fine[4], int s, double scale,
-                                   int min_contrast, double *width, double cells, int *frame_sides) {
-    return fit_initial_sides(view, rough, fine, 1.5 * s * scale + 1.0, 0.5 * s * scale + 1.0,
-                             min_contrast, width, cells, frame_sides);
+                                   int min_contrast, double *width, double cells, int *frame_sides, int *strong_retry) {
+    return fit_initial_sides_mode(view, rough, fine, 1.5 * s * scale + 1.0, 0.5 * s * scale + 1.0,
+                                  min_contrast, width, cells, frame_sides, 0, strong_retry);
 }
 
 /* Geometry passed from the early decode into final fitting. It owns no component or queue pointers. */
@@ -7329,7 +7458,7 @@ typedef struct {
     vec2 fine[4];
     double reach, edge_w;
     edge_levels lv;
-    int frame_sides;
+    int frame_sides, strong_retry;
     napa_detection early;
 } candidate_fit;
 
@@ -7443,7 +7572,7 @@ static double regrow_extent_for(int regrown, int shadow, int piece, int base, in
  * Piece fits may also hold the distinct PIECE_COVERED and PIECE_BAD_OUTLINE rejections. */
 typedef struct cand_memo {
     int pick[4][2];
-    signed char screen, fit, ahead;
+    signed char screen, fit, ahead, strong_retry;
     int frame_sides;
     vec2 fine[4];
     double edge_w;
@@ -7609,7 +7738,7 @@ static void decode_ahead(const memo_job *j, napa_detector *wd, cand_memo *m, con
     const napa_params *decode_params = candidate_decode_params(wd, j->params, extended_shape, 0, &strict_border);
     candidate_fit fit;
     fit.reach = 0.5 * ((1.5 * s * j->smax + 1.0) + (0.5 * s * j->smax + 1.0));
-    fit.edge_w = m->edge_w, fit.frame_sides = m->frame_sides;
+    fit.edge_w = m->edge_w, fit.frame_sides = m->frame_sides, fit.strong_retry = m->strong_retry;
     memcpy(fit.fine, m->fine, sizeof fit.fine);
     const double big_px = s * (bw * j->sx > bh * j->sy ? bw * j->sx : bh * j->sy);
     const decode_policy policy = {j->params, decode_params, j->shadow, 0, -1};
@@ -7631,8 +7760,11 @@ static void memo_first_fit(const memo_job *j, cand_memo *m, const vec2 rough[4],
     }
     m->frame_sides = 0;
     m->edge_w = 0;
+    int strong_retry = 0;
     m->fit = (signed char)fit_initial_from_level(j->view, rough, m->fine, j->s, j->smax,
-                                                j->params->min_contrast, &m->edge_w, j->cells, &m->frame_sides);
+                                                j->params->min_contrast, &m->edge_w, j->cells, &m->frame_sides,
+                                                piece || j->shadow ? NULL : &strong_retry);
+    m->strong_retry = (signed char)strong_retry;
 }
 
 /* One index of the pre-pass, for the ordinary candidates (det->cands), as the candidate loop treats them: MEMO_CHUNK
@@ -7677,7 +7809,7 @@ static void memo_candidates(void *ctx, int index, int worker) {
         }
         const component *comp = &j->cands[ci];
         m->screen = m->fit = -1;
-        m->ahead = 0;
+        m->ahead = m->strong_retry = 0;
         m->frame_sides = 0;
         const int bw = comp->maxx - comp->minx + 1, bh = comp->maxy - comp->miny + 1;
         const int undersized_whole = j->base > 1 && (bw < j->lo || bh < j->lo);
@@ -7775,11 +7907,22 @@ typedef struct {
  * zone. levels[side][end], sides top, right, bottom, left of q's square; end 0 at the side's first corner. 0 if the
  * border can't be read. */
 static int side_end_levels_whiter(const family_layout *L, const image_view *im, const vec2 q[4], int min_contrast,
-                                  int whiter, double levels[4][2]) {
+                                  int whiter, double levels[4][2], double outer_level[4]) {
     const int W = L->width, o = L->outer, G = L->grid;
-    double H[9], grid[256], border[64], black, white;
+    double H[9], grid[256], border[64], ring[4 * 16 + 4], black, white;
     square_to_quad(q, H);
-    if (read_border(L, im, H, min_contrast, grid, border, &black, &white, NULL) < 0 || white <= black) return 0;
+    if (read_border(L, im, H, min_contrast, grid, border, &black, &white, outer_level != NULL ? ring : NULL) < 0 || white <= black) return 0;
+    if (outer_level != NULL) {
+        double sum[4] = {0, 0, 0, 0};
+        const int side_off = 2 * (W + 2);
+        for (int i = 2; i < W; i++) {
+            sum[0] += ring[2 * i];
+            sum[2] += ring[2 * i + 1];
+            sum[3] += ring[side_off + 2 * (i - 1)];
+            sum[1] += ring[side_off + 2 * (i - 1) + 1];
+        }
+        for (int k = 0; k < 4; k++) outer_level[k] = (sum[k] / (W - 2) - black) / (white - black);
+    }
     for (int k = 0; k < 4; k++)
         for (int e = 0; e < 2; e++) {
             double cell[3];
@@ -7797,7 +7940,7 @@ static int side_end_levels_whiter(const family_layout *L, const image_view *im, 
 
 static int side_end_levels(const family_layout *L, const image_view *im, const vec2 q[4], int min_contrast,
                            double levels[4][2]) {
-    return side_end_levels_whiter(L, im, q, min_contrast, 0, levels);
+    return side_end_levels_whiter(L, im, q, min_contrast, 0, levels, NULL);
 }
 
 /* decode_quad reading one quad of a tag and reporting another: the decode's corners come from report, in the order the
@@ -7862,34 +8005,43 @@ static void correct_border_geometry(napa_detector *det, const image_view *rview,
     }
     /* A side that pivoted out reads black at the end it pivots on (that end runs along the border) and white at
      * the end that left it: moving the whole side in a cell would pull the anchored end into the tag, so leave
-     * such sides to the corner repair below. A side that merely reads grey at both ends (a blurred edge the fit
-     * straddles) is not anchored anywhere and still takes the whole-side move. */
-    double end_levels[4][2];
-    if (bad && side_end_levels_whiter(&det->fam, rview, q->finer, policy->params->min_contrast, 1, end_levels))
+     * such sides to the corner repair below. Conversely, if the quiet-zone strip one cell outside a bad side reads
+     * dark, the side was fitted one cell inward onto the payload and must step outward by a cell instead. */
+    double end_levels[4][2], outer_levels[4];
+    int outward = 0;
+    if (bad && side_end_levels_whiter(&det->fam, rview, q->finer, policy->params->min_contrast, 1, end_levels, outer_levels))
         for (int k = 0; k < 4; k++) {
+            if (!((bad >> k) & 1)) continue;
+            if (outer_levels[k] < 0.3) {
+                outward |= 1 << k;
+                continue;
+            }
             const double lo = end_levels[k][0] < end_levels[k][1] ? end_levels[k][0] : end_levels[k][1];
             const double hi = end_levels[k][0] < end_levels[k][1] ? end_levels[k][1] : end_levels[k][0];
-            if (((bad >> k) & 1) && lo < 0.15 && hi > 0.6) bad &= ~(1 << k);
+            if (lo < 0.15 && hi > 0.6) bad &= ~(1 << k);
         }
     c->accepted_border_level = level_before;
     if (bad && bad != 15 && !q->cut) {
         double Hs[9], perim = 0;
         square_to_quad(q->finer, Hs);
         double one = 1.0 / W, rest = (W - 1.0) / W;
-        double u0 = (bad & 8) ? one : 0, v0 = (bad & 1) ? one : 0;
-        double u1 = (bad & 2) ? rest : 1, v1 = (bad & 4) ? rest : 1;
+        double u0 = (bad & 8) ? ((outward & 8) ? -one : one) : 0;
+        double v0 = (bad & 1) ? ((outward & 1) ? -one : one) : 0;
+        double u1 = (bad & 2) ? ((outward & 2) ? 1.0 + one : rest) : 1;
+        double v1 = (bad & 4) ? ((outward & 4) ? 1.0 + one : rest) : 1;
         vec2 moved[4] = {project(Hs, u0, v0), project(Hs, u1, v0), project(Hs, u1, v1), project(Hs, u0, v1)};
         for (int k = 0; k < 4; k++) perim += vec_length(moved[(k + 1) & 3].x - moved[k].x, moved[(k + 1) & 3].y - moved[k].y);
         double r = 0.45 * perim / (4.0 * W);
         vec2 fixed[4];
         napa_detection d2;
-        double side2[4], level_after = 0;
+        double side2[4], level_after = 0, edge_w = q->edge_w;
+        edge_levels lv = q->lv;
         /* The moved side starts tilted (it came from a skewed quad): fit, then refit once re-centred
          * in a window just wide enough for the edge, as the main refinement converges. */
-        double r2 = 1.25 * q->edge_w > 1.5 ? 1.25 * q->edge_w : 1.5;
+        double r2 = 1.25 * edge_w > 1.5 ? 1.25 * edge_w : 1.5;
         vec2 first[4];
-        int refit = r >= 1.0 && fit_sides(rview, moved, first, r, r, policy->params->min_contrast, 0, NAPA_FINAL_POINTS, &q->edge_w, &q->lv, cells, NULL);
-        if (refit && r2 < r) refit = fit_sides(rview, first, fixed, r2, r2, policy->params->min_contrast, 0, NAPA_FINAL_POINTS, &q->edge_w, &q->lv, cells, NULL);
+        int refit = r >= 1.0 && fit_sides(rview, moved, first, r, r, policy->params->min_contrast, 0, NAPA_FINAL_POINTS, &edge_w, &lv, cells, NULL);
+        if (refit && r2 < r) refit = fit_sides(rview, first, fixed, r2, r2, policy->params->min_contrast, 0, NAPA_FINAL_POINTS, &edge_w, &lv, cells, NULL);
         else if (refit) memcpy(fixed, first, sizeof fixed);
         if (refit && decode_quad(det, rview, fixed, policy->decode_params, 0, &d2, side2, NULL, NULL) &&
             within_bit_limit(policy, d2.hamming) && d2.id == q->d.id) {
@@ -7898,7 +8050,11 @@ static void correct_border_geometry(napa_detector *det, const image_view *rview,
                 q->d = d2;
                 c->corrected_border = 1;
                 c->accepted_border_level = level_after;
+                q->edge_w = edge_w, q->lv = lv;
                 memcpy(q->finer, fixed, sizeof q->finer);
+                memcpy(q->alternative, fixed, sizeof q->alternative);
+                memcpy(q->curved, fixed, sizeof q->curved);
+                q->lens_ok = 0;
             }
         }
     }
@@ -8207,8 +8363,11 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     q.lv = fit->lv;
     image_view lin_view = *view;
     const image_view *rview = view;
-    int lin_tried = 0, raw_frame_sides = 0;
-    vec2 raw_fine[4];
+    int lin_tried = 0, raw_frame_sides = 0, have_lin_onebit = 0, lin_frame_sides = 0;
+    refined_quad lin_q;
+    uint64_t code = 0, lin_code = 0;
+    vec2 lin_second = {0, 0};
+    vec2 raw_fine[4], second = {0, 0};
     double raw_reach = 0, raw_edge_w = 0;
     edge_levels raw_lv;
 refine_candidate:
@@ -8285,19 +8444,27 @@ refine_candidate:
     }
     if (!ok) {
         PROF_MARK(PROF_REFINE);
+        if (have_lin_onebit) {
+            q = lin_q;
+            fit->frame_sides = lin_frame_sides;
+            rview = &lin_view;
+            second = lin_second;
+            code = lin_code;
+            goto accept_refined;
+        }
         return REFINE_FIT_FAILED;
     }
     PROF_MARK(PROF_REFINE);
 
     q.final_lv.black = 255; q.final_lv.white = 0; q.final_lv.has_model = 0; q.final_lv.model_pending = 0;
-    uint64_t code = 0;
-    vec2 second = q.finer[1];
+    code = 0;
+    second = q.finer[1];
     /* An undersized tag's cells are read through the centre-of-mass sides: on small tags the midpoint crossing's
      * levels, read half a cell out, take in the neighbouring cell, so its sides move with the payload's colour and
      * more of those tags miss the exact decode. The crossing sides remain the tag's corners. */
     int decoded_ = read_centred ? decode_quad_reporting(det, rview, centred, q.finer, policy->decode_params, &q.d, q.side_level, &q.final_lv, &code)
                                 : decode_quad(det, rview, q.finer, policy->decode_params, 0, &q.d, q.side_level, &q.final_lv, &code);
-    if (decoded_ && (!within_bit_limit(policy, q.d.hamming) || (policy->bit_limit == 1 && q.d.id != fit->early.id))) decoded_ = 0;
+    if (decoded_ && (!within_bit_limit(policy, q.d.hamming) || (policy->bit_limit == 1 && q.d.hamming > 0 && q.d.id != fit->early.id))) decoded_ = 0;
     /* The ordinary fit may fail decoding because its edge levels were mixed by blur.
      * Reuse the already-fitted alternate, with the same strict decode and path limits. */
     if (!decoded_ && !fit->frame_sides && q.lv.has_model) {
@@ -8322,6 +8489,24 @@ refine_candidate:
         }
     }
     PROF_MARK(PROF_DECODE2);
+    /* Under camera_gamma on an undersized tag, if the linearized patch only decoded with a 1-bit correction,
+     * check whether the raw frame decodes exact (0 bits); if not, keep the linearized 1-bit decode. */
+    if (decoded_ && rview != view && policy->bit_limit == 1 && q.d.hamming > 0) {
+        lin_q = q;
+        lin_frame_sides = fit->frame_sides;
+        lin_second = second;
+        lin_code = code;
+        have_lin_onebit = 1;
+        decoded_ = 0;
+    }
+    if ((!decoded_ || q.d.hamming > 0) && rview == view && have_lin_onebit) {
+        q = lin_q;
+        fit->frame_sides = lin_frame_sides;
+        second = lin_second;
+        code = lin_code;
+        rview = &lin_view;
+        decoded_ = 1;
+    }
     if (!decoded_ && rview != view) {
         lin_tried = 1, rview = view;
         memcpy(fit->fine, raw_fine, sizeof fit->fine), fit->reach = raw_reach, q.edge_w = raw_edge_w, q.lv = raw_lv;
@@ -8330,6 +8515,13 @@ refine_candidate:
     }
     if (!decoded_) {
         return REFINE_DECODE_FAILED;
+    }
+accept_refined:
+    /* Once an undersized tag decodes exact (0 corrected bits), tighten its policy back to exact so downstream
+     * repairs cannot drift to a 1-bit match (including on an ID that differed from the first fit). */
+    if (policy->bit_limit == 1 && q.d.hamming == 0) {
+        one_bit.max_hamming = 0;
+        one_bit_policy.bit_limit = 0;
     }
     /* A side on the frame edge stands in for a cut-off one: measure where its corners really are. Decoding
      * may have reversed the winding (swapped corners 1 and 3), which reverses the side order. */
@@ -8479,9 +8671,9 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
         ? (uint8_t)(params->min_contrast * NAPA_FINEST_CONTRAST_NUM / NAPA_FINEST_CONTRAST_DEN > 255
                         ? 255 : params->min_contrast * NAPA_FINEST_CONTRAST_NUM / NAPA_FINEST_CONTRAST_DEN)
         : 0;
-    /* The ordinary pass's stride-two finest level, and the stride-eight level that follows it (stride four is skipped,
-     * see detect_pass): there a half tile's neighbourhood spans the 48 px the skipped level's tiles did. */
-    det->level_half = !shadow && base == 2 && (level->s == base || (!config->split && level->s == 4 * base));
+    det->floor_boxed = sampling->boxed;
+    /* Cap thresholds by their half-tile neighbourhood on the stride-two finest level. */
+    det->level_half = !shadow && base == 2 && level->s == base;
 
     det->level_view = sampling->gray == det->level ? NULL : sampling->gray;
     /* Keyed by sampling step: the passes can start from different steps. On one frame, with one contrast setting, a
@@ -8949,9 +9141,9 @@ static int regrow_and_fit(napa_detector *det, const image_view *view, const napa
                              det->fam.cells, NULL);
 }
 
-static int decode_initial_candidate(napa_detector *det, const image_view *view, const napa_params *params,
-                                    const napa_params *decode_params, candidate_fit *fit,
-                                    const vec2 rough[4], double regrow_extent) {
+static int decode_initial_candidate(napa_detector *det, const image_view *view, const decode_policy *policy,
+                                    candidate_fit *fit, const vec2 rough[4], double regrow_extent) {
+    const napa_params *params = policy->params, *decode_params = policy->decode_params;
     const int W = det->fam.width;
     const double cells = det->fam.cells;
     vec2 finer[4];
@@ -9000,6 +9192,28 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
             return 1;
         }
     }
+    /* When a weaker adjacent attachment pulled a full initial side off the border (outlier rejected with >2x
+     * edge-strength disparity), retry the initial fit with squared weights and accept only an exact decode. */
+    if (!policy->piece && !policy->shadow && fit->strong_retry && fit->reach > 1.0) {
+        const double span = fit->reach - 1.0;
+        double sw = 0;
+        int strong_sides = 0;
+        if (fit_initial_sides_mode(view, rough, finer, 1.5 * span + 1.0, 0.5 * span + 1.0,
+                                   params->min_contrast, &sw, cells, &strong_sides, 1, NULL)) {
+            double move = 0;
+            for (int k = 0; k < 4; k++)
+                move += fabs(finer[k].x - fit->fine[k].x) + fabs(finer[k].y - fit->fine[k].y);
+            if (move > 0.5) {
+                memcpy(probe, finer, sizeof probe);
+                if (decode_quad(det, view, probe, decode_params, 0, &fit->early, NULL, &fit->lv, NULL) &&
+                    fit->early.hamming == 0) {
+                    memcpy(fit->fine, finer, sizeof fit->fine);
+                    fit->edge_w = sw, fit->frame_sides = strong_sides;
+                    return 1;
+                }
+            }
+        }
+    }
     return 0;
 }
 
@@ -9008,7 +9222,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
 static int decode_and_refine(napa_detector *det, const image_view *view, const decode_policy *policy, candidate_fit *fit,
                              const vec2 rough[4], double regrow_extent, candidate_outcome *out, pass_timer *timer) {
     out->view = *view;
-    out->decoded = decode_initial_candidate(det, view, policy->params, policy->decode_params, fit, rough, regrow_extent);
+    out->decoded = decode_initial_candidate(det, view, policy, fit, rough, regrow_extent);
     if (out->decoded < 0) return -2;
     PROF_MARK(PROF_DECODE1);
     if (!out->decoded) return 0;
@@ -9049,17 +9263,20 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
     }
     fit.reach = 0.5 * ((1.5 * s * smax + 1.0) + (0.5 * s * smax + 1.0));
     fit.edge_w = 0;
+    fit.strong_retry = 0;
     int first_fit;
     if (mm && mm->fit >= 0) {
         first_fit = mm->fit;
         fit.frame_sides = mm->frame_sides;
+        fit.strong_retry = mm->strong_retry;
         if (first_fit) {
             memcpy(fit.fine, mm->fine, sizeof fit.fine);
             fit.edge_w = mm->edge_w;
         }
     } else {
         first_fit = fit_initial_from_level(&view, rough, fit.fine, s, smax,
-            params->min_contrast, &fit.edge_w, cells, &fit.frame_sides);
+            params->min_contrast, &fit.edge_w, cells, &fit.frame_sides,
+            piece || shadow ? NULL : &fit.strong_retry);
     }
     if (!first_fit && !piece && !shadow && !extended_shape) {
         int supported_pick[4][2];
@@ -9072,9 +9289,9 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
             vec2 supported[4];
             rough_corners(supported_pick, s, sx, sy, offx, offy, supported);
             if (quiet_zone_passes(&view, supported, 0.5 * s * smax, cells, params->min_contrast, 1, 0)) {
-                fit.edge_w = 0, fit.frame_sides = 0;
+                fit.edge_w = 0, fit.frame_sides = 0, fit.strong_retry = 0;
                 first_fit = fit_initial_from_level(&view, supported, fit.fine, s, smax,
-                    params->min_contrast, &fit.edge_w, cells, &fit.frame_sides);
+                    params->min_contrast, &fit.edge_w, cells, &fit.frame_sides, &fit.strong_retry);
                 if (first_fit) memcpy(rough, supported, sizeof supported);
             }
         }
@@ -9645,14 +9862,9 @@ start:;
     outputs.fate_off = 0;
     level_sampling sampling = {NULL, 0, base, params->min_contrast, 0, 0};
     pass_timer timing, *timer = &timing;
-    /* After a stride-two finest level, whose half-tile caps (level_half) separate what a wider window merges, the ordinary
-     * pass skips stride four: strides two and eight (capped the same way) find nearly all of its tags, for a sixth less
-     * time. Splitting passes (boards) keep it, because a board's large tags often come apart only there. Every other pass
-     * doubles the stride level by level. */
-    const int skip_four = !shadow && !split && base == 2;
     candidate_level ahead; /* the next level, once sampled alongside this one */
     int sampled_ahead = 0, assembled_ahead = 0, memo_ahead = 0; /* and assembled, and its pre-pass worked out */
-    for (int s = base;; s *= skip_four && s == base ? 4 : 2) {
+    for (int s = base;; s *= 2) {
         candidate_level level;
         if (sampled_ahead) {
             level = ahead, sampled_ahead = 0;
@@ -9674,7 +9886,7 @@ start:;
         memset(&next, 0, sizeof next);
         next.det = det, next.config = &config, next.outputs = &outputs, next.sampling = &sampling, next.level = &ahead;
         if (overlap && !level.last) {
-            const int ns = s * (skip_four && s == base ? 4 : 2);
+            const int ns = s * 2;
             ahead.s = ns;
             ahead.lw = (pw + ns - 1) / ns;
             ahead.lh = (ph + ns - 1) / ns;
@@ -10578,7 +10790,7 @@ static int replay_small_candidates(napa_detector *det, const image_view *view, c
         const recovery_fit *saved = &det->recovery_fits[i];
         candidate_fit fit;
         memcpy(fit.fine, saved->fine, sizeof fit.fine);
-        fit.reach = saved->reach, fit.edge_w = saved->edge_w, fit.frame_sides = saved->frame_sides;
+        fit.reach = saved->reach, fit.edge_w = saved->edge_w, fit.frame_sides = saved->frame_sides, fit.strong_retry = 0;
         candidate_outcome result;
         pass_timer timer = {0};
         /* The first fit already exists. A retry does not regrow a component. */

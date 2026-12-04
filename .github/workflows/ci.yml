@@ -118,7 +118,7 @@ jobs:
       - name: Strict compile at C99 and C17 (-pedantic -Werror), as projects that vendor the core build it
         run: |
           for std in c99 gnu17; do
-            for simd in "" "-DNAPA_NO_SIMD"; do
+            for simd in "" "-DNAPA_NO_SIMD" "-DNAPA_LINUX_AARCH64=1"; do
               gcc -std=$std $simd -pedantic -Werror -Wall -Wextra -Wformat=2 -pthread -fsyntax-only \
                 src/napa_vision/_native/napa_core.c
             done
@@ -142,6 +142,10 @@ jobs:
           gcc -std=c99 -g -O1 -pthread -fno-wrapv -fsanitize=thread -DNAPA_FUZZ_SCALE=3 tests/fuzz/napa_fuzz.c \
             src/napa_vision/_native/napa_core.c -lm -o napa_fuzz_tsan_large
           TSAN_OPTIONS=halt_on_error=1 ./napa_fuzz_tsan_large 300
+          # Exercise the ARM64 Linux non-NEON paths (narrow-frame deferred rake, border sampling, thread threshold) on x86.
+          gcc -std=c99 -g -O1 -pthread -fno-wrapv -fsanitize=thread -DNAPA_LINUX_AARCH64=1 -DNAPA_FUZZ_SCALE=3 \
+            tests/fuzz/napa_fuzz.c src/napa_vision/_native/napa_core.c -lm -o napa_fuzz_tsan_arm64
+          TSAN_OPTIONS=halt_on_error=1 ./napa_fuzz_tsan_arm64 200
       - name: libFuzzer, two minutes (clang, ASan + UBSan)
         run: |
           clang $SAN_FLAGS -fsanitize=fuzzer,address,undefined -DNAPA_LIBFUZZER tests/fuzz/napa_fuzz.c \

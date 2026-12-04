@@ -20,20 +20,7 @@ def _max_error(actual, expected):
     return min(float(np.linalg.norm(actual - np.roll(expected, k, axis=0), axis=1).max()) for k in range(4))
 
 
-@pytest.mark.parametrize(
-    "turns",
-    [
-        pytest.param(
-            0,
-            marks=pytest.mark.xfail(
-                strict=True, reason="only the removed confidence-quad retry found the unturned tag at min_tag_px=32"
-            ),
-        ),
-        1,
-        2,
-        3,
-    ],
-)
+@pytest.mark.parametrize("turns", [0, 1, 2, 3])
 def test_oblique_tag_beside_weaker_background(turns):
     image, corners = _fixture()
     for _ in range(turns):
