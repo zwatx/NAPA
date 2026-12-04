@@ -33,3 +33,27 @@ def test_grey_margin_side_ends(seed: int, options: dict) -> None:
         for shift in range(4)
     )
     assert error < 1.0
+
+
+def test_steep_trapezoid_projection_is_bounded() -> None:
+    # A steeply foreshortened trapezoid whose projective horizon lies within ~1 cell of the narrow edge must never
+    # blow up outward border projection or produce non-finite corners.
+    import cv2
+
+    from napa_vision.tags import tag_image
+
+    tag = tag_image(3, cell_px=16, quiet_zone_cells=1)
+    src = np.float32([[16, 16], [144, 16], [144, 144], [16, 144]])
+    # Ratio 9:1 along top/bottom puts the homography pole right at 1 cell outside the narrow edge.
+    dst = np.float32([[100, 100], [190, 100], [150, 180], [140, 180]])
+    canvas = np.full((260, 280), 220, dtype=np.uint8)
+    warped = cv2.warpPerspective(
+        tag, cv2.getPerspectiveTransform(src, dst), (280, 260), dst=canvas, borderMode=cv2.BORDER_TRANSPARENT
+    )
+    detector = NapaDetector(min_tag_px=12)
+    try:
+        observations = detector.detect(warped)
+    finally:
+        detector.close()
+    for obs in observations:
+        assert np.all(np.isfinite(obs.corners))

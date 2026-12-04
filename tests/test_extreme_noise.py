@@ -49,6 +49,67 @@ def test_clean_tag_on_extreme_noisy_background():
     np.testing.assert_array_equal(results[0], results[1])
 
 
+def test_calm_rescue_banded_large_frame_thread_identity():
+    # Odd-width frame exceeding 98,304 stride-two samples (351 x 301 = 105,651) crosses both x86 and ARM64
+    # banded-threading thresholds; a tag spanning a band boundary must match bit-for-bit across thread counts.
+    rng = np.random.default_rng(99)
+    background = 128.0 + rng.normal(0, 55, (601, 701))
+    cells = tag_cells(19, quiet_zone_cells=1).astype(float)
+    tile = cv2.resize(cells, (40, 40), interpolation=cv2.INTER_AREA)
+    background[280:320, 330:370] = 75.0 + tile * 110.0 + rng.normal(0, 4, (40, 40))
+    image = np.clip(background, 0, 255).astype(np.uint8)
+    outputs = []
+    for threads in (1, 3, 4):
+        detector = NapaDetector(threads=threads)
+        try:
+            observations = detector.detect(image)
+        finally:
+            detector.close()
+        assert [(o.tag_id, o.hamming) for o in observations] == [(19, 0)]
+        outputs.append([(o.tag_id, o.hamming, o.decision_margin, o.corners.tobytes()) for o in observations])
+    assert outputs[0] == outputs[1] == outputs[2]
+
+
+def test_calm_rescue_min_contrast_base_one_and_clipped_dark():
+    # Calm-tile rescue must respect caller min_contrast > NAPA_FLOOR_CAP, stay calibrated for base-one 3x3 box raking
+    # (min_tag_px=8), and stay quiet on clipped dark noise.
+    rng = np.random.default_rng(123)
+    cells = tag_cells(11, quiet_zone_cells=1).astype(float)
+    tile = cv2.resize(cells, (30, 30), interpolation=cv2.INTER_AREA)
+
+    bg_low = 128.0 + rng.normal(0, 55, (240, 320))
+    bg_low[100:130, 140:170] = 90.0 + tile * 75.0
+    bg_high = 128.0 + rng.normal(0, 55, (240, 320))
+    bg_high[100:130, 140:170] = 50.0 + tile * 155.0
+    detector = NapaDetector(min_contrast=100)
+    try:
+        assert detector.detect(np.clip(bg_low, 0, 255).astype(np.uint8)) == []
+        found = detector.detect(np.clip(bg_high, 0, 255).astype(np.uint8))
+        assert [(o.tag_id, o.hamming) for o in found] == [(11, 0)]
+    finally:
+        detector.close()
+
+    # Base-one overlapping 3x3 box rake (min_tag_px=8): blank sigma-40 noise must stay empty, clean tag rescued.
+    blank_b1 = np.clip(128.0 + rng.normal(0, 40, (240, 320)), 0, 255).astype(np.uint8)
+    clipped_dark = np.clip(20.0 + rng.normal(0, 50, (240, 320)), 0, 255).astype(np.uint8)
+    bg_b1 = 128.0 + rng.normal(0, 45, (240, 320))
+    small_tile = cv2.resize(cells, (20, 20), interpolation=cv2.INTER_AREA)
+    bg_b1[110:130, 150:170] = 60.0 + small_tile * 135.0
+    img_b1 = np.clip(bg_b1, 0, 255).astype(np.uint8)
+    b1_corners = []
+    for threads in (1, 4):
+        det_b1 = NapaDetector(min_tag_px=8, threads=threads)
+        try:
+            assert det_b1.detect(blank_b1) == []
+            assert det_b1.detect(clipped_dark) == []
+            obs = det_b1.detect(img_b1)
+            assert [(o.tag_id, o.hamming) for o in obs] == [(11, 0)]
+            b1_corners.append(obs[0].corners)
+        finally:
+            det_b1.close()
+    np.testing.assert_array_equal(b1_corners[0], b1_corners[1])
+
+
 def test_narrow_tall_frame_threaded():
     # Narrow tall frames (width < 64 after stride downsampling) exercise the deferred-rake row bound for dark_bits.
     image = np.zeros((30000, 16), dtype=np.uint8)

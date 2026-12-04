@@ -90,3 +90,22 @@ def test_too_few_frames_give_no_estimate() -> None:
     assert estimate.gamma is None and estimate.low is None and 0 < estimate.frames < 30
     with pytest.raises(ValueError, match="min_frames"):
         estimate_camera_gamma([], min_frames=0)
+
+
+def test_camera_gamma_undersized_raw_fallback_and_cut_edge() -> None:
+    # Undersized tags under camera_gamma should retain exact decodes via raw fallback when linearized refinement
+    # degrades, and remain clean when a tag sits against the frame edge.
+    image, expected = _streaked(20, 20, 0.25, 10, 1.0)
+    plain = NapaDetector(min_tag_px=22).detect(image)
+    gamma = NapaDetector(min_tag_px=22, camera_gamma=2.2).detect(image)
+    assert [o.tag_id for o in plain] == [42]
+    assert [o.tag_id for o in gamma] == [42]
+    assert gamma[0].hamming == 0
+    assert _worst_corner_error(gamma[0].corners, expected) < 0.75
+
+    # Crop flush along one edge so cut-side extension runs under camera_gamma too.
+    x0 = max(0, int(np.floor(expected[:, 0].min())) + 1)
+    cropped = image[:, x0:].copy()
+    cut_obs = NapaDetector(min_tag_px=22, camera_gamma=2.2).detect(cropped)
+    for obs in cut_obs:
+        assert np.all(np.isfinite(obs.corners))

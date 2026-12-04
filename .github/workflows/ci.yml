@@ -125,10 +125,16 @@ jobs:
           done
       - name: Random fuzz driver, SIMD and scalar (gcc, ASan + UBSan)
         run: |
-          for simd in "" "-DNAPA_NO_SIMD"; do
+          for simd in "" "-DNAPA_NO_SIMD" "-DNAPA_LINUX_AARCH64=1"; do
             gcc $SAN_FLAGS -fsanitize=address,undefined $simd tests/fuzz/napa_fuzz.c src/napa_vision/_native/napa_core.c \
               -lm -o napa_fuzz_driver
-            ./napa_fuzz_driver 3000
+            ./napa_fuzz_driver 3000 | tee fuzz_out.txt
+            if [ -z "$simd" ]; then
+              cp fuzz_out.txt fuzz_ref.txt
+            else
+              # Native SIMD, scalar fallback, and ARM64-Linux non-NEON paths must agree bit-for-bit on every seed.
+              diff -u fuzz_ref.txt fuzz_out.txt
+            fi
           done
       - name: Random fuzz driver with worker threads (gcc, ThreadSanitizer)
         run: |

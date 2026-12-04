@@ -21,6 +21,22 @@
 
 static long detections_seen; /* reported by the random driver: the drawn tags must reach decoding */
 static long threaded_comparisons, nonempty_comparisons;
+static uint64_t output_hash = 14695981039346656037ull;
+
+static void hash_bytes(const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    for (size_t i = 0; i < n; i++) output_hash = (output_hash ^ b[i]) * 1099511628211ull;
+}
+
+static void hash_detections(int n, const napa_detection *out) {
+    hash_bytes(&n, sizeof n);
+    for (int i = 0; i < n; i++) {
+        hash_bytes(&out[i].id, sizeof out[i].id);
+        hash_bytes(&out[i].hamming, sizeof out[i].hamming);
+        hash_bytes(&out[i].decision_margin, sizeof out[i].decision_margin);
+        hash_bytes(out[i].corners, sizeof out[i].corners);
+    }
+}
 
 static uint8_t byte_at(const uint8_t *data, size_t size, size_t i) { return size ? data[i % size] : (uint8_t)(i * 37); }
 
@@ -31,15 +47,16 @@ static void draw_tag(uint8_t *img, int w, int h, int stride, const napa_family_l
     for (int cy = 0; cy < total; cy++)
         for (int cx = 0; cx < total; cx++) {
             int sx = cx - pad, sy = cy - pad; /* cells from the detected square's top-left */
-            int white = sx < 0 || sy < 0 || sx >= L->width || sy >= L->width; /* quiet ring outside the square */
-            if (!white) {
-                int border = sx == 0 || sy == 0 || sx == L->width - 1 || sy == L->width - 1;
-                white = 0;
-                if (!border)
-                    for (int k = 0; k < L->nbits; k++)
-                        if (L->x[k] == sx && L->y[k] == sy) white = (int)((code >> (L->nbits - 1 - k)) & 1);
-            }
-            if (L->reversed) white = !white;
+            int in_sq = sx >= 0 && sy >= 0 && sx < L->width && sy < L->width;
+            int border = in_sq && (sx == 0 || sy == 0 || sx == L->width - 1 || sy == L->width - 1);
+            int frame = !in_sq && sx >= -1 && sy >= -1 && sx <= L->width && sy <= L->width;
+            int is_data = 0, bit = 0;
+            for (int k = 0; k < L->nbits; k++)
+                if (L->x[k] == sx && L->y[k] == sy) {
+                    is_data = 1, bit = (int)((code >> (L->nbits - 1 - k)) & 1);
+                    break;
+                }
+            int white = is_data ? bit : (L->reversed ? (border || !frame) : !border);
             for (int py = 0; py < cell; py++)
                 for (int px = 0; px < cell; px++) {
                     int y = y0 + cy * cell + py, x = x0 + cx * cell + px + (shear * (cy * cell + py)) / 16;
@@ -85,7 +102,7 @@ static int detect(napa_detector *det, const uint8_t *img, int w, int h, int stri
     case 2: return napa_detect_shadows_configured(det, img, w, h, stride, p, out, max_out,
                                                 data[19] % 2 ? 0 : p->min_tag_px + data[19] % 64);
     case 3: return napa_detect_soft(det, img, w, h, stride, p, out, max_out, data[19] & 1, 0);
-    case 4: return napa_detect_options(det, img, w, h, stride, p, out, max_out, data[19] & 1, 0, data[20] % 4);
+    case 4: return napa_detect_options(det, img, w, h, stride, p, out, max_out, data[19] & 1, 0, data[20] % 8);
     default: {
         double corners[8], bias = 0, edge = 0;
         for (int k = 0; k < 8; k++) corners[k] = (double)byte_at(data, size, 21 + k) * (k & 1 ? h : w) / 255.0;
@@ -145,7 +162,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
     p.min_contrast = 1 + data[8] % 120;
     p.min_border_cells = data[9] % 29;
     p.sharpening_x100 = data[10] % 101;
-    p.split_touching = data[11] & 1;
+    p.split_touching = data[11] % 3;
     const int mode = data[12] % 6, ntags = data[13] % 7, max_out = data[14] % MAX_OUT;
     const int shape = data[15] % 3, texture = NAPA_FUZZ_SCALE > 1 && data[16] & 1 ? 4 : data[16] % 4;
 
@@ -191,6 +208,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
         validate(n, out, max_out, L.ncodes, mode);
         validate(nr, expected, max_out, L.ncodes, mode);
         compare(n, out, nr, expected, threads);
+        hash_detections(n, out);
         if (n > 0) detections_seen += n;
         if (round == 0 && w > 32 && h > 32) { /* then a smaller frame: buffers must not assume the larger size */
             napa_detection small[4], expected_small[4];
@@ -236,8 +254,56 @@ static uint8_t next_byte(void) {
     return (uint8_t)(rng >> 24);
 }
 
+static void check_deterministic_cases(void) {
+    /* Deterministic non-empty threaded comparison for every family (including outer-payload families). */
+    for (int f = 0; f < napa_family_count(); f++) {
+        const char *name = napa_family_name(f);
+        napa_family_layout L;
+        uint64_t code = 0;
+        check(napa_family_info(name, &L) == 0, "det family info");
+        check(napa_family_code(name, 0, &code) == 0, "det family code");
+        const int cell = 8, w = 240, h = 240;
+        uint8_t *img = (uint8_t *)malloc((size_t)w * h);
+        check(img != NULL, "det alloc");
+        memset(img, 240, (size_t)w * h);
+        draw_tag(img, w, h, w, &L, code, 40, 40, cell, 0, 15, 240);
+        napa_detector *det = napa_create_family(name), *ref = napa_create_family(name);
+        check(det != NULL && ref != NULL, "det create");
+        check(napa_set_threads(det, 4) == 0 && napa_set_threads(ref, 1) == 0, "det threads");
+        napa_params p = {22, L.recommended_hamming, 20, 22, 25, 2};
+        napa_detection out[8], exp[8];
+        int n = napa_detect(det, img, w, h, w, &p, out, 8);
+        int nr = napa_detect(ref, img, w, h, w, &p, exp, 8);
+        check(n == 1 && out[0].id == 0 && out[0].hamming == 0, "det family tag found");
+        compare(n, out, nr, exp, 4);
+        napa_destroy(det);
+        napa_destroy(ref);
+        free(img);
+    }
+    /* Narrow tall frame crossing the threaded band threshold: exercises deferred-rake dark_bits bounds under TSan. */
+    {
+        const int w = 16, h = 30000;
+        uint8_t *img = (uint8_t *)malloc((size_t)w * h);
+        check(img != NULL, "narrow alloc");
+        for (int y = 0; y < h; y++) memset(img + (size_t)y * w, (y & 1) ? 0 : 255, (size_t)w);
+        napa_detector *det = napa_create(), *ref = napa_create();
+        check(det != NULL && ref != NULL, "narrow create");
+        check(napa_set_threads(det, 4) == 0 && napa_set_threads(ref, 1) == 0, "narrow threads");
+        napa_params p = {32, 3, 20, 22, 25, 2};
+        napa_detection out[4], exp[4];
+        int n = napa_detect(det, img, w, h, w, &p, out, 4);
+        int nr = napa_detect(ref, img, w, h, w, &p, exp, 4);
+        check(n == 0, "narrow empty");
+        compare(n, out, nr, exp, 4);
+        napa_destroy(det);
+        napa_destroy(ref);
+        free(img);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && argv[1][0] >= '0' && argv[1][0] <= '9') {
+        check_deterministic_cases();
         long iterations = strtol(argv[1], NULL, 10);
         for (long it = 0; it < iterations; it++) {
             /* Every fourth input is a short one (24-39 bytes). Each is allocated at its exact size, so AddressSanitizer
@@ -250,8 +316,8 @@ int main(int argc, char **argv) {
             free(buf);
         }
         printf("%ld random fuzz inputs passed, %ld detections, %ld threaded comparisons (%ld non-empty), "
-               "%ld large threaded\n", iterations, detections_seen, threaded_comparisons, nonempty_comparisons,
-               large_threaded);
+               "%ld large threaded, hash %016llx\n", iterations, detections_seen, threaded_comparisons,
+               nonempty_comparisons, large_threaded, (unsigned long long)output_hash);
         return 0;
     }
     for (int a = 1; a < argc; a++) { /* replay files, e.g. libFuzzer crash reproducers */
