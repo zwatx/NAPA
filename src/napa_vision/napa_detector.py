@@ -446,11 +446,11 @@ class NapaDetector:
         try:
             if recover_small_tags:
                 # Older cores may export napa_detect_options without recognizing the recovery flag.
-                # A one-pixel, zero-capacity call with known-good parameters validates only the flags.
+                # Probe only the recovery flag with known-good parameters and no shadow threshold.
                 pixel = ctypes.c_uint8()
                 probe_params = _Params(22, 0, 20, 22, 25, 2)
                 status = self._detect(
-                    self._handle, ctypes.byref(pixel), 1, 1, 1, probe_params, None, 0, *self._shadow_args
+                    self._handle, ctypes.byref(pixel), 1, 1, 1, probe_params, None, 0, 0, 0, _OPTION_RECOVER_SMALL_TAGS
                 )
                 if status != 0:
                     raise NativeLibraryError(

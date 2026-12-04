@@ -276,11 +276,12 @@ static void check_deterministic_cases(void) {
         int nr = napa_detect(ref, img, w, h, w, &p, exp, 8);
         check(n == 1 && out[0].id == 0 && out[0].hamming == 0, "det family tag found");
         compare(n, out, nr, exp, 4);
+        hash_detections(n, out);
         napa_destroy(det);
         napa_destroy(ref);
         free(img);
     }
-    /* Narrow tall frame crossing the threaded band threshold: exercises deferred-rake dark_bits bounds under TSan. */
+    /* Narrow tall frame crossing the 48k ARM64-Linux banded threshold (exercised on x86 via -DNAPA_LINUX_AARCH64=1). */
     {
         const int w = 16, h = 30000;
         uint8_t *img = (uint8_t *)malloc((size_t)w * h);

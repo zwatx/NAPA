@@ -107,5 +107,5 @@ def test_camera_gamma_undersized_raw_fallback_and_cut_edge() -> None:
     x0 = max(0, int(np.floor(expected[:, 0].min())) + 1)
     cropped = image[:, x0:].copy()
     cut_obs = NapaDetector(min_tag_px=22, camera_gamma=2.2).detect(cropped)
-    for obs in cut_obs:
-        assert np.all(np.isfinite(obs.corners))
+    assert [obs.tag_id for obs in cut_obs] == [42]
+    assert np.all(np.isfinite(cut_obs[0].corners))

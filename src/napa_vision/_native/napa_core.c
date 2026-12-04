@@ -8721,8 +8721,8 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
     if (sampling->boxed) {
         int rf = params->min_contrast > NAPA_FLOOR_CAP ? params->min_contrast : NAPA_FLOOR_CAP;
         det->rescue_floor = (uint8_t)(rf > 255 ? 255 : rf);
-        /* Overlapping 3x3 means at base==1, stride 2 have ~0.55x the pair-delta SD of disjoint 2x2 means. */
-        det->rescue_delta = (uint8_t)(base == 1 && level->s == 2 ? 2 : 4);
+        /* Calibrated to 2x2 disjoint boxes (delta 4); base-1 3x3 means have ~0.54x pair SD at s=2 and ~0.67x at s>=4. */
+        det->rescue_delta = (uint8_t)(base == 1 ? (level->s == 2 ? 2 : 3) : 4);
     }
     /* Cap thresholds by their half-tile neighbourhood on the stride-two finest level. */
     det->level_half = !shadow && base == 2 && level->s == base;

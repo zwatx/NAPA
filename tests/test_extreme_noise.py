@@ -111,7 +111,8 @@ def test_calm_rescue_min_contrast_base_one_and_clipped_dark():
 
 
 def test_narrow_tall_frame_threaded():
-    # Narrow tall frames (width < 64 after stride downsampling) exercise the deferred-rake row bound for dark_bits.
+    # Narrow tall frames (width < 64 after downsampling) exercise the deferred-rake row bound under the 48k ARM64
+    # Linux threaded threshold (covered under TSan in CI via -DNAPA_LINUX_AARCH64=1).
     image = np.zeros((30000, 16), dtype=np.uint8)
     image[::2, :] = 255
     for threads in (1, 2, 4):
@@ -120,3 +121,12 @@ def test_narrow_tall_frame_threaded():
             assert detector.detect(image) == []
         finally:
             detector.close()
+
+
+def test_recover_small_tags_with_small_shadow_min_tag_px():
+    # Probing recover_small_tags at construction must not fail when shadow_min_tag_px < 22.
+    detector = NapaDetector(min_tag_px=12, recover_shadows=True, shadow_min_tag_px=16, recover_small_tags=True)
+    try:
+        assert detector.detect(np.zeros((64, 64), dtype=np.uint8)) == []
+    finally:
+        detector.close()

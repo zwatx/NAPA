@@ -36,7 +36,7 @@ def test_grey_margin_side_ends(seed: int, options: dict) -> None:
 
 
 def test_steep_trapezoid_projection_is_bounded() -> None:
-    # A steeply foreshortened trapezoid whose projective horizon lies within ~1 cell of the narrow edge must never
+    # A steeply foreshortened 9:1 trapezoid whose projective horizon lies within ~1 cell of the wide edge must never
     # blow up outward border projection or produce non-finite corners.
     import cv2
 
@@ -44,7 +44,7 @@ def test_steep_trapezoid_projection_is_bounded() -> None:
 
     tag = tag_image(3, cell_px=16, quiet_zone_cells=1)
     src = np.float32([[16, 16], [144, 16], [144, 144], [16, 144]])
-    # Ratio 9:1 along top/bottom puts the homography pole right at 1 cell outside the narrow edge.
+    # Ratio 9:1 along top/bottom puts the homography pole one cell beyond the wide top edge.
     dst = np.float32([[100, 100], [190, 100], [150, 180], [140, 180]])
     canvas = np.full((260, 280), 220, dtype=np.uint8)
     warped = cv2.warpPerspective(
@@ -55,5 +55,5 @@ def test_steep_trapezoid_projection_is_bounded() -> None:
         observations = detector.detect(warped)
     finally:
         detector.close()
-    for obs in observations:
-        assert np.all(np.isfinite(obs.corners))
+    assert [obs.tag_id for obs in observations] == [3]
+    assert np.all(np.isfinite(observations[0].corners))
