@@ -2020,6 +2020,7 @@ static NAPA_FORCE_INLINE int corner_contact_at(const label_context *ctx, int lw,
         if (dn[x0] > floor) floor = dn[x0];
         if (dn[x1] > floor) floor = dn[x1];
     }
+    if (ctx->rescue_floor && floor > ctx->rescue_floor) floor = ctx->rescue_floor;
     return filled_corner_contact(ctx->level, lw, lh, y, x, left, floor);
 }
 
@@ -2610,7 +2611,7 @@ static NAPA_NOINLINE void tile_row_calm(const uint8_t *L, int lw, int lh, int ty
  * is locally calm (at least a quarter of its disjoint H+V pairs have |delta| <= delta_lim, corresponding to Q1 <= delta_lim
  * and local floor <= 64). Pure Gaussian noise at sigma >= 30 and fine checkerboards fail this test; clean tags pass it. */
 static NAPA_NOINLINE int rescue_calm_tiles(const uint8_t *L, int lw, int lh, int ty, int tw, int th,
-                                           int shadow, uint8_t contrast_min, uint8_t rescue_floor, unsigned delta_lim,
+                                           int shadow, int half, uint8_t contrast_min, uint8_t rescue_floor, unsigned delta_lim,
                                            const uint8_t *nlo, const uint8_t *nhi, uint8_t *fl, uint8_t *tt,
                                            uint8_t *calm_ring, uint8_t *tot_ring, int *calm_valid) {
     const int r_lo = ty > 0 ? ty - 1 : 0;
@@ -2630,14 +2631,14 @@ static NAPA_NOINLINE int rescue_calm_tiles(const uint8_t *L, int lw, int lh, int
     const int same_up = r_lo == ty, same_dn = r_hi == ty;
     int rescued = 0;
     for (int tx = 0; tx < tw; tx++) {
-        if (tt[tx] || fl[tx] <= rescue_floor) continue;
+        if ((!half && tt[tx]) || fl[tx] <= rescue_floor) continue;
         uint8_t l = nlo[tx + 1], h = nhi[tx + 1];
         l = nlo[tx] < l ? nlo[tx] : l;
         l = nlo[tx + 2] < l ? nlo[tx + 2] : l;
         h = nhi[tx] > h ? nhi[tx] : h;
         h = nhi[tx + 2] > h ? nhi[tx + 2] : h;
         const uint8_t c = (uint8_t)(h - l);
-        if (c < rescue_floor || c < contrast_min) continue;
+        if (!tt[tx] && (c < rescue_floor || c < contrast_min)) continue;
         const int x_lo = tx > 0 ? tx - 1 : 0, x_hi = tx + 1 < tw ? tx + 1 : tw - 1;
         unsigned cs = 0, ts = 0;
         for (int x = x_lo; x <= x_hi; x++) {
@@ -2646,7 +2647,7 @@ static NAPA_NOINLINE int rescue_calm_tiles(const uint8_t *L, int lw, int lh, int
             if (!same_dn) cs += c2[x], ts += t2[x];
         }
         if (ts >= 16 && cs * 4 >= ts) {
-            tt[tx] = (uint8_t)(shadow ? l + ((c + 2) >> 2) : (l + h + 1) >> 1);
+            if (!tt[tx]) tt[tx] = (uint8_t)(shadow ? l + ((c + 2) >> 2) : (l + h + 1) >> 1);
             fl[tx] = rescue_floor;
             rescued = 1;
         }
@@ -2753,7 +2754,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
         }
         int fl_dirty = 0;
         if (high_floor) {
-            fl_dirty = rescue_calm_tiles(L, lw, lh, ty, tw, th, shadow, contrast_min, rfloor, ctx->rescue_delta,
+            fl_dirty = rescue_calm_tiles(L, lw, lh, ty, tw, th, shadow, half, contrast_min, rfloor, ctx->rescue_delta,
                                          nlo, nhi, fl, tt, ctx->scratch->calm, ctx->scratch->calm + 4 * (size_t)tw,
                                          calm_valid);
             if (fl_dirty) any = 1;
@@ -4146,8 +4147,8 @@ static int initial_plateau_peak(const int64_t *prof, const int64_t *g, int K, do
 /* Fit each side to the outer border edge searched from r_out outside to r_in inside the given quad. Sides taken
  * from the frame edge instead are added to *frame_sides (bit k: side k, from in[k] to in[k + 1]); with frame_sides
  * NULL, a side with no edge fails the fit. outermost: 0 refinement, 1 initial fit. strong_mask: bit k squares weights
- * on full 6-point initial side k. When strong_retry is non-NULL, bit k is set for each full initial side that rejected
- * an outlier while having >2x edge-strength disparity. */
+ * on initial side k (at least 5 points). When strong_retry is non-NULL, bit k is set for each initial side that
+ * rejected an outlier while having >=2x edge-strength disparity. */
 static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in, int min_edge,
                      int outermost, int max_points, double *edge_width, edge_levels *levels, double cells,
                      vec2 alternate[4], vec2 curved[4], vec2 est_lens[4], int *est_ok, double *width_ratio,
@@ -4473,11 +4474,11 @@ retake:
             memcpy(cwt, wt, (size_t)good * sizeof(double));
             if (!fit_side_line(cpx, cpy, cwt, good, reach, &clx[k], &cly[k], &cdx[k], &cdy[k])) side_crossed = 0;
         }
-        if (outermost && ((strong_mask >> k) & 1) && good == INITIAL_SIDE_POINTS)
+        if (outermost && ((strong_mask >> k) & 1) && good >= 5 && good <= INITIAL_SIDE_POINTS)
             for (int i = 0; i < good; i++) wt[i] *= wt[i];
         int rejected = 0;
         double wlo = 0, whi = 0;
-        if (strong_retry != NULL && outermost && good == INITIAL_SIDE_POINTS) {
+        if (strong_retry != NULL && outermost && good >= 5 && good <= INITIAL_SIDE_POINTS) {
             wlo = whi = wt[0];
             for (int i = 1; i < good; i++) {
                 if (wt[i] < wlo) wlo = wt[i];
@@ -4485,9 +4486,9 @@ retake:
             }
         }
         if (!fit_side_line_impl(px, py, wt, good, reach, &lx[k], &ly[k], &dx[k], &dy[k],
-                                strong_retry != NULL && outermost && good == INITIAL_SIDE_POINTS ? &rejected : NULL))
+                                strong_retry != NULL && outermost && good >= 5 && good <= INITIAL_SIDE_POINTS ? &rejected : NULL))
             return 0;
-        if (rejected && whi > 2.0 * wlo) *strong_retry |= 1 << k;
+        if (rejected && whi >= 2.0 * wlo) *strong_retry |= 1 << k;
         if (centred != NULL && !side_crossed) clx[k] = lx[k], cly[k] = ly[k], cdx[k] = dx[k], cdy[k] = dy[k];
         any_crossed |= side_crossed;
         if (alternate != NULL) {
@@ -8191,7 +8192,12 @@ static void correct_border_geometry(napa_detector *det, const image_view *rview,
         if ((share > 0 || check_clipped_payload) && bow < NAPA_CURVED_TAG_MIN &&
             payload_bias(&det->fam, rview, q->finer, q->final_lv.black, q->final_lv.white, &payload_delta)) {
             const double agreement = fade(payload_delta / delta, 0.25, 0.75);
-            share = (check_clipped_payload ? enough_bias : share) * agreement;
+            double s_agree = share * agreement;
+            if (check_clipped_payload) {
+                const double clip_override = enough_bias * fade(payload_delta / delta, 0.75, 1.0);
+                if (clip_override > s_agree) s_agree = clip_override;
+            }
+            share = s_agree;
             if (!clipped) c->payload_agreement = agreement;
         }
         if (share > 0) {
@@ -9234,26 +9240,37 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
          * shows a dark border inside a lighter margin, with loose limits (half the contrast, six
          * more light border cells): this skips 86% of retries and kept every rescue tested. */
         if (border_plausible(&det->fam, view, inner, params->min_contrast / 2,
-                             min_border(&det->fam, params->min_border_cells) - 6) &&
-            fit_sides(view, inner, finer, r, r, params->min_contrast, 0, 8, &fit->edge_w, NULL, cells, &rescue_sides)) {
-            memcpy(probe, finer, sizeof probe);
-            if (decode_quad(det, view, probe, decode_params, 2, &fit->early, NULL, &fit->lv, NULL)) {
-                memcpy(fit->fine, finer, sizeof fit->fine);
-                fit->reach = r;
-                fit->frame_sides = rescue_sides;
-                return 1;
+                             min_border(&det->fam, params->min_border_cells) - 6)) {
+            if (fit_sides(view, inner, finer, r, r, params->min_contrast, 0, 8, &fit->edge_w, NULL, cells, &rescue_sides)) {
+                memcpy(probe, finer, sizeof probe);
+                if (decode_quad(det, view, probe, decode_params, 2, &fit->early, NULL, &fit->lv, NULL)) {
+                    memcpy(fit->fine, finer, sizeof fit->fine);
+                    fit->reach = r;
+                    fit->frame_sides = rescue_sides;
+                    return 1;
+                }
+            } else if (fit_sides(view, inner, finer, 3.0 * r, r, params->min_contrast, 0, 8, &fit->edge_w, NULL, cells, &rescue_sides)) {
+                /* A partially-shaved grey margin leaves some sides on the outer margin and others already on
+                 * the black border; stepping every side in by one cell puts the latter ~1 cell inside the
+                 * border, so search outward across that cell while keeping the inward bound narrow. */
+                memcpy(probe, finer, sizeof probe);
+                if (decode_quad(det, view, probe, decode_params, 2, &fit->early, NULL, &fit->lv, NULL)) {
+                    memcpy(fit->fine, finer, sizeof fit->fine);
+                    fit->reach = 2.0 * r;
+                    fit->frame_sides = rescue_sides;
+                    return 1;
+                }
             }
         }
     }
-    /* When a weaker adjacent attachment pulled a full initial side off the border (outlier rejected with >2x
-     * edge-strength disparity), retry the initial fit squaring weights only on those side(s) and accept only an
-     * exact decode. */
+    /* When a weaker adjacent attachment pulled an initial side off the border (outlier rejected with >=2x
+     * edge-strength disparity), retry the initial fit with squared weights and accept only an exact decode. */
     if (!policy->piece && !policy->shadow && fit->strong_retry && fit->reach > 1.0) {
         const double span = fit->reach - 1.0;
         double sw = 0;
         int strong_sides = 0;
         if (fit_initial_sides_mode(view, rough, finer, 1.5 * span + 1.0, 0.5 * span + 1.0,
-                                   params->min_contrast, &sw, cells, &strong_sides, fit->strong_retry, NULL)) {
+                                   params->min_contrast, &sw, cells, &strong_sides, 15, NULL)) {
             double move = 0;
             for (int k = 0; k < 4; k++)
                 move += fabs(finer[k].x - fit->fine[k].x) + fabs(finer[k].y - fit->fine[k].y);
