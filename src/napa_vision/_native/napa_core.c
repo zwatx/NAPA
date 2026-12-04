@@ -1062,7 +1062,7 @@ void napa_destroy(napa_detector *det) {
 
 /* Half-tile scratch rows: eight of minima and eight of maxima (a ring over half rows), two of thresholds, and one each
  * for the tile thresholds, the floors and the neighbourhood minima and maxima at half-tile spacing. */
-enum { TILE = 4, HALF_ROWS = 20 };
+enum { TILE = 4, HALF_ROWS = 18 };
 /* Grows s for level rows of up to `row` samples and up to `tiles` tiles. */
 static int scratch_reserve(label_scratch *s, size_t row, size_t tiles) {
     if (row > s->row_capacity) {
@@ -1993,6 +1993,106 @@ static void pair_extrema(const uint8_t *a, const uint8_t *b, const uint8_t *c, c
     }
 }
 
+/* One tile row's two half rows and its tile extrema together: reads the four level rows once,
+ * writes both half rows' 2x2 extrema (hlo0/hhi0 and hlo1/hhi1), and reduces them in registers to
+ * the 4x4 tile extrema (tmin/tmax), avoiding a second pass over the half-row buffers. */
+static void tile_and_half_row_minmax(const uint8_t *L, int lw, int lh, int ty,
+                                                   uint8_t *NAPA_RESTRICT hlo0, uint8_t *NAPA_RESTRICT hhi0,
+                                                   uint8_t *NAPA_RESTRICT hlo1, uint8_t *NAPA_RESTRICT hhi1,
+                                                   uint8_t *NAPA_RESTRICT tmin, uint8_t *NAPA_RESTRICT tmax) {
+    const int y0 = ty * TILE;
+    const uint8_t *a0 = L + (size_t)y0 * lw;
+    const uint8_t *a1 = a0 + lw;
+    const uint8_t *a2 = a1 + lw;
+    const uint8_t *a3 = y0 + 3 < lh ? a2 + lw : a2;
+    const int hw2 = (lw + 1) / 2;
+    int i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+    for (; i + 32 <= lw; i += 32) {
+        uint8x16_t r0a = vld1q_u8(a0 + i), r0b = vld1q_u8(a0 + i + 16);
+        uint8x16_t r1a = vld1q_u8(a1 + i), r1b = vld1q_u8(a1 + i + 16);
+        uint8x16_t lo0 = vpminq_u8(vminq_u8(r0a, r1a), vminq_u8(r0b, r1b));
+        uint8x16_t hi0 = vpmaxq_u8(vmaxq_u8(r0a, r1a), vmaxq_u8(r0b, r1b));
+        vst1q_u8(hlo0 + i / 2, lo0);
+        vst1q_u8(hhi0 + i / 2, hi0);
+        uint8x16_t r2a = vld1q_u8(a2 + i), r2b = vld1q_u8(a2 + i + 16);
+        uint8x16_t r3a = vld1q_u8(a3 + i), r3b = vld1q_u8(a3 + i + 16);
+        uint8x16_t lo1 = vpminq_u8(vminq_u8(r2a, r3a), vminq_u8(r2b, r3b));
+        uint8x16_t hi1 = vpmaxq_u8(vmaxq_u8(r2a, r3a), vmaxq_u8(r2b, r3b));
+        vst1q_u8(hlo1 + i / 2, lo1);
+        vst1q_u8(hhi1 + i / 2, hi1);
+        uint8x16_t lo01 = vminq_u8(lo0, lo1), hi01 = vmaxq_u8(hi0, hi1);
+        vst1_u8(tmin + i / 4, vpmin_u8(vget_low_u8(lo01), vget_high_u8(lo01)));
+        vst1_u8(tmax + i / 4, vpmax_u8(vget_low_u8(hi01), vget_high_u8(hi01)));
+    }
+    if (lw >= 32 && (lw & ~3) > i) {
+        const int j = (lw & ~3) - 32;
+        uint8x16_t r0a = vld1q_u8(a0 + j), r0b = vld1q_u8(a0 + j + 16);
+        uint8x16_t r1a = vld1q_u8(a1 + j), r1b = vld1q_u8(a1 + j + 16);
+        uint8x16_t lo0 = vpminq_u8(vminq_u8(r0a, r1a), vminq_u8(r0b, r1b));
+        uint8x16_t hi0 = vpmaxq_u8(vmaxq_u8(r0a, r1a), vmaxq_u8(r0b, r1b));
+        vst1q_u8(hlo0 + j / 2, lo0);
+        vst1q_u8(hhi0 + j / 2, hi0);
+        uint8x16_t r2a = vld1q_u8(a2 + j), r2b = vld1q_u8(a2 + j + 16);
+        uint8x16_t r3a = vld1q_u8(a3 + j), r3b = vld1q_u8(a3 + j + 16);
+        uint8x16_t lo1 = vpminq_u8(vminq_u8(r2a, r3a), vminq_u8(r2b, r3b));
+        uint8x16_t hi1 = vpmaxq_u8(vmaxq_u8(r2a, r3a), vmaxq_u8(r2b, r3b));
+        vst1q_u8(hlo1 + j / 2, lo1);
+        vst1q_u8(hhi1 + j / 2, hi1);
+        uint8x16_t lo01 = vminq_u8(lo0, lo1), hi01 = vmaxq_u8(hi0, hi1);
+        vst1_u8(tmin + j / 4, vpmin_u8(vget_low_u8(lo01), vget_high_u8(lo01)));
+        vst1_u8(tmax + j / 4, vpmax_u8(vget_low_u8(hi01), vget_high_u8(hi01)));
+        i = lw & ~3;
+    }
+#elif defined(NAPA_SSE2)
+    const __m128i low = _mm_set1_epi16(0x00ff);
+    for (; i + 32 <= lw; i += 32) {
+        __m128i r0a = _mm_loadu_si128((const __m128i *)(a0 + i)), r0b = _mm_loadu_si128((const __m128i *)(a0 + i + 16));
+        __m128i r1a = _mm_loadu_si128((const __m128i *)(a1 + i)), r1b = _mm_loadu_si128((const __m128i *)(a1 + i + 16));
+        __m128i mn0a = _mm_min_epu8(r0a, r1a), mn0b = _mm_min_epu8(r0b, r1b);
+        __m128i mx0a = _mm_max_epu8(r0a, r1a), mx0b = _mm_max_epu8(r0b, r1b);
+        mn0a = _mm_and_si128(_mm_min_epu8(mn0a, _mm_srli_epi16(mn0a, 8)), low);
+        mn0b = _mm_and_si128(_mm_min_epu8(mn0b, _mm_srli_epi16(mn0b, 8)), low);
+        mx0a = _mm_and_si128(_mm_max_epu8(mx0a, _mm_srli_epi16(mx0a, 8)), low);
+        mx0b = _mm_and_si128(_mm_max_epu8(mx0b, _mm_srli_epi16(mx0b, 8)), low);
+        __m128i lo0 = _mm_packus_epi16(mn0a, mn0b), hi0 = _mm_packus_epi16(mx0a, mx0b);
+        _mm_storeu_si128((__m128i *)(hlo0 + i / 2), lo0);
+        _mm_storeu_si128((__m128i *)(hhi0 + i / 2), hi0);
+        __m128i r2a = _mm_loadu_si128((const __m128i *)(a2 + i)), r2b = _mm_loadu_si128((const __m128i *)(a2 + i + 16));
+        __m128i r3a = _mm_loadu_si128((const __m128i *)(a3 + i)), r3b = _mm_loadu_si128((const __m128i *)(a3 + i + 16));
+        __m128i mn1a = _mm_min_epu8(r2a, r3a), mn1b = _mm_min_epu8(r2b, r3b);
+        __m128i mx1a = _mm_max_epu8(r2a, r3a), mx1b = _mm_max_epu8(r2b, r3b);
+        mn1a = _mm_and_si128(_mm_min_epu8(mn1a, _mm_srli_epi16(mn1a, 8)), low);
+        mn1b = _mm_and_si128(_mm_min_epu8(mn1b, _mm_srli_epi16(mn1b, 8)), low);
+        mx1a = _mm_and_si128(_mm_max_epu8(mx1a, _mm_srli_epi16(mx1a, 8)), low);
+        mx1b = _mm_and_si128(_mm_max_epu8(mx1b, _mm_srli_epi16(mx1b, 8)), low);
+        __m128i lo1 = _mm_packus_epi16(mn1a, mn1b), hi1 = _mm_packus_epi16(mx1a, mx1b);
+        _mm_storeu_si128((__m128i *)(hlo1 + i / 2), lo1);
+        _mm_storeu_si128((__m128i *)(hhi1 + i / 2), hi1);
+        __m128i lo01 = _mm_min_epu8(lo0, lo1), hi01 = _mm_max_epu8(hi0, hi1);
+        lo01 = _mm_and_si128(_mm_min_epu8(lo01, _mm_srli_epi16(lo01, 8)), low);
+        hi01 = _mm_and_si128(_mm_max_epu8(hi01, _mm_srli_epi16(hi01, 8)), low);
+        _mm_storel_epi64((__m128i *)(tmin + i / 4), _mm_packus_epi16(lo01, lo01));
+        _mm_storel_epi64((__m128i *)(tmax + i / 4), _mm_packus_epi16(hi01, hi01));
+    }
+#endif
+    for (int t = i / 2; 2 * t < lw; t++) {
+        const int k = 2 * t, k1 = k + 1 < lw ? k + 1 : k;
+        uint8_t l0 = a0[k] < a1[k] ? a0[k] : a1[k], l01 = a0[k1] < a1[k1] ? a0[k1] : a1[k1];
+        uint8_t h0 = a0[k] > a1[k] ? a0[k] : a1[k], h01 = a0[k1] > a1[k1] ? a0[k1] : a1[k1];
+        hlo0[t] = l0 < l01 ? l0 : l01, hhi0[t] = h0 > h01 ? h0 : h01;
+        uint8_t l1 = a2[k] < a3[k] ? a2[k] : a3[k], l11 = a2[k1] < a3[k1] ? a2[k1] : a3[k1];
+        uint8_t h1 = a2[k] > a3[k] ? a2[k] : a3[k], h11 = a2[k1] > a3[k1] ? a2[k1] : a3[k1];
+        hlo1[t] = l1 < l11 ? l1 : l11, hhi1[t] = h1 > h11 ? h1 : h11;
+    }
+    for (int t = i / 4; 2 * t < hw2; t++) {
+        const int k = 2 * t, k1 = k + 1 < hw2 ? k + 1 : k;
+        uint8_t l = hlo0[k] < hlo1[k] ? hlo0[k] : hlo1[k], l1 = hlo0[k1] < hlo1[k1] ? hlo0[k1] : hlo1[k1];
+        uint8_t h = hhi0[k] > hhi1[k] ? hhi0[k] : hhi1[k], h1 = hhi0[k1] > hhi1[k1] ? hhi0[k1] : hhi1[k1];
+        tmin[t] = l < l1 ? l : l1, tmax[t] = h > h1 ? h : h1;
+    }
+}
+
 /* Half row r of a level: the extrema of its 2x2 half tiles, over level rows 2r and 2r + 1 (an odd level's last row
  * alone). Loads each input row once for both min and max. */
 static void half_row_minmax(const uint8_t *L, int lw, int lh, int r,
@@ -2393,38 +2493,100 @@ static NAPA_FORCE_INLINE void level_pair_bits_half(const label_context *ctx, con
     }
 }
 
-/* Horizontal 3x3 tile thresholds for one tile row (ordinary non-shadow mode). Writes tt[0..tw-1] and
- * returns (any != 0) | ((high_floor != 0) << 1). */
-static NAPA_NOINLINE unsigned tile_row_threshold_plain(const uint8_t *NAPA_RESTRICT nlo,
-                                                       const uint8_t *NAPA_RESTRICT nhi,
+/* Fused 3x3 tile thresholds for one tile row (ordinary non-shadow mode), reading the three tile extrema
+ * rows directly with register-shifted horizontal neighbours (no nlo/nhi scratch round-trip). Writes
+ * tt[0..tw-1] and returns (any != 0) | ((high_floor != 0) << 1). */
+static NAPA_NOINLINE unsigned tile_row_threshold_plain(const uint8_t *NAPA_RESTRICT lo_u,
+                                                       const uint8_t *NAPA_RESTRICT lo_m,
+                                                       const uint8_t *NAPA_RESTRICT lo_d,
+                                                       const uint8_t *NAPA_RESTRICT hi_u,
+                                                       const uint8_t *NAPA_RESTRICT hi_m,
+                                                       const uint8_t *NAPA_RESTRICT hi_d,
                                                        const uint8_t *NAPA_RESTRICT fl,
                                                        uint8_t *NAPA_RESTRICT tt, int tw,
                                                        uint8_t contrast_min, uint8_t rfloor) {
     int tx = 0;
     uint8_t any = 0, high_floor = 0;
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
-    const uint8x16_t vcmin = vdupq_n_u8(contrast_min), vrf = vdupq_n_u8(rfloor);
-    uint8x16_t vany = vdupq_n_u8(0), vhf = vdupq_n_u8(0);
-    for (; tx + 16 <= tw; tx += 16) {
-        uint8x16_t l = vminq_u8(vminq_u8(vld1q_u8(nlo + tx), vld1q_u8(nlo + tx + 1)), vld1q_u8(nlo + tx + 2));
-        uint8x16_t h = vmaxq_u8(vmaxq_u8(vld1q_u8(nhi + tx), vld1q_u8(nhi + tx + 1)), vld1q_u8(nhi + tx + 2));
-        uint8x16_t c = vsubq_u8(h, l);
-        uint8x16_t fv = vld1q_u8(fl + tx);
-        uint8x16_t ok = vandq_u8(vcgeq_u8(c, fv), vcgeq_u8(c, vcmin));
-        uint8x16_t t = vandq_u8(ok, vrhaddq_u8(l, h));
-        vst1q_u8(tt + tx, t);
-        vany = vorrq_u8(vany, t);
-        vhf = vorrq_u8(vhf, vcgtq_u8(fv, vrf));
+    if (tw >= 16) {
+        const uint8x16_t vcmin = vdupq_n_u8(contrast_min), vrf = vdupq_n_u8(rfloor);
+        uint8x16_t vany = vdupq_n_u8(0), vhf = vdupq_n_u8(0);
+        uint8x16_t cur_l = vminq_u8(vminq_u8(vld1q_u8(lo_u), vld1q_u8(lo_m)), vld1q_u8(lo_d));
+        uint8x16_t cur_h = vmaxq_u8(vmaxq_u8(vld1q_u8(hi_u), vld1q_u8(hi_m)), vld1q_u8(hi_d));
+        uint8x16_t prev_l = vdupq_n_u8(vgetq_lane_u8(cur_l, 0));
+        uint8x16_t prev_h = vdupq_n_u8(vgetq_lane_u8(cur_h, 0));
+        for (; tx + 16 <= tw; tx += 16) {
+            uint8x16_t nxt_l, nxt_h;
+            if (tx + 32 <= tw) {
+                nxt_l = vminq_u8(vminq_u8(vld1q_u8(lo_u + tx + 16), vld1q_u8(lo_m + tx + 16)), vld1q_u8(lo_d + tx + 16));
+                nxt_h = vmaxq_u8(vmaxq_u8(vld1q_u8(hi_u + tx + 16), vld1q_u8(hi_m + tx + 16)), vld1q_u8(hi_d + tx + 16));
+            } else {
+                const int c1 = tx + 16 < tw ? tx + 16 : tw - 1;
+                uint8_t rl = lo_m[c1], rh = hi_m[c1];
+                if (lo_u[c1] < rl) rl = lo_u[c1];
+                if (lo_d[c1] < rl) rl = lo_d[c1];
+                if (hi_u[c1] > rh) rh = hi_u[c1];
+                if (hi_d[c1] > rh) rh = hi_d[c1];
+                nxt_l = vdupq_n_u8(rl);
+                nxt_h = vdupq_n_u8(rh);
+            }
+            uint8x16_t l = vminq_u8(vminq_u8(vextq_u8(prev_l, cur_l, 15), cur_l), vextq_u8(cur_l, nxt_l, 1));
+            uint8x16_t h = vmaxq_u8(vmaxq_u8(vextq_u8(prev_h, cur_h, 15), cur_h), vextq_u8(cur_h, nxt_h, 1));
+            uint8x16_t c = vsubq_u8(h, l);
+            uint8x16_t fv = vld1q_u8(fl + tx);
+            uint8x16_t ok = vandq_u8(vcgeq_u8(c, fv), vcgeq_u8(c, vcmin));
+            uint8x16_t t = vandq_u8(ok, vrhaddq_u8(l, h));
+            vst1q_u8(tt + tx, t);
+            vany = vorrq_u8(vany, t);
+            vhf = vorrq_u8(vhf, vcgtq_u8(fv, vrf));
+            prev_l = cur_l, cur_l = nxt_l;
+            prev_h = cur_h, cur_h = nxt_h;
+        }
+        if (tx < tw) {
+            const int j = tw - 16, p = j - 1;
+            uint8_t pl = lo_m[p], ph = hi_m[p];
+            if (lo_u[p] < pl) pl = lo_u[p];
+            if (lo_d[p] < pl) pl = lo_d[p];
+            if (hi_u[p] > ph) ph = hi_u[p];
+            if (hi_d[p] > ph) ph = hi_d[p];
+            uint8x16_t cl = vminq_u8(vminq_u8(vld1q_u8(lo_u + j), vld1q_u8(lo_m + j)), vld1q_u8(lo_d + j));
+            uint8x16_t ch = vmaxq_u8(vmaxq_u8(vld1q_u8(hi_u + j), vld1q_u8(hi_m + j)), vld1q_u8(hi_d + j));
+            uint8x16_t nl = vdupq_n_u8(vgetq_lane_u8(cl, 15));
+            uint8x16_t nh = vdupq_n_u8(vgetq_lane_u8(ch, 15));
+            uint8x16_t l = vminq_u8(vminq_u8(vextq_u8(vdupq_n_u8(pl), cl, 15), cl), vextq_u8(cl, nl, 1));
+            uint8x16_t h = vmaxq_u8(vmaxq_u8(vextq_u8(vdupq_n_u8(ph), ch, 15), ch), vextq_u8(ch, nh, 1));
+            uint8x16_t c = vsubq_u8(h, l);
+            uint8x16_t fv = vld1q_u8(fl + j);
+            uint8x16_t ok = vandq_u8(vcgeq_u8(c, fv), vcgeq_u8(c, vcmin));
+            uint8x16_t t = vandq_u8(ok, vrhaddq_u8(l, h));
+            vst1q_u8(tt + j, t);
+            vany = vorrq_u8(vany, t);
+            vhf = vorrq_u8(vhf, vcgtq_u8(fv, vrf));
+            tx = tw;
+        }
+        any = vmaxvq_u8(vany);
+        high_floor = vmaxvq_u8(vhf);
     }
-    any = vmaxvq_u8(vany);
-    high_floor = vmaxvq_u8(vhf);
 #endif
     for (; tx < tw; tx++) {
-        uint8_t l = nlo[tx + 1], h = nhi[tx + 1];
-        l = nlo[tx] < l ? nlo[tx] : l;
-        l = nlo[tx + 2] < l ? nlo[tx + 2] : l;
-        h = nhi[tx] > h ? nhi[tx] : h;
-        h = nhi[tx + 2] > h ? nhi[tx + 2] : h;
+        const int x0 = tx > 0 ? tx - 1 : 0, x2 = tx + 1 < tw ? tx + 1 : tw - 1;
+        uint8_t l = lo_m[tx], h = hi_m[tx];
+        if (lo_u[tx] < l) l = lo_u[tx];
+        if (lo_d[tx] < l) l = lo_d[tx];
+        if (lo_u[x0] < l) l = lo_u[x0];
+        if (lo_m[x0] < l) l = lo_m[x0];
+        if (lo_d[x0] < l) l = lo_d[x0];
+        if (lo_u[x2] < l) l = lo_u[x2];
+        if (lo_m[x2] < l) l = lo_m[x2];
+        if (lo_d[x2] < l) l = lo_d[x2];
+        if (hi_u[tx] > h) h = hi_u[tx];
+        if (hi_d[tx] > h) h = hi_d[tx];
+        if (hi_u[x0] > h) h = hi_u[x0];
+        if (hi_m[x0] > h) h = hi_m[x0];
+        if (hi_d[x0] > h) h = hi_d[x0];
+        if (hi_u[x2] > h) h = hi_u[x2];
+        if (hi_m[x2] > h) h = hi_m[x2];
+        if (hi_d[x2] > h) h = hi_d[x2];
         uint8_t t = (uint8_t)(h - l) >= fl[tx] && (uint8_t)(h - l) >= contrast_min ? (uint8_t)((l + h + 1) >> 1) : 0;
         tt[tx] = t;
         any |= t;
@@ -2433,44 +2595,137 @@ static NAPA_NOINLINE unsigned tile_row_threshold_plain(const uint8_t *NAPA_RESTR
     return (unsigned)(any != 0) | ((unsigned)(high_floor != 0) << 1);
 }
 
-/* Horizontal 3x3 half-tile threshold cap for one half row, reading tt and fl directly without expanding them
- * and zero-padding 32 bytes past hw2 for dark_bits_half_pair. */
-static NAPA_NOINLINE void half_row_threshold(const uint8_t *NAPA_RESTRICT hlo, const uint8_t *NAPA_RESTRICT hhi,
-                                             const uint8_t *NAPA_RESTRICT tt, const uint8_t *NAPA_RESTRICT fl,
-                                             uint8_t *NAPA_RESTRICT out, int hw2, uint8_t contrast_min) {
+/* Fused 3x3 half-tile threshold caps for both half rows of a tile row (when has_two != 0), reading
+ * the four half-row extrema rows directly without a min3_max3 scratch buffer, sharing the two middle
+ * rows' extrema and tt/fl loads across both outputs, and zero-padding 32 bytes past hw2. */
+static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, const uint8_t *NAPA_RESTRICT lm0,
+                                              const uint8_t *NAPA_RESTRICT lm1, const uint8_t *NAPA_RESTRICT ld,
+                                              const uint8_t *NAPA_RESTRICT hu, const uint8_t *NAPA_RESTRICT hm0,
+                                              const uint8_t *NAPA_RESTRICT hm1, const uint8_t *NAPA_RESTRICT hd,
+                                              const uint8_t *NAPA_RESTRICT tt, const uint8_t *NAPA_RESTRICT fl,
+                                              uint8_t *NAPA_RESTRICT out0, uint8_t *NAPA_RESTRICT out1,
+                                              int hw2, int has_two, uint8_t contrast_min) {
     int tx = 0;
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
-    const uint8x16_t vcmin = vdupq_n_u8(contrast_min), v255 = vdupq_n_u8(255);
-    const uint8x8_t vcap = vdup_n_u8(NAPA_HALF_CAP);
-    for (; tx + 16 <= hw2; tx += 16) {
-        uint8x8_t tt8 = vld1_u8(tt + (tx >> 1));
-        uint8x8_t fl8 = vld1_u8(fl + (tx >> 1));
-        uint8x8x2_t ttz = vzip_u8(tt8, tt8);
-        uint8x8x2_t flz = vzip_u8(fl8, fl8);
-        uint8x16_t htile_v = vcombine_u8(ttz.val[0], ttz.val[1]);
-        uint8x16_t hfloor_v = vcombine_u8(flz.val[0], flz.val[1]);
-        uint8x16_t l = vminq_u8(vminq_u8(vld1q_u8(hlo + tx), vld1q_u8(hlo + tx + 1)), vld1q_u8(hlo + tx + 2));
-        uint8x16_t h = vmaxq_u8(vmaxq_u8(vld1q_u8(hhi + tx), vld1q_u8(hhi + tx + 1)), vld1q_u8(hhi + tx + 2));
-        uint8x16_t c = vsubq_u8(h, l);
-        uint8x16_t ok = vandq_u8(vcgeq_u8(c, hfloor_v), vcgeq_u8(c, vcmin));
-        uint8x8_t s0 = vshrn_n_u16(vmull_u8(vget_low_u8(c), vcap), 4);
-        uint8x8_t s1 = vshrn_n_u16(vmull_u8(vget_high_u8(c), vcap), 4);
-        uint8x16_t cap = vbslq_u8(ok, vsubq_u8(h, vcombine_u8(s0, s1)), v255);
-        vst1q_u8(out + tx, vminq_u8(cap, htile_v));
+    if (has_two && hw2 >= 16) {
+        const uint8x16_t vcmin = vdupq_n_u8(contrast_min), v255 = vdupq_n_u8(255), vcapq = vdupq_n_u8(NAPA_HALF_CAP);
+        const uint8x8_t vcap = vdup_n_u8(NAPA_HALF_CAP);
+        uint8x16_t ml = vminq_u8(vld1q_u8(lm0), vld1q_u8(lm1));
+        uint8x16_t mh = vmaxq_u8(vld1q_u8(hm0), vld1q_u8(hm1));
+        uint8x16_t cur_l0 = vminq_u8(vld1q_u8(lu), ml), cur_l1 = vminq_u8(ml, vld1q_u8(ld));
+        uint8x16_t cur_h0 = vmaxq_u8(vld1q_u8(hu), mh), cur_h1 = vmaxq_u8(mh, vld1q_u8(hd));
+        uint8x16_t prev_l0 = vdupq_n_u8(vgetq_lane_u8(cur_l0, 0)), prev_l1 = vdupq_n_u8(vgetq_lane_u8(cur_l1, 0));
+        uint8x16_t prev_h0 = vdupq_n_u8(vgetq_lane_u8(cur_h0, 0)), prev_h1 = vdupq_n_u8(vgetq_lane_u8(cur_h1, 0));
+        for (; tx + 16 <= hw2; tx += 16) {
+            uint8x16_t nxt_l0, nxt_l1, nxt_h0, nxt_h1;
+            if (tx + 32 <= hw2) {
+                uint8x16_t nml = vminq_u8(vld1q_u8(lm0 + tx + 16), vld1q_u8(lm1 + tx + 16));
+                uint8x16_t nmh = vmaxq_u8(vld1q_u8(hm0 + tx + 16), vld1q_u8(hm1 + tx + 16));
+                nxt_l0 = vminq_u8(vld1q_u8(lu + tx + 16), nml);
+                nxt_l1 = vminq_u8(nml, vld1q_u8(ld + tx + 16));
+                nxt_h0 = vmaxq_u8(vld1q_u8(hu + tx + 16), nmh);
+                nxt_h1 = vmaxq_u8(nmh, vld1q_u8(hd + tx + 16));
+            } else {
+                const int c1 = tx + 16 < hw2 ? tx + 16 : hw2 - 1;
+                const uint8_t nml = lm0[c1] < lm1[c1] ? lm0[c1] : lm1[c1];
+                const uint8_t nmh = hm0[c1] > hm1[c1] ? hm0[c1] : hm1[c1];
+                nxt_l0 = vdupq_n_u8(lu[c1] < nml ? lu[c1] : nml);
+                nxt_l1 = vdupq_n_u8(nml < ld[c1] ? nml : ld[c1]);
+                nxt_h0 = vdupq_n_u8(hu[c1] > nmh ? hu[c1] : nmh);
+                nxt_h1 = vdupq_n_u8(nmh > hd[c1] ? nmh : hd[c1]);
+            }
+            uint8x16_t l0 = vminq_u8(vminq_u8(vextq_u8(prev_l0, cur_l0, 15), cur_l0), vextq_u8(cur_l0, nxt_l0, 1));
+            uint8x16_t h0 = vmaxq_u8(vmaxq_u8(vextq_u8(prev_h0, cur_h0, 15), cur_h0), vextq_u8(cur_h0, nxt_h0, 1));
+            uint8x16_t l1 = vminq_u8(vminq_u8(vextq_u8(prev_l1, cur_l1, 15), cur_l1), vextq_u8(cur_l1, nxt_l1, 1));
+            uint8x16_t h1 = vmaxq_u8(vmaxq_u8(vextq_u8(prev_h1, cur_h1, 15), cur_h1), vextq_u8(cur_h1, nxt_h1, 1));
+            uint8x8_t tt8 = vld1_u8(tt + (tx >> 1)), fl8 = vld1_u8(fl + (tx >> 1));
+            uint8x8x2_t ttz = vzip_u8(tt8, tt8), flz = vzip_u8(fl8, fl8);
+            uint8x16_t htile_v = vcombine_u8(ttz.val[0], ttz.val[1]);
+            uint8x16_t hfloor_v = vcombine_u8(flz.val[0], flz.val[1]);
+            uint8x16_t c0 = vsubq_u8(h0, l0);
+            uint8x16_t ok0 = vandq_u8(vcgeq_u8(c0, hfloor_v), vcgeq_u8(c0, vcmin));
+            uint8x8_t s00 = vshrn_n_u16(vmull_u8(vget_low_u8(c0), vcap), 4);
+            uint8x8_t s01 = vshrn_n_u16(vmull_high_u8(c0, vcapq), 4);
+            uint8x16_t cap0 = vbslq_u8(ok0, vsubq_u8(h0, vcombine_u8(s00, s01)), v255);
+            vst1q_u8(out0 + tx, vminq_u8(cap0, htile_v));
+            uint8x16_t c1v = vsubq_u8(h1, l1);
+            uint8x16_t ok1 = vandq_u8(vcgeq_u8(c1v, hfloor_v), vcgeq_u8(c1v, vcmin));
+            uint8x8_t s10 = vshrn_n_u16(vmull_u8(vget_low_u8(c1v), vcap), 4);
+            uint8x8_t s11 = vshrn_n_u16(vmull_high_u8(c1v, vcapq), 4);
+            uint8x16_t cap1 = vbslq_u8(ok1, vsubq_u8(h1, vcombine_u8(s10, s11)), v255);
+            vst1q_u8(out1 + tx, vminq_u8(cap1, htile_v));
+            prev_l0 = cur_l0, cur_l0 = nxt_l0;
+            prev_h0 = cur_h0, cur_h0 = nxt_h0;
+            prev_l1 = cur_l1, cur_l1 = nxt_l1;
+            prev_h1 = cur_h1, cur_h1 = nxt_h1;
+        }
+        if ((hw2 & ~1) > tx) {
+            const int j = (hw2 & ~1) - 16, p = j - 1, r = j + 16 < hw2 ? j + 16 : hw2 - 1;
+            const uint8_t pml = lm0[p] < lm1[p] ? lm0[p] : lm1[p], pmh = hm0[p] > hm1[p] ? hm0[p] : hm1[p];
+            const uint8_t rml = lm0[r] < lm1[r] ? lm0[r] : lm1[r], rmh = hm0[r] > hm1[r] ? hm0[r] : hm1[r];
+            uint8x16_t cml = vminq_u8(vld1q_u8(lm0 + j), vld1q_u8(lm1 + j));
+            uint8x16_t cmh = vmaxq_u8(vld1q_u8(hm0 + j), vld1q_u8(hm1 + j));
+            uint8x16_t cl0 = vminq_u8(vld1q_u8(lu + j), cml), cl1 = vminq_u8(cml, vld1q_u8(ld + j));
+            uint8x16_t ch0 = vmaxq_u8(vld1q_u8(hu + j), cmh), ch1 = vmaxq_u8(cmh, vld1q_u8(hd + j));
+            uint8x16_t l0 = vminq_u8(vminq_u8(vextq_u8(vdupq_n_u8(lu[p] < pml ? lu[p] : pml), cl0, 15), cl0),
+                                     vextq_u8(cl0, vdupq_n_u8(lu[r] < rml ? lu[r] : rml), 1));
+            uint8x16_t h0 = vmaxq_u8(vmaxq_u8(vextq_u8(vdupq_n_u8(hu[p] > pmh ? hu[p] : pmh), ch0, 15), ch0),
+                                     vextq_u8(ch0, vdupq_n_u8(hu[r] > rmh ? hu[r] : rmh), 1));
+            uint8x16_t l1 = vminq_u8(vminq_u8(vextq_u8(vdupq_n_u8(pml < ld[p] ? pml : ld[p]), cl1, 15), cl1),
+                                     vextq_u8(cl1, vdupq_n_u8(rml < ld[r] ? rml : ld[r]), 1));
+            uint8x16_t h1 = vmaxq_u8(vmaxq_u8(vextq_u8(vdupq_n_u8(pmh > hd[p] ? pmh : hd[p]), ch1, 15), ch1),
+                                     vextq_u8(ch1, vdupq_n_u8(rmh > hd[r] ? rmh : hd[r]), 1));
+            uint8x8_t tt8 = vld1_u8(tt + (j >> 1)), fl8 = vld1_u8(fl + (j >> 1));
+            uint8x8x2_t ttz = vzip_u8(tt8, tt8), flz = vzip_u8(fl8, fl8);
+            uint8x16_t htile_v = vcombine_u8(ttz.val[0], ttz.val[1]);
+            uint8x16_t hfloor_v = vcombine_u8(flz.val[0], flz.val[1]);
+            uint8x16_t c0 = vsubq_u8(h0, l0);
+            uint8x16_t ok0 = vandq_u8(vcgeq_u8(c0, hfloor_v), vcgeq_u8(c0, vcmin));
+            uint8x8_t s00 = vshrn_n_u16(vmull_u8(vget_low_u8(c0), vcap), 4);
+            uint8x8_t s01 = vshrn_n_u16(vmull_high_u8(c0, vcapq), 4);
+            uint8x16_t cap0 = vbslq_u8(ok0, vsubq_u8(h0, vcombine_u8(s00, s01)), v255);
+            vst1q_u8(out0 + j, vminq_u8(cap0, htile_v));
+            uint8x16_t c1v = vsubq_u8(h1, l1);
+            uint8x16_t ok1 = vandq_u8(vcgeq_u8(c1v, hfloor_v), vcgeq_u8(c1v, vcmin));
+            uint8x8_t s10 = vshrn_n_u16(vmull_u8(vget_low_u8(c1v), vcap), 4);
+            uint8x8_t s11 = vshrn_n_u16(vmull_high_u8(c1v, vcapq), 4);
+            uint8x16_t cap1 = vbslq_u8(ok1, vsubq_u8(h1, vcombine_u8(s10, s11)), v255);
+            vst1q_u8(out1 + j, vminq_u8(cap1, htile_v));
+            tx = hw2 & ~1;
+        }
     }
 #endif
     for (; tx < hw2; tx++) {
-        uint8_t l = hlo[tx + 1], h = hhi[tx + 1];
-        l = hlo[tx] < l ? hlo[tx] : l;
-        l = hlo[tx + 2] < l ? hlo[tx + 2] : l;
-        h = hhi[tx] > h ? hhi[tx] : h;
-        h = hhi[tx + 2] > h ? hhi[tx + 2] : h;
-        const uint8_t c = (uint8_t)(h - l);
-        const uint8_t cap = c >= fl[tx >> 1] && c >= contrast_min ? (uint8_t)(h - ((c * NAPA_HALF_CAP) >> 4)) : 255;
-        const uint8_t tv = tt[tx >> 1];
-        out[tx] = cap < tv ? cap : tv;
+        const int x0 = tx > 0 ? tx - 1 : 0, x2 = tx + 1 < hw2 ? tx + 1 : hw2 - 1;
+        uint8_t ml0 = lm0[x0] < lm1[x0] ? lm0[x0] : lm1[x0], mh0 = hm0[x0] > hm1[x0] ? hm0[x0] : hm1[x0];
+        uint8_t ml1 = lm0[tx] < lm1[tx] ? lm0[tx] : lm1[tx], mh1 = hm0[tx] > hm1[tx] ? hm0[tx] : hm1[tx];
+        uint8_t ml2 = lm0[x2] < lm1[x2] ? lm0[x2] : lm1[x2], mh2 = hm0[x2] > hm1[x2] ? hm0[x2] : hm1[x2];
+        uint8_t l0 = lu[tx] < ml1 ? lu[tx] : ml1, h0 = hu[tx] > mh1 ? hu[tx] : mh1;
+        uint8_t a = lu[x0] < ml0 ? lu[x0] : ml0, b = lu[x2] < ml2 ? lu[x2] : ml2;
+        if (a < l0) l0 = a;
+        if (b < l0) l0 = b;
+        a = hu[x0] > mh0 ? hu[x0] : mh0, b = hu[x2] > mh2 ? hu[x2] : mh2;
+        if (a > h0) h0 = a;
+        if (b > h0) h0 = b;
+        const uint8_t fv = fl[tx >> 1], tv = tt[tx >> 1];
+        const uint8_t c0 = (uint8_t)(h0 - l0);
+        const uint8_t cap0 = c0 >= fv && c0 >= contrast_min ? (uint8_t)(h0 - ((c0 * NAPA_HALF_CAP) >> 4)) : 255;
+        out0[tx] = cap0 < tv ? cap0 : tv;
+        if (has_two) {
+            uint8_t l1 = ml1 < ld[tx] ? ml1 : ld[tx], h1 = mh1 > hd[tx] ? mh1 : hd[tx];
+            a = ml0 < ld[x0] ? ml0 : ld[x0], b = ml2 < ld[x2] ? ml2 : ld[x2];
+            if (a < l1) l1 = a;
+            if (b < l1) l1 = b;
+            a = mh0 > hd[x0] ? mh0 : hd[x0], b = mh2 > hd[x2] ? mh2 : hd[x2];
+            if (a > h1) h1 = a;
+            if (b > h1) h1 = b;
+            const uint8_t c1 = (uint8_t)(h1 - l1);
+            const uint8_t cap1 = c1 >= fv && c1 >= contrast_min ? (uint8_t)(h1 - ((c1 * NAPA_HALF_CAP) >> 4)) : 255;
+            out1[tx] = cap1 < tv ? cap1 : tv;
+        }
     }
-    memset(out + hw2, 0, 32);
+    memset(out0 + hw2, 0, 32);
+    if (has_two) memset(out1 + hw2, 0, 32);
 }
 
 /* ---- Row-pair labelling: ordinary detection (no split, no shadow).
@@ -2920,7 +3175,6 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
     const int half = ctx->level_half && !shadow, hw2 = (lw + 1) / 2, hh2 = (lh + 1) / 2;
     const size_t hs = (size_t)(lw / 2 + 67);
     uint8_t *const hmin = ctx->scratch->half, *const hmax = hmin + 8 * hs, *const hthr = hmax + 8 * hs;
-    uint8_t *const hlo = hthr + 2 * hs, *const hhi = hlo + hs;
     if (half)
         for (int r = ty0 > 0 ? 2 * ty0 - 2 : 0; r < 2 * ty0 + 2 && r < hh2; r++)
             half_row_minmax(L, lw, lh, r, hmin + (r & 7) * hs, hmax + (r & 7) * hs);
@@ -2933,15 +3187,23 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
             } else tile_row_minmax(L, lw, lw, lh, r, tw, vmin, vmax, tmin, tmax);
         }
     for (int ty = ty0; ty < ty1; ty++) {
-        if (half)
-            for (int r = 2 * ty + 2; r < 2 * ty + 4 && r < hh2; r++)
-                half_row_minmax(L, lw, lh, r, hmin + (r & 7) * hs, hmax + (r & 7) * hs);
-        if (!saved && ty + 1 < th) {
-            uint8_t *tmin = ctx->scratch->tile_min + (size_t)(ty + 1 - base) * tw, *tmax = ctx->scratch->tile_max + (size_t)(ty + 1 - base) * tw;
-            if (half) {
-                const int a = (2 * ty + 2) & 7, b = 2 * ty + 3 < hh2 ? (2 * ty + 3) & 7 : a;
-                pair_extrema(hmin + a * hs, hmin + b * hs, hmax + a * hs, hmax + b * hs, hw2, tmin, tmax);
-            } else tile_row_minmax(L, lw, lw, lh, ty + 1, tw, vmin, vmax, tmin, tmax);
+        if (half && !saved && ty + 1 < th && 2 * ty + 3 < hh2) {
+            const int a = (2 * ty + 2) & 7, b = (2 * ty + 3) & 7;
+            uint8_t *tmin = ctx->scratch->tile_min + (size_t)(ty + 1 - base) * tw;
+            uint8_t *tmax = ctx->scratch->tile_max + (size_t)(ty + 1 - base) * tw;
+            tile_and_half_row_minmax(L, lw, lh, ty + 1, hmin + a * hs, hmax + a * hs, hmin + b * hs, hmax + b * hs,
+                                     tmin, tmax);
+        } else {
+            if (half)
+                for (int r = 2 * ty + 2; r < 2 * ty + 4 && r < hh2; r++)
+                    half_row_minmax(L, lw, lh, r, hmin + (r & 7) * hs, hmax + (r & 7) * hs);
+            if (!saved && ty + 1 < th) {
+                uint8_t *tmin = ctx->scratch->tile_min + (size_t)(ty + 1 - base) * tw, *tmax = ctx->scratch->tile_max + (size_t)(ty + 1 - base) * tw;
+                if (half) {
+                    const int a = (2 * ty + 2) & 7, b = 2 * ty + 3 < hh2 ? (2 * ty + 3) & 7 : a;
+                    pair_extrema(hmin + a * hs, hmin + b * hs, hmax + a * hs, hmax + b * hs, hw2, tmin, tmax);
+                } else tile_row_minmax(L, lw, lw, lh, ty + 1, tw, vmin, vmax, tmin, tmax);
+            }
         }
         int ry = ty * TILE * factor / NAPA_REGION;
         ry = ry < rows ? ry : rows - 1;
@@ -2964,15 +3226,16 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
         const uint8_t *hi_up = tile_max + (size_t)((ty > 0 ? ty - 1 : ty) - base) * tw;
         const uint8_t *hi_mid = tile_max + (size_t)(ty - base) * tw;
         const uint8_t *hi_dn = tile_max + (size_t)((ty + 1 < th ? ty + 1 : ty) - base) * tw;
-        min3_max3(nlo + 1, nhi + 1, lo_up, lo_mid, lo_dn, hi_up, hi_mid, hi_dn, tw);
-        nlo[0] = nlo[1], nhi[0] = nhi[1], nlo[tw + 1] = nlo[tw], nhi[tw + 1] = nhi[tw];
         const uint8_t rfloor = ctx->rescue_floor ? ctx->rescue_floor : 255;
         uint8_t any = 0, high_floor = 0;
         if (!shadow) {
-            const unsigned flags_t = tile_row_threshold_plain(nlo, nhi, fl, tt, tw, contrast_min, rfloor);
+            const unsigned flags_t = tile_row_threshold_plain(lo_up, lo_mid, lo_dn, hi_up, hi_mid, hi_dn,
+                                                              fl, tt, tw, contrast_min, rfloor);
             any = (uint8_t)(flags_t & 1u);
             high_floor = (uint8_t)((flags_t >> 1) & 1u);
         } else {
+            min3_max3(nlo + 1, nhi + 1, lo_up, lo_mid, lo_dn, hi_up, hi_mid, hi_dn, tw);
+            nlo[0] = nlo[1], nhi[0] = nhi[1], nlo[tw + 1] = nlo[tw], nhi[tw + 1] = nhi[tw];
             for (int tx = 0; tx < tw; tx++) {
                 uint8_t l = nlo[tx + 1], h = nhi[tx + 1];
                 l = nlo[tx] < l ? nlo[tx] : l;
@@ -2987,6 +3250,10 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
         }
         int fl_dirty = 0;
         if (high_floor) {
+            if (!shadow) {
+                min3_max3(nlo + 1, nhi + 1, lo_up, lo_mid, lo_dn, hi_up, hi_mid, hi_dn, tw);
+                nlo[0] = nlo[1], nhi[0] = nhi[1], nlo[tw + 1] = nlo[tw], nhi[tw + 1] = nhi[tw];
+            }
             fl_dirty = rescue_calm_tiles(L, lw, lh, ty, tw, th, shadow, half, contrast_min, rfloor, ctx->rescue_delta,
                                          nlo, nhi, fl, tt, ctx->scratch->calm, ctx->scratch->calm + 4 * (size_t)tw,
                                          calm_valid);
@@ -2996,13 +3263,14 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
         int y1 = y0 + TILE < lh ? y0 + TILE : lh;
         if (!any) continue; /* no contrast anywhere in this tile row: no dark samples, no runs */
         if (half) {
-            for (int k = 0; k < 2 && 2 * ty + k < hh2; k++) {
-                const int r = 2 * ty + k, up = (r > 0 ? r - 1 : r) & 7, dn = (r + 1 < hh2 ? r + 1 : r) & 7;
-                min3_max3(hlo + 1, hhi + 1, hmin + up * hs, hmin + (r & 7) * hs, hmin + dn * hs, hmax + up * hs,
-                          hmax + (r & 7) * hs, hmax + dn * hs, hw2);
-                hlo[0] = hlo[1], hhi[0] = hhi[1], hlo[hw2 + 1] = hlo[hw2], hhi[hw2 + 1] = hhi[hw2];
-                half_row_threshold(hlo, hhi, tt, fl, hthr + k * hs, hw2, contrast_min);
-            }
+            const int r0 = 2 * ty, has_two = r0 + 1 < hh2;
+            const int u = (r0 > 0 ? r0 - 1 : r0) & 7;
+            const int m0 = r0 & 7;
+            const int m1 = (has_two ? r0 + 1 : r0) & 7;
+            const int d = (r0 + 2 < hh2 ? r0 + 2 : has_two ? r0 + 1 : r0) & 7;
+            half_rows_threshold(hmin + u * hs, hmin + m0 * hs, hmin + m1 * hs, hmin + d * hs,
+                                hmax + u * hs, hmax + m0 * hs, hmax + m1 * hs, hmax + d * hs,
+                                tt, fl, hthr, hthr + hs, hw2, has_two, contrast_min);
         } else {
             expand4(trow, tt, tw);
             memset(trow + lw, 0, (size_t)(4 * tw + 64 - lw)); /* nothing past the row is dark */
