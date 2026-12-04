@@ -9166,9 +9166,20 @@ typedef struct {
 
 typedef struct {
     int s, lw, lh, last, redo;
+    int extended; /* a stride-four level that would have been terminal: one coarser level follows it */
     int nruns, ncand, npieces, fine, covered_prefix;
     int extremes_deferred; /* threads: the candidates' extremes are left to the pre-pass (memo_candidates) */
 } candidate_level;
+
+/* Levels end once the frame is under NAPA_LAST samples across. On the ordinary pass a small frame (640x480) reaches
+ * that at stride four, but tags with lines or neighbours touching their border often come apart only at stride
+ * eight, so that stride-four level is followed by one more. It keeps the screening it had as the terminal level
+ * (no finest-level contrast minimum), so adding the coarser level cannot cost a tag stride four found. */
+static void set_level_end(candidate_level *level, int W, int base, int split, int shadow) {
+    const int small = level->lw < NAPA_LAST * W / 8 || level->lh < NAPA_LAST * W / 8;
+    level->extended = small && !shadow && !split && base == 2 && level->s == 2 * base;
+    level->last = small && !level->extended;
+}
 
 static int sample_threshold_level(napa_detector *det, const pass_config *config, const pass_outputs *outputs,
                                   level_sampling *sampling, candidate_level *level, pass_timer *timer) {
@@ -9260,7 +9271,8 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
         }
         if (sampling->contrast < 0) return -2;
     }
-    det->level_contrast_min = !shadow && (level->s == base || (base > 1 && level->s == 2 * base)) && !level->last
+    det->level_contrast_min = !shadow && (level->s == base || (base > 1 && level->s == 2 * base)) && !level->last &&
+        !level->extended
         ? (uint8_t)(params->min_contrast * NAPA_FINEST_CONTRAST_NUM / NAPA_FINEST_CONTRAST_DEN > 255
                         ? 255 : params->min_contrast * NAPA_FINEST_CONTRAST_NUM / NAPA_FINEST_CONTRAST_DEN)
         : 0;
@@ -10484,7 +10496,7 @@ start:;
             level.s = s;
             level.lw = (pw + s - 1) / s;
             level.lh = (ph + s - 1) / s;
-            level.last = (level.lw < NAPA_LAST * W / 8) || (level.lh < NAPA_LAST * W / 8);
+            set_level_end(&level, W, base, split, shadow);
             level.redo = s <= outputs.redone;
             if (sample_threshold_level(det, &config, &outputs, &sampling, &level, timer) != 0) return -2;
         }
@@ -10502,7 +10514,7 @@ start:;
             ahead.s = ns;
             ahead.lw = (pw + ns - 1) / ns;
             ahead.lh = (ph + ns - 1) / ns;
-            ahead.last = (ahead.lw < NAPA_LAST * W / 8) || (ahead.lh < NAPA_LAST * W / 8);
+            set_level_end(&ahead, W, base, split, shadow);
             ahead.redo = ns <= outputs.redone;
         }
         if (process_level_candidates(det, &config, &outputs, &level, timer,
