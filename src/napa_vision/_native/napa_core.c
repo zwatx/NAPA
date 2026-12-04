@@ -1511,8 +1511,9 @@ static int napa_clz64(uint64_t x) {
 #define NAPA_RESTRICT restrict
 #endif
 
-/* dst[x] = src[2x] for x < n. Coarser levels are every second sample of the level before. */
-static void gather2(uint8_t *NAPA_RESTRICT dst, const uint8_t *NAPA_RESTRICT src, int n) {
+/* dst[x] = src[2x] for x < n. Coarser levels are every second sample of the level before. Not restrict:
+ * building a level in place passes dst == src for the first row, which a forward pass reads before writing. */
+static void gather2(uint8_t *dst, const uint8_t *src, int n) {
     int x = 0;
 #ifdef NAPA_SSE2
     const __m128i even = _mm_set1_epi16(0x00ff);
