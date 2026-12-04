@@ -1062,7 +1062,7 @@ void napa_destroy(napa_detector *det) {
 
 /* Half-tile scratch rows: eight of minima and eight of maxima (a ring over half rows), two of thresholds, and one each
  * for the tile thresholds, the floors and the neighbourhood minima and maxima at half-tile spacing. */
-enum { TILE = 4, HALF_ROWS = 22 };
+enum { TILE = 4, HALF_ROWS = 20 };
 /* Grows s for level rows of up to `row` samples and up to `tiles` tiles. */
 static int scratch_reserve(label_scratch *s, size_t row, size_t tiles) {
     if (row > s->row_capacity) {
@@ -1075,7 +1075,7 @@ static int scratch_reserve(label_scratch *s, size_t row, size_t tiles) {
             *bytes[k] = p;
         }
         for (int k = 0; k < 4; k++) {
-            uint8_t *p = (uint8_t *)realloc(*tile_rows[k], row / 4 + 3);
+            uint8_t *p = (uint8_t *)realloc(*tile_rows[k], row / 4 + 32);
             if (p == NULL) return -1;
             *tile_rows[k] = p;
         }
@@ -1764,6 +1764,12 @@ static void box_rake(uint8_t *level, int lw, int lh, const uint8_t *img, int w, 
     }
 }
 
+#ifdef _MSC_VER
+#define NAPA_RESTRICT __restrict
+#else
+#define NAPA_RESTRICT restrict
+#endif
+
 /* Bit x of bits[x / 64] is set where row[x] < thr[x], for x < lw; thr is zero (no sample is dark)
  * from lw up to the next multiple of 64, and both rows are readable that far. One compare and
  * movemask turn 16 samples into 16 bits (SSE2, which every x86-64 CPU has; NEON on ARM). */
@@ -1810,6 +1816,77 @@ static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *
     }
 }
 
+
+/* Threshold two adjacent level rows against a single half-tile threshold row hthr (2 samples per hthr byte,
+ * zero-padded by 32 bytes past (lw + 1) / 2), avoiding expanding hthr into trow and reading hthr once per pair. */
+static void dark_bits_half_pair(const uint8_t *NAPA_RESTRICT r0, const uint8_t *NAPA_RESTRICT r1,
+                                const uint8_t *NAPA_RESTRICT hthr, int lw,
+                                uint64_t *NAPA_RESTRICT b0, uint64_t *NAPA_RESTRICT b1) {
+    const int words = (lw + 63) / 64, full = lw / 64;
+#if (defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD) && \
+     defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || defined(NAPA_SSE2)
+    const uint64_t tail_mask = (lw & 63) ? (((uint64_t)1 << (lw & 63)) - 1) : ~(uint64_t)0;
+#endif
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD) && \
+    defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t wv = vld1q_u8(weights);
+    for (int w = 0; w < words; w++) {
+        const uint8_t *p0 = r0 + 64 * w, *p1 = r1 + 64 * w, *ht = hthr + 32 * w;
+        uint8x16_t h0 = vld1q_u8(ht), h1 = vld1q_u8(ht + 16);
+        uint8x16_t t0 = vzip1q_u8(h0, h0), t1 = vzip2q_u8(h0, h0);
+        uint8x16_t t2 = vzip1q_u8(h1, h1), t3 = vzip2q_u8(h1, h1);
+        uint8x16_t a0 = vandq_u8(vcltq_u8(vld1q_u8(p0), t0), wv);
+        uint8x16_t a1 = vandq_u8(vcltq_u8(vld1q_u8(p0 + 16), t1), wv);
+        uint8x16_t a2 = vandq_u8(vcltq_u8(vld1q_u8(p0 + 32), t2), wv);
+        uint8x16_t a3 = vandq_u8(vcltq_u8(vld1q_u8(p0 + 48), t3), wv);
+        uint8x16_t q0 = vpaddq_u8(vpaddq_u8(a0, a1), vpaddq_u8(a2, a3));
+        uint64_t w0 = vget_lane_u64(vreinterpret_u64_u8(vget_low_u8(vpaddq_u8(q0, q0))), 0);
+        uint8x16_t c0 = vandq_u8(vcltq_u8(vld1q_u8(p1), t0), wv);
+        uint8x16_t c1 = vandq_u8(vcltq_u8(vld1q_u8(p1 + 16), t1), wv);
+        uint8x16_t c2 = vandq_u8(vcltq_u8(vld1q_u8(p1 + 32), t2), wv);
+        uint8x16_t c3 = vandq_u8(vcltq_u8(vld1q_u8(p1 + 48), t3), wv);
+        uint8x16_t q1 = vpaddq_u8(vpaddq_u8(c0, c1), vpaddq_u8(c2, c3));
+        uint64_t w1 = vget_lane_u64(vreinterpret_u64_u8(vget_low_u8(vpaddq_u8(q1, q1))), 0);
+        if (w == full) w0 &= tail_mask, w1 &= tail_mask;
+        b0[w] = w0;
+        b1[w] = w1;
+    }
+#elif defined(NAPA_SSE2)
+    for (int w = 0; w < words; w++) {
+        const uint8_t *p0 = r0 + 64 * w, *p1 = r1 + 64 * w, *ht = hthr + 32 * w;
+        __m128i h0 = _mm_loadu_si128((const __m128i *)ht);
+        __m128i h1 = _mm_loadu_si128((const __m128i *)(ht + 16));
+        __m128i t[4] = {_mm_unpacklo_epi8(h0, h0), _mm_unpackhi_epi8(h0, h0),
+                        _mm_unpacklo_epi8(h1, h1), _mm_unpackhi_epi8(h1, h1)};
+        uint64_t w0 = 0, w1 = 0;
+        for (int k = 0; k < 4; k++) {
+            __m128i x0 = _mm_loadu_si128((const __m128i *)(p0 + 16 * k));
+            __m128i x1 = _mm_loadu_si128((const __m128i *)(p1 + 16 * k));
+            __m128i g0 = _mm_cmpeq_epi8(_mm_max_epu8(x0, t[k]), x0);
+            __m128i g1 = _mm_cmpeq_epi8(_mm_max_epu8(x1, t[k]), x1);
+            w0 |= (uint64_t)(uint16_t)~_mm_movemask_epi8(g0) << (16 * k);
+            w1 |= (uint64_t)(uint16_t)~_mm_movemask_epi8(g1) << (16 * k);
+        }
+        if (w == full) w0 &= tail_mask, w1 &= tail_mask;
+        b0[w] = w0;
+        b1[w] = w1;
+    }
+#else
+    for (int w = 0; w < words; w++) {
+        const uint8_t *p0 = r0 + 64 * w, *p1 = r1 + 64 * w, *ht = hthr + 32 * w;
+        uint64_t w0 = 0, w1 = 0;
+        const int lim = w == full ? (lw & 63) : 64;
+        for (int k = 0; k < lim; k++) {
+            const uint8_t tv = ht[k >> 1];
+            w0 |= (uint64_t)(p0[k] < tv) << k;
+            w1 |= (uint64_t)(p1[k] < tv) << k;
+        }
+        b0[w] = w0;
+        b1[w] = w1;
+    }
+#endif
+}
 
 /* Append row y's runs of set bits as napa_runs. Run starts and ends are the set bits of
  * bits ^ (bits << 1), found with count-trailing-zeros, so the cost is per run, not per sample. */
@@ -1882,10 +1959,10 @@ static void expand2(uint8_t *dst, const uint8_t *src, int n) {
 }
 
 /* lo[t] = the least of a[2t], a[2t + 1], b[2t], b[2t + 1] and hi[t] = the greatest of the same four of c and d, for
- * t < (n + 1) / 2; an odd n's last pair is its last column alone. With a = c and b = d two rows of a level this is a
- * row of 2x2 half-tile extrema; with two half rows' minima and maxima, the 4x4 tiles' (exactly tile_row_minmax's). */
-static void pair_extrema(const uint8_t *a, const uint8_t *b, const uint8_t *c, const uint8_t *d, int n, uint8_t *lo,
-                         uint8_t *hi) {
+ * t < (n + 1) / 2; an odd n's last pair is its last column alone. With two half rows' minima and maxima this gives
+ * the 4x4 tiles' extrema (exactly tile_row_minmax's). */
+static void pair_extrema(const uint8_t *a, const uint8_t *b, const uint8_t *c, const uint8_t *d, int n,
+                         uint8_t *NAPA_RESTRICT lo, uint8_t *NAPA_RESTRICT hi) {
     int i = 0;
 #ifdef NAPA_SSE2
     /* Each sample's min and max down the two rows, then across each 16-bit lane's two bytes, left in its low byte. */
@@ -1916,10 +1993,40 @@ static void pair_extrema(const uint8_t *a, const uint8_t *b, const uint8_t *c, c
     }
 }
 
-/* Half row r of a level: the extrema of its 2x2 half tiles, over level rows 2r and 2r + 1 (an odd level's last row alone). */
-static void half_row_minmax(const uint8_t *L, int lw, int lh, int r, uint8_t *lo, uint8_t *hi) {
+/* Half row r of a level: the extrema of its 2x2 half tiles, over level rows 2r and 2r + 1 (an odd level's last row
+ * alone). Loads each input row once for both min and max. */
+static void half_row_minmax(const uint8_t *L, int lw, int lh, int r,
+                            uint8_t *NAPA_RESTRICT lo, uint8_t *NAPA_RESTRICT hi) {
     const uint8_t *a = L + (size_t)(2 * r) * lw, *b = 2 * r + 1 < lh ? a + lw : a;
-    pair_extrema(a, b, a, b, lw, lo, hi);
+    int i = 0;
+#ifdef NAPA_SSE2
+    const __m128i low = _mm_set1_epi16(0x00ff);
+    for (; i + 32 <= lw; i += 32) {
+        __m128i a0 = _mm_loadu_si128((const __m128i *)(a + i)), b0 = _mm_loadu_si128((const __m128i *)(b + i));
+        __m128i a1 = _mm_loadu_si128((const __m128i *)(a + i + 16)), b1 = _mm_loadu_si128((const __m128i *)(b + i + 16));
+        __m128i mn0 = _mm_min_epu8(a0, b0), mn1 = _mm_min_epu8(a1, b1);
+        __m128i mx0 = _mm_max_epu8(a0, b0), mx1 = _mm_max_epu8(a1, b1);
+        mn0 = _mm_and_si128(_mm_min_epu8(mn0, _mm_srli_epi16(mn0, 8)), low);
+        mn1 = _mm_and_si128(_mm_min_epu8(mn1, _mm_srli_epi16(mn1, 8)), low);
+        mx0 = _mm_and_si128(_mm_max_epu8(mx0, _mm_srli_epi16(mx0, 8)), low);
+        mx1 = _mm_and_si128(_mm_max_epu8(mx1, _mm_srli_epi16(mx1, 8)), low);
+        _mm_storeu_si128((__m128i *)(lo + i / 2), _mm_packus_epi16(mn0, mn1));
+        _mm_storeu_si128((__m128i *)(hi + i / 2), _mm_packus_epi16(mx0, mx1));
+    }
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+    for (; i + 32 <= lw; i += 32) {
+        uint8x16_t a0 = vld1q_u8(a + i), b0 = vld1q_u8(b + i);
+        uint8x16_t a1 = vld1q_u8(a + i + 16), b1 = vld1q_u8(b + i + 16);
+        vst1q_u8(lo + i / 2, vpminq_u8(vminq_u8(a0, b0), vminq_u8(a1, b1)));
+        vst1q_u8(hi + i / 2, vpmaxq_u8(vmaxq_u8(a0, b0), vmaxq_u8(a1, b1)));
+    }
+#endif
+    for (int t = i / 2; 2 * t < lw; t++) {
+        const int k = 2 * t, k1 = k + 1 < lw ? k + 1 : k;
+        uint8_t l = a[k] < b[k] ? a[k] : b[k], l1 = a[k1] < b[k1] ? a[k1] : b[k1];
+        uint8_t h = a[k] > b[k] ? a[k] : b[k], h1 = a[k1] > b[k1] ? a[k1] : b[k1];
+        lo[t] = l < l1 ? l : l1, hi[t] = h > h1 ? h : h1;
+    }
 }
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -2156,11 +2263,6 @@ static void tile_row_minmax(const uint8_t *L, size_t lstride, int lw, int lh, in
     }
 }
 
-#ifdef _MSC_VER
-#define NAPA_RESTRICT __restrict
-#else
-#define NAPA_RESTRICT restrict
-#endif
 /* Independent output rows let the compiler vectorize the vertical 3x3 extrema pass. */
 static void min3_max3(uint8_t *NAPA_RESTRICT lo, uint8_t *NAPA_RESTRICT hi, const uint8_t *a, const uint8_t *b,
                       const uint8_t *c, const uint8_t *d, const uint8_t *e, const uint8_t *f, int n) {
@@ -2268,6 +2370,107 @@ static NAPA_FORCE_INLINE void level_row_bits(const label_context *ctx, const uin
         dark_bits(L + (size_t)y * lw, trow, whole, bits);
         dark_bits(tail, trow + whole, 64, bits + whole / 64);
     } else dark_bits(L + (size_t)y * lw, trow, lw, bits);
+}
+
+static NAPA_FORCE_INLINE void level_pair_bits_half(const label_context *ctx, const uint8_t *L, int lw, int lh, int y,
+                                                   int has_bottom, const uint8_t *hthr, uint64_t *top, int stride) {
+    const int words = (lw + 63) / 64;
+    if (has_bottom && (!ctx->borrowed || (size_t)(lh - (y + 1)) * lw >= (size_t)words * 64)) {
+        dark_bits_half_pair(L + (size_t)y * lw, L + (size_t)(y + 1) * lw, hthr, lw, top, top + stride);
+        top[words] = 0;
+        top[stride + words] = 0;
+        return;
+    }
+    uint8_t *trow = ctx->scratch->row_thr;
+    const int tw = (lw + TILE - 1) / TILE, hw2 = (lw + 1) / 2;
+    expand2(trow, hthr, hw2);
+    memset(trow + lw, 0, (size_t)(4 * tw + 64 - lw));
+    level_row_bits(ctx, L, lw, lh, y, trow, top);
+    top[words] = 0;
+    if (has_bottom) {
+        level_row_bits(ctx, L, lw, lh, y + 1, trow, top + stride);
+        top[stride + words] = 0;
+    }
+}
+
+/* Horizontal 3x3 tile thresholds for one tile row (ordinary non-shadow mode). Writes tt[0..tw-1] and
+ * returns (any != 0) | ((high_floor != 0) << 1). */
+static NAPA_NOINLINE unsigned tile_row_threshold_plain(const uint8_t *NAPA_RESTRICT nlo,
+                                                       const uint8_t *NAPA_RESTRICT nhi,
+                                                       const uint8_t *NAPA_RESTRICT fl,
+                                                       uint8_t *NAPA_RESTRICT tt, int tw,
+                                                       uint8_t contrast_min, uint8_t rfloor) {
+    int tx = 0;
+    uint8_t any = 0, high_floor = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+    const uint8x16_t vcmin = vdupq_n_u8(contrast_min), vrf = vdupq_n_u8(rfloor);
+    uint8x16_t vany = vdupq_n_u8(0), vhf = vdupq_n_u8(0);
+    for (; tx + 16 <= tw; tx += 16) {
+        uint8x16_t l = vminq_u8(vminq_u8(vld1q_u8(nlo + tx), vld1q_u8(nlo + tx + 1)), vld1q_u8(nlo + tx + 2));
+        uint8x16_t h = vmaxq_u8(vmaxq_u8(vld1q_u8(nhi + tx), vld1q_u8(nhi + tx + 1)), vld1q_u8(nhi + tx + 2));
+        uint8x16_t c = vsubq_u8(h, l);
+        uint8x16_t fv = vld1q_u8(fl + tx);
+        uint8x16_t ok = vandq_u8(vcgeq_u8(c, fv), vcgeq_u8(c, vcmin));
+        uint8x16_t t = vandq_u8(ok, vrhaddq_u8(l, h));
+        vst1q_u8(tt + tx, t);
+        vany = vorrq_u8(vany, t);
+        vhf = vorrq_u8(vhf, vcgtq_u8(fv, vrf));
+    }
+    any = vmaxvq_u8(vany);
+    high_floor = vmaxvq_u8(vhf);
+#endif
+    for (; tx < tw; tx++) {
+        uint8_t l = nlo[tx + 1], h = nhi[tx + 1];
+        l = nlo[tx] < l ? nlo[tx] : l;
+        l = nlo[tx + 2] < l ? nlo[tx + 2] : l;
+        h = nhi[tx] > h ? nhi[tx] : h;
+        h = nhi[tx + 2] > h ? nhi[tx + 2] : h;
+        uint8_t t = (uint8_t)(h - l) >= fl[tx] && (uint8_t)(h - l) >= contrast_min ? (uint8_t)((l + h + 1) >> 1) : 0;
+        tt[tx] = t;
+        any |= t;
+        high_floor |= fl[tx] > rfloor;
+    }
+    return (unsigned)(any != 0) | ((unsigned)(high_floor != 0) << 1);
+}
+
+/* Horizontal 3x3 half-tile threshold cap for one half row, reading tt and fl directly without expanding them
+ * and zero-padding 32 bytes past hw2 for dark_bits_half_pair. */
+static NAPA_NOINLINE void half_row_threshold(const uint8_t *NAPA_RESTRICT hlo, const uint8_t *NAPA_RESTRICT hhi,
+                                             const uint8_t *NAPA_RESTRICT tt, const uint8_t *NAPA_RESTRICT fl,
+                                             uint8_t *NAPA_RESTRICT out, int hw2, uint8_t contrast_min) {
+    int tx = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+    const uint8x16_t vcmin = vdupq_n_u8(contrast_min), v255 = vdupq_n_u8(255);
+    const uint8x8_t vcap = vdup_n_u8(NAPA_HALF_CAP);
+    for (; tx + 16 <= hw2; tx += 16) {
+        uint8x8_t tt8 = vld1_u8(tt + (tx >> 1));
+        uint8x8_t fl8 = vld1_u8(fl + (tx >> 1));
+        uint8x8x2_t ttz = vzip_u8(tt8, tt8);
+        uint8x8x2_t flz = vzip_u8(fl8, fl8);
+        uint8x16_t htile_v = vcombine_u8(ttz.val[0], ttz.val[1]);
+        uint8x16_t hfloor_v = vcombine_u8(flz.val[0], flz.val[1]);
+        uint8x16_t l = vminq_u8(vminq_u8(vld1q_u8(hlo + tx), vld1q_u8(hlo + tx + 1)), vld1q_u8(hlo + tx + 2));
+        uint8x16_t h = vmaxq_u8(vmaxq_u8(vld1q_u8(hhi + tx), vld1q_u8(hhi + tx + 1)), vld1q_u8(hhi + tx + 2));
+        uint8x16_t c = vsubq_u8(h, l);
+        uint8x16_t ok = vandq_u8(vcgeq_u8(c, hfloor_v), vcgeq_u8(c, vcmin));
+        uint8x8_t s0 = vshrn_n_u16(vmull_u8(vget_low_u8(c), vcap), 4);
+        uint8x8_t s1 = vshrn_n_u16(vmull_u8(vget_high_u8(c), vcap), 4);
+        uint8x16_t cap = vbslq_u8(ok, vsubq_u8(h, vcombine_u8(s0, s1)), v255);
+        vst1q_u8(out + tx, vminq_u8(cap, htile_v));
+    }
+#endif
+    for (; tx < hw2; tx++) {
+        uint8_t l = hlo[tx + 1], h = hhi[tx + 1];
+        l = hlo[tx] < l ? hlo[tx] : l;
+        l = hlo[tx + 2] < l ? hlo[tx + 2] : l;
+        h = hhi[tx] > h ? hhi[tx] : h;
+        h = hhi[tx + 2] > h ? hhi[tx + 2] : h;
+        const uint8_t c = (uint8_t)(h - l);
+        const uint8_t cap = c >= fl[tx >> 1] && c >= contrast_min ? (uint8_t)(h - ((c * NAPA_HALF_CAP) >> 4)) : 255;
+        const uint8_t tv = tt[tx >> 1];
+        out[tx] = cap < tv ? cap : tv;
+    }
+    memset(out + hw2, 0, 32);
 }
 
 /* ---- Row-pair labelling: ordinary detection (no split, no shadow).
@@ -2582,7 +2785,33 @@ static NAPA_NOINLINE void tile_row_calm(const uint8_t *L, int lw, int lh, int ty
     const int y1 = y0 + TILE < lh ? y0 + TILE : lh;
     const int h = y1 - y0, vpairs = h / 2;
     const unsigned span = 2u * delta_lim;
-    for (int tx = 0; tx < tw; tx++) {
+    int tx = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD) && \
+    defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if (h == 4 && delta_lim <= 255) {
+        const uint8_t *row0 = L + (size_t)y0 * lw, *row1 = row0 + lw, *row2 = row1 + lw, *row3 = row2 + lw;
+        const uint8x16_t vlim = vdupq_n_u8((uint8_t)delta_lim), vone = vdupq_n_u8(1);
+        static const uint8_t tot4[4] = {16, 16, 16, 16};
+        for (; tx + 4 <= tw && 4 * tx + 16 <= lw; tx += 4) {
+            const int x = 4 * tx;
+            uint8x16_t r0 = vld1q_u8(row0 + x), r1 = vld1q_u8(row1 + x);
+            uint8x16_t r2 = vld1q_u8(row2 + x), r3 = vld1q_u8(row3 + x);
+            uint8x16_t h01 = vandq_u8(vcleq_u8(vabdq_u8(vuzp1q_u8(r0, r1), vuzp2q_u8(r0, r1)), vlim), vone);
+            uint8x16_t h23 = vandq_u8(vcleq_u8(vabdq_u8(vuzp1q_u8(r2, r3), vuzp2q_u8(r2, r3)), vlim), vone);
+            uint8x8_t hsum = vadd_u8(vadd_u8(vget_low_u8(h01), vget_high_u8(h01)),
+                                     vadd_u8(vget_low_u8(h23), vget_high_u8(h23)));
+            hsum = vpadd_u8(hsum, hsum);
+            uint8x16_t v01 = vandq_u8(vcleq_u8(vabdq_u8(r0, r1), vlim), vone);
+            uint8x16_t v23 = vandq_u8(vcleq_u8(vabdq_u8(r2, r3), vlim), vone);
+            uint8x16_t vs8 = vpaddq_u8(vaddq_u8(v01, v23), vdupq_n_u8(0));
+            uint8x8_t vsum = vpadd_u8(vget_low_u8(vs8), vget_low_u8(vs8));
+            uint32_t out4 = vget_lane_u32(vreinterpret_u32_u8(vadd_u8(hsum, vsum)), 0);
+            memcpy(calm + tx, &out4, 4);
+            memcpy(tot + tx, tot4, 4);
+        }
+    }
+#endif
+    for (; tx < tw; tx++) {
         const int x0 = tx * TILE;
         const int x1 = x0 + TILE < lw ? x0 + TILE : lw;
         const int w = x1 - x0, hpairs = w / 2;
@@ -2691,7 +2920,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
     const int half = ctx->level_half && !shadow, hw2 = (lw + 1) / 2, hh2 = (lh + 1) / 2;
     const size_t hs = (size_t)(lw / 2 + 67);
     uint8_t *const hmin = ctx->scratch->half, *const hmax = hmin + 8 * hs, *const hthr = hmax + 8 * hs;
-    uint8_t *const htile = hthr + 2 * hs, *const hfloor = htile + hs, *const hlo = hfloor + hs, *const hhi = hlo + hs;
+    uint8_t *const hlo = hthr + 2 * hs, *const hhi = hlo + hs;
     if (half)
         for (int r = ty0 > 0 ? 2 * ty0 - 2 : 0; r < 2 * ty0 + 2 && r < hh2; r++)
             half_row_minmax(L, lw, lh, r, hmin + (r & 7) * hs, hmax + (r & 7) * hs);
@@ -2739,18 +2968,22 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
         nlo[0] = nlo[1], nhi[0] = nhi[1], nlo[tw + 1] = nlo[tw], nhi[tw + 1] = nhi[tw];
         const uint8_t rfloor = ctx->rescue_floor ? ctx->rescue_floor : 255;
         uint8_t any = 0, high_floor = 0;
-        for (int tx = 0; tx < tw; tx++) {
-            uint8_t l = nlo[tx + 1], h = nhi[tx + 1];
-            l = nlo[tx] < l ? nlo[tx] : l;
-            l = nlo[tx + 2] < l ? nlo[tx + 2] : l;
-            h = nhi[tx] > h ? nhi[tx] : h;
-            h = nhi[tx + 2] > h ? nhi[tx + 2] : h;
-            /* Boyer-Moore-style skip: a flat neighbourhood cannot hold a tag edge, so its
-             * threshold is 0 and no sample can fall below it. */
-            uint8_t t = (uint8_t)(h - l) >= fl[tx] && (uint8_t)(h - l) >= contrast_min ? (uint8_t)(shadow ? l + ((h - l + 2) >> 2) : (l + h + 1) >> 1) : 0;
-            tt[tx] = t;
-            any |= t;
-            high_floor |= fl[tx] > rfloor;
+        if (!shadow) {
+            const unsigned flags_t = tile_row_threshold_plain(nlo, nhi, fl, tt, tw, contrast_min, rfloor);
+            any = (uint8_t)(flags_t & 1u);
+            high_floor = (uint8_t)((flags_t >> 1) & 1u);
+        } else {
+            for (int tx = 0; tx < tw; tx++) {
+                uint8_t l = nlo[tx + 1], h = nhi[tx + 1];
+                l = nlo[tx] < l ? nlo[tx] : l;
+                l = nlo[tx + 2] < l ? nlo[tx + 2] : l;
+                h = nhi[tx] > h ? nhi[tx] : h;
+                h = nhi[tx + 2] > h ? nhi[tx + 2] : h;
+                uint8_t t = (uint8_t)(h - l) >= fl[tx] && (uint8_t)(h - l) >= contrast_min ? (uint8_t)(l + ((h - l + 2) >> 2)) : 0;
+                tt[tx] = t;
+                any |= t;
+                high_floor |= fl[tx] > rfloor;
+            }
         }
         int fl_dirty = 0;
         if (high_floor) {
@@ -2763,25 +2996,12 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
         int y1 = y0 + TILE < lh ? y0 + TILE : lh;
         if (!any) continue; /* no contrast anywhere in this tile row: no dark samples, no runs */
         if (half) {
-            /* Each of the tile row's two half rows: the tile thresholds, capped where the half tile's own 3x3
-             * neighbourhood has the contrast a tile's must have. Bytes only and no branches, so the loops vectorise. */
-            expand2(htile, tt, tw), expand2(hfloor, fl, tw);
             for (int k = 0; k < 2 && 2 * ty + k < hh2; k++) {
                 const int r = 2 * ty + k, up = (r > 0 ? r - 1 : r) & 7, dn = (r + 1 < hh2 ? r + 1 : r) & 7;
-                uint8_t *NAPA_RESTRICT out = hthr + k * hs;
                 min3_max3(hlo + 1, hhi + 1, hmin + up * hs, hmin + (r & 7) * hs, hmin + dn * hs, hmax + up * hs,
                           hmax + (r & 7) * hs, hmax + dn * hs, hw2);
                 hlo[0] = hlo[1], hhi[0] = hhi[1], hlo[hw2 + 1] = hlo[hw2], hhi[hw2 + 1] = hhi[hw2];
-                for (int tx = 0; tx < hw2; tx++) {
-                    uint8_t l = hlo[tx + 1], h = hhi[tx + 1];
-                    l = hlo[tx] < l ? hlo[tx] : l;
-                    l = hlo[tx + 2] < l ? hlo[tx + 2] : l;
-                    h = hhi[tx] > h ? hhi[tx] : h;
-                    h = hhi[tx + 2] > h ? hhi[tx + 2] : h;
-                    const uint8_t c = (uint8_t)(h - l);
-                    const uint8_t cap = c >= hfloor[tx] && c >= contrast_min ? (uint8_t)(h - ((c * NAPA_HALF_CAP) >> 4)) : 255;
-                    out[tx] = cap < htile[tx] ? cap : htile[tx];
-                }
+                half_row_threshold(hlo, hhi, tt, fl, hthr + k * hs, hw2, contrast_min);
             }
         } else {
             expand4(trow, tt, tw);
@@ -2795,16 +3015,16 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
             const int words = (lw + 63) / 64, stride = words + 1;
             for (int y = y0; y < y1; y += 2) {
                 const int has_bottom = y + 1 < y1, side = (y >> 1) & 1;
-                if (half) {
-                    expand2(trow, hthr + ((y - y0) >> 1) * hs, hw2);
-                    memset(trow + lw, 0, (size_t)(4 * tw + 64 - lw));
-                }
                 uint64_t *top = ctx->level_bits + (size_t)y * stride;
-                level_row_bits(ctx, L, lw, lh, y, trow, top);
-                top[words] = 0;
-                if (has_bottom) {
-                    level_row_bits(ctx, L, lw, lh, y + 1, trow, top + stride);
-                    top[stride + words] = 0;
+                if (half) {
+                    level_pair_bits_half(ctx, L, lw, lh, y, has_bottom, hthr + ((y - y0) >> 1) * hs, top, stride);
+                } else {
+                    level_row_bits(ctx, L, lw, lh, y, trow, top);
+                    top[words] = 0;
+                    if (has_bottom) {
+                        level_row_bits(ctx, L, lw, lh, y + 1, trow, top + stride);
+                        top[stride + words] = 0;
+                    }
                 }
                 int32_t *rank = ctx->scratch->pair_rank + (size_t)side * (lw / 2 + 2);
                 const int32_t *prank = prev_y == y - 1 ? ctx->scratch->pair_rank + (size_t)(side ^ 1) * (lw / 2 + 2) : NULL;
