@@ -2410,15 +2410,15 @@ static NAPA_FORCE_INLINE int index_pair(const label_context *ctx, int lw, int lh
 
 /* The positions of mask's set bits (index_edges' edges), in order, without a branch per edge: eight
  * at a time, bit 63 stopping count-trailing-zeros on an exhausted word (the spare entries it writes
- * past the edges are overwritten or unused). Returns how many. */
-static NAPA_FORCE_INLINE int decode_edges(const uint64_t *mask, int words, uint16_t *edge, const int hw) {
+ * past the edges are overwritten or unused). Reuses prefix[] from index_pair to avoid recounting bits. */
+static NAPA_FORCE_INLINE int decode_edges(const uint64_t *mask, const int32_t *prefix, int words, uint16_t *edge) {
     const uint64_t stop = (uint64_t)1 << 63;
     int ne = 0;
     for (int w = 0; w < words; w++) {
         uint64_t e = mask[w];
         if (!e) continue;
         uint16_t *o = edge + ne;
-        ne += INDEX_POPCOUNT(hw, e);
+        ne = prefix[w];
         do {
             for (int k = 0; k < 8; k++) {
                 o[k] = (uint16_t)(64 * w + napa_ctz64(e | stop));
@@ -2439,12 +2439,20 @@ static NAPA_FORCE_INLINE void join_above(const label_context *ctx, int c, const 
                                          const int32_t *pprefix, const uint64_t *junction, const int hw) {
     napa_run *R = ctx->runs;
     int32_t *P = ctx->parent;
-    const int f = edges_before(pmask, pprefix, R[c].x0, hw) >> 1;
-    const int g = (edges_before(pmask, pprefix, R[c].x1 + 2, hw) + 1) >> 1;
+    const int x0 = R[c].x0, x1 = R[c].x1;
+    if (!bits_any(junction, x0, x1 + 1)) return;
+    const int f = edges_before(pmask, pprefix, x0, hw) >> 1;
+    const int g = (edges_before(pmask, pprefix, x1 + 2, hw) + 1) >> 1;
+    if (f + 1 == g) {
+        const int a = prank[f];
+        if (P[c] == c) P[c] = P[a];
+        else if (P[c] != P[a]) union_roots(P, a, c);
+        return;
+    }
     for (int k = f; k < g; k++) {
         const int a = prank[k];
-        int lo = R[a].x0 > R[c].x0 ? R[a].x0 : R[c].x0;
-        int hi = (R[a].x1 < R[c].x1 ? R[a].x1 : R[c].x1) + 1;
+        int lo = R[a].x0 > x0 ? R[a].x0 : x0;
+        int hi = (R[a].x1 < x1 ? R[a].x1 : x1) + 1;
         if (!bits_any(junction, lo, hi)) continue;
         if (P[c] == c) P[c] = P[a];
         else if (P[c] != P[a]) union_roots(P, a, c);
@@ -2471,7 +2479,7 @@ static NAPA_FORCE_INLINE int label_row_pair(const label_context *ctx, int lw, in
     if (index_pair(ctx, lw, lh, factor, up, top, bot, has_bottom, words, y, mask, prefix, ft, fb, junction, hw)) {
         uint16_t *edge = ctx->scratch->row_edges;
         int32_t *later = ctx->scratch->pair_rank + 2 * (size_t)(lw / 2 + 2);
-        int ne = decode_edges(mask, words, edge, hw), nlater = 0;
+        int ne = decode_edges(mask, prefix, words, edge), nlater = 0;
         if (ne & 1) edge[ne++] = (uint16_t)lw; /* a run still open at the end of a whole last word */
         for (int k = 0; k < ne; k += 2) {
             const int x0 = edge[k], end = edge[k + 1];
