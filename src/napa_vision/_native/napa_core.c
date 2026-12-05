@@ -7805,13 +7805,26 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
          * came directly from a measured digital raster. */
         double sampled[64];
         const double *soft_grid = grid;
-        if (raster) {
+        double soft_black = black, soft_white = white;
+        if (unresolved && !raster) {
+            /* Soft scoring needs sensor samples, without the compact grid's reconstruction. */
+            double plain_h[9], plain_border[64];
+            square_to_quad(q, plain_h);
+            const int plain_dark = read_border(L, im, plain_h, params->min_contrast, sampled, plain_border,
+                                               &soft_black, &soft_white, NULL);
+            if (plain_dark >= 0 && plain_dark >= min_border(L, params->min_border_cells) - slack) {
+                sample_inner_cells(im, plain_h, W, G, o, center, sampled);
+                soft_grid = sampled;
+            } else {
+                soft_black = black, soft_white = white;
+            }
+        } else if (raster) {
             memcpy(sampled, grid, sizeof sampled);
             sample_inner_cells(im, H, W, G, o, center, sampled);
             soft_grid = sampled;
         }
-        soft_capture(det, q, black, white, soft_grid);
-        blocked_capture(det, q, black, white, soft_grid);
+        soft_capture(det, q, soft_black, soft_white, soft_grid);
+        blocked_capture(det, q, black, white, raster ? soft_grid : grid);
     }
     if (det->grid_probe != NULL) {
         soft_candidate *e = det->grid_probe;

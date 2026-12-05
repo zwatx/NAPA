@@ -1,6 +1,7 @@
 """The soft decoder finds tiny tags, keeps the corner order, and stays out of the way when it's off."""
 
 import ctypes
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -74,6 +75,22 @@ def test_ordinary_results_come_first_and_are_unchanged(options: dict) -> None:
     image, _ = _tiny_tags(103, 3, side=14)
     plain = NapaDetector(max_detections=64, **options).detect(image)
     soft = NapaDetector(soft_decode=True, max_detections=64, **options).detect(image)
+    _assert_ordinary_prefix(plain, soft)
+
+
+def test_ordinary_prefix_with_a_small_soft_read() -> None:
+    # The supplied 8 px tag's ordinary sampling grid is too weak for a hard read.
+    # The soft decoder can still read it from the unadjusted fitted quad.
+    fixture = Path(__file__).with_name("fixtures") / "small-soft-read.png"
+    image = cv2.imread(str(fixture), cv2.IMREAD_GRAYSCALE)
+    width = image.shape[1]
+    image = np.pad(image, ((0, 0), (0, 50)), constant_values=image[0, 0])
+    family = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
+    image[10:46, width + 5 : width + 41] = cv2.aruco.generateImageMarker(family, 42, 36)
+    plain = NapaDetector(min_tag_px=8).detect(image)
+    soft = NapaDetector(min_tag_px=8, soft_decode=True).detect(image)
+    assert [(o.tag_id, o.hamming) for o in plain] == [(42, 0)]
+    assert [(o.tag_id, o.hamming) for o in soft] == [(42, 0), (512, None)]
     _assert_ordinary_prefix(plain, soft)
 
 
