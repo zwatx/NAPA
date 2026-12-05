@@ -362,7 +362,9 @@ typedef struct {
             int y, x0, x1;
             /* Row pairs: x0 = -1 means empty; a negative x1 encodes the union run's end
              * as -x1 - 1 until the last dark sample in that row is resolved. */
-            int pair_y, top_x0, top_x1, bot_x0, bot_x1;
+            int top_x0, top_x1, bot_x0, bot_x1;
+            int16_t pair_y; /* the largest accepted image side fits in a signed 16-bit row */
+            int16_t aspect; /* signed box ratio for normalized extrema, zero for ordinary directions */
         } rows;
         struct {
             int fate; /* candidate stage, retained when the level is redone with neck splitting */
@@ -4797,6 +4799,12 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
         int tried[3] = {0, 0, 0}, got[3] = {0, 0, 0}, retaken = 0;
         const double kept_width_sum = width_sum, kept_side_width = side_width[k];
         const int kept_width_n = width_n, kept_side_widths = side_widths[k];
+        /* Adjacent samples of a straight, uniform edge can have identical fixed-point
+         * profiles. Only the lobe calculation depends exclusively on those samples. */
+        uint32_t profiles[2][(KMAX + 3) & ~3];
+        int previous = 0, cached_left = 0, cached_right = 0;
+        uint32_t cached_peak = 0;
+        double cached_center = 0;
 retake:
         side_crossed = 0;
         if (use_lens) lens_profiles(&lside, fit_a, plane[(k + 1) & 3], margin, dt, np, step, &lprof);
@@ -4815,7 +4823,7 @@ retake:
             } else {
                 bx = a.x + (b.x - a.x) * t, by = a.y + (b.y - a.y) * t;
             }
-            uint32_t prof[(KMAX + 3) & ~3]; /* grey levels in 8.24 fixed point */
+            uint32_t *prof = profiles[previous ^ 1]; /* grey levels in 8.24 fixed point */
             double sx0 = bx - pnx * r_out, sy0 = by - pny * r_out;
             /* Whole profile inside the image: skip per-sample clamping, and step in 16.16 fixed point
              * with 12-bit interpolation weights (1/8192 px); the profile and its gradient stay in fixed
@@ -4848,34 +4856,60 @@ retake:
                 }
             }
             /* outside (white) minus inside (black): the outer border edge is a positive peak. */
-            uint32_t g[KMAX], best = 0;
-            for (int j = 1; j < K - 1; j++) {
-                g[j] = prof[j - 1] > prof[j + 1] ? prof[j - 1] - prof[j + 1] : 0;
-                if (g[j] > best) best = g[j];
-            }
-            if (best == 0 || (double)best < min_g) continue;
-            int bj;
-            if (outermost) {
-                bj = initial_plateau_peak(prof, K, min_g);
-                if (bj < 0 || (double)g[bj] < min_g) continue;
-                best = g[bj];
+            int jl, jr;
+            double cj;
+            uint32_t best;
+            if (cached_peak && prof[K / 2] == profiles[previous][K / 2] &&
+                memcmp(prof, profiles[previous], (size_t)K * sizeof *prof) == 0) {
+                jl = cached_left, jr = cached_right, cj = cached_center, best = cached_peak;
             } else {
-                for (bj = 1; g[bj] != best; bj++) {}
+                uint32_t g[KMAX];
+                best = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+                /* K is 11 or 15. Cover every positive central difference with a
+                 * four-lane saturating subtract; the last vector overlaps the prior
+                 * one so both of its pixel loads stay inside the actual profile. */
+                uint32x4_t max_g = vdupq_n_u32(0);
+                for (int j = 1; j <= K - 5; j += 4) {
+                    uint32x4_t gradient = vqsubq_u32(vld1q_u32(prof + j - 1), vld1q_u32(prof + j + 1));
+                    vst1q_u32(g + j, gradient);
+                    max_g = vmaxq_u32(max_g, gradient);
+                }
+                uint32x4_t tail_g = vqsubq_u32(vld1q_u32(prof + K - 6), vld1q_u32(prof + K - 4));
+                vst1q_u32(g + K - 5, tail_g);
+                best = vmaxvq_u32(vmaxq_u32(max_g, tail_g));
+#else
+                for (int j = 1; j < K - 1; j++) {
+                    g[j] = prof[j - 1] > prof[j + 1] ? prof[j - 1] - prof[j + 1] : 0;
+                    if (g[j] > best) best = g[j];
+                }
+#endif
+                if (best == 0 || (double)best < min_g) continue;
+                int bj;
+                if (outermost) {
+                    bj = initial_plateau_peak(prof, K, min_g);
+                    if (bj < 0 || (double)g[bj] < min_g) continue;
+                    best = g[bj];
+                } else {
+                    for (bj = 1; g[bj] != best; bj++) {}
+                }
+                /* Centre of mass of the positive gradient lobe around the peak. For an area-sampled edge
+                 * this is the edge for an isolated symmetric ramp; trimming or squaring the weights biases
+                 * sharp edges. The lobe ends where the gradient changes sign, and the final window is
+                 * capped below half a cell, so the next payload edge never contributes. */
+                jl = jr = bj;
+                uint32_t floor_weight = best / 20;
+                while (jl > 1 && g[jl - 1] > floor_weight) jl--;
+                while (jr < K - 2 && g[jr + 1] > floor_weight) jr++;
+                int64_t sg = 0, sj = 0;
+                for (int j = jl; j <= jr; j++) {
+                    sg += g[j];
+                    sj += (int64_t)g[j] * j;
+                }
+                cj = sg > 0 ? (double)sj / (double)sg : bj;
+                cached_left = jl, cached_right = jr, cached_center = cj, cached_peak = best;
+                previous ^= 1;
             }
-            /* Centre of mass of the positive gradient lobe around the peak. For an area-sampled edge
-             * this is the edge for an isolated symmetric ramp; trimming or squaring the weights biases
-             * sharp edges. The lobe ends where the gradient changes sign, and the final window is
-             * capped below half a cell, so the next payload edge never contributes. */
-            int jl = bj, jr = bj;
-            uint32_t floor_weight = best / 20;
-            while (jl > 1 && g[jl - 1] > floor_weight) jl--;
-            while (jr < K - 2 && g[jr + 1] > floor_weight) jr++;
-            int64_t sg = 0, sj = 0;
-            for (int j = jl; j <= jr; j++) {
-                sg += g[j];
-                sj += (int64_t)g[j] * j;
-            }
-            double cj = sg > 0 ? (double)sj / (double)sg : bj;
             const double mass_cj = cj;
             double acj = 0;
             int alternate_crossing = 0;
@@ -6271,7 +6305,7 @@ static double sample_tiny_cell(const image_view *im, vec2 p, double gain) {
  * tilted print. If both diagonal midpoints are within a pixel, the perspective
  * term is poorly determined. Project the four corners onto a parallelogram for
  * sampling only, preserving the fitted corners for reporting and refinement. */
-static int tiny_sampling_quad(const vec2 q[4], vec2 sample[4]) {
+static int tiny_sampling_quad(const vec2 q[4], vec2 sample[4], int *oblique) {
     double area = signed_area(q), longest2 = 0;
     for (int k = 0; k < 4; k++) {
         double dx = q[k].x - q[(k + 1) & 3].x, dy = q[k].y - q[(k + 1) & 3].y;
@@ -6281,7 +6315,8 @@ static int tiny_sampling_quad(const vec2 q[4], vec2 sample[4]) {
     const double narrow = 8 * NAPA_SMALL_CELL_PX;
     if (!(area * area < narrow * narrow * longest2)) return 0;
     double dx = q[0].x - q[1].x + q[2].x - q[3].x, dy = q[0].y - q[1].y + q[2].y - q[3].y;
-    if (dx * dx + dy * dy < 4) {
+    *oblique = longest2 > 2 * fabs(area);
+    if (!*oblique && dx * dx + dy * dy < 4) {
         for (int k = 0; k < 4; k++) {
             double fraction = (k & 1) ? 0.25 : -0.25;
             sample[k].x = q[k].x + fraction * dx;
@@ -6306,6 +6341,118 @@ static double payload_midpoint(const family_layout *family, const double *grid, 
     return dark && light ? 0.5 * (black / dark + white / light) : midpoint;
 }
 
+/* Measure the outer black rim where it crosses native rows or columns. Across
+ * a white-to-black transition the intensity sum estimates the white coverage
+ * of two adjacent pixels. Fit a line per side before intersecting the four
+ * lines. Very acute intersections amplify small normal errors. */
+static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 measured[4]) {
+    double nx[4], ny[4], intercept[4];
+    for (int side = 0; side < 4; side++) {
+        const vec2 a = quad[side], b = quad[(side + 1) & 3];
+        int vertical = fabs(b.y - a.y) > fabs(b.x - a.x);
+        double t0 = vertical ? a.y : a.x, t1 = vertical ? b.y : b.x;
+        double z0 = vertical ? a.x : a.y, z1 = vertical ? b.x : b.y;
+        double span = t1 - t0;
+        int along_limit = vertical ? im->h : im->w, across_limit = vertical ? im->w : im->h;
+        if (!(fabs(span) >= 4 && fabs(span) <= 256 &&
+              t0 >= 0 && t1 >= 0 && t0 < along_limit && t1 < along_limit)) return 0;
+        int direction = ((span > 0) != vertical) ? 1 : -1;
+        int step = direction * (vertical ? 1 : im->stride);
+        double sum_t = 0, sum_z = 0, sum_tt = 0, sum_tz = 0;
+        int count = 0, last = (int)floor(fmax(t0, t1) - 1);
+        for (int t = (int)ceil(fmin(t0, t1) + 1); t <= last; t++) {
+            double z = z0 + (t - t0) * (z1 - z0) / span;
+            if (!(z >= 2.5 && z < across_limit - 3.5)) return 0;
+            int center = (int)floor(z + 0.5);
+            const uint8_t *p = im->p + (size_t)(vertical ? t : center) * im->stride + (vertical ? center : t);
+            int v[7];
+            for (int k = 0; k < 7; k++) v[k] = p[(int64_t)(k - 3) * step] ^ (im->invert ? 255 : 0);
+            double white = fmax(v[0], fmax(v[1], v[2])), black = fmin(v[3], fmin(v[4], v[5]));
+            if (white - black < 20) continue;
+            double mid = 0.5 * (white + black);
+            int k = 1;
+            while (k < 5 && v[k + 1] > mid) k++;
+            if (v[k] < mid || v[k + 1] > mid || v[k] == v[k + 1]) continue;
+            double coverage = (v[k] + v[k + 1] - 2 * black) / (white - black);
+            double offset = k - 3.5 + coverage;
+            double along = t - t0, across = center + direction * offset - z0;
+            sum_t += along, sum_z += across, sum_tt += along * along, sum_tz += along * across;
+            count++;
+        }
+        if (count < 3) return 0;
+        double slope = (count * sum_tz - sum_t * sum_z) / (count * sum_tt - sum_t * sum_t);
+        nx[side] = vertical ? 1 : -slope;
+        ny[side] = vertical ? -slope : 1;
+        intercept[side] = z0 - slope * t0 + (sum_z - slope * sum_t) / count;
+    }
+    for (int i = 0; i < 4; i++) {
+        int j = (i + 3) & 3;
+        double det = nx[i] * ny[j] - nx[j] * ny[i];
+        if (fabs(det) < 0.1) return 0;
+        measured[i].x = (intercept[i] * ny[j] - intercept[j] * ny[i]) / det;
+        measured[i].y = (nx[i] * intercept[j] - nx[j] * intercept[i]) / det;
+        if (!(hypot(measured[i].x - quad[i].x, measured[i].y - quad[i].y) * fabs(det) <= 1.5)) return 0;
+    }
+    return 1;
+}
+
+/* Recover cell levels from the original pixels of a foreshortened grid. A pixel
+ * sees a bilinear mixture of four cell centres. Accumulate its least-squares
+ * normal equations locally: each centre couples only to its eight neighbours.
+ * The ordinary interpolated read seeds cells without enough native support. */
+static NAPA_NOINLINE void read_oblique_payload(const image_view *im, const double H[9], double grid[64]) {
+    vec2 a = project(H, 0.5, 0), b = project(H, 0.5, 1);
+    vec2 c = project(H, 0, 0.5), d = project(H, 1, 0.5);
+    double dv = (b.x-a.x)*(b.x-a.x) + (b.y-a.y)*(b.y-a.y);
+    double du = (d.x-c.x)*(d.x-c.x) + (d.y-c.y)*(d.y-c.y);
+    if (fmax(du, dv) < 4 * fmin(du, dv)) return;
+    double x0 = im->w, y0 = im->h, x1 = 0, y1 = 0;
+    for (int k = 0; k < 4; k++) {
+        vec2 p = project(H, k == 1 || k == 2, k >= 2);
+        x0 = fmin(x0, p.x), x1 = fmax(x1, p.x);
+        y0 = fmin(y0, p.y), y1 = fmax(y1, p.y);
+    }
+    if (!(x0 >= 0 && x1 < im->w && y0 >= 0 && y1 < im->h &&
+          (x1 - x0 + 1) * (y1 - y0 + 1) < 8192)) return;
+    double normal[64][9] = {{0}}, observations[64] = {0};
+    int xmin = (int)ceil(x0), xmax = (int)x1, ymin = (int)ceil(y0), ymax = (int)y1;
+    for (int y = ymin; y <= ymax; y++) {
+        for (int x = xmin; x <= xmax; x++) {
+            double ax = H[0] - x * H[6], bx = H[1] - x * H[7];
+            double ay = H[3] - y * H[6], by = H[4] - y * H[7];
+            double dx = x - H[2], dy = y - H[5], det = ax * by - bx * ay;
+            if (fabs(det) <= 1e-10) continue;
+            double u = 8 * (by * dx - bx * dy) / det - 0.5, v = 8 * (ax * dy - ay * dx) / det - 0.5;
+            if (!(u >= 0 && u < 7 && v >= 0 && v < 7)) continue;
+            int col = (int)u, row = (int)v;
+            u -= col, v -= row;
+            double weight[4] = {(1-u)*(1-v), u*(1-v), (1-u)*v, u*v};
+            double level = im->p[(size_t)y * im->stride + x] ^ (im->invert ? 255 : 0);
+            for (int i = 0; i < 4; i++) {
+                int cell = (row + (i >> 1)) * 8 + col + (i & 1);
+                observations[cell] += weight[i] * level;
+                for (int j = 0; j < 4; j++) {
+                    int neighbour = 4 + 3 * ((j >> 1) - (i >> 1)) + (j & 1) - (i & 1);
+                    normal[cell][neighbour] += weight[i] * weight[j];
+                }
+            }
+        }
+    }
+    /* Alternate sweep directions so the solution propagates across the grid
+     * from both ends. Nonzero off-diagonals always refer to in-grid neighbours. */
+    for (int pass = 0; pass < 4; pass++) {
+        for (int n = 0; n < 64; n++) {
+            int cell = (pass & 1) ? 63 - n : n;
+            if (normal[cell][4] < 0.01) continue;
+            double rhs = observations[cell];
+            for (int k = 0; k < 9; k++)
+                if (k != 4 && normal[cell][k] != 0)
+                    rhs -= normal[cell][k] * grid[cell + 8 * (k / 3 - 1) + k % 3 - 1];
+            grid[cell] = rhs / normal[cell][4];
+        }
+    }
+}
+
 /* Decode the tag inside quad q (reordered in place to a consistent winding). `slack` loosens the
  * border and Hamming limits, for a cheap early decode on unrefined corners. Optionally reports each
  * side's border level (side_level), the tag's black and white levels, and its matched code in q's
@@ -6323,7 +6470,12 @@ static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
     const double *center = L->cell_center + o + 1;
     double H[9];
     vec2 sample_quad[4];
-    const int tiny = params->min_tag_px < 16 && W == 8 && G == 8 && tiny_sampling_quad(q, sample_quad);
+    int oblique = 0;
+    const int tiny = params->min_tag_px < 16 && W == 8 && G == 8 && tiny_sampling_quad(q, sample_quad, &oblique);
+    if (oblique) {
+        vec2 measured[4];
+        if (measured_tiny_rim(im, q, measured)) memcpy(sample_quad, measured, sizeof sample_quad);
+    }
     square_to_quad(tiny ? sample_quad : q, H);
     double grid[256];
     double border[64];
@@ -6386,6 +6538,7 @@ static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
         e->black = (float)black, e->white = (float)white, e->order = 1;
         for (int k = 0; k < 64; k++) e->grid[k] = (float)grid[k];
     }
+    if (oblique) read_oblique_payload(im, H, grid);
     /* Sharpen the cell samples, as upstream AprilTag does, to undo blur between neighbouring cells. */
     double unsharpened[256];
     const int guarded = det->recovery_support != NULL;
@@ -6673,11 +6826,34 @@ static int extend_cut_sides(const family_layout *L, const image_view *im, const 
 static const int comp_dirs[16][2] = {{1, 0},  {2, 1},   {1, 1},   {1, 2},  {0, 1},  {-1, 2}, {-1, 1}, {-2, 1},
                                      {-1, 0}, {-2, -1}, {-1, -1}, {-1, -2}, {0, -1}, {1, -2}, {1, -1}, {2, -1}};
 
+/* A nearly edge-on square has two corners whose supporting directions can fall
+ * between ordinary extrema. Measure directions in box-relative coordinates:
+ * stretching the narrow axis spreads those normals out. Store the original
+ * pixel positions so the rough quad and full edge fits stay in image space. */
+static NAPA_NOINLINE void oblique_row_extrema(component *c, int y, int x0, int x1) {
+    int aspect = c->work.rows.aspect;
+    int xscale = aspect > 0 ? aspect : 1, yscale = aspect < 0 ? -aspect : 1;
+    int left = xscale * x0, right = xscale * x1, row = yscale * y;
+    for (int k = 0; k < 16; k++) {
+        int dx = comp_dirs[k][0], dy = comp_dirs[k][1];
+        int value = dx * (dx > 0 ? right : left) + dy * row;
+        if (value > c->extv[k]) {
+            c->extv[k] = value;
+            c->ext[k][0] = dx > 0 ? x1 : x0;
+            c->ext[k][1] = y;
+        }
+    }
+}
+
 /* Fold the blob's current row into its extremes. Every direction's extreme over a row lies at the
  * row's leftmost or rightmost dark sample, so this runs once per row, not once per run. The stores
  * are unconditional selects: a growing blob moves its extremes on most rows, unpredictably. */
 static void comp_flush_row(component *c) {
     int x0 = c->work.rows.x0, x1 = c->work.rows.x1, y = c->work.rows.y;
+    if (c->work.rows.aspect) {
+        oblique_row_extrema(c, y, x0, x1);
+        return;
+    }
     for (int k = 0; k < 16; k++) {
         int x = comp_dirs[k][0] > 0 ? x1 : x0;
         int v = comp_dirs[k][0] * x + comp_dirs[k][1] * y;
@@ -6726,6 +6902,11 @@ static int bits_count_both(const uint64_t *a, const uint64_t *b, int x0, int x1)
  * the bottom row. Per direction the bottom row's value replaces the top row's only when strictly greater, so the
  * winner of the two is the one the two strict updates in raster order would keep. */
 static void comp_flush_two(component *c, int y, int x0t, int x1t, int x0b, int x1b) {
+    if (c->work.rows.aspect) {
+        oblique_row_extrema(c, y, x0t, x1t);
+        oblique_row_extrema(c, y + 1, x0b, x1b);
+        return;
+    }
     for (int k = 0; k < 16; k++) {
         const int dx = comp_dirs[k][0], dy = comp_dirs[k][1];
         const int xt = dx > 0 ? x1t : x0t, xb = dx > 0 ? x1b : x0b;
@@ -6746,6 +6927,12 @@ static void comp_flush_pair(component *c, const uint64_t *bits, int stride) {
         /* The runs read so far fill a rectangle across the component's width.
          * Its first or last row supplies each exact extremum. */
         const int bottom = c->work.rows.y;
+        if (c->work.rows.aspect) {
+            oblique_row_extrema(c, c->miny, c->minx, c->maxx);
+            oblique_row_extrema(c, bottom, c->minx, c->maxx);
+            c->work.rows.pair_y = -1;
+            return;
+        }
         for (int k = 0; k < 16; k++) {
             const int dx = comp_dirs[k][0], dy = comp_dirs[k][1];
             const int x = dx > 0 ? c->maxx : c->minx;
@@ -6912,6 +7099,7 @@ static int propose_piece(napa_detector *det, int32_t r, int n, int lo, int hi, i
     component *c = &det->pieces[n];
     c->count = 0;
     for (int k = 0; k < 16; k++) c->extv[k] = INT32_MIN;
+    c->work.rows.aspect = 0;
     c->work.rows.y = -1;
     c->minx = B[r].minx & ~PIECE_SEEN, c->maxx = B[r].maxx, c->miny = B[r].miny, c->maxy = B[r].maxy;
     det->piece_root[n] = r;
@@ -7033,7 +7221,20 @@ static NAPA_FORCE_INLINE int detection_contains(const napa_detection *d, double 
 /* Return the first distance hit as index+1, keeping the common negative search
  * independent of quad loads and the cold footprint calculation. */
 static NAPA_FORCE_INLINE int first_near(const vec2 *centers, int n, double x, double y, double radius) {
-    for (int i = 0; i < n; i++)
+    int i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+    const float64x2_t xx = vdupq_n_f64(x), yy = vdupq_n_f64(y), rr = vdupq_n_f64(radius);
+    /* Skip four distant centres together, then locate the first hit in scalar order. */
+    for (; sizeof(vec2) == 2 * sizeof(double) && n - i >= 4; i += 4) {
+        double xy[8];
+        memcpy(xy, centers + i, sizeof xy);
+        float64x2x2_t a = vld2q_f64(xy), b = vld2q_f64(xy + 4);
+        uint64x2_t ma = vcltq_f64(vaddq_f64(vabdq_f64(a.val[0], xx), vabdq_f64(a.val[1], yy)), rr);
+        uint64x2_t mb = vcltq_f64(vaddq_f64(vabdq_f64(b.val[0], xx), vabdq_f64(b.val[1], yy)), rr);
+        if (vmaxvq_u32(vreinterpretq_u32_u64(vorrq_u64(ma, mb)))) break;
+    }
+#endif
+    for (; i < n; i++)
         if (fabs(centers[i].x - x) + fabs(centers[i].y - y) < radius) return i + 1;
     return 0;
 }
@@ -8429,8 +8630,11 @@ static int whole_is_extended(int base, int s, int last, int undersized_whole, co
 
 /* An extended shape is kept only if it is compact and filled enough to be a tag. A rectangle of aspect eight has
  * area/perimeter^2 = 2/81. */
-static int extended_shape_rejected(const component *comp, double best_area, double perim_q) {
-    return 81.0 * best_area < 2.0 * perim_q * perim_q || comp->count < 0.2 * best_area;
+static int extended_shape_rejected(const component *comp, double best_area, double perim_q, int slender) {
+    /* For a rectangle with aspect 16, area / perimeter squared is 4/289. */
+    double compactness = slender ? 289.0 * best_area - 4.0 * perim_q * perim_q
+                                 : 81.0 * best_area - 2.0 * perim_q * perim_q;
+    return compactness < 0 || comp->count < 0.2 * best_area;
 }
 
 /* The decode thresholds for a whole candidate: *params, or *strict filled in from it. Short-code families match
@@ -8619,7 +8823,7 @@ static void decode_ahead(const memo_job *j, napa_detector *wd, cand_memo *m, con
                          double best_area, double perim_q, const vec2 rough[4]) {
     const int s = j->s;
     const int extended_shape = whole_is_extended(j->base, s, j->last, 0, comp, bw, bh, best_area);
-    if (extended_shape && extended_shape_rejected(comp, best_area, perim_q)) return; /* the loop stops before decoding */
+    if (extended_shape && extended_shape_rejected(comp, best_area, perim_q, j->params->min_tag_px < 16 && j->det->fam.width == 8)) return; /* the loop stops before decoding */
     napa_params strict_border;
     const napa_params *decode_params = candidate_decode_params(wd, j->params, extended_shape, 0, &strict_border);
     candidate_fit fit;
@@ -8706,7 +8910,7 @@ static void memo_candidates(void *ctx, int index, int worker) {
         double best_area, perim_q;
         if (rough_quad_too_full(&det->fam, comp, m->pick, &best_area, &perim_q)) continue;
         if (whole_is_extended(j->base, j->s, j->last, 0, comp, bw, bh, best_area) &&
-            extended_shape_rejected(comp, best_area, perim_q)) continue;
+            extended_shape_rejected(comp, best_area, perim_q, j->params->min_tag_px < 16 && j->det->fam.width == 8)) continue;
         vec2 rough[4];
         rough_corners(m->pick, j->s, j->sx, j->sy, j->offx, j->offy, rough);
         memo_first_fit(j, m, rough, 0, undersized_whole);
@@ -9738,6 +9942,17 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     if (polish_decoded_corners(det, rview, policy, &q, &correction) < 0) return REFINE_NO_MEMORY;
     *result_view = *rview;
     *result = q.d;
+    if (!q.cut && policy->params->min_tag_px < 16 && W == 8 && det->fam.grid == 8) {
+        vec2 prior[4], sample[4], measured[4];
+        for (int k = 0; k < 4; k++) prior[k] = (vec2){result->corners[2*k], result->corners[2*k+1]};
+        int oblique = 0;
+        if (tiny_sampling_quad(prior, sample, &oblique) && oblique && measured_tiny_rim(rview, prior, measured)) {
+            for (int k = 0; k < 4; k++) {
+                result->corners[2*k] = measured[k].x;
+                result->corners[2*k+1] = measured[k].y;
+            }
+        }
+    }
     return REFINE_ACCEPTED;
 }
 
@@ -10227,7 +10442,13 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         int bw = t_maxx - t_minx + 1, bh = t_maxy - t_miny + 1;
         int big = bw > bh ? bw : bh, small = bw < bh ? bw : bh;
         /* Larger fine-grid wholes are retained below; split pieces keep their size cap. */
-        if (small < min_size || big > max_size || big > 8 * small) {
+        /* At native resolution the short dimension can still carry one sample
+         * per cell when the long side is well outside this scale band. */
+        int slender = config->params->min_tag_px < 16 && W == 8 && s == 1 && !shadow &&
+                      small >= W - 2 && big >= 2 * small;
+        int outside_band = slender ? (big > max_size && small > hi) || big > 16 * small
+                                   : small < min_size || big > max_size || big > 8 * small;
+        if (outside_band) {
             if (big >= 4) TRACE(small < min_size ? 1 : big > max_size ? 2 : 3);
             continue;
         }
@@ -10246,6 +10467,8 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         component *c = &det->cands[level->ncand];
         c->count = 0;
         for (int k = 0; k < 16; k++) c->extv[k] = INT32_MIN;
+        c->work.rows.aspect = config->params->min_tag_px < 16 && W == 8 && !shadow && big >= 4 * small
+                             ? (bh > bw ? big / small : -(big / small)) : 0;
         c->work.rows.y = c->work.rows.pair_y = -1;
         c->minx = t_minx, c->maxx = t_maxx, c->miny = t_miny, c->maxy = t_maxy;
         if (listed) det->cand_run_end[level->ncand] = B[i].count;
@@ -10557,7 +10780,7 @@ static void decode_shape_ahead(const memo_job *j, napa_detector *wd, const compo
     double best_area, perim_q;
     if (rough_quad_too_full(&wd->fam, comp, pick, &best_area, &perim_q)) return;
     const int extended_shape = whole_is_extended(base, s, last, undersized_whole, comp, bw, bh, best_area);
-    if (extended_shape && extended_shape_rejected(comp, best_area, perim_q)) return;
+    if (extended_shape && extended_shape_rejected(comp, best_area, perim_q, config->params->min_tag_px < 16 && wd->fam.width == 8)) return;
     napa_params strict_border;
     const napa_params *decode_params = candidate_decode_params(wd, config->params, extended_shape, undersized_whole,
                                                                &strict_border);
@@ -10852,7 +11075,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
          * proposals use quad-relative fill and compactness; pieces use box-relative area. */
         int low_box_fill = !piece_ready && best_area < 0.3 * bw * bh;
         extended_shape = !piece && whole_is_extended(base, s, last, undersized_whole, &comp, bw, bh, best_area);
-        if ((piece && low_box_fill) || (extended_shape && extended_shape_rejected(&comp, best_area, perim_q))) {
+        if ((piece && low_box_fill) || (extended_shape && extended_shape_rejected(&comp, best_area, perim_q, params->min_tag_px < 16 && det->fam.width == 8))) {
             PROF_MARK(PROF_QUAD);
             TRACE(6);
             *candidate_fate = CANDIDATE_ROUGH_REJECTED;
