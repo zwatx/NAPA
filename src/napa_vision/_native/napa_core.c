@@ -362,8 +362,9 @@ typedef struct {
             int y, x0, x1;
             /* Row pairs: x0 = -1 means empty; a negative x1 encodes the union run's end
              * as -x1 - 1 until the last dark sample in that row is resolved. */
-            int pair_y, top_x0, top_x1, bot_x0, bot_x1;
-            int aspect; /* signed box ratio for extrema in a normalized box, zero for ordinary directions */
+            int top_x0, top_x1, bot_x0, bot_x1;
+            int16_t pair_y; /* the largest accepted image side fits in a signed 16-bit row */
+            int16_t aspect; /* signed box ratio for normalized extrema, zero for ordinary directions */
         } rows;
         struct {
             int fate; /* candidate stage, retained when the level is redone with neck splitting */
@@ -4857,15 +4858,31 @@ retake:
             int jl, jr;
             double cj;
             uint32_t best;
-            if (cached_peak && memcmp(prof, profiles[previous], (size_t)K * sizeof *prof) == 0) {
+            if (cached_peak && prof[K / 2] == profiles[previous][K / 2] &&
+                memcmp(prof, profiles[previous], (size_t)K * sizeof *prof) == 0) {
                 jl = cached_left, jr = cached_right, cj = cached_center, best = cached_peak;
             } else {
                 uint32_t g[KMAX];
                 best = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+                /* K is 11 or 15. Cover every positive central difference with a
+                 * four-lane saturating subtract; the last vector overlaps the prior
+                 * one so both of its pixel loads stay inside the actual profile. */
+                uint32x4_t max_g = vdupq_n_u32(0);
+                for (int j = 1; j <= K - 5; j += 4) {
+                    uint32x4_t gradient = vqsubq_u32(vld1q_u32(prof + j - 1), vld1q_u32(prof + j + 1));
+                    vst1q_u32(g + j, gradient);
+                    max_g = vmaxq_u32(max_g, gradient);
+                }
+                uint32x4_t tail_g = vqsubq_u32(vld1q_u32(prof + K - 6), vld1q_u32(prof + K - 4));
+                vst1q_u32(g + K - 5, tail_g);
+                best = vmaxvq_u32(vmaxq_u32(max_g, tail_g));
+#else
                 for (int j = 1; j < K - 1; j++) {
                     g[j] = prof[j - 1] > prof[j + 1] ? prof[j - 1] - prof[j + 1] : 0;
                     if (g[j] > best) best = g[j];
                 }
+#endif
                 if (best == 0 || (double)best < min_g) continue;
                 int bj;
                 if (outermost) {
@@ -6382,7 +6399,7 @@ static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 meas
  * sees a bilinear mixture of four cell centres. Accumulate its least-squares
  * normal equations locally: each centre couples only to its eight neighbours.
  * The ordinary interpolated read seeds cells without enough native support. */
-static void read_oblique_payload(const image_view *im, const double H[9], double grid[64]) {
+static NAPA_NOINLINE void read_oblique_payload(const image_view *im, const double H[9], double grid[64]) {
     vec2 a = project(H, 0.5, 0), b = project(H, 0.5, 1);
     vec2 c = project(H, 0, 0.5), d = project(H, 1, 0.5);
     double dv = (b.x-a.x)*(b.x-a.x) + (b.y-a.y)*(b.y-a.y);
@@ -6812,7 +6829,7 @@ static const int comp_dirs[16][2] = {{1, 0},  {2, 1},   {1, 1},   {1, 2},  {0, 1
  * between ordinary extrema. Measure directions in box-relative coordinates:
  * stretching the narrow axis spreads those normals out. Store the original
  * pixel positions so the rough quad and full edge fits stay in image space. */
-static void oblique_row_extrema(component *c, int y, int x0, int x1) {
+static NAPA_NOINLINE void oblique_row_extrema(component *c, int y, int x0, int x1) {
     int aspect = c->work.rows.aspect;
     int xscale = aspect > 0 ? aspect : 1, yscale = aspect < 0 ? -aspect : 1;
     int left = xscale * x0, right = xscale * x1, row = yscale * y;
