@@ -560,6 +560,7 @@ struct napa_detector {
     int32_t *regrow_stack; /* regrow_small's fill stack and marks, NAPA_REGROW_WINDOW squared each, made on first use */
     uint16_t *regrow_mark; /* a window pixel is marked when it holds regrow_stamp */
     uint16_t regrow_stamp;
+    int regrow_screens;    /* remaining straight-path exclusions for this pass */
     int regrow_left;       /* regrowths this pass may still make (NAPA_REGROW_BUDGET) */
     int fast_lens_guide;
     int regrow_small_tags; /* napa_set_regrow_small_tags: 0 (the default) never regrows */
@@ -4816,9 +4817,12 @@ static int initial_plateau_peak(const uint32_t *prof, int K, double min_drop) {
     return peak;
 }
 
+static int prefer_coarse_grid(const image_view *im, const vec2 first[4], const vec2 strong[4],
+                              int min_contrast);
+
 /* Fit each side to the outer border edge searched from r_out outside to r_in inside the given quad. Sides taken
  * from the frame edge instead are added to *frame_sides (bit k: side k, from in[k] to in[k + 1]); with frame_sides
- * NULL, a side with no edge fails the fit. outermost: 0 refinement, 1 initial fit. */
+ * NULL, a side with no edge fails the fit. outermost: 0 refinement, 1 initial fit, 2 coarse initial fit. */
 static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in, int min_edge,
                      int outermost, int max_points, double *edge_width, edge_levels *levels, double cells,
                      vec2 alternate[4], vec2 curved[4], vec2 est_lens[4], int *est_ok, double *width_ratio,
@@ -4838,6 +4842,11 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
         cen.y += in[k].y * 0.25;
     }
     double lx[4], ly[4], dx[4], dy[4];
+    double slx[4], sly[4], sdx[4], sdy[4];
+    const int coarse = outermost == 2;
+    /* With coarse native sampling, the threshold outline can move a side
+     * onto a neighbouring edge. Keep both line estimates from these same
+     * profiles until the complete quadrilaterals can be compared. */
     double alx[4], aly[4], adx[4], ady[4];
     double clx[4], cly[4], cdx[4], cdy[4];
     int any_alternate = 0, any_crossed = 0;
@@ -5148,6 +5157,7 @@ retake:
             /* A frame boundary is in pixels, not the lens fit's tangent plane. */
             if (use_lens || frame_sides == NULL || !frame_side(im, a, b, r_out, &lx[k], &ly[k], &dx[k], &dy[k])) return 0;
             *frame_sides |= 1 << k;
+            if (coarse) slx[k] = lx[k], sly[k] = ly[k], sdx[k] = dx[k], sdy[k] = dy[k];
             clx[k] = lx[k], cly[k] = ly[k], cdx[k] = dx[k], cdy[k] = dy[k];
             curves[k].qualified = 0, samples.n[k] = crossing_samples.n[k] = 0;
             side_width[k] = 0, side_widths[k] = 0;
@@ -5201,7 +5211,7 @@ retake:
         }
         double wlo = 0, whi = 0, px0[INITIAL_SIDE_POINTS], py0[INITIAL_SIDE_POINTS], wt0[INITIAL_SIDE_POINTS];
         const int check_strong = outermost && good >= 5 && good <= INITIAL_SIDE_POINTS;
-        if (check_strong) {
+        if (check_strong || coarse) {
             wlo = whi = wt[0];
             for (int i = 0; i < good; i++) {
                 px0[i] = px[i], py0[i] = py[i], wt0[i] = wt[i];
@@ -5254,6 +5264,12 @@ retake:
                 }
             }
         }
+        if (coarse) {
+            for (int i = 0; i < good; i++) wt0[i] *= wt0[i];
+            if (!fit_side_line(px0, py0, wt0, good, reach, &slx[k], &sly[k], &sdx[k], &sdy[k])) {
+                slx[k] = lx[k], sly[k] = ly[k], sdx[k] = dx[k], sdy[k] = dy[k];
+            }
+        }
         if (centred != NULL && !side_crossed) clx[k] = lx[k], cly[k] = ly[k], cdx[k] = dx[k], cdy[k] = dy[k];
         any_crossed |= side_crossed;
         if (alternate != NULL) {
@@ -5278,6 +5294,28 @@ retake:
         }
         double mv = fabs(out[k].x - in[k].x) + fabs(out[k].y - in[k].y);
         if (mv > 4.0 * reach + 2.0) return 0;
+    }
+    if (coarse) {
+        vec2 strong[4];
+        double shift = 0;
+        int complete = 1;
+        for (int k = 0; k < 4; k++) {
+            int j = (k + 3) & 3;
+            double cross = sdx[j] * sdy[k] - sdy[j] * sdx[k];
+            if (fabs(cross) < 0.2) {
+                complete = 0;
+                break;
+            }
+            double t = ((slx[k] - slx[j]) * sdy[k] - (sly[k] - sly[j]) * sdx[k]) / cross;
+            strong[k] = (vec2){slx[j] + t * sdx[j], sly[j] + t * sdy[j]};
+            if (fabs(strong[k].x - in[k].x) + fabs(strong[k].y - in[k].y) > 4 * reach + 2) {
+                complete = 0;
+                break;
+            }
+            shift = fmax(shift, fmax(fabs(strong[k].x - out[k].x), fabs(strong[k].y - out[k].y)));
+        }
+        if (complete && shift > 0.5 && prefer_coarse_grid(im, out, strong, min_edge))
+            memcpy(out, strong, sizeof strong);
     }
     if (use_lens) lens_memo_chain(&lens_view, in, out, plane_out);
     if (centred != NULL) {
@@ -5355,7 +5393,7 @@ static int fit_sides(const image_view *im, const vec2 in[4], vec2 out[4], double
 
 static int fit_initial_sides(const image_view *im, const vec2 in[4], vec2 out[4],
                              double r_out, double r_in, int min_edge, double *width,
-                             double cells, int *frame_sides) {
+                             double cells, int *frame_sides, int coarse) {
     /* A short later side will fail the same fit after sampling earlier sides.
      * Check those lengths before spending profiles; side zero is checked first
      * by the fitter itself. Failed initial-fit outputs are never consumed. */
@@ -5363,6 +5401,9 @@ static int fit_initial_sides(const image_view *im, const vec2 in[4], vec2 out[4]
         double x = in[(k + 1) & 3].x - in[k].x, y = in[(k + 1) & 3].y - in[k].y;
         if (x * x + y * y < 36.0) return 0;
     }
+    if (coarse)
+        return fit_sides_impl(im, in, out, r_out, r_in, min_edge, 2, INITIAL_SIDE_POINTS, width, NULL,
+                              cells, NULL, NULL, NULL, NULL, NULL, frame_sides, NULL);
     return fit_sides_impl(im, in, out, r_out, r_in, min_edge, 1, INITIAL_SIDE_POINTS, width, NULL,
                           cells, NULL, NULL, NULL, NULL, NULL, frame_sides, NULL);
 }
@@ -6090,7 +6131,6 @@ static void grow_quad(const vec2 q[4], double d, vec2 out[4]) {
     }
 }
 
-#ifdef NAPA_LINUX_AARCH64
 /* Cell centres of the standard 8-by-8 grid, in border, ring and payload order. */
 static const double grid8_border_u[64] = {
     0.0625, 0.1875, 0.3125, 0.4375, 0.5625, 0.6875, 0.8125, 0.9375, 0.0625, 0.9375, 0.0625, 0.9375,
@@ -6108,6 +6148,7 @@ static const double grid8_border_v[64] = {
     0.0625, 0.0625, 0.1875, 0.1875, 0.3125, 0.3125, 0.4375, 0.4375, 0.5625, 0.5625, 0.6875, 0.6875,
     0.8125, 0.8125, 0.9375, 0.9375,
 };
+#ifdef NAPA_LINUX_AARCH64
 static const uint8_t grid8_border_index[28] = {
     0, 1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 23,
     24, 31, 32, 39, 40, 47, 48, 55, 56, 57, 58, 59,
@@ -6184,6 +6225,40 @@ static int read_border(const family_layout *L, const image_view *im, const doubl
     int dark = 0;
     for (int i = 0; i < nb; i++) dark += border[i] < thr;
     return dark;
+}
+
+/* Evaluate two independently weighted lines from the same native profiles.
+ * Compare the black rim and the separation of the payload levels before the
+ * first code lookup. No family word is needed to score either grid. */
+static int prefer_coarse_grid(const image_view *im, const vec2 first[4], const vec2 strong[4],
+                              int min_contrast) {
+    double H[2][9], contrast[2], midpoint[2];
+    int count[2];
+    for (int v = 0; v < 2; v++) {
+        double values[64];
+        square_to_quad(v ? strong : first, H[v]);
+        sample_points(im, H[v], grid8_border_u, grid8_border_v, 64, values);
+        double black = median_even(values, 28), white = median_even(values + 28, 36);
+        contrast[v] = white - black;
+        if (contrast[v] < min_contrast) return 0;
+        midpoint[v] = (black + white) * 0.5;
+        count[v] = 0;
+        for (int j = 0; j < 28; j++) count[v] += values[j] < midpoint[v];
+        if (!v && count[v] == 28) return 0;
+    }
+    if (count[1] <= count[0] || count[1] * contrast[1] < count[0] * contrast[0]) return 0;
+    int weak[2] = {0, 0};
+    for (int v = 0; v < 2; v++) {
+        for (int r = 1; r <= 6; r++) for (int c = 1; c <= 6; c++) {
+            vec2 p = project(H[v], (c + 0.5) / 8, (r + 0.5) / 8);
+            double z = sample_bilinear(im, p.x, p.y);
+            weak[v] += fabs(z - midpoint[v]) < contrast[v] / 8;
+        }
+    }
+    /* A corrected word tolerates few ambiguous cells. Require both a more
+     * complete rim and fewer payload centres in the middle quarter of its
+     * measured light range before replacing the ordinary line geometry. */
+    return weak[1] < weak[0] && weak[1] <= 2;
 }
 
 /* The params' min_border_cells counts out of tag36h11's 28 border cells; scale it to the family's. */
@@ -6600,6 +6675,58 @@ static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 meas
         }
     }
     return 1;
+}
+
+/* When the border is narrower than two pixels, the payload bleeds into the
+ * inner edge samples. A nearly axis-aligned side still covers a common
+ * fraction of the outer pixel along its length. Measure that coverage
+ * only if the exterior row is light and the border row is uniform. */
+static int compact_raster_quad(const image_view *im, const vec2 prior[4], vec2 out[4],
+                               double black, double white) {
+    const double contrast = white - black;
+    if (contrast < 20) return 0;
+    memcpy(out, prior, 4 * sizeof *out);
+    int axes = 0;
+    for (int k = 0; k < 4; k++) {
+        int next = (k + 1) & 3;
+        vec2 a = prior[k], b = prior[next];
+        int vertical = fabs(a.y - b.y) > fabs(a.x - b.x);
+        axes |= vertical << k;
+        double t0 = vertical ? a.y : a.x, t1 = vertical ? b.y : b.x;
+        double z0 = vertical ? a.x : a.y, z1 = vertical ? b.x : b.y;
+        if (fabs(z1 - z0) > 2 || fabs(t1 - t0) < 6) return 0;
+        int first = (int)ceil(fmin(t0, t1) + 2), last = (int)floor(fmax(t0, t1) - 2);
+        int z = (int)floor(0.5 * (z0 + z1) + 0.5);
+        int dir = ((t1 > t0) != vertical) ? 1 : -1;
+        if (first < 0 || last >= (vertical ? im->h : im->w) || last - first < 2 ||
+            z < 3 || z >= (vertical ? im->w : im->h) - 3) return 0;
+        int step = dir * (vertical ? 1 : im->stride);
+        double side = 0;
+        /* The outermost substantially inked row can be either neighbour of
+         * the rounded prior. Its adjacent exterior must be a quiet zone. */
+        int found = 0;
+        for (int i = -1; i <= 1 && !found; i++) {
+            int pos = z + i * dir;
+            int lo = 255, hi = 0, outside = 255, inside = 255;
+            for (int t = first; t <= last; t++) {
+                const uint8_t *p = im->p + (size_t)(vertical ? t : pos) * im->stride + (vertical ? pos : t);
+                int mask = im->invert ? 255 : 0, v = *p ^ mask;
+                if (v < lo) lo = v;
+                if (v > hi) hi = v;
+                int o = p[-step] ^ mask, n = p[step] ^ mask;
+                if (o < outside) outside = o;
+                if (n < inside) inside = n;
+            }
+            if (outside < white - 0.1 * contrast || hi - lo > 0.1 * contrast ||
+                lo > white - 0.1 * contrast || inside > black + 0.2 * contrast) continue;
+            side = pos + dir * (fmin(1, fmax(0, (lo - black) / contrast)) - 0.5);
+            found = 1;
+        }
+        if (!found) return 0;
+        if (vertical) out[k].x = out[next].x = side;
+        else out[k].y = out[next].y = side;
+    }
+    return axes == 5 || axes == 10;
 }
 
 /* Recover cell levels from the original pixels of an under-resolved grid. A pixel
@@ -8643,6 +8770,15 @@ static int halve_frame(napa_detector *det, const uint8_t *img, int width, int he
     return 0;
 }
 
+/* A dark straight path to the window edge proves the connected component
+ * will be rejected. Check the far endpoint before walking the path. */
+static int dark_path_to_edge(const uint8_t *seed, int step, int length, int flip, int threshold) {
+    if ((seed[(int64_t)length * step] ^ flip) >= threshold) return 0;
+    for (int i = 1; i < length; i++)
+        if ((seed[(int64_t)i * step] ^ flip) >= threshold) return 0;
+    return 1;
+}
+
 /* A tag only a little bigger than the finest level's sampling can come apart there: its thin black border falls
  * between samples, and the candidate is a fragment of the tag, whose quad fits nothing that reads. Sampling every
  * pixel keeps the border whole. So when a small candidate's code doesn't read, regrow it at full resolution: threshold
@@ -8706,6 +8842,20 @@ static int regrow_small(napa_detector *det, const image_view *view, const vec2 r
             }
     }
     if (seed < 0) return 0;
+    /* Reserve the flood-fill budget for components that can close inside
+     * the window. Bound these cheaper exclusions separately as noisy frames
+     * can have thousands of fragments connected to the background. */
+    if (det->regrow_screens > 0) {
+        int x = seed % w, y = seed / w;
+        const uint8_t *p = base + (size_t)y * view->stride + x;
+        if (dark_path_to_edge(p, -1, x, flip, t) || dark_path_to_edge(p, 1, w - 1 - x, flip, t) ||
+            dark_path_to_edge(p, -view->stride, y, flip, t) ||
+            dark_path_to_edge(p, view->stride, h - 1 - y, flip, t)) {
+            det->regrow_screens--;
+            det->regrow_left++;
+            return 0;
+        }
+    }
     c->boxed_outline = 0;
     c->count = 0;
     c->minx = c->miny = 1 << 30, c->maxx = c->maxy = -1;
@@ -9069,7 +9219,7 @@ static int supported_affine_corner(const image_view *view, const vec2 q[4], doub
 }
 
 static int fit_initial_from_level(const image_view *view, const vec2 rough[4], vec2 fine[4], int s, double scale,
-                                   int min_contrast, double *width, double cells, int *frame_sides, int allow_clipped) {
+                                   int min_contrast, double *width, double cells, int *frame_sides, int allow_clipped, int coarse) {
     double inner = 0.5 * s * scale + 1.0, outer = 1.5 * s * scale + 1.0;
     vec2 corrected[4];
     if (!view->lens && fmax(fabs(rough[2].x - rough[0].x), fabs(rough[2].y - rough[0].y)) >= NAPA_FINAL_POINTS) {
@@ -9079,7 +9229,82 @@ static int fit_initial_from_level(const image_view *view, const vec2 rough[4], v
         outer = fmax(outer, bend);
     }
     return fit_initial_sides(view, rough, fine, outer, inner,
-                             min_contrast, width, cells, frame_sides);
+                             min_contrast, width, cells, frame_sides, coarse);
+}
+
+/* Two disconnected narrow strips of the same tilted rim can overlap in the
+ * image while neither strip spans the printed tag. Score their combined
+ * extrema and both separate extrema on the native image before any fit. */
+static double fragment_rim_support(const napa_detector *det, const image_view *view, const component *c,
+                                   int contrast, int *dark) {
+    int pick[4][2];
+    vec2 rough[4];
+    double H[9], grid[64], border[28], black, white;
+    rough_pick(c, 0, pick);
+    rough_corners(pick, 2, 1, 1, 0, 0, rough);
+    square_to_quad(rough, H);
+    *dark = read_border(&det->fam, view, H, contrast, grid, border, &black, &white, NULL);
+    return *dark > 0 ? *dark * (white - black) : 0;
+}
+
+static void finish_candidate_extrema(component *, const napa_run *, const int32_t *, int, const uint64_t *, int);
+
+enum { FRAGMENT_LOOKAHEAD = 64 };
+
+static void select_fragment_pair(napa_detector *det, const image_view *view, const int *indices, int position,
+                                 int count, int contrast,
+                                 const int32_t *next_run, int stride) {
+    const int index = indices ? indices[position] : position;
+    component *c = &det->cands[index];
+    const int w = c->maxx - c->minx + 1, h = c->maxy - c->miny + 1;
+    const int vertical = h > w, width = vertical ? w : h, length = vertical ? h : w;
+    if (width > 10 || length < 3 * width || length > 64) return;
+
+    /* Root order is raster order. Stop at the end of this strip and bound
+     * the search even on a row crowded with small disconnected markings. */
+    for (int pos = position + 1; pos < count; pos++) {
+        const int j = indices ? indices[pos] : pos;
+        if (j - index > FRAGMENT_LOOKAHEAD) break;
+        component *p = &det->cands[j];
+        if (p->miny > c->maxy + 1) break;
+        const int pw = p->maxx - p->minx + 1, ph = p->maxy - p->miny + 1;
+        const int part_width = vertical ? pw : ph, part_length = vertical ? ph : pw;
+        if (part_width > 10 || part_length < 3 * part_width || part_length > 64) continue;
+        const int overlap_x = (c->maxx < p->maxx ? c->maxx : p->maxx) - (c->minx > p->minx ? c->minx : p->minx) + 1;
+        const int overlap_y = (c->maxy < p->maxy ? c->maxy : p->maxy) - (c->miny > p->miny ? c->miny : p->miny) + 1;
+        const int across = vertical ? overlap_x : overlap_y, along = vertical ? overlap_y : overlap_x;
+        if (2 * across < width || 2 * across < part_width || along <= 0 ||
+            2 * along > length || 2 * along > part_length) continue;
+
+        if (next_run) {
+            if (!c->count) finish_candidate_extrema(c, det->runs, next_run, det->cand_run_end[index], det->level_bits, stride);
+            if (!p->count) finish_candidate_extrema(p, det->runs, next_run, det->cand_run_end[j], det->level_bits, stride);
+        }
+        component merged = *c;
+        if (p->minx < merged.minx) merged.minx = p->minx;
+        if (p->miny < merged.miny) merged.miny = p->miny;
+        if (p->maxx > merged.maxx) merged.maxx = p->maxx;
+        if (p->maxy > merged.maxy) merged.maxy = p->maxy;
+        merged.count += p->count;
+        for (int k = 0; k < 16; k++) {
+            /* comp_flush_row keeps the first extremum in raster order on a tie. */
+            const int earlier = p->ext[k][1] < merged.ext[k][1] ||
+                (p->ext[k][1] == merged.ext[k][1] && p->ext[k][0] < merged.ext[k][0]);
+            if (p->extv[k] > merged.extv[k] || (p->extv[k] == merged.extv[k] && earlier)) {
+                merged.extv[k] = p->extv[k];
+                memcpy(merged.ext[k], p->ext[k], sizeof merged.ext[k]);
+            }
+        }
+        int joined, first, second;
+        const double support = fragment_rim_support(det, view, &merged, contrast, &joined);
+        if (joined < 21) continue; /* At least three quarters of the 28 rim samples must be ink. */
+        const double first_support = fragment_rim_support(det, view, c, contrast, &first);
+        const double second_support = fragment_rim_support(det, view, p, contrast, &second);
+        if (joined > first && joined > second && support > first_support && support > second_support) {
+            *c = merged;
+            return;
+        }
+    }
 }
 
 /* Geometry passed from the early decode into final fitting. It owns no component or queue pointers. */
@@ -9395,7 +9620,23 @@ static void memo_first_fit(const memo_job *j, cand_memo *m, const vec2 rough[4],
     m->edge_w = 0;
     m->fit = (signed char)fit_initial_from_level(j->view, rough, m->fine, j->s, j->smax,
                                                 j->params->min_contrast, &m->edge_w, j->cells, &m->frame_sides,
-                                                j->params->min_tag_px < 16 && j->cells == 8);
+                                                j->params->min_tag_px < 16 && j->cells == 8,
+                                                j->base >= 3 && j->cells == 8 && !piece && !j->shadow);
+}
+
+static void finish_candidate_extrema(component *c, const napa_run *runs, const int32_t *next_run, int tail,
+                                     const uint64_t *bits, int stride) {
+    for (int e = next_run[tail];; e = next_run[e]) {
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+        __builtin_prefetch(&next_run[next_run[e]], 0, 3);
+        __builtin_prefetch(&runs[next_run[e]], 0, 3);
+#endif
+        comp_add_pair_run(c, &runs[e], bits, stride);
+        if (e == tail) break;
+    }
+    comp_flush_pair(c, bits, stride);
+    c->work.candidate.fate = CANDIDATE_UNTRIED;
+    c->work.candidate.piece_count = 0;
 }
 
 /* One index of the pre-pass, for the ordinary candidates (det->cands), as the candidate loop treats them: MEMO_CHUNK
@@ -9420,23 +9661,9 @@ static void memo_candidates(void *ctx, int index, int worker) {
     for (int k = index * chunk; k < end; k++) {
         const int ci = j->order ? j->order[k] : k;
         cand_memo *m = &j->memo[ci];
-        if (j->runs != NULL) {
-            /* The extremes assemble_level_candidates left: this candidate's runs, in the order it would have added them. */
+        if (j->runs != NULL && !j->cands[ci].count) {
             component *c = &j->cands[ci];
-            const int32_t *next_run = j->cand_runs, tail = j->cand_run_end[ci];
-            int32_t e = next_run[tail];
-            for (;;) {
-                const int32_t next = next_run[e];
-#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
-                __builtin_prefetch(&next_run[next], 0, 3);
-                __builtin_prefetch(&j->runs[next], 0, 3);
-#endif
-                comp_add_pair_run(c, &j->runs[e], j->bits, j->bit_stride);
-                if (e == tail) break;
-                e = next;
-            }
-            comp_flush_pair(c, j->bits, j->bit_stride);
-            c->work.candidate.fate = CANDIDATE_UNTRIED, c->work.candidate.piece_count = 0;
+            finish_candidate_extrema(c, j->runs, j->cand_runs, j->cand_run_end[ci], j->bits, j->bit_stride);
         }
         const component *comp = &j->cands[ci];
         m->screen = m->fit = -1;
@@ -10502,14 +10729,19 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     if (polish_decoded_corners(det, rview, policy, &q, &correction) < 0) return REFINE_NO_MEMORY;
     *result_view = *rview;
     *result = q.d;
-    if (!q.cut && policy->params->min_tag_px < 16 && W == 8 && det->fam.grid == 8) {
+    if (!q.cut && (policy->params->min_tag_px < 16 || q.cell < NAPA_SMALL_CELL_PX) && W == 8 && det->fam.grid == 8) {
         vec2 prior[4], sample[4], measured[4];
         for (int k = 0; k < 4; k++) prior[k] = (vec2){result->corners[2*k], result->corners[2*k+1]};
         int oblique = 0;
         int outside = 0;
         for (int k = 0; k < 4; k++) outside += !sample_is_observed(rview, prior[k].x, prior[k].y);
-        if (((tiny_sampling_quad(prior, sample, &oblique, 0) && oblique) || outside == 1) &&
-            measured_tiny_rim(rview, prior, measured, 1)) {
+        /* The small-tag mode already measures compact rims on its refined
+         * grid. Preserve that measurement for its full-resolution proposals. */
+        int raster = policy->params->min_tag_px >= 16 && q.cell < NAPA_SMALL_CELL_PX && !outside &&
+                     compact_raster_quad(rview, prior, measured, q.final_lv.black, q.final_lv.white);
+        if (raster || (policy->params->min_tag_px < 16 &&
+            ((tiny_sampling_quad(prior, sample, &oblique, 0) && oblique) || outside == 1) &&
+            measured_tiny_rim(rview, prior, measured, 1))) {
             for (int k = 0; k < 4; k++) {
                 result->corners[2*k] = measured[k].x;
                 result->corners[2*k+1] = measured[k].y;
@@ -10926,6 +11158,10 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     int32_t *P = det->parent;
     blob_box *B = det->boxes;
     int32_t nroots = 0;
+    int narrow_indices[FRAGMENT_LOOKAHEAD], narrow_count = 0;
+    const int join_fragments = base == 2 && s == 2 && !shadow && !config->shaped &&
+        !config->offx && !config->offy && config->pw == config->view.w && config->ph == config->view.h &&
+        W == 8 && det->fam.cells == 8 && det->fam.grid == 8;
     const int paired = !split && !shadow; /* row-pair runs (label_row_pair) */
     /* With threads, the candidates' extremes may be left to the pre-pass: thread each component's runs into a
      * circular list in run order as they resolve (next run in cand_runs; the tail in the box's count, which only
@@ -11049,6 +11285,10 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         c->work.rows.y = c->work.rows.pair_y = -1;
         c->minx = t_minx, c->maxx = t_maxx, c->miny = t_miny, c->maxy = t_maxy;
         if (listed) det->cand_run_end[level->ncand] = B[i].count;
+        if (join_fragments && small <= 10 && big >= 3 * small && big <= 64) {
+            if (narrow_count < FRAGMENT_LOOKAHEAD) narrow_indices[narrow_count] = level->ncand;
+            narrow_count++;
+        }
         det->slot[i] = level->ncand++;
     }
     if (!level->ncand && !level->npieces) {
@@ -11092,8 +11332,16 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     /* With threads, each candidate's pre-pass job adds its own runs instead (memo_candidates). */
     level->extremes_deferred = listed && level->npieces == 0 && level_pre_pass(det, &config->view, level) &&
         memo_reserve(det, level->ncand);
+    /* Only narrow boxes can participate. Retain their original positions for
+     * the distance bound. A crowded frame uses the same scan over all boxes
+     * without extending the temporary list or dropping a possible pair. */
+    const int *indices = narrow_count <= FRAGMENT_LOOKAHEAD ? narrow_indices : NULL;
+    const int pair_count = indices ? narrow_count : level->ncand;
     if (level->extremes_deferred) {
-        /* fates and piece counts too, once each candidate's extremes are complete */
+        const int stride = (level->lw + 63) / 64 + 1;
+        for (int pos = 0; pos + 1 < pair_count; pos++)
+            select_fragment_pair(det, &config->view, indices, pos, pair_count, config->params->min_contrast,
+                                 det->cand_runs, stride);
     } else if (paired) {
         const uint64_t *bits = det->level_bits;
         const int stride = (level->lw + 63) / 64 + 1;
@@ -11124,9 +11372,13 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     }
     if (!paired) for (int ci = 0; ci < level->ncand; ci++) comp_flush_row(&det->cands[ci]);
     /* All row extrema are complete. Candidates now carry rejection stages and piece counts. */
-    if (!level->extremes_deferred) for (int ci = 0; ci < level->ncand; ci++) {
-        det->cands[ci].work.candidate.fate = CANDIDATE_UNTRIED;
-        det->cands[ci].work.candidate.piece_count = 0;
+    if (!level->extremes_deferred) {
+        for (int pos = 0; pos + 1 < pair_count; pos++)
+            select_fragment_pair(det, &config->view, indices, pos, pair_count, config->params->min_contrast, NULL, 0);
+        for (int ci = 0; ci < level->ncand; ci++) {
+            det->cands[ci].work.candidate.fate = CANDIDATE_UNTRIED;
+            det->cands[ci].work.candidate.piece_count = 0;
+        }
     }
     for (int k = 0; k < level->npieces; k++) {
         det->pieces[k].work.candidate.fate = CANDIDATE_UNTRIED;
@@ -11155,7 +11407,7 @@ static int regrow_and_fit(napa_detector *det, const image_view *view, const napa
     for (int k = 0; k < 4; k++) quad[k].x = pick[k][0] + ox, quad[k].y = pick[k][1] + oy;
     *edge_width = 0;
     return fit_initial_sides(view, quad, fitted, 2.5, 1.5, params->min_contrast, edge_width,
-                             det->fam.cells, NULL);
+                             det->fam.cells, NULL, 0);
 }
 
 static int decode_initial_candidate(napa_detector *det, const image_view *view, const decode_policy *policy,
@@ -11305,7 +11557,8 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
         }
     } else {
         first_fit = fit_initial_from_level(&view, rough, fit.fine, s, smax,
-            params->min_contrast, &fit.edge_w, cells, &fit.frame_sides, params->min_tag_px < 16 && cells == 8);
+            params->min_contrast, &fit.edge_w, cells, &fit.frame_sides, params->min_tag_px < 16 && cells == 8,
+            base >= 3 && cells == 8 && !piece && !shadow);
     }
     if (!first_fit && !piece && !shadow && !extended_shape) {
         int supported_pick[4][2];
@@ -11320,7 +11573,8 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
             if (quiet_zone_passes(&view, supported, 0.5 * s * smax, cells, params->min_contrast, 1, 0)) {
                 fit.edge_w = 0, fit.frame_sides = 0;
                 first_fit = fit_initial_from_level(&view, supported, fit.fine, s, smax,
-                    params->min_contrast, &fit.edge_w, cells, &fit.frame_sides, params->min_tag_px < 16 && cells == 8);
+                    params->min_contrast, &fit.edge_w, cells, &fit.frame_sides, params->min_tag_px < 16 && cells == 8,
+                    base >= 3 && cells == 8);
                 if (first_fit) memcpy(rough, supported, sizeof supported);
             }
         }
@@ -11911,6 +12165,7 @@ static int detect_pass(napa_detector *det, const uint8_t *img, int width, int he
     outputs.touching = outputs.necks;
     det->failed_n = 0;
     det->regrow_left = det->regrow_small_tags ? NAPA_REGROW_BUDGET : 0;
+    det->regrow_screens = det->regrow_left;
     /* Size band in level samples. Adjacent levels overlap (7-24 here is 14-48 one level finer),
      * because a blob's measured extent varies by a sample or two with phase, blur and rotation. */
     const int lo = (7 * W + 4) / 8, hi = NAPA_HI * W / 8;

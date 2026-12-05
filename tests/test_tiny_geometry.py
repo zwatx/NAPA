@@ -94,3 +94,38 @@ def test_five_flipped_cells_on_an_unresolved_print() -> None:
     detector = NapaDetector(min_tag_px=8)
     for turns in range(4):
         assert detector.detect(np.rot90(frame, turns)) == []
+
+
+@pytest.mark.parametrize(
+    ("row", "tag_id", "hamming", "bounds"),
+    [
+        (0, 24, 0, (14.14, 10.87, 24.82, 21.55)),
+        (1, 153, 1, (15.12, 16.937, 25.8, 27.616)),
+        (2, 96, 1, (11.98, 12.943, 22.92, 23.882)),
+    ],
+)
+def test_compact_axis_aligned_rim(row, tag_id, hamming, bounds) -> None:
+    # Independent 40x40 crops from ICRA frames 00013 and 00014.
+    tiles = cv2.imread(str(FIXTURES / "compact-axis-rims.png"), cv2.IMREAD_GRAYSCALE)
+    frame = tiles[40 * row : 40 * (row + 1)]
+    left, top, right, bottom = bounds
+    truth = [[right, bottom], [left, bottom], [left, top], [right, top]]
+    for soft in (False, True):
+        hit = next(hit for hit in NapaDetector(soft_decode=soft).detect(frame) if hit.tag_id == tag_id)
+        assert hit.hamming == hamming
+        assert np.linalg.norm(hit.corners - truth, axis=1).max() < 0.25
+
+
+def test_coarse_profiles_on_oblique_board_tag() -> None:
+    frame = cv2.imread(str(FIXTURES / "coarse-oblique.png"), cv2.IMREAD_GRAYSCALE)
+    for threads in (1, 4):
+        hits = NapaDetector(min_tag_px=32, threads=threads).detect(frame)
+        assert (53, 0) in [(hit.tag_id, hit.hamming) for hit in hits]
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_oblique_rim_split_between_overlapping_fragments(threads) -> None:
+    # Penn Tango Bottom frame 00432. The two narrow strips overlap in projection.
+    frame = cv2.imread(str(FIXTURES / "oblique-fragment-pair.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(threads=threads).detect(frame)
+    assert (45, 2) in [(hit.tag_id, hit.hamming) for hit in hits]
