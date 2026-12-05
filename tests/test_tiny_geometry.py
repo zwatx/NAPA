@@ -15,6 +15,25 @@ def test_resolved_payload_on_tilted_tag() -> None:
     assert hit.tag_id == 339
 
 
+def test_rotated_compact_rim_preserves_payload() -> None:
+    frame = cv2.imread(str(FIXTURES / "compact-449.png"), cv2.IMREAD_GRAYSCALE)
+    (hit,) = NapaDetector(min_tag_px=8).detect(frame)
+    assert (hit.tag_id, hit.hamming) == (449, 0)
+
+
+@pytest.mark.parametrize("side", [11, 13])
+@pytest.mark.parametrize("turns", range(4))
+def test_compact_integer_raster(turns: int, side: int) -> None:
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
+    marker = cv2.aruco.generateImageMarker(dictionary, 123, side)
+    frame = np.pad(np.rot90(marker, turns), 8, constant_values=239)
+    (hit,) = NapaDetector(min_tag_px=8).detect(frame)
+    assert (hit.tag_id, hit.hamming) == (123, 0)
+    far = 7.5 + side
+    corners = np.array([[7.5, 7.5], [far, 7.5], [far, far], [7.5, far]])
+    np.testing.assert_array_equal(hit.corners, np.roll(corners, turns, axis=0))
+
+
 @pytest.mark.parametrize(
     ("tag_id", "truth", "limit"),
     [

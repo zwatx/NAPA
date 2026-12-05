@@ -642,9 +642,6 @@ struct napa_detector {
     size_t level_bits_capacity;
     size_t run_capacity;
     size_t level_capacity;
-    uint8_t *contour_spare;
-    size_t contour_spare_capacity;
-    int contour_pixels_swapped;
     uint8_t *floors; /* tile contrast floor of each noise region, row-major */
     size_t floor_alloc;
     int floor_cols, floor_rows, floor_uniform; /* uniform: every region has the same floor */
@@ -654,8 +651,8 @@ struct napa_detector {
     struct cand_memo *memo; /* threads: each candidate's rough quad, screen and first fit, worked out in parallel per level */
     int32_t *memo_order;    /* memo_capacity entries: the order the pre-pass takes candidates in when decoding ahead */
     size_t memo_capacity;
-    int32_t *cand_runs, *cand_run_head; /* deferred extrema: next run and first run for each candidate */
-    size_t cand_runs_capacity, cand_run_head_capacity;
+    int32_t *cand_runs; /* deferred extrema: next run in each candidate list */
+    size_t cand_runs_capacity;
     /* threads: a second set of level buffers, so the next level can be labelled while this one's pre-pass reads its own
      * (run_set_swap). runs_swapped: the sets are exchanged; each pass starts by swapping them back. */
     struct {
@@ -670,8 +667,8 @@ struct napa_detector {
         struct cand_memo *memo;
         int32_t *memo_order;
         size_t memo_capacity;
-        int32_t *cand_runs, *cand_run_head;
-        size_t cand_runs_capacity, cand_run_head_capacity;
+        int32_t *cand_runs;
+        size_t cand_runs_capacity;
     } spare;
     int runs_swapped;
     /* contrast_floors_raked left the finest level's other rows to rake (rake_rows), alongside the threshold bands */
@@ -1055,10 +1052,10 @@ void napa_destroy(napa_detector *det) {
         return;
     }
     free_workers(det);
-    free(det->memo_order), free(det->cand_runs), free(det->cand_run_head);
+    free(det->memo_order), free(det->cand_runs);
     free(det->spare.runs), free(det->spare.parent), free(det->spare.slot), free(det->spare.boxes), free(det->spare.level_bits);
     scratch_free(&det->spare.scratch);
-    free(det->spare.cands), free(det->spare.memo), free(det->spare.memo_order), free(det->spare.cand_runs), free(det->spare.cand_run_head);
+    free(det->spare.cands), free(det->spare.memo), free(det->spare.memo_order), free(det->spare.cand_runs);
     free(det->dmemo), free(det->whole_index);
     pool_destroy(det->pool);
     free(det->rake_done);
@@ -1066,7 +1063,6 @@ void napa_destroy(napa_detector *det) {
     free(det->floor_hist);
     for (int i = 0; i < 32; i++) free(det->saved[i].tiles);
     free(det->level);
-    free(det->contour_spare);
     free(det->failed);
     free(det->memo);
     free(det->lens_candidates.entries), free(det->lens_wholes.entries);
@@ -1164,15 +1160,20 @@ static void scratch_free(label_scratch *s) {
     free(s->calm);
 }
 
-static int ensure_buffers(napa_detector *det, size_t pixels, size_t tiles, size_t row, size_t max_runs) {
-    /* pixels / row rows of at least (row + 63) / 64 + 1 words. */
-    const size_t bit_words = (row ? pixels / row : 0) * (row / 64 + 2);
+static int reserve_level_bits(napa_detector *det, size_t bit_words) {
     if (bit_words > det->level_bits_capacity) {
         uint64_t *p = (uint64_t *)realloc(det->level_bits, bit_words * sizeof(uint64_t));
         if (p == NULL) return -1;
         det->level_bits = p;
         det->level_bits_capacity = bit_words;
     }
+    return 0;
+}
+
+static int ensure_buffers(napa_detector *det, size_t pixels, size_t tiles, size_t row, size_t max_runs) {
+    /* pixels / row rows of at least (row + 63) / 64 + 1 words. */
+    const size_t bit_words = (row ? pixels / row : 0) * (row / 64 + 2);
+    if (reserve_level_bits(det, bit_words) != 0) return -1;
     if (max_runs > det->run_capacity) {
         void *p;
         if ((p = realloc(det->runs, max_runs * sizeof(napa_run))) == NULL) return -1;
@@ -3413,7 +3414,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
         uint8_t *tt = ctx->scratch->nb_t, *hthr = hmax + 8 * hs;
         if (ctx->contour_tiles) {
             tt = ctx->contour_tiles + (size_t)ty * tw;
-            if (!paired) hthr = ctx->contour_tiles + tile_count + (size_t)(2 * ty) * hs;
+            if (!paired) hthr = (uint8_t *)ctx->level_bits + (size_t)(2 * ty) * hs;
         }
         if (half && !saved && ty + 1 < th && 2 * ty + 3 < hh2) {
             const int a = (2 * ty + 2) & 7, b = (2 * ty + 3) & 7;
@@ -3994,7 +3995,8 @@ static NAPA_NOINLINE int frame_side(const image_view *im, vec2 a, vec2 b, double
 typedef struct {
     double black, white;
     double midpoint[3], independent_midpoint[3], cx, cy, scale;
-    int has_model, model_pending, aligned_payload;
+    int has_model, model_pending;
+    int compact_grid; /* preliminary compact read: shared pixel mixture or exact integer raster */
     unsigned all_border_dark : 1, weak_small_border : 1;
     const family_layout *model_family;
 } edge_levels;
@@ -7142,6 +7144,94 @@ static NAPA_NOINLINE int aligned_payload(const image_view *im, const vec2 q[4], 
     return 1;
 }
 
+enum { COMPACT_GRID_SHARED = 1, COMPACT_GRID_RASTER };
+
+/* For a pixel-aligned, two-level raster, adjacent pixel rows and columns
+ * change only at cell boundaries. Find integer cell centres consistent with
+ * every observed transition. If two compatible raster phases place a centre
+ * on different sides of a transition, the samples are ambiguous. */
+static int raster_centres(int size, uint32_t changes, int centres[8]) {
+    int found = 0;
+    for (int phase = 0; phase < 8; phase++) {
+        int edge[9];
+        uint32_t allowed = 0;
+        for (int k = 0; k <= 8; k++) {
+            edge[k] = (k * size + phase) / 8;
+            allowed |= 1u << edge[k];
+        }
+        if (changes & ~allowed) continue;
+        for (int k = 0; k < 8; k++) {
+            int x = (edge[k] + edge[k + 1] - 1) / 2;
+            if (found) {
+                uint32_t before = (1u << (centres[k] + 1)) - 1;
+                uint32_t after = (1u << (x + 1)) - 1;
+                if (changes & (before ^ after)) return 0;
+            }
+            centres[k] = x;
+        }
+        found = 1;
+    }
+    return found;
+}
+
+static NAPA_NOINLINE int read_compact_raster(const image_view *im, const vec2 q[4], double grid[64],
+                                             double threshold, vec2 bounds[4], int contrast) {
+    int x0 = im->w, y0 = im->h, x1 = -1, y1 = -1;
+    for (int i = 0; i < 4; i++) {
+        vec2 a = q[i], b = q[(i + 1) & 3];
+        if (!(a.x >= 0 && a.x < im->w && a.y >= 0 && a.y < im->h) ||
+            fmin(fabs(a.x - b.x), fabs(a.y - b.y)) >= 1) return 0;
+        if (fabs(a.x - b.x) < fabs(a.y - b.y)) {
+            int edge = (int)ceil(.5 * (a.x + b.x));
+            if (b.y > a.y) x1 = edge - 1;
+            else x0 = edge;
+        } else {
+            int edge = (int)ceil(.5 * (a.y + b.y));
+            if (b.x > a.x) y0 = edge;
+            else y1 = edge - 1;
+        }
+    }
+    int w = x1 - x0 + 1, h = y1 - y0 + 1;
+    if (w < 8 || h < 8 || w > 24 || h > 24 || x0 < 1 || y0 < 1 || x1 >= im->w - 1 || y1 >= im->h - 1) return 0;
+    uint32_t rows[24], columns_changed = 0, rows_changed = 0;
+    const uint8_t *p = im->p + (size_t)y0 * im->stride + x0;
+    int mask = im->invert ? 255 : 0, black = p[0], white = -1;
+    if ((black ^ mask) >= threshold) return 0;
+    for (int y = 0; y < h; y++, p += im->stride) {
+        if (p[0] != black || p[w - 1] != black ||
+            (p[-1] ^ mask) - (black ^ mask) < contrast || (p[w] ^ mask) - (black ^ mask) < contrast) return 0;
+        uint32_t row = 0;
+        for (int x = 0; x < w; x++) {
+            if (p[x] == black) continue;
+            if (white < 0) white = p[x];
+            if (p[x] != white) return 0;
+            row |= 1u << x;
+        }
+        rows[y] = row;
+        if (y && row != rows[y - 1]) rows_changed |= 1u << y;
+        columns_changed |= row ^ (row << 1);
+    }
+    if (rows[0] || rows[h - 1] || white < 0 || (white ^ mask) <= threshold) return 0;
+    const uint8_t *top = im->p + (size_t)(y0 - 1) * im->stride + x0;
+    const uint8_t *bottom = im->p + (size_t)(y1 + 1) * im->stride + x0;
+    for (int x = 0; x < w; x++)
+        if ((top[x] ^ mask) - (black ^ mask) < contrast || (bottom[x] ^ mask) - (black ^ mask) < contrast) return 0;
+    for (int i = 0; i < 4; i++) {
+        bounds[i].x = q[i].x < 0.5 * (x0 + x1) ? x0 - 0.5 : x1 + 0.5;
+        bounds[i].y = q[i].y < 0.5 * (y0 + y1) ? y0 - 0.5 : y1 + 0.5;
+    }
+    int xs[8], ys[8];
+    if (!raster_centres(w, columns_changed, xs) || !raster_centres(h, rows_changed, ys)) return 0;
+    int vertical = fabs(q[1].y - q[0].y) > fabs(q[1].x - q[0].x);
+    for (int r = 1; r < 7; r++) for (int c = 1; c < 7; c++) {
+        int x = vertical ? r : c, y = vertical ? c : r;
+        if ((vertical ? q[3].x : q[1].x) < q[0].x) x = 7 - x;
+        if ((vertical ? q[1].y : q[3].y) < q[0].y) y = 7 - y;
+        grid[8 * r + c] = ((rows[ys[y]] & (1u << xs[x])) ? white : black) ^ mask;
+    }
+    return 1;
+}
+
 /* A clipped quiet ring contains replicated pixels. Use visible ink and paper medians
  * and measure high-frequency noise locally: the mixed second-difference kernel
  * cancels a linear ramp and has L2 norm six. Subtract its amplified median magnitude
@@ -7195,6 +7285,21 @@ static int border_has_gap(const family_layout *L, const double *grid, double thr
     return 0;
 }
 
+static NAPA_NOINLINE void sample_inner_cells(const image_view *im, const double H[9], int W, int G, int o,
+                                             const double *center, double *grid) {
+    double u[256], v[256], val[256];
+    int at[256], n = 0;
+    for (int r = 1 - o; r < W - 1 + o; r++) {
+        for (int c = 1 - o; c < W - 1 + o; c++) {
+            if (o > 0 && r >= 0 && r < W && c >= 0 && c < W && (r == 0 || r == W - 1 || c == 0 || c == W - 1))
+                continue; /* a border cell, already read */
+            u[n] = center[c], v[n] = center[r], at[n++] = (r + o) * G + c + o;
+        }
+    }
+    sample_points(im, H, u, v, n, val);
+    for (int k = 0; k < n; k++) grid[at[k]] = val[k];
+}
+
 /* Decode the tag inside quad q (reordered in place to a consistent winding). `slack` loosens the
  * border and Hamming limits, for a cheap early decode on unrefined corners. Optionally reports each
  * side's border level (side_level), the tag's black and white levels, and its matched code in q's
@@ -7218,6 +7323,23 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     if (oblique) {
         vec2 measured[4];
         if (measured_tiny_rim(im, q, measured, 0)) memcpy(sample_quad, measured, sizeof sample_quad);
+    } else if (tiny) {
+        /* A side crossing sensor rows and columns supplies independent ink
+         * coverage measurements. When all four do, centre the sampling grid
+         * between that rim and the fitted quad. Sides within one native row
+         * or column share pixel phase and keep their existing alignment. */
+        int independent = 1;
+        for (int k = 0; k < 4; k++) {
+            vec2 a = q[k], b = q[(k + 1) & 3];
+            if (fmin(fabs(a.x - b.x), fabs(a.y - b.y)) < 1) independent = 0;
+        }
+        vec2 measured[4];
+        if (independent && measured_tiny_rim(im, q, measured, 1)) {
+            for (int k = 0; k < 4; k++) {
+                sample_quad[k].x += 0.5 * (measured[k].x - sample_quad[k].x);
+                sample_quad[k].y += 0.5 * (measured[k].y - sample_quad[k].y);
+            }
+        }
     }
     square_to_quad(tiny ? sample_quad : q, H);
     double grid[256];
@@ -7255,36 +7377,29 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     if (dark < min_border(L, params->min_border_cells) - slack) return 0;
     /* Every other cell of the grid: the payload, and for families with data outside the quiet ring,
      * that ring and the data around it. */
-    /* Keep the ordinary read on compact prints with at least two native pixels
+    /* Without an exact raster, compact sampling needs help below two native pixels
      * per cell in area. Oblique cells can still be narrow along one axis. */
     const int unresolved = tiny && (oblique || signed_area(q) < W * W * 2);
-    const int calibrated = !weak && unresolved && !oblique && L->nbits == 36 && prior != NULL &&
+    vec2 raster_bounds[4];
+    const int raster = tiny && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
+                       !det->soft_capturing && !det->grid_probe && !det->recovery_support &&
+                       read_compact_raster(im, sample_quad, grid, thr, raster_bounds, params->min_contrast);
+    const int calibrated = !raster && !weak && unresolved && !oblique && L->nbits == 36 && prior != NULL &&
                            params->sharpening_x100 > 0 && det->recovery_support == NULL;
-    if (unresolved && !calibrated) {
+    if (unresolved && !calibrated && !raster) {
         double gain = params->sharpening_x100 / 100.0;
         for (int r = 1; r < 7; r++)
             for (int c = 1; c < 7; c++)
                 grid[8 * r + c] = sample_tiny_cell(im, project(H, center[c], center[r]), gain);
-    } else
+    } else if (!raster) {
 #ifdef NAPA_LINUX_AARCH64
-    if (W == 8 && G == 8 && L->cells == 8.0) {
-        double val[36];
-        sample_points(im, H, grid8_payload_u, grid8_payload_v, 36, val);
-        for (int k = 0; k < 36; k++) grid[grid8_payload_index[k]] = val[k];
-    } else
+        if (W == 8 && G == 8 && L->cells == 8.0) {
+            double val[36];
+            sample_points(im, H, grid8_payload_u, grid8_payload_v, 36, val);
+            for (int k = 0; k < 36; k++) grid[grid8_payload_index[k]] = val[k];
+        } else
 #endif
-    {
-        double u[256], v[256], val[256];
-        int at[256], n = 0;
-        for (int r = 1 - o; r < W - 1 + o; r++) {
-            for (int c = 1 - o; c < W - 1 + o; c++) {
-                if (o > 0 && r >= 0 && r < W && c >= 0 && c < W && (r == 0 || r == W - 1 || c == 0 || c == W - 1))
-                    continue; /* a border cell, already read */
-                u[n] = center[c], v[n] = center[r], at[n++] = (r + o) * G + c + o;
-            }
-        }
-        sample_points(im, H, u, v, n, val);
-        for (int k = 0; k < n; k++) grid[at[k]] = val[k];
+            sample_inner_cells(im, H, W, G, o, center, grid);
     }
     if (o > 0) {
         /* The grid's outermost ring, outside the quiet ring. */
@@ -7307,7 +7422,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         for (int k = 0; k < 64; k++) e->grid[k] = (float)grid[k];
     }
     double binary_threshold = -1;
-    if (unresolved && !calibrated) {
+    if (unresolved && !calibrated && !raster) {
         int confirm = weak && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
                       det->recovery_support == NULL;
         unmix_tiny_payload(im, H, grid, !oblique, black, white, L, prior, confirm ? &binary_threshold : NULL);
@@ -7317,7 +7432,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     const int guarded = det->recovery_support != NULL;
     if (params->sharpening_x100 > 0 || guarded)
         memcpy(unsharpened, grid, sizeof(double) * (size_t)(G * G));
-    if (params->sharpening_x100 > 0 && binary_threshold < 0) {
+    if (!raster && params->sharpening_x100 > 0 && binary_threshold < 0) {
         double k = params->sharpening_x100 / 100.0;
 #ifdef NAPA_LINUX_AARCH64
         if (W == 8 && G == 8) {
@@ -7351,11 +7466,11 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         thr = compact_threshold(L, *prior, unsharpened, grid, black, white, params->min_contrast);
     else if (binary_threshold >= 0)
         thr = binary_threshold;
-    else if (unresolved)
+    else if (unresolved && !raster)
         thr = payload_midpoint(L, grid, thr, !oblique);
-    int aligned = slack && unresolved && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
+    int aligned = !raster && slack && unresolved && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
                   aligned_payload(im, sample_quad, grid, thr, white);
-    if (levels != NULL) levels->aligned_payload = aligned;
+    if (levels != NULL) levels->compact_grid = raster ? COMPACT_GRID_RASTER : aligned ? COMPACT_GRID_SHARED : 0;
     uint64_t code = 0;
     for (int k = 0; k < L->nbits; k++) code = (code << 1) | (grid[L->cell[k]] > thr ? 1u : 0u);
     int max_hamming = params->max_hamming < L->max_hamming ? params->max_hamming : L->max_hamming;
@@ -7448,7 +7563,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     int rot = L->rotations[bi];
     /* Observed grid == rot90(canonical, rot); the canonical top-left sits at corner index (4 - rot) % 4. */
     for (int k = 0; k < 4; k++) {
-        vec2 c = q[(k - rot + 4) & 3];
+        vec2 c = (raster ? raster_bounds : q)[(k - rot + 4) & 3];
         out->corners[2 * k] = c.x;
         out->corners[2 * k + 1] = c.y;
     }
@@ -9610,7 +9725,7 @@ static contour_level contour_level_for(const napa_detector *det) {
 /* Local expansion is measured against the original four-sample tile threshold.
  * Only a changed sample touching the component can change its contour. Reject
  * identical neighbourhoods in two-by-two blocks, the size of a cap tile. */
-static int contour_may_change(const contour_level *det, const component *c, int lw, int lh) {
+static int contour_may_change(const contour_level *det, const component *c, int lw) {
     const int tw = det->contour_width;
     if (det->contour_bit_stride) {
         /* Paired labelling already saved the capped classification. Compare
@@ -9640,7 +9755,7 @@ static int contour_may_change(const contour_level *det, const component *c, int 
         }
         return 0;
     }
-    const uint8_t *caps = det->contour_tiles + (size_t)tw * ((lh + 3) / 4);
+    const uint8_t *caps = (const uint8_t *)det->level_bits;
     const int hx0 = (c->minx - 1) / 2, hx1 = (c->maxx + 1) / 2;
     for (int hy = (c->miny - 1) / 2; hy <= (c->maxy + 1) / 2; hy++) {
         const uint8_t *wide = det->contour_tiles + (size_t)(hy / 2) * tw;
@@ -9823,7 +9938,7 @@ static void choose_contour(const contour_level *det, const image_view *view, com
     const int ox = c->minx > padx ? c->minx - padx : 0, oy = c->miny > pady ? c->miny - pady : 0;
     const int endx = c->maxx + 1 + padx, endy = c->maxy + 1 + pady;
     const int w = (endx < lw ? endx : lw) - ox, h = (endy < lh ? endy : lh) - oy;
-    if (!contour_may_change(det, c, lw, lh)) return;
+    if (!contour_may_change(det, c, lw)) return;
     if (next_run) {
         finish_candidate_extrema(c, det->runs, next_run, head, det->level_bits, stride);
         if (c->count > 512) return;
@@ -9874,7 +9989,7 @@ static void choose_contours(void *arg, int block, int worker) {
     for (int i = block * 8; i < end; i++) {
         component *c = &det->cands[i];
         choose_contour(&job->level, job->view, c, job->contrast, job->deferred ? det->cand_runs : NULL,
-                       job->deferred ? det->cand_run_head[i] : 0, job->stride);
+                       job->deferred ? c->work.rows.x0 : 0, job->stride);
         if (!job->deferred || c->count) {
             c->work.candidate.fate = CANDIDATE_UNTRIED;
             c->work.candidate.piece_count = 0;
@@ -10047,7 +10162,7 @@ typedef struct memo_job {
     int wholes_now;    /* set-aside candidates are worked out now, into dmemo[det->whole_index[ci]] */
     component *cands;  /* the level's candidate set (cand_set_swap) */
     struct cand_memo *memo;
-    const int32_t *cand_runs, *cand_run_head;
+    const int32_t *cand_runs;
     struct memo_job *coarse; /* indices from coarse_from on are the terminal level's (sample_next_level), else NULL */
     int coarse_from;
     const napa_detection *known_out; /* stored detections at pre-pass dispatch */
@@ -10239,7 +10354,7 @@ static void memo_candidates(void *ctx, int index, int worker) {
         cand_memo *m = &j->memo[ci];
         if (j->runs != NULL && !j->cands[ci].count) {
             component *c = &j->cands[ci];
-            finish_candidate_extrema(c, j->runs, j->cand_runs, j->cand_run_head[ci], j->bits, j->bit_stride);
+            finish_candidate_extrema(c, j->runs, j->cand_runs, c->work.rows.x0, j->bits, j->bit_stride);
             if (j->contour.contour_width)
                 choose_contour(&j->contour, j->view, c, j->params->min_contrast, NULL, 0, j->bit_stride);
             c->work.candidate.fate = CANDIDATE_UNTRIED, c->work.candidate.piece_count = 0;
@@ -10850,7 +10965,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
     /* An aligned preliminary read has already estimated the shared pixel
      * mixtures without a dictionary. Its measured bits can label the refined
      * samples. On other weak reads fit binary levels to the native pixels. */
-    int weak = fit_in->early.hamming > policy->decode_params->max_hamming && !fit_in->lv.aligned_payload;
+    int weak = fit_in->early.hamming > policy->decode_params->max_hamming && !fit_in->lv.compact_grid;
     const uint64_t *prior = &fit_in->early_code;
     if (fit_in->early.hamming >= det->fam.max_hamming) prior = NULL;
     const int repair = policy->bit_limit < 0 && !policy->shadow && !policy->piece &&
@@ -11689,7 +11804,7 @@ typedef struct {
 } candidate_level;
 
 static int sample_threshold_level(napa_detector *det, const pass_config *config, const pass_outputs *outputs,
-                                  level_sampling *sampling, candidate_level *level, pass_timer *timer) {
+                                  level_sampling *sampling, candidate_level *level, pass_timer *timer, uint8_t *coarse) {
     image_view view = config->view;
     const napa_params *params = config->params;
     const uint8_t *pimg = config->pimg;
@@ -11726,14 +11841,15 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
             sampling->gray = det->level;
         }
     } else {
+        if (!coarse) coarse = det->level;
         for (int y = 0; y < level->lh; y++) {
             const int step = level->s / sampling->prev_s; /* always 2 */
             const uint8_t *src = sampling->gray + (size_t)(step * y) * sampling->prev_lw;
-            if (sampling->gray == det->level && step == 2) gather2(det->level + (size_t)y * level->lw, src, level->lw);
+            if (sampling->gray == det->level && step == 2) gather2(coarse + (size_t)y * level->lw, src, level->lw);
             /* Unlike owned scratch, an odd borrowed final row has no spare byte. */
-            else gather_row(det->level + (size_t)y * level->lw, src, level->lw, step, det->ssse3);
+            else gather_row(coarse + (size_t)y * level->lw, src, level->lw, step, det->ssse3);
         }
-        sampling->gray = det->level;
+        sampling->gray = coarse;
     }
     sampling->prev_lw = level->lw, sampling->prev_s = level->s;
     PROF_MARK(PROF_RAKE);
@@ -11795,13 +11911,17 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
     if (det->level_half && !sampling->boxed && !view.invert && !config->shaped &&
         pw == view.w && ph == view.h && !config->offx && !config->offy && det->fam.width == 8 && det->fam.grid == 8 && det->fam.cells == 8) {
         det->contour_bit_stride = split ? 0 : (level->lw + 63) / 64 + 1;
-        size_t bytes = tiles;
-        if (split) bytes += (size_t)((level->lh + 1) / 2) * (level->lw / 2 + 67);
-        if (bytes > det->contour_capacity) {
-            uint8_t *p = (uint8_t *)realloc(det->contour_tiles, bytes);
+        /* Split labelling stores inline runs and leaves the paired-row bitmap
+         * idle. Its bytes hold the split contours' half-tile thresholds. */
+        if (split) {
+            size_t caps = (size_t)((level->lh + 1) / 2) * (level->lw / 2 + 67);
+            if (reserve_level_bits(det, (caps + 7) / 8) != 0) return -2;
+        }
+        if (tiles > det->contour_capacity) {
+            uint8_t *p = (uint8_t *)realloc(det->contour_tiles, tiles);
             if (!p) return -2;
             det->contour_tiles = p;
-            det->contour_capacity = bytes;
+            det->contour_capacity = tiles;
         }
         det->contour_width = (level->lw + 3) / 4;
     }
@@ -11869,17 +11989,8 @@ static void cand_set_swap(napa_detector *det) {
     NAPA_SWAP(int32_t *, det->memo_order, det->spare.memo_order);
     NAPA_SWAP(size_t, det->memo_capacity, det->spare.memo_capacity);
     NAPA_SWAP(int32_t *, det->cand_runs, det->spare.cand_runs);
-    NAPA_SWAP(int32_t *, det->cand_run_head, det->spare.cand_run_head);
     NAPA_SWAP(size_t, det->cand_runs_capacity, det->spare.cand_runs_capacity);
-    NAPA_SWAP(size_t, det->cand_run_head_capacity, det->spare.cand_run_head_capacity);
     det->cands_swapped = !det->cands_swapped;
-}
-/* In-place downsampling would overwrite samples an outstanding contour job
- * is reading. Lend the following level its own smaller pixel buffer. */
-static void contour_pixels_swap(napa_detector *det) {
-    NAPA_SWAP(uint8_t *, det->level, det->contour_spare);
-    NAPA_SWAP(size_t, det->level_capacity, det->contour_spare_capacity);
-    det->contour_pixels_swapped = !det->contour_pixels_swapped;
 }
 #undef NAPA_SWAP
 
@@ -11893,6 +12004,7 @@ typedef struct next_level_job {
     level_sampling *sampling;
     candidate_level *level;
     int status, done;
+    uint8_t *pixels; /* coarse scratch borrowed from the preceding level, when contours need its gray pixels */
     /* early: the next level is the terminal one, and its candidates (the spare candidate set) are assembled here too,
      * before this level's detections are known; its pre-pass joins this level's pool (pool_ctx) as job coarse. */
     int early, assembled, memo_ready;
@@ -11925,7 +12037,7 @@ static memo_job memo_job_for(napa_detector *det, const pass_config *config, cons
     j.sx = config->sx, j.sy = config->sy, j.offx = config->offx, j.offy = config->offy, j.smax = config->smax;
     j.cells = det->fam.cells, j.n = n;
     if (level->contours_deferred) j.contour = contour_level_for(det);
-    j.cands = det->cands, j.memo = det->memo, j.cand_runs = det->cand_runs, j.cand_run_head = det->cand_run_head;
+    j.cands = det->cands, j.memo = det->memo, j.cand_runs = det->cand_runs;
     return j;
 }
 
@@ -11950,7 +12062,7 @@ static void order_largest_first(napa_detector *det, int ncand) {
 
 static void sample_next_level(next_level_job *job, int worker) {
     pass_timer timing = {0};
-    job->status = sample_threshold_level(job->det, job->config, job->outputs, job->sampling, job->level, &timing);
+    job->status = sample_threshold_level(job->det, job->config, job->outputs, job->sampling, job->level, &timing, job->pixels);
     if (job->status == 0 && job->early) {
         /* The outputs are this level's starting ones until its loop: assembly drops what they cover now, and
          * keep_uncovered what this level's loop adds. */
@@ -12040,18 +12152,12 @@ static int level_pre_pass(const napa_detector *det, const image_view *view, cons
     return level_pre_pass_possible(det, view, level) && level->ncand >= 2 * MEMO_CHUNK;
 }
 
-/* Room for the candidate run lists (memo_candidates): a next run for each of the level's runs and a head for each of
- * its components. Returns 0 when out of memory. */
+/* One forward link per run. Each retained tail links to itself. */
 static int reserve_run_lists(napa_detector *det, int nruns) {
     if ((size_t)nruns > det->cand_runs_capacity) {
         int32_t *p = (int32_t *)realloc(det->cand_runs, (size_t)nruns * sizeof(int32_t));
         if (p == NULL) return 0;
         det->cand_runs = p, det->cand_runs_capacity = (size_t)nruns;
-    }
-    if ((size_t)nruns > det->cand_run_head_capacity) { /* candidates are at most the components, at most the runs */
-        int32_t *p = (int32_t *)realloc(det->cand_run_head, (size_t)nruns * sizeof(int32_t));
-        if (p == NULL) return 0;
-        det->cand_run_head = p, det->cand_run_head_capacity = (size_t)nruns;
     }
     return 1;
 }
@@ -12089,7 +12195,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     const int paired = !split && !shadow; /* row-pair runs (label_row_pair) */
     /* With threads, the candidates' extremes may be left to the pre-pass: thread each component's runs into a
      * forward list in raster order. Store the first run by root and append at the tail in the box's count.
-     * Candidate selection compacts the heads and closes each retained tail with a self-link. */
+     * Candidate selection consumes each head before replacing its slot with the candidate index. */
     /* A short level can add the extrema as it scans, without building and following run lists. */
     const int listed = paired && level->nruns >= 256 && level_pre_pass_possible(det, &config->view, level) &&
         reserve_run_lists(det, level->nruns);
@@ -12100,7 +12206,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
             int32_t r;
             if (P[i] == i) {
                 r = nroots++;
-                B[r].count = i, det->cand_run_head[r] = i;
+                B[r].count = i, det->slot[r] = i;
                 B[r].minx = R[i].x0, B[r].maxx = R[i].x1;
                 B[r].miny = miny, B[r].maxy = maxy;
             } else {
@@ -12172,6 +12278,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     level->covered_prefix = !split ? (outputs->found < outputs->max_out ? outputs->found : outputs->max_out) : 0;
     const int check_solid = paired && nroots > level->lw && det->fam.fill_limit < 1.0;
     for (int i = 0; i < nroots; i++) {
+        int first_run = listed ? det->slot[i] : 0;
         det->slot[i] = -1;
         if (B[i].count < 0) continue; /* a piece joined into an earlier one */
         int t_minx = B[i].minx, t_maxx = B[i].maxx, t_miny = B[i].miny, t_maxy = B[i].maxy;
@@ -12216,7 +12323,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         c->minx = t_minx, c->maxx = t_maxx, c->miny = t_miny, c->maxy = t_maxy;
         if (listed) {
             next_run[B[i].count] = B[i].count;
-            det->cand_run_head[level->ncand] = det->cand_run_head[i];
+            c->work.rows.x0 = first_run; /* no accumulated row yet: keep the list head here */
         }
         det->slot[i] = level->ncand++;
     }
@@ -12450,6 +12557,14 @@ static int decode_and_refine(napa_detector *det, const image_view *view, const d
     if (out->decoded < 0) return -2;
     PROF_MARK(PROF_DECODE1);
     if (!out->decoded) return 0;
+    /* These four borders and all payload transitions were located on the
+     * native lattice. An exact read already used the measured final corners. */
+    if (!view->lens && !det->has_camera_gamma && fit->lv.compact_grid == COMPACT_GRID_RASTER && fit->early.hamming == 0) {
+        out->refined = REFINE_ACCEPTED;
+        out->confirmed_one_bit = 0;
+        out->d = fit->early;
+        return 0;
+    }
     out->refined = refine_decoded_candidate(det, view, policy, fit, &out->d, &out->view, timer);
     if (out->refined == REFINE_ACCEPTED && policy->bit_limit < 0 && !policy->piece && !policy->shadow &&
         fit->early.hamming > policy->decode_params->max_hamming && !fit->lv.all_border_dark &&
@@ -12718,7 +12833,11 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
              * in this pool too (sample_next_level), in the spare candidate set. */
             const int early = next != NULL && ahead && wholes_all && next->level->last && view.lens == NULL;
             if (early) next->early = 1, next->pool_ctx = &job, job.coarse = &next->coarse, job.coarse_from = jobs;
-            if (next != NULL && level->contours_deferred) contour_pixels_swap(det);
+            /* After assembly, the fine workers read runs and dark bits but no
+             * longer need their parent links. That array has a 32-bit entry per
+             * possible run, ample for the quarter-size coarse raster. The next
+             * gather consumes the raster before labelling reuses the parents. */
+            if (next != NULL && level->contours_deferred) next->pixels = (uint8_t *)det->parent;
             if (next != NULL) run_set_swap(det); /* the job holds this level's buffers; the next level takes the others */
             if (early) cand_set_swap(det);
             pool_run(det->pool, memo_candidates, &job, jobs);
@@ -13134,7 +13253,6 @@ static int detect_pass(napa_detector *det, const uint8_t *img, int width, int he
 
     const pass_config config = {view, params, pimg, pw, ph, pstride, base, lo, hi,
                                 split, watch, shadow, shaped, sx, sy, offx, offy, smax};
-    if (det->contour_pixels_swapped) contour_pixels_swap(det);
     if (det->runs_swapped) run_set_swap(det); /* the finest level always gets the same set, so the spare stays small */
     if (det->cands_swapped) cand_set_swap(det);
     det->dmemo_ready = 0;
@@ -13161,7 +13279,7 @@ start:;
             level.lh = (ph + s - 1) / s;
             level.last = (level.lw < NAPA_LAST * W / 8) || (level.lh < NAPA_LAST * W / 8);
             level.redo = s <= outputs.redone;
-            if (sample_threshold_level(det, &config, &outputs, &sampling, &level, timer) != 0) return -2;
+            if (sample_threshold_level(det, &config, &outputs, &sampling, &level, timer, NULL) != 0) return -2;
         }
         int memo_ready = 0;
         if (assembled_ahead) {
