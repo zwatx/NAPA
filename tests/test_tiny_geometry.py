@@ -221,3 +221,12 @@ def test_offset_border_applies_hamming_limit_after_repair(tag_id, limit, bits) -
     assert (tag_id, bits) in [(hit.tag_id, hit.hamming) for hit in hits]
     if bits:
         assert tag_id not in [hit.tag_id for hit in NapaDetector(max_hamming=0).detect(frame)]
+
+
+@pytest.mark.parametrize("limit", [0, 1, 3])
+def test_internally_exact_candidate_retains_rough_read(limit) -> None:
+    # The 40-pixel crop needs the larger frame's sampling stride.
+    crop = cv2.imread(str(FIXTURES / "gopro-rough-8.png"), cv2.IMREAD_GRAYSCALE)
+    frame = np.pad(crop, 172, constant_values=240)
+    hits = NapaDetector(max_hamming=limit).detect(frame)
+    assert (8, 0) in [(hit.tag_id, hit.hamming) for hit in hits]

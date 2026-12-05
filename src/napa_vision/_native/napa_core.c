@@ -7160,6 +7160,12 @@ static NAPA_NOINLINE double visible_rim_contrast(const image_view *im, const dou
            amplification * select_kth(noise, nn, nn / 2, scratch);
 }
 
+typedef enum {
+    SAMPLE_CALLER_LIMIT,
+    SAMPLE_PROVISIONAL_REPAIR,
+    SAMPLE_INTERNAL_ROUGH
+} sampled_allowance;
+
 /* Decode the tag inside quad q (reordered in place to a consistent winding). `slack` loosens the
  * border and Hamming limits, for a cheap early decode on unrefined corners. Optionally reports each
  * side's border level (side_level), the tag's black and white levels, and its matched code in q's
@@ -7167,7 +7173,7 @@ static NAPA_NOINLINE double visible_rim_contrast(const image_view *im, const dou
  * budget supplies its measured bits as the calibration labels. */
 static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[4],
                                const napa_params *params, int slack, napa_detection *out, double side_level[4],
-                               edge_levels *levels, uint64_t *code_out, const uint64_t *prior, int weak, int provisional_bits) {
+                               edge_levels *levels, uint64_t *code_out, const uint64_t *prior, int weak, sampled_allowance allowance) {
     const family_layout *L = &det->fam;
     const int W = L->width, o = L->outer, G = L->grid;
     if (signed_area(q) < 0) {
@@ -7325,6 +7331,11 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     for (int k = 0; k < L->nbits; k++) code = (code << 1) | (grid[L->cell[k]] > thr ? 1u : 0u);
     int max_hamming = params->max_hamming < L->max_hamming ? params->max_hamming : L->max_hamming;
     int soft = L->soft_hamming > max_hamming ? L->soft_hamming : max_hamming;
+    /* Internally exact-only candidates retain the ordinary caller's rough
+     * allowance. Their measured word must still pass the internal bit limit. */
+    if (allowance == SAMPLE_INTERNAL_ROUGH && params->min_tag_px >= 16 && soft < L->recommended_hamming &&
+        signed_area(q) >= 4.0 * W * W)
+        soft = L->recommended_hamming;
     int best = 64;
     int bi = nearest_code(det, code, (slack ? soft : max_hamming) + slack, &best);
     if (bi < 0 && slack == 0 && params->sharpening_x100 > 0 && L->piece_hamming >= 0) {
@@ -7353,8 +7364,8 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         }
     }
     /* A wider match may guide a border repair only after the ordinary read has had priority. */
-    if (bi < 0 && provisional_bits > max_hamming && !guarded && (!slack || dark == 4 * (W - 1)))
-        bi = nearest_code(det, code, provisional_bits, &best);
+    if (bi < 0 && allowance == SAMPLE_PROVISIONAL_REPAIR && L->recommended_hamming > max_hamming && !guarded && (!slack || dark == 4 * (W - 1)))
+        bi = nearest_code(det, code, L->recommended_hamming + slack, &best);
     /* Ignore settings with no match. All settings that match must agree on
      * the code and orientation. Retain the read with the fewest corrections. */
     if (guarded && (bi < 0 || best > 0)) {
@@ -7428,7 +7439,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
 static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
                        const napa_params *params, int slack, napa_detection *out, double side_level[4],
                        edge_levels *levels, uint64_t *code_out) {
-    return decode_sampled_quad(det, im, q, params, slack, out, side_level, levels, code_out, NULL, 0, 0);
+    return decode_sampled_quad(det, im, q, params, slack, out, side_level, levels, code_out, NULL, 0, SAMPLE_CALLER_LIMIT);
 }
 
 /* Points on the inner edge of the square's border along one side (0 top, v = 0, then clockwise), for the square
@@ -10791,16 +10802,16 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
     int weak = fit_in->early.hamming > policy->decode_params->max_hamming && !fit_in->lv.aligned_payload;
     const uint64_t *prior = &fit_in->early_code;
     if (fit_in->early.hamming >= det->fam.max_hamming) prior = NULL;
-    const int repair_bits = policy->bit_limit < 0 && !policy->shadow && !policy->piece &&
-        !fit_in->lv.all_border_dark && weak && policy->params->min_tag_px >= 16 && att->q.cell >= 2
-        ? det->fam.recommended_hamming : 0;
+    const int repair = policy->bit_limit < 0 && !policy->shadow && !policy->piece &&
+        !fit_in->lv.all_border_dark && weak && policy->params->min_tag_px >= 16 && att->q.cell >= 2 &&
+        policy->decode_params->max_hamming < det->fam.recommended_hamming;
     int decoded_ = decode_sampled_quad(det, rview, att->q.finer, policy->decode_params, 0, &att->q.d,
-                                       att->q.side_level, &att->q.final_lv, &att->code, prior, weak, repair_bits);
+                                       att->q.side_level, &att->q.final_lv, &att->code, prior, weak, repair ? SAMPLE_PROVISIONAL_REPAIR : SAMPLE_CALLER_LIMIT);
     if (decoded_ && (!within_bit_limit(policy, att->q.d.hamming) ||
                      (policy->bit_limit == 1 && (att->q.d.hamming > 0 || att->fit.early.hamming == 0) &&
                       att->q.d.id != att->fit.early.id)))
         decoded_ = 0;
-    const int pending = decoded_ && repair_bits && att->q.d.hamming > policy->decode_params->max_hamming;
+    const int pending = decoded_ && repair && att->q.d.hamming > policy->decode_params->max_hamming;
     if (pending) decoded_ = 0;
     /* The ordinary fit may fail decoding because its edge levels were mixed by blur. Try the independent-light
      * alternate before falling back to centre-of-mass sides. */
@@ -10822,7 +10833,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
             uint64_t alt_code = 0;
             if (move > 0.02 &&
                 decode_sampled_quad(det, rview, alt_q, policy->decode_params, 0, &alt_d, alt_side, &alt_lv,
-                                    &alt_code, prior, weak, 0) &&
+                                    &alt_code, prior, weak, SAMPLE_CALLER_LIMIT) &&
                 alt_d.id == att->fit.early.id && redecode_within_limits(det, policy, alt_d.hamming)) {
                 att->q.d = alt_d;
                 memcpy(att->q.side_level, alt_side, sizeof alt_side);
@@ -10847,7 +10858,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
         vec2 rep[4];
         memcpy(rep, centred, sizeof rep);
         int cok = decode_sampled_quad(det, rview, rep, policy->decode_params, 0, &cd, cside, &clv,
-                                      &ccode, prior, weak, 0);
+                                      &ccode, prior, weak, SAMPLE_CALLER_LIMIT);
         if (cok && (!within_bit_limit(policy, cd.hamming) ||
                     (!undersized && cd.id != att->fit.early.id) ||
                     (policy->bit_limit == 1 && (cd.hamming > 0 || att->fit.early.hamming == 0) &&
@@ -12269,15 +12280,19 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
     memcpy(probe, fit->fine, sizeof probe);
     const int ordinary = decode_params->max_hamming > det->fam.soft_hamming
         ? decode_params->max_hamming : det->fam.soft_hamming;
-    const int lookahead = !policy->piece && !policy->shadow && policy->bit_limit < 0 &&
+    const int internal = ordinary < det->fam.recommended_hamming &&
+        (policy->bit_limit >= 0 || params->max_hamming >= det->fam.recommended_hamming);
+    const int lookahead = !internal && !policy->piece && !policy->shadow && policy->bit_limit < 0 &&
         params->min_tag_px >= 16 && ordinary < det->fam.recommended_hamming &&
-        fabs(signed_area(probe)) >= 4.0 * W * W ? det->fam.recommended_hamming + 2 : 0;
+        fabs(signed_area(probe)) >= 4.0 * W * W;
+    const sampled_allowance rough_allowance = internal ? SAMPLE_INTERNAL_ROUGH : SAMPLE_CALLER_LIMIT;
     candidate_fit reserve;
     /* Preserve the ordinary geometry selection before considering a provisional rough fit. */
     int reserved = decode_sampled_quad(det, view, probe, decode_params, 2, &fit->early, NULL,
-                                       &fit->lv, &fit->early_code, NULL, 0, lookahead);
+                                       &fit->lv, &fit->early_code, NULL, 0,
+                                       lookahead ? SAMPLE_PROVISIONAL_REPAIR : rough_allowance);
     if (reserved) {
-        if (fit->early.hamming <= ordinary + 2) return 1;
+        if (!lookahead || fit->early.hamming <= ordinary + 2) return 1;
         reserve = *fit;
     }
     /* The blob can include the white quiet zone when that margin is darker than the
@@ -12292,7 +12307,8 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
         if (regrown < 0) return -2;
         if (regrown) {
             memcpy(probe, finer, sizeof probe);
-            if (decode_quad(det, view, probe, decode_params, 2, &fit->early, NULL, &fit->lv, &fit->early_code)) {
+            if (decode_sampled_quad(det, view, probe, decode_params, 2, &fit->early, NULL, &fit->lv,
+                                    &fit->early_code, NULL, 0, rough_allowance)) {
                 memcpy(fit->fine, finer, sizeof fit->fine);
                 fit->edge_w = grown_width, fit->reach = 2.0, fit->frame_sides = 0;
                 return 1;
@@ -12349,7 +12365,8 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
             const double r_out = kept > 0 && kept < 4 ? 1.5 * r : r;
             if (fit_sides(view, inner, finer, r_out, r, params->min_contrast, 0, 8, &fit->edge_w, NULL, cells, &rescue_sides)) {
                 memcpy(probe, finer, sizeof probe);
-                if (decode_quad(det, view, probe, decode_params, 2, &fit->early, NULL, &fit->lv, &fit->early_code)) {
+                if (decode_sampled_quad(det, view, probe, decode_params, 2, &fit->early, NULL, &fit->lv,
+                                        &fit->early_code, NULL, 0, rough_allowance)) {
                     memcpy(fit->fine, finer, sizeof fit->fine);
                     fit->reach = r_out;
                     fit->frame_sides = rescue_sides;
