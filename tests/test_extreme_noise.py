@@ -28,14 +28,15 @@ def test_extreme_noise(seed):
     np.testing.assert_allclose(observations[0].corners, corners, atol=1.0)
 
 
-def test_clean_tag_on_extreme_noisy_background():
+@pytest.mark.parametrize("size", [25, 30])
+def test_clean_tag_on_extreme_noisy_background(size):
     # A clean small tag embedded inside an extreme-noise background (sigma 55) must still be rescued even though the
     # surrounding region's boxed noise floor exceeds NAPA_FLOOR_CAP, and threaded runs must match single-threaded.
     rng = np.random.default_rng(42)
     background = 128.0 + rng.normal(0, 55, (241, 321))
     cells = tag_cells(7, quiet_zone_cells=1).astype(float)
-    tile = cv2.resize(cells, (30, 30), interpolation=cv2.INTER_AREA)
-    background[100:130, 140:170] = 88.0 + tile * 80.0 + rng.normal(0, 6, (30, 30))
+    tile = cv2.resize(cells, (size, size), interpolation=cv2.INTER_AREA)
+    background[100 : 100 + size, 140 : 140 + size] = 88.0 + tile * 80.0 + rng.normal(0, 6, tile.shape)
     image = np.clip(background, 0, 255).astype(np.uint8)
     results = []
     for threads in (1, 4):
