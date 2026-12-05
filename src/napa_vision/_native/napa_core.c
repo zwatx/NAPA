@@ -354,8 +354,8 @@ static int suppresses_pieces(int fate) {
 typedef struct {
     int count;
     int minx, maxx, miny, maxy;
-    int ext[16][2]; /* extreme points along the 16 directions of comp_dirs, in angular order */
-    int extv[16];
+    uint16_t ext[16][2]; /* extreme points in angular order, bounded by NAPA_MAX_SIDE */
+    int has_extrema; /* the first sample initializes all sixteen directions */
     /* Row accumulation ends before candidate processing; the two phases share storage. */
     union {
         struct {
@@ -7113,48 +7113,64 @@ static int extend_cut_sides(const family_layout *L, const image_view *im, const 
 /* Directions (dx, dy) whose extreme points seed the rough quad, in clockwise angular order (y points
  * down), about 22.5 degrees apart: a corner lies within about 11 degrees of one of them, so its extreme
  * can't slide far along a shallow side. */
-static const int comp_dirs[16][2] = {{1, 0},  {2, 1},   {1, 1},   {1, 2},  {0, 1},  {-1, 2}, {-1, 1}, {-2, 1},
+static const int16_t comp_dirs[16][2] = {{1, 0},  {2, 1},   {1, 1},   {1, 2},  {0, 1},  {-1, 2}, {-1, 1}, {-2, 1},
                                      {-1, 0}, {-2, -1}, {-1, -1}, {-1, -2}, {0, -1}, {1, -2}, {1, -1}, {2, -1}};
 
-/* A nearly edge-on square has two corners whose supporting directions can fall
- * between ordinary extrema. Measure directions in box-relative coordinates:
- * stretching the narrow axis spreads those normals out. Store the original
- * pixel positions so the rough quad and full edge fits stay in image space. */
-static NAPA_NOINLINE void oblique_row_extrema(component *c, int y, int x0, int x1) {
-    int aspect = c->work.rows.aspect;
+/* Each row supplies one supporting endpoint per direction. Compare two
+ * rows, then compare the winner to the saved point by projecting their
+ * coordinate difference. This needs no separate array of sixteen scores. */
+static inline void update_extrema(component *c, int y, int lx, int rx, int ly, int lx2, int rx2, int aspect) {
     int xscale = aspect > 0 ? aspect : 1, yscale = aspect < 0 ? -aspect : 1;
-    int left = xscale * x0, right = xscale * x1, row = yscale * y;
-    for (int k = 0; k < 16; k++) {
-        int dx = comp_dirs[k][0], dy = comp_dirs[k][1];
-        int value = dx * (dx > 0 ? right : left) + dy * row;
-        if (value > c->extv[k]) {
-            c->extv[k] = value;
-            c->ext[k][0] = dx > 0 ? x1 : x0;
-            c->ext[k][1] = y;
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+    /* In these boxes every difference projected on (dx, dy) fits a halfword:
+     * the largest sum of absolute direction coefficients is three. */
+    if (!aspect && c->maxx - c->minx < 8192 && c->maxy - c->miny < 8192) {
+        for (int k = 0; k < 16; k += 8) {
+            int16x8x2_t dir = vld2q_s16(&comp_dirs[k][0]);
+            uint16x8_t positive = vcgtq_s16(dir.val[0], vdupq_n_s16(0));
+            int16x8_t xt = vbslq_s16(positive, vdupq_n_s16(rx), vdupq_n_s16(lx));
+            int16x8_t yt = vdupq_n_s16(y);
+            if (ly != y) {
+                int16x8_t xb = vbslq_s16(positive, vdupq_n_s16(rx2), vdupq_n_s16(lx2));
+                int16x8_t gain = vmlaq_s16(dir.val[1], dir.val[0], vsubq_s16(xb, xt));
+                uint16x8_t lower = vcgtq_s16(gain, vdupq_n_s16(0));
+                xt = vbslq_s16(lower, xb, xt);
+                yt = vbslq_s16(lower, vdupq_n_s16(ly), yt);
+            }
+            uint16x8x2_t best = {{vreinterpretq_u16_s16(xt), vreinterpretq_u16_s16(yt)}};
+            if (c->has_extrema) {
+                uint16x8x2_t old = vld2q_u16(&c->ext[k][0]);
+                int16x8_t dx = vreinterpretq_s16_u16(vsubq_u16(best.val[0], old.val[0]));
+                int16x8_t dy = vreinterpretq_s16_u16(vsubq_u16(best.val[1], old.val[1]));
+                uint16x8_t up = vcgtq_s16(vmlaq_s16(vmulq_s16(dir.val[0], dx), dir.val[1], dy), vdupq_n_s16(0));
+                best.val[0] = vbslq_u16(up, best.val[0], old.val[0]);
+                best.val[1] = vbslq_u16(up, best.val[1], old.val[1]);
+            }
+            vst2q_u16(&c->ext[k][0], best);
         }
-    }
-}
-
-/* Fold the blob's current row into its extremes. Every direction's extreme over a row lies at the
- * row's leftmost or rightmost dark sample, so this runs once per row, not once per run. The stores
- * are unconditional selects: a growing blob moves its extremes on most rows, unpredictably. */
-static void comp_flush_row(component *c) {
-    int x0 = c->work.rows.x0, x1 = c->work.rows.x1, y = c->work.rows.y;
-    if (c->work.rows.aspect) {
-        oblique_row_extrema(c, y, x0, x1);
+        c->has_extrema = 1;
         return;
     }
+#endif
     for (int k = 0; k < 16; k++) {
-        int x = comp_dirs[k][0] > 0 ? x1 : x0;
-        int v = comp_dirs[k][0] * x + comp_dirs[k][1] * y;
-        int up = v > c->extv[k];
-        c->extv[k] = up ? v : c->extv[k];
-        c->ext[k][0] = up ? x : c->ext[k][0];
-        c->ext[k][1] = up ? y : c->ext[k][1];
+        int dx = comp_dirs[k][0] * xscale, dy = comp_dirs[k][1] * yscale;
+        int x = dx > 0 ? rx : lx, yy = y;
+        int x2 = dx > 0 ? rx2 : lx2;
+        if (dx * (x2 - x) + dy * (ly - y) > 0) x = x2, yy = ly;
+        if (!c->has_extrema || dx * (x - c->ext[k][0]) + dy * (yy - c->ext[k][1]) > 0) {
+            c->ext[k][0] = (uint16_t)x;
+            c->ext[k][1] = (uint16_t)yy;
+        }
     }
+    c->has_extrema = 1;
 }
 
-/* Runs arrive in raster order. extv starts at INT32_MIN and the pending row at -1. */
+static void comp_flush_row(component *c) {
+    int x0 = c->work.rows.x0, x1 = c->work.rows.x1, y = c->work.rows.y;
+    update_extrema(c, y, x0, x1, y, x0, x1, c->work.rows.aspect);
+}
+
+/* Runs arrive in raster order with the pending row initially at -1. */
 static void comp_add_run(component *c, const napa_run *r) {
     if (r->y != c->work.rows.y) {
         if (c->work.rows.y >= 0) comp_flush_row(c);
@@ -7192,22 +7208,7 @@ static int bits_count_both(const uint64_t *a, const uint64_t *b, int x0, int x1)
  * the bottom row. Per direction the bottom row's value replaces the top row's only when strictly greater, so the
  * winner of the two is the one the two strict updates in raster order would keep. */
 static void comp_flush_two(component *c, int y, int x0t, int x1t, int x0b, int x1b) {
-    if (c->work.rows.aspect) {
-        oblique_row_extrema(c, y, x0t, x1t);
-        oblique_row_extrema(c, y + 1, x0b, x1b);
-        return;
-    }
-    for (int k = 0; k < 16; k++) {
-        const int dx = comp_dirs[k][0], dy = comp_dirs[k][1];
-        const int xt = dx > 0 ? x1t : x0t, xb = dx > 0 ? x1b : x0b;
-        const int vt = dx * xt + dy * y, vb = dx * xb + dy * (y + 1);
-        const int lower = vb > vt;
-        const int v = lower ? vb : vt, x = lower ? xb : xt, yy = y + lower;
-        const int up = v > c->extv[k];
-        c->extv[k] = up ? v : c->extv[k];
-        c->ext[k][0] = up ? x : c->ext[k][0];
-        c->ext[k][1] = up ? yy : c->ext[k][1];
-    }
+    update_extrema(c, y, x0t, x1t, y + 1, x0b, x1b, c->work.rows.aspect);
 }
 
 /* Fold the pending row pair into the extremes: its top row, then its bottom row, as comp_add_run's
@@ -7217,18 +7218,11 @@ static void comp_flush_pair(component *c, const uint64_t *bits, int stride) {
         /* The runs read so far fill a rectangle across the component's width.
          * Its first or last row supplies each exact extremum. */
         const int bottom = c->work.rows.y;
-        if (c->work.rows.aspect) {
-            oblique_row_extrema(c, c->miny, c->minx, c->maxx);
-            oblique_row_extrema(c, bottom, c->minx, c->maxx);
-            c->work.rows.pair_y = -1;
-            return;
-        }
         for (int k = 0; k < 16; k++) {
-            const int dx = comp_dirs[k][0], dy = comp_dirs[k][1];
-            const int x = dx > 0 ? c->maxx : c->minx;
-            const int y = dy > 0 ? bottom : c->miny;
-            c->ext[k][0] = x, c->ext[k][1] = y, c->extv[k] = dx * x + dy * y;
+            c->ext[k][0] = (uint16_t)(comp_dirs[k][0] > 0 ? c->maxx : c->minx);
+            c->ext[k][1] = (uint16_t)(comp_dirs[k][1] > 0 ? bottom : c->miny);
         }
+        c->has_extrema = 1;
         c->work.rows.pair_y = -1;
         return;
     }
@@ -7299,11 +7293,9 @@ static NAPA_FORCE_INLINE void comp_add_pair_run(component *c, const napa_run *r,
 }
 
 static double quad_area_pts(int p[4][2]) {
-    double s = 0;
-    for (int k = 0; k < 4; k++) {
-        s += (double)p[k][0] * p[(k + 1) & 3][1] - (double)p[k][1] * p[(k + 1) & 3][0];
-    }
-    return fabs(0.5 * s);
+    int acx = p[2][0] - p[0][0], acy = p[2][1] - p[0][1];
+    int bdx = p[3][0] - p[1][0], bdy = p[3][1] - p[1][1];
+    return 0.5 * fabs((double)((int64_t)acx * bdy - (int64_t)acy * bdx));
 }
 
 /* The component holding piece r, once split_pieces has joined pieces: a joined piece's count holds
@@ -7388,7 +7380,7 @@ static int propose_piece(napa_detector *det, int32_t r, int n, int lo, int hi, i
     if (grow_pieces(det, (size_t)n + 1) != 0) return -1;
     component *c = &det->pieces[n];
     c->count = 0;
-    for (int k = 0; k < 16; k++) c->extv[k] = INT32_MIN;
+    c->has_extrema = 0;
     c->work.rows.aspect = 0;
     c->work.rows.y = -1;
     c->minx = B[r].minx & ~PIECE_SEEN, c->maxx = B[r].maxx, c->miny = B[r].miny, c->maxy = B[r].maxy;
@@ -8523,7 +8515,7 @@ static int regrow_small(napa_detector *det, const image_view *view, const vec2 r
     }
     c->count = 0;
     c->minx = c->miny = 1 << 30, c->maxx = c->maxy = -1;
-    for (int k = 0; k < 16; k++) c->extv[k] = INT32_MIN;
+    c->has_extrema = 0;
     int top = 0;
     stack[top++] = seed, mark[seed] = stamp;
     while (top) {
@@ -8532,10 +8524,7 @@ static int regrow_small(napa_detector *det, const image_view *view, const vec2 r
         c->count++;
         c->minx = x < c->minx ? x : c->minx, c->maxx = x > c->maxx ? x : c->maxx;
         c->miny = y < c->miny ? y : c->miny, c->maxy = y > c->maxy ? y : c->maxy;
-        for (int k = 0; k < 16; k++) {
-            const int v = comp_dirs[k][0] * x + comp_dirs[k][1] * y;
-            if (v > c->extv[k]) c->extv[k] = v, c->ext[k][0] = x, c->ext[k][1] = y;
-        }
+        update_extrema(c, y, x, x, y, x, x, 0);
         for (int dy = -1; dy <= 1; dy++)
             for (int dx = -1; dx <= 1; dx++) {
                 const int j = i + dy * w + dx; /* in the window: x and y aren't on its edge */
@@ -8545,6 +8534,48 @@ static int regrow_small(napa_detector *det, const image_view *view, const vec2 r
     *ox = x0, *oy = y0;
     return 1;
 }
+
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+/* Initial maximum-area quad for boxes up to 128 samples on each axis.
+ * Coordinate differences fit signed bytes and each cross product difference
+ * fits a signed halfword. Keep the first maximum in the scalar search order. */
+static void small_quad_indices(const component *comp, int idx[4]) {
+    /* The 70 ordered choices of four of eight extremes, padded with the last choice. */
+    static const uint8_t quads[9][4][8] = {
+        {{0, 0, 0, 0, 0, 0, 0, 0}, {1, 1, 1, 1, 1, 1, 1, 1}, {2, 2, 2, 2, 2, 3, 3, 3}, {3, 4, 5, 6, 7, 4, 5, 6}},
+        {{0, 0, 0, 0, 0, 0, 0, 0}, {1, 1, 1, 1, 1, 1, 1, 2}, {3, 4, 4, 4, 5, 5, 6, 3}, {7, 5, 6, 7, 6, 7, 7, 4}},
+        {{0, 0, 0, 0, 0, 0, 0, 0}, {2, 2, 2, 2, 2, 2, 2, 2}, {3, 3, 3, 4, 4, 4, 5, 5}, {5, 6, 7, 5, 6, 7, 6, 7}},
+        {{0, 0, 0, 0, 0, 0, 0, 0}, {2, 3, 3, 3, 3, 3, 3, 4}, {6, 4, 4, 4, 5, 5, 6, 5}, {7, 5, 6, 7, 6, 7, 7, 6}},
+        {{0, 0, 0, 1, 1, 1, 1, 1}, {4, 4, 5, 2, 2, 2, 2, 2}, {5, 6, 6, 3, 3, 3, 3, 4}, {7, 7, 7, 4, 5, 6, 7, 5}},
+        {{1, 1, 1, 1, 1, 1, 1, 1}, {2, 2, 2, 2, 2, 3, 3, 3}, {4, 4, 5, 5, 6, 4, 4, 4}, {6, 7, 6, 7, 7, 5, 6, 7}},
+        {{1, 1, 1, 1, 1, 1, 1, 2}, {3, 3, 3, 4, 4, 4, 5, 3}, {5, 5, 6, 5, 5, 6, 6, 4}, {6, 7, 7, 6, 7, 7, 7, 5}},
+        {{2, 2, 2, 2, 2, 2, 2, 2}, {3, 3, 3, 3, 3, 4, 4, 4}, {4, 4, 5, 5, 6, 5, 5, 6}, {6, 7, 6, 7, 7, 6, 7, 7}},
+        {{2, 3, 3, 3, 3, 4, 4, 4}, {5, 4, 4, 4, 5, 5, 5, 5}, {6, 5, 5, 6, 6, 6, 6, 6}, {7, 6, 7, 7, 7, 7, 7, 7}},
+    };
+    uint16x8x4_t even = vld4q_u16(&comp->ext[0][0]);
+    uint8x8_t x = vmovn_u16(even.val[0]), y = vmovn_u16(even.val[1]);
+    const uint8x16_t xy = vcombine_u8(x, y);
+    static const uint8_t lanes[8] = {0,1,2,3,4,5,6,7};
+    uint8x8_t index = vld1_u8(lanes), best_index = index;
+    int16x8_t best = vdupq_n_s16(-1);
+    for (int group = 0; group < 9; group++) {
+        uint8x16_t p[4];
+        for (int j = 0; j < 4; j++) {
+            uint8x8_t t = vld1_u8(quads[group][j]);
+            p[j] = vqtbl1q_u8(xy, vcombine_u8(t, vadd_u8(t, vdup_n_u8(8))));
+        }
+        int8x16_t ac = vreinterpretq_s8_u8(vsubq_u8(p[2], p[0]));
+        int8x16_t bd = vreinterpretq_s8_u8(vsubq_u8(p[3], p[1]));
+        int16x8_t area = vmlsl_s8(vmull_s8(vget_low_s8(ac), vget_high_s8(bd)), vget_high_s8(ac), vget_low_s8(bd));
+        best_index = vbsl_u8(vmovn_u16(vcgtq_s16(area, best)), index, best_index);
+        best = vmaxq_s16(area, best);
+        index = vadd_u8(index, vdup_n_u8(8));
+    }
+    uint8x8_t tied = vmovn_u16(vceqq_s16(best, vdupq_n_s16(vmaxvq_s16(best))));
+    unsigned at = vminv_u8(vorr_u8(vmvn_u8(tied), best_index));
+    for (int j = 0; j < 4; j++) idx[j] = 2 * quads[at / 8][j][at % 8];
+}
+#endif
 
 /* The rough quad of a candidate blob, from its extreme points; shared by the candidate loop and its threaded
  * pre-pass, so both compute it the same way. */
@@ -8556,7 +8587,7 @@ static NAPA_NOINLINE void rough_pick(const component *comp, int undersized_whole
     /* Twice the area (positive, as the extremes run clockwise with y down) is the sum of
      * cross(p[t], p[t + 1]), so moving vertex v to point m changes it by a term linear in m:
      * cross(m, next - prev). Each move is one dot product. */
-    const int(*E)[2] = comp->ext;
+    const uint16_t (*E)[2] = comp->ext;
     /* These extremes already form the bounding rectangle, the largest
      * possible quad. The first maximum in the ordered search starts 0,2,4;
      * its fourth extreme then has to be the top left corner. */
@@ -8571,6 +8602,11 @@ static NAPA_NOINLINE void rough_pick(const component *comp, int undersized_whole
         return;
     }
     int idx[4] = {0, 4, 8, 12};
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+    if (x1 - x0 <= 127 && y1 - y0 <= 127) small_quad_indices(comp, idx);
+    else
+#endif
+    {
     int64_t best2 = -1; /* twice the area: (p2 - p0) x (p3 - p1) */
 #if defined(__aarch64__) && !defined(NAPA_NO_SIMD)
     /* The same 70 quads in the same order, written out: with constant indices the A76 keeps the extremes in registers
@@ -8613,6 +8649,7 @@ static NAPA_NOINLINE void rough_pick(const component *comp, int undersized_whole
         }
     }
 #endif
+    }
     for (int moved = 1, sweep = 0; moved && sweep < 4; sweep++) {
         moved = 0;
         for (int v = 0; v < 4; v++) {
@@ -9020,7 +9057,7 @@ static int grow_contour(const napa_detector *det, const component *c, component 
     *grown = *c;
     grown->count = count;
     grown->work.rows.aspect = 0;
-    for (int k = 0; k < 16; k++) grown->extv[k] = INT32_MIN;
+    grown->has_extrema = 0;
     for (int y = 0; y < h; y++) {
         if (left[y] == w) continue;
         int a = ox + left[y], b = ox + right[y];
@@ -11044,7 +11081,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         }
         component *c = &det->cands[level->ncand];
         c->count = 0;
-        for (int k = 0; k < 16; k++) c->extv[k] = INT32_MIN;
+        c->has_extrema = 0;
         c->work.rows.aspect = config->params->min_tag_px < 16 && W == 8 && !shadow && big >= 4 * small
                              ? (bh > bw ? big / small : -(big / small)) : 0;
         c->work.rows.y = c->work.rows.pair_y = -1;
