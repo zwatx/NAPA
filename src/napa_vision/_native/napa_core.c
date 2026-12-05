@@ -558,6 +558,7 @@ struct napa_detector {
     int32_t *regrow_stack; /* regrow_small's fill stack and marks, NAPA_REGROW_WINDOW squared each, made on first use */
     uint16_t *regrow_mark; /* a window pixel is marked when it holds regrow_stamp */
     uint16_t regrow_stamp;
+    int regrow_screens;    /* remaining straight-path exclusions for this pass */
     int regrow_left;       /* regrowths this pass may still make (NAPA_REGROW_BUDGET) */
     int fast_lens_guide;
     int regrow_small_tags; /* napa_set_regrow_small_tags: 0 (the default) never regrows */
@@ -8369,6 +8370,15 @@ static int halve_frame(napa_detector *det, const uint8_t *img, int width, int he
     return 0;
 }
 
+/* A dark straight path to the window edge proves the connected component
+ * will be rejected. Check the far endpoint before walking the path. */
+static int dark_path_to_edge(const uint8_t *seed, int step, int length, int flip, int threshold) {
+    if ((seed[(int64_t)length * step] ^ flip) >= threshold) return 0;
+    for (int i = 1; i < length; i++)
+        if ((seed[(int64_t)i * step] ^ flip) >= threshold) return 0;
+    return 1;
+}
+
 /* A tag only a little bigger than the finest level's sampling can come apart there: its thin black border falls
  * between samples, and the candidate is a fragment of the tag, whose quad fits nothing that reads. Sampling every
  * pixel keeps the border whole. So when a small candidate's code doesn't read, regrow it at full resolution: threshold
@@ -8432,6 +8442,20 @@ static int regrow_small(napa_detector *det, const image_view *view, const vec2 r
             }
     }
     if (seed < 0) return 0;
+    /* Reserve the flood-fill budget for components that can close inside
+     * the window. Bound these cheaper exclusions separately as noisy frames
+     * can have thousands of fragments connected to the background. */
+    if (det->regrow_screens > 0) {
+        int x = seed % w, y = seed / w;
+        const uint8_t *p = base + (size_t)y * view->stride + x;
+        if (dark_path_to_edge(p, -1, x, flip, t) || dark_path_to_edge(p, 1, w - 1 - x, flip, t) ||
+            dark_path_to_edge(p, -view->stride, y, flip, t) ||
+            dark_path_to_edge(p, view->stride, h - 1 - y, flip, t)) {
+            det->regrow_screens--;
+            det->regrow_left++;
+            return 0;
+        }
+    }
     c->count = 0;
     c->minx = c->miny = 1 << 30, c->maxx = c->maxy = -1;
     for (int k = 0; k < 16; k++) c->extv[k] = INT32_MIN;
@@ -11605,6 +11629,7 @@ static int detect_pass(napa_detector *det, const uint8_t *img, int width, int he
     outputs.touching = outputs.necks;
     det->failed_n = 0;
     det->regrow_left = det->regrow_small_tags ? NAPA_REGROW_BUDGET : 0;
+    det->regrow_screens = det->regrow_left;
     /* Size band in level samples. Adjacent levels overlap (7-24 here is 14-48 one level finer),
      * because a blob's measured extent varies by a sample or two with phase, blur and rotation. */
     const int lo = (7 * W + 4) / 8, hi = NAPA_HI * W / 8;
