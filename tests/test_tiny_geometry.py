@@ -191,3 +191,18 @@ def test_large_clipped_print_uses_resolved_outer_edges(side) -> None:
     (hit,) = NapaDetector(min_tag_px=8).detect(frame)
     assert hit.tag_id == 37
     assert np.linalg.norm(hit.corners - truth, axis=1).max() < 0.5
+
+
+@pytest.mark.parametrize(
+    ("fixture", "tag_id", "limit", "hamming"),
+    [
+        ("stride-two-split-rim.png", 61, None, 2),
+        ("stride-two-isolated-pixel.png", 239, 0, 0),
+        ("stride-two-stable-angle.png", 93, 0, 0),
+    ],
+)
+@pytest.mark.parametrize("threads", [1, 4])
+def test_stride_two_contour_selection(fixture, tag_id, limit, hamming, threads) -> None:
+    frame = cv2.imread(str(FIXTURES / fixture), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(max_hamming=limit, threads=threads).detect(frame)
+    assert (tag_id, hamming) in [(hit.tag_id, hit.hamming) for hit in hits]
