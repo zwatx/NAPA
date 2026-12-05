@@ -6382,7 +6382,7 @@ static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 meas
         double span = t1 - t0;
         int along_limit = vertical ? im->h : im->w, across_limit = vertical ? im->w : im->h;
         if (!(fabs(span) >= 4 && fabs(span) <= 256 &&
-              t0 >= 0 && t1 >= 0 && t0 < along_limit && t1 < along_limit)) return 0;
+              (reporting || (t0 >= 0 && t1 >= 0 && t0 < along_limit && t1 < along_limit)))) return 0;
         int direction = ((span > 0) != vertical) ? 1 : -1;
         int step = direction * (vertical ? 1 : im->stride);
         double sum_t = 0, sum_z = 0, sum_tt = 0, sum_tz = 0;
@@ -6393,12 +6393,25 @@ static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 meas
             clearance0 = fabs((b.y - a.y) * px - (b.x - a.x) * py) / (fabs(span) * hypot(px, py));
             clearance1 = fabs((b.y - a.y) * qx - (b.x - a.x) * qy) / (fabs(span) * hypot(qx, qy));
         }
-        int count = 0, last = (int)floor(fmax(t0, t1) - 1);
-        for (int t = (int)ceil(fmin(t0, t1) + 1); t <= last; t++) {
-            /* Keep the three-pixel profile clear of both adjoining sides at acute corners. */
-            if (reporting && (fabs(t - t0) * clearance0 < 3 || fabs(t - t1) * clearance1 < 3)) continue;
+        int first = (int)fmax(0, ceil(fmin(t0, t1) + 1));
+        int last = (int)fmin(along_limit - 1, floor(fmax(t0, t1) - 1));
+        int count = 0;
+        double sum_w = 0;
+        for (int t = first; t <= last; t++) {
+            double weight = 1;
+            if (reporting) {
+                /* A pixel within half a pixel of an adjoining side can straddle
+                 * both edges. Its full three-pixel profile is clear at distance 3. */
+                double clearance = fmin(fabs(t - t0) * clearance0, fabs(t - t1) * clearance1);
+                if (clearance <= 0.5) continue;
+                double fraction = fmin(1, (clearance - 0.5) / 2.5);
+                weight = fraction * fraction;
+            }
             double z = z0 + (t - t0) * (z1 - z0) / span;
-            if (!(z >= 2.5 && z < across_limit - 3.5)) return 0;
+            if (!(z >= 2.5 && z < across_limit - 3.5)) {
+                if (reporting) continue;
+                return 0;
+            }
             int center = (int)floor(z + 0.5);
             const uint8_t *p = im->p + (size_t)(vertical ? t : center) * im->stride + (vertical ? center : t);
             int v[7];
@@ -6409,19 +6422,28 @@ static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 meas
             int k = 1;
             while (k < 5 && v[k + 1] > mid) k++;
             if (v[k] < mid || v[k + 1] > mid || v[k] == v[k + 1]) continue;
-            if (reporting) strength += (v[k] - v[k + 1]) / (white - black);
+            if (reporting) {
+                /* Coverage divides by contrast, so the inverse variance of the
+                 * crossing position is proportional to squared contrast. */
+                weight *= (white - black) * (white - black);
+                strength += weight * (v[k] - v[k + 1]) / (white - black);
+            }
             double coverage = (v[k] + v[k + 1] - 2 * black) / (white - black);
             double offset = k - 3.5 + coverage;
             double along = t - t0, across = center + direction * offset - z0;
-            sum_t += along, sum_z += across, sum_tt += along * along, sum_tz += along * across;
+            sum_w += weight;
+            sum_t += weight * along, sum_z += weight * across;
+            sum_tt += weight * along * along, sum_tz += weight * along * across;
             count++;
         }
         if (count < 3) return 0;
-        confidence[side] = strength / count;
-        double slope = (count * sum_tz - sum_t * sum_z) / (count * sum_tt - sum_t * sum_t);
+        confidence[side] = strength / sum_w;
+        double spread = sum_w * sum_tt - sum_t * sum_t;
+        if (!(spread > 0)) return 0;
+        double slope = (sum_w * sum_tz - sum_t * sum_z) / spread;
         nx[side] = vertical ? 1 : -slope;
         ny[side] = vertical ? -slope : 1;
-        intercept[side] = z0 - slope * t0 + (sum_z - slope * sum_t) / count;
+        intercept[side] = z0 - slope * t0 + (sum_z - slope * sum_t) / sum_w;
     }
     for (int i = 0; i < 4; i++) {
         int j = (i + 3) & 3;
@@ -6429,7 +6451,10 @@ static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 meas
         if (fabs(det) < 0.1) return 0;
         measured[i].x = (intercept[i] * ny[j] - intercept[j] * ny[i]) / det;
         measured[i].y = (nx[i] * intercept[j] - nx[j] * intercept[i]) / det;
-        if (!(hypot(measured[i].x - quad[i].x, measured[i].y - quad[i].y) * fabs(det) <= 1.5)) return 0;
+        /* At a projected corner the two lines extrapolate from inside the
+         * frame; allow the full profile width in the normal direction. */
+        double reach = reporting && !sample_is_observed(im, quad[i].x, quad[i].y) ? 3.0 : 1.5;
+        if (!(hypot(measured[i].x - quad[i].x, measured[i].y - quad[i].y) * fabs(det) <= reach)) return 0;
         if (reporting) {
             /* Spread-out transitions carry less information about the crossing.
              * Attenuate the corner displacement using the less certain side. */
@@ -8631,11 +8656,34 @@ static int brackets_rough_side(const image_view *view, vec2 a, vec2 b, double in
 }
 
 static int supported_affine_corner(const image_view *view, const vec2 q[4], double inner, double outer,
-                                   int contrast, double cells, vec2 corrected[4]) {
+                                   int contrast, double cells, int allow_clipped, vec2 corrected[4]) {
     vec2 residual = {q[0].x + q[2].x - q[1].x - q[3].x, q[0].y + q[2].y - q[1].y - q[3].y};
     /* The initial fitter permits this much corner movement in L1 distance.
      * Keep its original proposal when the predicted corner is within reach. */
     if (fabs(residual.x) + fabs(residual.y) <= 2 * (inner + outer) + 2) return 0;
+    if (allow_clipped) {
+        int clipped = -1, count = 0;
+        for (int k = 0; k < 4; k++) {
+            if (q[k].x <= 0 || q[k].x >= view->w - 1 || q[k].y <= 0 || q[k].y >= view->h - 1) {
+                clipped = k;
+                count++;
+            }
+        }
+        /* The frame gives the normal coordinate only up to truncation. If
+         * the tangent estimate also lies outside the fit window, seed the
+         * missing corner from its three visible neighbours. */
+        if (count == 1) {
+            int prev = (clipped + 3) & 3, next = (clipped + 1) & 3, opp = (clipped + 2) & 3;
+            vec2 pt = {q[prev].x + q[next].x - q[opp].x, q[prev].y + q[next].y - q[opp].y};
+            int vertical = q[clipped].x <= 0 || q[clipped].x >= view->w - 1;
+            double tangent = vertical ? fabs(pt.y - q[clipped].y) : fabs(pt.x - q[clipped].x);
+            if (tangent > inner && !sample_is_observed(view, pt.x, pt.y)) {
+                memcpy(corrected, q, 4 * sizeof *q);
+                corrected[clipped] = pt;
+                return 1;
+            }
+        }
+    }
     unsigned supported = 0;
     for (int k = 0; k < 4; k++)
         if (brackets_rough_side(view, q[k], q[(k + 1) & 3], inner, outer, contrast)) supported |= 1u << k;
@@ -8674,11 +8722,11 @@ static int supported_affine_corner(const image_view *view, const vec2 q[4], doub
 }
 
 static int fit_initial_from_level(const image_view *view, const vec2 rough[4], vec2 fine[4], int s, double scale,
-                                   int min_contrast, double *width, double cells, int *frame_sides) {
+                                   int min_contrast, double *width, double cells, int *frame_sides, int allow_clipped) {
     double inner = 0.5 * s * scale + 1.0, outer = 1.5 * s * scale + 1.0;
     vec2 corrected[4];
     if (!view->lens && fmax(fabs(rough[2].x - rough[0].x), fabs(rough[2].y - rough[0].y)) >= NAPA_FINAL_POINTS) {
-        if (supported_affine_corner(view, rough, inner, outer, min_contrast, cells, corrected)) rough = corrected;
+        if (supported_affine_corner(view, rough, inner, outer, min_contrast, cells, allow_clipped, corrected)) rough = corrected;
         double bend = rough_border_reach(view, rough, cells, min_contrast, inner, outer);
         inner = fmax(inner, bend);
         outer = fmax(outer, bend);
@@ -8999,7 +9047,8 @@ static void memo_first_fit(const memo_job *j, cand_memo *m, const vec2 rough[4],
     m->frame_sides = 0;
     m->edge_w = 0;
     m->fit = (signed char)fit_initial_from_level(j->view, rough, m->fine, j->s, j->smax,
-                                                j->params->min_contrast, &m->edge_w, j->cells, &m->frame_sides);
+                                                j->params->min_contrast, &m->edge_w, j->cells, &m->frame_sides,
+                                                j->params->min_tag_px < 16 && j->cells == 8);
 }
 
 /* One index of the pre-pass, for the ordinary candidates (det->cands), as the candidate loop treats them: MEMO_CHUNK
@@ -10104,7 +10153,10 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
         vec2 prior[4], sample[4], measured[4];
         for (int k = 0; k < 4; k++) prior[k] = (vec2){result->corners[2*k], result->corners[2*k+1]};
         int oblique = 0;
-        if (tiny_sampling_quad(prior, sample, &oblique, 0) && oblique && measured_tiny_rim(rview, prior, measured, 1)) {
+        int outside = 0;
+        for (int k = 0; k < 4; k++) outside += !sample_is_observed(rview, prior[k].x, prior[k].y);
+        if (((tiny_sampling_quad(prior, sample, &oblique, 0) && oblique) || outside == 1) &&
+            measured_tiny_rim(rview, prior, measured, 1)) {
             for (int k = 0; k < 4; k++) {
                 result->corners[2*k] = measured[k].x;
                 result->corners[2*k+1] = measured[k].y;
@@ -10625,9 +10677,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         component *c = &det->cands[level->ncand];
         c->count = 0;
         for (int k = 0; k < 16; k++) c->extv[k] = INT32_MIN;
-        /* A truncated box no longer measures the aspect of the print. */
         c->work.rows.aspect = config->params->min_tag_px < 16 && W == 8 && !shadow && big >= 4 * small
-                             && t_minx > 0 && t_miny > 0 && t_maxx < level->lw - 1 && t_maxy < level->lh - 1
                              ? (bh > bw ? big / small : -(big / small)) : 0;
         c->work.rows.y = c->work.rows.pair_y = -1;
         c->minx = t_minx, c->maxx = t_maxx, c->miny = t_miny, c->maxy = t_maxy;
@@ -10888,7 +10938,7 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
         }
     } else {
         first_fit = fit_initial_from_level(&view, rough, fit.fine, s, smax,
-            params->min_contrast, &fit.edge_w, cells, &fit.frame_sides);
+            params->min_contrast, &fit.edge_w, cells, &fit.frame_sides, params->min_tag_px < 16 && cells == 8);
     }
     if (!first_fit && !piece && !shadow && !extended_shape) {
         int supported_pick[4][2];
@@ -10903,7 +10953,7 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
             if (quiet_zone_passes(&view, supported, 0.5 * s * smax, cells, params->min_contrast, 1, 0)) {
                 fit.edge_w = 0, fit.frame_sides = 0;
                 first_fit = fit_initial_from_level(&view, supported, fit.fine, s, smax,
-                    params->min_contrast, &fit.edge_w, cells, &fit.frame_sides);
+                    params->min_contrast, &fit.edge_w, cells, &fit.frame_sides, params->min_tag_px < 16 && cells == 8);
                 if (first_fit) memcpy(rough, supported, sizeof supported);
             }
         }

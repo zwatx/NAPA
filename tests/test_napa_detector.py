@@ -51,13 +51,14 @@ def test_sub_pixel_corners_across_sizes_and_angles(side: int, angle: float) -> N
     assert np.abs(observations[0].corners - corners).max() < 0.6
 
 
-def test_reads_a_tiny_rotated_tag_after_pixel_averaging() -> None:
+@pytest.mark.parametrize(("tag_id", "angle", "tolerance"), [(42, 32, 0.5), (83, 0, 0.6)])
+def test_reads_a_tiny_tag_after_pixel_averaging(tag_id: int, angle: int, tolerance: float) -> None:
     # A nine-pixel print, with optical coverage integrated over each output pixel.
-    image, corners = _scene(42, 9 * 8, angle_deg=32, size=(512, 512))
+    image, corners = _scene(tag_id, 9 * 8, angle_deg=angle, size=(512, 512))
     frame = cv2.resize(image, (64, 64), interpolation=cv2.INTER_AREA)
     (observation,) = NapaDetector(min_tag_px=8).detect(frame)
-    assert observation.tag_id == 42
-    np.testing.assert_allclose(observation.corners, (corners + 0.5) / 8 - 0.5, atol=0.5)
+    assert observation.tag_id == tag_id
+    np.testing.assert_allclose(observation.corners, (corners + 0.5) / 8 - 0.5, atol=tolerance)
 
 
 @pytest.mark.parametrize("rotate", [False, True])

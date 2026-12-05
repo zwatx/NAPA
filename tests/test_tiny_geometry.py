@@ -32,9 +32,14 @@ def test_blurred_rim_intersections(tag_id, truth, limit) -> None:
 def test_projected_corner_of_clipped_tag() -> None:
     frame = cv2.imread(str(FIXTURES / "blur-558.png"), cv2.IMREAD_GRAYSCALE)
     truth = [[94.3719, 50.7798], [145.6824, 66.0992], [81.3121, 72.0437], [29.7917, 55.7817]]
-    (hit,) = NapaDetector(min_tag_px=8).detect(frame)
-    assert hit.tag_id == 558
-    assert np.linalg.norm(hit.corners - truth, axis=1).max() < 4.5
+    detector = NapaDetector(min_tag_px=8)
+    truth = np.asarray(truth)
+    for _ in range(4):
+        (hit,) = detector.detect(frame)
+        assert hit.tag_id == 558
+        assert np.linalg.norm(hit.corners - truth, axis=1).max() < 4.5
+        truth = np.column_stack((truth[:, 1], frame.shape[1] - 1 - truth[:, 0]))
+        frame = np.rot90(frame)
 
 
 @pytest.mark.parametrize("tag_id", [33, 40])
@@ -50,3 +55,14 @@ def test_refined_compact_read_preserves_payload(row: int, tag_id: int) -> None:
     tiles = cv2.imread(str(FIXTURES / "compact-refined.png"), cv2.IMREAD_GRAYSCALE)
     hits = NapaDetector(min_tag_px=8).detect(tiles[32 * row : 32 * (row + 1)])
     assert tag_id in [hit.tag_id for hit in hits]
+
+
+def test_acute_rim_crossings_on_a_small_field_tag() -> None:
+    frame = cv2.imread(str(FIXTURES / "field-oblique.png"), cv2.IMREAD_GRAYSCALE)
+    truth = np.array([[38.282, 12.0336], [71.313, 16.1447], [45.0097, 22.6662], [12.4395, 18.2831]])
+    errors = [
+        np.linalg.norm(hit.corners - truth, axis=1).max()
+        for hit in NapaDetector(min_tag_px=8).detect(frame)
+        if hit.tag_id == 0
+    ]
+    assert min(errors) < 4.3
