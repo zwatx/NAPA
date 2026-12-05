@@ -191,6 +191,9 @@ def _library() -> ctypes.CDLL:
         if hasattr(library, "napa_set_tag_shape"):
             library.napa_set_tag_shape.restype = ctypes.c_int
             library.napa_set_tag_shape.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        if hasattr(library, "napa_set_fast_lens_guide"):
+            library.napa_set_fast_lens_guide.restype = ctypes.c_int
+            library.napa_set_fast_lens_guide.argtypes = [ctypes.c_void_p, ctypes.c_int]
         if hasattr(library, "napa_set_regrow_small_tags"):
             library.napa_set_regrow_small_tags.restype = ctypes.c_int
             library.napa_set_regrow_small_tags.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -283,6 +286,8 @@ class NapaDetector:
     its extra time; at 22 it takes about as long as ``min_tag_px=32`` and finds more of the narrow tags. The wrong
     direction is worse than not setting it; see the detection guide.
 
+    ``fast_lens_guide=True`` bounds large stride-two scans using sparse contrast samples. It can miss small tags.
+
     ``regrow_small_tags=True`` (off by default) finds more small tags, up to about 28 pixels across, whose thin
     border comes apart when the search samples every other pixel: a candidate that doesn't fit or read is regrown
     from the full-resolution frame and tried again, at most 32 per pass. It found 2-10% more small tags in blurred
@@ -328,6 +333,7 @@ class NapaDetector:
         recover_small_tags: bool = False,
         camera_gamma: float | None = None,
         tag_shape: str | None = None,
+        fast_lens_guide: bool = False,
         regrow_small_tags: bool = False,
         camera: Any = None,
         threads: int = 1,
@@ -373,6 +379,8 @@ class NapaDetector:
             raise ValueError("recover_small_tags is calibrated for tag36h11 only")
         if not isinstance(align_corners, bool):
             raise ValueError("align_corners must be True or False")
+        if not isinstance(fast_lens_guide, bool):
+            raise ValueError("fast_lens_guide must be True or False")
         if not isinstance(regrow_small_tags, bool):
             raise ValueError("regrow_small_tags must be True or False")
         if align_corners and family != "tag36h11":
@@ -464,6 +472,10 @@ class NapaDetector:
                 if not hasattr(library, "napa_set_tag_shape"):
                     raise NativeLibraryError("tag_shape requires an updated native library; rebuild napa-vision")
                 library.napa_set_tag_shape(self._handle, _TAG_SHAPES[tag_shape])
+            if fast_lens_guide:
+                if not hasattr(library, "napa_set_fast_lens_guide"):
+                    raise NativeLibraryError("fast_lens_guide requires an updated native library; rebuild napa-vision")
+                library.napa_set_fast_lens_guide(self._handle, 1)
             if regrow_small_tags:
                 if not hasattr(library, "napa_set_regrow_small_tags"):
                     raise NativeLibraryError(
@@ -496,6 +508,7 @@ class NapaDetector:
         self.recover_small_tags = recover_small_tags
         self.camera_gamma = camera_gamma
         self.tag_shape = tag_shape
+        self.fast_lens_guide = fast_lens_guide
         self.regrow_small_tags = regrow_small_tags
         self.camera = camera
         # A calibration that records its resolution only holds at that resolution: check every frame against it.

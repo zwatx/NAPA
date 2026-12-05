@@ -557,6 +557,7 @@ struct napa_detector {
     uint16_t *regrow_mark; /* a window pixel is marked when it holds regrow_stamp */
     uint16_t regrow_stamp;
     int regrow_left;       /* regrowths this pass may still make (NAPA_REGROW_BUDGET) */
+    int fast_lens_guide;
     int regrow_small_tags; /* napa_set_regrow_small_tags: 0 (the default) never regrows */
     uint8_t *shrunk;      /* the frame halved that way, area-averaged */
     size_t shrunk_capacity;
@@ -10948,6 +10949,35 @@ static int append_deferred_outputs(napa_detector *det, pass_outputs *outputs) {
     return outputs->found < outputs->max_out ? outputs->found : outputs->max_out;
 }
 
+/* Bound the proposal pyramid on large stride-two frames. Compare adjacent samples along
+ * each guide row: slow illumination gradients need no proposals. An edge between rows,
+ * or a narrow mark between columns, can be missed. Fitting still reads the whole image. */
+static int lens_guide_bounds(const uint8_t *img, int width, int height, int stride, int contrast,
+                             int *left, int *top, int *right, int *bottom) {
+    enum { step_x = 8, step_y = 16, block = 2 * NAPA_REGION };
+    int x0 = width, y0 = height, x1 = 0, y1 = 0;
+    for (int y = 0; y < height; y += step_y) {
+        const uint8_t *row = img + (size_t)y * stride;
+        for (int x = 0; x + step_x < width; x += step_x) {
+            if (abs(row[x] - row[x + step_x]) < contrast) continue;
+            if (x < x0) x0 = x;
+            if (x + step_x > x1) x1 = x + step_x;
+            if (y < y0) y0 = y;
+            y1 = y;
+        }
+    }
+    if (x0 == width) return 0;
+    /* Keep a full block around the observed edges for quiet zones and neighbouring tiles.
+     * Start at a block boundary to preserve the phase of the finer pyramid levels. */
+    *left = x0 >= block ? (x0 / block - 1) * block : 0;
+    *top = y0 >= block ? (y0 / block - 1) * block : 0;
+    *right = (x1 / block + 2) * block;
+    *bottom = (y1 / block + 2) * block;
+    if (*right > width) *right = width;
+    if (*bottom > height) *bottom = height;
+    return 1;
+}
+
 static int detect_pass(napa_detector *det, const uint8_t *img, int width, int height, int stride, const napa_params *params,
                 napa_detection *out, int max_out, int found, int shadow) {
     if (det == NULL || img == NULL || (max_out > 0 && out == NULL)) return -1;
@@ -10975,12 +11005,21 @@ static int detect_pass(napa_detector *det, const uint8_t *img, int width, int he
     const int shaped = !shadow && det->tag_shape != 0;
     const double sx = shaped && det->tag_shape == NAPA_TAG_SHAPE_WIDE ? 2.0 : 1.0;
     const double sy = shaped && det->tag_shape == NAPA_TAG_SHAPE_TALL ? 2.0 : 1.0;
-    const double offx = 0.5 * (sx - 1.0), offy = 0.5 * (sy - 1.0), smax = sx > sy ? sx : sy;
+    const double smax = sx > sy ? sx : sy;
+    double offx = 0.5 * (sx - 1.0), offy = 0.5 * (sy - 1.0);
     const uint8_t *pimg = img;
     int pw = width, ph = height, pstride = stride;
     if (shaped) {
         if (halve_frame(det, img, width, height, stride, sx > 1.0, &pw, &ph) != 0) return -2;
         pimg = det->shrunk, pstride = pw;
+    }
+    if (det->fast_lens_guide && base == 2 && !shaped && !shadow && !det->extrema_wanted &&
+        (size_t)pw * ph >= 2000000) {
+        int x0, y0, x1, y1;
+        if (!lens_guide_bounds(img, pw, ph, stride, params->min_contrast, &x0, &y0, &x1, &y1)) return 0;
+        pimg += (size_t)y0 * stride + x0;
+        pw = x1 - x0, ph = y1 - y0;
+        offx = x0, offy = y0;
     }
     pass_outputs outputs = {0};
     outputs.out = out; outputs.max_out = max_out; outputs.found = found;
@@ -11829,6 +11868,12 @@ int napa_set_threads(napa_detector *det, int threads) {
 int napa_set_tag_shape(napa_detector *det, int shape) {
     if (det == NULL || (shape != 0 && shape != NAPA_TAG_SHAPE_TALL && shape != NAPA_TAG_SHAPE_WIDE)) return -1;
     det->tag_shape = shape;
+    return 0;
+}
+
+int napa_set_fast_lens_guide(napa_detector *det, int on) {
+    if (det == NULL || (on != 0 && on != 1)) return -1;
+    det->fast_lens_guide = on;
     return 0;
 }
 
