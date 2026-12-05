@@ -481,11 +481,16 @@ typedef struct {
 /* What labelling a level (threshold_rows) writes besides its runs and the level's dark bits: row and tile
  * scratch. The detector has one, and one per pool thread for banded labelling (band_arena). */
 typedef struct {
+    uint16_t x0, x1;
+    int32_t parent;
+} row_link;
+
+typedef struct {
     uint8_t *row_min, *row_max, *row_thr; /* one level row's tile extrema and thresholds, expanded to samples */
     uint8_t *nb_lo, *nb_hi, *nb_t, *nb_f; /* one tile row's neighbourhood min, max, threshold and floor */
     uint64_t *row_bits; /* one row's dark bits, or row-pair labelling's boundary windows */
     uint16_t *row_edges; /* row-pair labelling: a pair's run edges, in order */
-    int32_t *pair_rank;  /* row-pair labelling: two pairs' touchable runs in left-to-right order, then a scratch list */
+    row_link *pair_rank;  /* row-pair labelling: two pairs' touchable runs in left-to-right order */
     size_t row_capacity;
     uint8_t *tile_min, *tile_max; /* tile extrema: the level's, or a band's tile rows and one on each side */
     size_t tile_capacity;
@@ -1102,7 +1107,7 @@ static int scratch_reserve(label_scratch *s, size_t row, size_t tiles) {
         uint16_t *edges = (uint16_t *)realloc(s->row_edges, (row + 16) * sizeof(uint16_t));
         if (edges == NULL) return -1;
         s->row_edges = edges;
-        int32_t *rank = (int32_t *)realloc(s->pair_rank, 3 * (row / 2 + 2) * sizeof(int32_t));
+        row_link *rank = (row_link *)realloc(s->pair_rank, 2 * (row / 2 + 2) * sizeof(row_link));
         if (rank == NULL) return -1;
         s->pair_rank = rank;
         uint8_t *half = (uint8_t *)realloc(s->half, HALF_ROWS * (row / 2 + 67));
@@ -2879,26 +2884,25 @@ static NAPA_FORCE_INLINE void boundary_windows(const label_context *ctx, int lw,
     junction[words] = 0;
 }
 
-/* One pass over a pair's words (has_bottom: whether row y + 1 is in it): its union's run edges, as
+/* One pass over a pair's words (has_bottom: whether row y + 1 is in it): emit its union's edge positions as
  * index_edges; at each run's end + 1, whether the run holds top-row (ft) or bottom-row (fb) samples (a
  * row's dark bits lie inside the union's runs, so adding them to the union carries out of exactly the
  * runs holding one); and, given the row above (up), the boundary windows, as boundary_windows. Returns
- * 0 when the pair's rows meet only diagonally somewhere single-row labelling keeps apart: the pair then
+ * the number of edges, or -1 when the pair's rows meet only diagonally somewhere single-row labelling keeps apart: the pair then
  * keeps single rows, and the windows are incomplete. */
 static NAPA_FORCE_INLINE int index_pair(const label_context *ctx, int lw, int lh, int factor, const uint64_t *up,
                                         const uint64_t *top, const uint64_t *bot, int has_bottom, int words, int y,
-                                        uint64_t *mask, int32_t *prefix, uint64_t *ft, uint64_t *fb,
-                                        uint64_t *junction, const int hw) {
+                                        uint16_t *edges, uint64_t *ft, uint64_t *fb,
+                                        uint64_t *junction, int *top_runs, const int hw) {
     uint64_t carry = 0, ct = 0, cb = 0;
-    int count = 0, boundary = 0;
+    int count = 0, n_top = 0, boundary = 0;
     for (int w = 0; w < words; w++) {
         const uint64_t t = top[w], b = has_bottom ? bot[w] : 0, x = t | b;
         if (!x) {
             /* Only a run from the previous word can end here. */
-            mask[w] = carry;
-            count += (int)carry;
-            prefix[w] = count;
+            if (carry) edges[count++] = (uint16_t)(64 * w);
             ft[w] = ct;
+            n_top += (int)ct;
             fb[w] = cb;
             carry = ct = cb = 0;
             if (up) junction[w] = boundary_word(ctx, lw, lh, factor, up, top, w, y, &boundary);
@@ -2914,88 +2918,67 @@ static NAPA_FORCE_INLINE int index_pair(const label_context *ctx, int lw, int lh
         const uint64_t b2 = has_bottom ? b >> 2 | bot[w + 1] << 62 : 0;
         for (uint64_t d = (t & ~b & bn & ~tn & tp & b2) | (b & ~t & tn & ~bn & bp & t2); d; d &= d - 1) {
             const int at = 64 * w + napa_ctz64(d);
-            if (separate_bit_contact(ctx, lw, lh, factor, top, bot, at, y + 1, (int)(t >> (at & 63)) & 1)) return 0;
+            if (separate_bit_contact(ctx, lw, lh, factor, top, bot, at, y + 1, (int)(t >> (at & 63)) & 1)) return -1;
         }
         const uint64_t e = x ^ (x << 1 | carry);
         carry = x >> 63;
-        mask[w] = e;
-        count += INDEX_POPCOUNT(hw, e);
-        prefix[w] = count;
+        if (e) {
+            uint64_t remaining = e;
+            uint16_t *out = edges + count;
+            do {
+                for (int lane = 0; lane < 4; lane++) {
+                    out[lane] = (uint16_t)(64 * w + napa_ctz64(remaining | (UINT64_C(1) << 63)));
+                    remaining &= remaining - 1;
+                }
+                out += 4;
+            } while (remaining);
+            count += INDEX_POPCOUNT(hw, e);
+        }
         uint64_t sum = x + t, v = sum + ct;
         ct = (uint64_t)((sum < x) | (v < sum));
         ft[w] = v & ~x;
+        n_top += INDEX_POPCOUNT(hw, ft[w]);
         sum = x + b, v = sum + cb;
         cb = (uint64_t)((sum < x) | (v < sum));
         fb[w] = v & ~x;
         if (up) junction[w] = boundary_word(ctx, lw, lh, factor, up, top, w, y, &boundary);
     }
-    mask[words] = 0, prefix[words] = count;
     ft[words] = ct, fb[words] = cb;
     if (up) junction[words] = 0;
-    return 1;
+    *top_runs = n_top + (int)ct;
+    return count;
 }
 
-/* The positions of mask's set bits (index_edges' edges), in order, without a branch per edge: eight
- * at a time, bit 63 stopping count-trailing-zeros on an exhausted word (the spare entries it writes
- * past the edges are overwritten or unused). Reuses prefix[] from index_pair to avoid recounting bits. */
-static NAPA_FORCE_INLINE int decode_edges(const uint64_t *mask, const int32_t *prefix, int words, uint16_t *edge) {
-    const uint64_t stop = (uint64_t)1 << 63;
-    int ne = 0;
-    for (int w = 0; w < words; w++) {
-        uint64_t e = mask[w];
-        if (!e) continue;
-        uint16_t *o = edge + ne;
-        ne = prefix[w];
-        do {
-            for (int k = 0; k < 8; k++) {
-                o[k] = (uint16_t)(64 * w + napa_ctz64(e | stop));
-                e &= e - 1;
-            }
-            o += 8;
-        } while (e);
-    }
-    return ne;
-}
-
-/* Join run c (dark in this pair's top row) to the runs of the pair above it touches. That pair's
- * touchable runs, left to right, are prank[0...], and their edges pmask / pprefix. Windows
- * max(x0)..min(x1) + 1 of two such runs belong to those two runs, because their rows are empty beside
- * them. A run touches nothing earlier in its own pair, so the first touching run's parent, which
- * precedes it, takes it. */
-static NAPA_FORCE_INLINE void join_above(const label_context *ctx, int c, const int32_t *prank, const uint64_t *pmask,
-                                         const int32_t *pprefix, const uint64_t *junction, const int hw) {
-    napa_run *R = ctx->runs;
-    int32_t *P = ctx->parent;
-    const int x0 = R[c].x0, x1 = R[c].x1;
-    if (!bits_any(junction, x0, x1 + 1)) return;
-    const int f = edges_before(pmask, pprefix, x0, hw) >> 1;
-    const int g = (edges_before(pmask, pprefix, x1 + 2, hw) + 1) >> 1;
-    if (f + 1 == g) {
-        const int a = prank[f];
-        if (P[c] == c) P[c] = P[a];
-        else if (P[c] != P[a]) union_roots(P, a, c);
-        return;
-    }
-    for (int k = f; k < g; k++) {
-        const int a = prank[k];
-        int lo = R[a].x0 > x0 ? R[a].x0 : x0;
-        int hi = (R[a].x1 < x1 ? R[a].x1 : x1) + 1;
+/* Both rows arrive left to right. Keep a cursor on the first older run
+ * that can reach the new one. Its saved representative remains in the same
+ * component even if another run has since linked it to an earlier root. */
+static NAPA_FORCE_INLINE int join_above(const label_context *ctx, int c, int parent, const row_link **cursor,
+                                         const uint64_t *junction) {
+    const int x0 = ctx->runs[c].x0, x1 = ctx->runs[c].x1;
+    if (!bits_any(junction, x0, x1 + 1)) return parent;
+    const row_link *link = *cursor;
+    while (link->x1 + 1 < x0) link++;
+    *cursor = link;
+    if (link[1].x0 > x1 + 1 && parent == c) return link->parent;
+    for (; link->x0 <= x1 + 1; link++) {
+        int lo = link->x0 > x0 ? link->x0 : x0;
+        int hi = (link->x1 < x1 ? link->x1 : x1) + 1;
         if (!bits_any(junction, lo, hi)) continue;
-        if (P[c] == c) P[c] = P[a];
-        else if (P[c] != P[a]) union_roots(P, a, c);
+        if (parent == c) parent = link->parent;
+        else if (parent != link->parent) union_roots(ctx->parent, parent, link->parent);
     }
+    return parent;
 }
 
 /* Label row pair y (has_bottom: whether row y + 1 is in it), whose dark bits are in ctx->level_bits, against
- * the pair above's touchable runs (prank, edges pmask / pprefix; prank NULL when the rows are not
+ * the pair above's touchable runs (prank is NULL when the rows are not
  * adjacent). Runs are stored in the order single-row labelling meets them first: those dark in the top
  * row, left to right, then the rest, left to right. Union by smaller index then keeps each blob's root
  * at its first sample in raster order. This pair's touchable runs go to rank, left to right, and their
- * edges to mask / prefix. The scratch rows hold the union's run flags and a single-row pair's top-row
- * edges; ctx->scratch->row_bits holds the boundary windows. */
+ * end sentinel follows the final run. The scratch rows hold the union's run flags and the fallback
+ * single-row edges. ctx->scratch->row_bits holds the boundary windows. */
 static NAPA_FORCE_INLINE int label_row_pair(const label_context *ctx, int lw, int lh, int factor, int y, int has_bottom, int n,
-                                            const int32_t *prank, const uint64_t *pmask, const int32_t *pprefix,
-                                            int32_t *rank, uint64_t *mask, int32_t *prefix, uint64_t *scratch[3],
+                                            const row_link *prank, row_link *rank, uint64_t *mask, int32_t *prefix, uint64_t *scratch[3],
                                             int32_t *tprefix, const int hw) {
     napa_run *R = ctx->runs;
     int32_t *P = ctx->parent;
@@ -3003,48 +2986,42 @@ static NAPA_FORCE_INLINE int label_row_pair(const label_context *ctx, int lw, in
     const uint64_t *top = ctx->level_bits + (size_t)y * stride, *bot = top + stride;
     const uint64_t *up = prank ? top - stride : NULL;
     uint64_t *junction = ctx->scratch->row_bits, *ft = scratch[0], *fb = scratch[1];
-    if (index_pair(ctx, lw, lh, factor, up, top, bot, has_bottom, words, y, mask, prefix, ft, fb, junction, hw)) {
-        uint16_t *edge = ctx->scratch->row_edges;
-        int32_t *later = ctx->scratch->pair_rank + 2 * (size_t)(lw / 2 + 2);
-        int ne = decode_edges(mask, prefix, words, edge), nlater = 0;
-        if (ne & 1) edge[ne++] = (uint16_t)lw; /* a run still open at the end of a whole last word */
+    uint16_t *edge = ctx->scratch->row_edges;
+    int top_runs;
+    int ne = index_pair(ctx, lw, lh, factor, up, top, bot, has_bottom, words, y, edge, ft, fb, junction, &top_runs, hw);
+    if (ne >= 0) {
+        /* Top-bearing runs precede bottom-only runs in raster order. The
+         * carry at each union run's end already counted the top-bearing runs,
+         * so both groups can go straight to their final slots. */
+        int bottom_slot = n + top_runs;
+        if (ne & 1) edge[ne++] = (uint16_t)lw;
         for (int k = 0; k < ne; k += 2) {
-            const int x0 = edge[k], end = edge[k + 1];
-            if (!((ft[end >> 6] >> (end & 63)) & 1)) {
-                /* Dark in the bottom row only: stored after the rest. Its edges move down to entry
-                 * 2 * nlater, already read. */
-                edge[2 * nlater] = (uint16_t)x0, edge[2 * nlater + 1] = (uint16_t)end;
-                later[nlater++] = k >> 1;
-                continue;
-            }
-            R[n].x0 = (uint16_t)x0, R[n].x1 = (uint16_t)(end - 1), R[n].y = (uint16_t)y;
-            R[n].rows = (uint16_t)(1 | ((fb[end >> 6] >> (end & 63)) & 1) << 1);
-            P[n] = n;
-            rank[k >> 1] = n;
-            if (prank) join_above(ctx, n, prank, pmask, pprefix, junction, hw);
-            n++;
+            const int x0 = edge[k], end = edge[k + 1], x1 = end - 1;
+            const int top_bit = (int)((ft[end >> 6] >> (end & 63)) & 1);
+            const int bottom_bit = (int)((fb[end >> 6] >> (end & 63)) & 1);
+            const int id = top_bit ? n++ : bottom_slot++;
+            R[id] = (napa_run){(uint16_t)x0, (uint16_t)x1, (uint16_t)y, (uint16_t)(top_bit | bottom_bit << 1)};
+            P[id] = top_bit && prank ? join_above(ctx, id, id, &prank, junction) : id;
+            rank[k / 2] = (row_link){(uint16_t)x0, (uint16_t)x1, P[id]};
         }
-        for (int j = 0; j < nlater; j++, n++) {
-            R[n].x0 = edge[2 * j], R[n].x1 = (uint16_t)(edge[2 * j + 1] - 1), R[n].y = (uint16_t)y, R[n].rows = 2;
-            P[n] = n;
-            rank[later[j]] = n;
-        }
+        n = bottom_slot;
+        rank[ne / 2] = (row_link){UINT16_MAX, UINT16_MAX, 0};
     } else {
         uint64_t *tmask = scratch[2];
         if (prank) boundary_windows(ctx, lw, lh, factor, up, top, words, y, junction);
         index_edges(top, top, words, tmask, tprefix, hw);
         n = runs_from_edges(tmask, lw, words, y, R, n);
         for (int c = start; c < n; c++) {
-            P[c] = c;
-            if (prank) join_above(ctx, c, prank, pmask, pprefix, junction, hw);
+            P[c] = prank ? join_above(ctx, c, c, &prank, junction) : c;
         }
         const int mid = n;
         index_edges(bot, bot, words, mask, prefix, hw);
         n = runs_from_edges(mask, lw, words, y + 1, R, n);
         for (int b = mid; b < n; b++) {
             label_indexed_run(ctx, lw, lh, factor, b, start, tmask, tprefix, 0, hw);
-            rank[b - mid] = b;
+            rank[b - mid] = (row_link){R[b].x0, R[b].x1, P[b]};
         }
+        rank[n - mid] = (row_link){UINT16_MAX, UINT16_MAX, 0};
     }
     return n;
 }
@@ -3064,12 +3041,18 @@ static void join_band_pairs(const label_context *ctx, int lw, int lh, int factor
     const uint64_t *top = ctx->level_bits + (size_t)(y - 2) * stride, *bot = top + stride;
     /* A pair kept as single rows stores its bottom row's runs last; they are its touchable runs. */
     const int single = R[c - 1].y == y - 1;
-    int32_t *prank = ctx->scratch->pair_rank;
+    row_link *prank = ctx->scratch->pair_rank;
     index_edges(single ? bot : top, bot, words, mask, prefix, 0);
-    for (int a = above; a < c; a++)
-        if (!single || R[a].y == y - 1) prank[edges_before(mask, prefix, R[a].x0, 0) >> 1] = a;
+    for (int a = above; a < c; a++) {
+        if (single && R[a].y != y - 1) continue;
+        const int rank = edges_before(mask, prefix, R[a].x0, 0) >> 1;
+        prank[rank] = (row_link){R[a].x0, R[a].x1, ctx->parent[a]};
+    }
+    prank[(prefix[words] + 1) / 2] = (row_link){UINT16_MAX, UINT16_MAX, 0};
+    const row_link *cursor = prank;
     boundary_windows(ctx, lw, lh, factor, bot, bot + stride, words, y, ctx->scratch->row_bits);
-    for (; c < end && R[c].y == y && (R[c].rows & 1); c++) join_above(ctx, c, prank, mask, prefix, ctx->scratch->row_bits, 0);
+    for (; c < end && R[c].y == y && (R[c].rows & 1); c++)
+        ctx->parent[c] = join_above(ctx, c, ctx->parent[c], &cursor, ctx->scratch->row_bits);
 }
 
 /* Join the first row y of a band (threshold_banded) of shadow labelling, whose runs are c..end - 1, to row
@@ -3368,9 +3351,9 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                         top[stride + words] = 0;
                     }
                 }
-                int32_t *rank = ctx->scratch->pair_rank + (size_t)side * (lw / 2 + 2);
-                const int32_t *prank = prev_y == y - 1 ? ctx->scratch->pair_rank + (size_t)(side ^ 1) * (lw / 2 + 2) : NULL;
-                n = label_row_pair(ctx, lw, lh, factor, y, has_bottom, n, prank, masks[side ^ 1], prefixes[side ^ 1], rank,
+                row_link *rank = ctx->scratch->pair_rank + (size_t)side * (lw / 2 + 2);
+                const row_link *prank = prev_y == y - 1 ? ctx->scratch->pair_rank + (size_t)(side ^ 1) * (lw / 2 + 2) : NULL;
+                n = label_row_pair(ctx, lw, lh, factor, y, has_bottom, n, prank, rank,
                                    masks[side], prefixes[side], pair_scratch, prefixes[2], hw);
                 prev_y = y + has_bottom;
             }
