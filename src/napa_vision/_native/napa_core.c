@@ -1501,9 +1501,17 @@ static void sample_at(const image_view *im, const double *x, const double *y, in
 /* The cap after box averaging. Averaging already took most of the noise out, so a floor still above 64 there means
  * extreme noise (sigma above about 30 at stride two): capped at 64 it would let the noise form networks of dark blobs,
  * thousands of candidates a frame. The coarser levels reuse this level's floors, so the cap holds for them too: a tag in
- * such noise needs contrast well above it to be read (in a sweep, sigma 30 at contrast 60 read 7 of 12 tags, not 8). */
+ * such noise needs contrast well above it to be read (in a sweep, sigma 30 at contrast 60 read 7 of 12 tags, not 8).
+ * It only applies where the differences are spread like noise (noise_spread): a dense board of small tags also has a
+ * wide spread, from its cell edges, and keeps NAPA_FLOOR_CAP. */
 #define NAPA_BOXED_FLOOR_CAP 128
 #define NAPA_BOX_SIGMAS 7.0
+/* Gaussian noise whose neighbouring-sample differences have median m leaves about NAPA_NEAR_EQUAL / m of them within
+ * one level of zero: P(|d| < 1.5) = 3 / (sqrt(2 pi) sigma_d) for sigma_d = m / 0.6745, accurate to 1% at the medians
+ * (m >= 8) that put a boxed floor above NAPA_FLOOR_CAP. Noise passes unless the near-equal count exceeds that by
+ * NAPA_NOISE_EXCESS standard deviations of a Poisson count; flat cells and other flat areas give far more. */
+#define NAPA_NEAR_EQUAL 0.807
+#define NAPA_NOISE_EXCESS 6.0
 
 /* Debug-only candidate trace (compile with -DNAPA_TRACE): one record per non-trivial blob with the
  * stage that rejected it, for attributing missed tags to a pipeline stage. Not thread-safe. */
@@ -8610,13 +8618,27 @@ static int already_found_footprint(const napa_detection *out, const vec2 *center
  * times the noise. The median absolute difference of neighbouring samples is about 0.95 sigma for
  * Gaussian noise, and a flat noisy tile neighbourhood spans about 5.5 sigma, so a floor of 6 sigma
  * keeps noise from forming dark networks. The caller supplies the cap for this grid. */
-static int floor_from(const uint32_t hist[64], uint32_t n, int min_contrast, double sigmas, int cap) {
+static int hist_median(const uint32_t hist[64], uint32_t n) {
     uint32_t seen = 0;
     int median = 0;
     while (median < 63 && (seen += hist[median]) < (n + 1) / 2) median++;
+    return median;
+}
+
+static int floor_from(const uint32_t hist[64], uint32_t n, int min_contrast, double sigmas, int cap) {
+    const int median = hist_median(hist, n);
     int floor = (int)(sigmas * median / 0.954 + 0.5);
     if (floor > cap) floor = cap;
     return floor > min_contrast ? floor : min_contrast;
+}
+
+/* Whether floor_from's histogram could come from sensor noise alone (NAPA_NEAR_EQUAL): a printed board's flat cells
+ * leave many more neighbouring samples equal than noise of the same median spread. */
+static int noise_spread(const uint32_t hist[64], uint32_t n) {
+    const int median = hist_median(hist, n);
+    if (median == 0) return 0;
+    const double expected = NAPA_NEAR_EQUAL * n / median;
+    return (double)hist[0] + hist[1] - expected <= NAPA_NOISE_EXCESS * sqrt(expected);
 }
 
 /* out[i] = min(|row[2i + 1] - row[2i]|, 63) for i < n: neighbouring-sample differences, 16 at a time. */
@@ -8873,6 +8895,10 @@ static int contrast_floors_raked(napa_detector *det, const uint8_t *L, int lw, i
     for (int ry = 0; ry < rows; ry++)
         for (int k = 0; k < 64; k++) all[k] += det->floor_hist[ry][k], n_all += det->floor_hist[ry][k];
     int frame = n_all ? floor_from(all, n_all, min_contrast, sigmas, cap) : min_contrast;
+    /* The boxed cap is for noise across the frame. A wide spread with this many equal neighbours comes from structure,
+     * such as the cells of a dense board of small tags, so the ordinary cap holds; the regions follow the frame below. */
+    if (cap == NAPA_BOXED_FLOOR_CAP && n_all && frame > NAPA_FLOOR_CAP && !noise_spread(all, n_all))
+        frame = floor_from(all, n_all, min_contrast, sigmas, NAPA_FLOOR_CAP);
     if (cap == NAPA_BOXED_FLOOR_CAP && n_all && frame == cap && min_contrast < cap) {
         /* The regional floors have saturated. Keep using the measured frame noise to
          * distinguish a moderately noisy print from its noisier surroundings. */

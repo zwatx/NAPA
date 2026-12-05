@@ -131,6 +131,54 @@ def test_calm_rescue_min_contrast_base_one_and_clipped_dark():
     np.testing.assert_array_equal(b1_corners[0], b1_corners[1])
 
 
+def _dense_board(seed):
+    # A board of 9-20 px tags 1-8 px apart, each cell exactly side / 8 px, area-integrated from an 8x canvas.
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
+    rng = np.random.default_rng([seed, 5])
+    n, gap, kind = float(rng.uniform(9, 20)), float(rng.uniform(1, 8)), seed % 3
+    width, height, ss = int(rng.integers(160, 400)), int(rng.integers(120, 300)), 8
+    canvas = np.full((height * ss, width * ss), 255, np.uint8)
+    side = int(round(n * ss / 8)) * 8
+    pitch, offset = side + int(round(gap * ss)), rng.integers(0, ss, 2)
+    ids, centers = [], []
+    for y in range(3 * ss + int(offset[1]), height * ss - side - 3 * ss, pitch):
+        for x in range(3 * ss + int(offset[0]), width * ss - side - 3 * ss, pitch):
+            ids.append(int(rng.integers(587)))
+            centers.append(((x + side / 2) / ss - 0.5, (y + side / 2) / ss - 0.5))
+            marker = cv2.aruco.generateImageMarker(dictionary, ids[-1], 8)
+            canvas[y : y + side, x : x + side] = cv2.resize(marker, (side, side), interpolation=cv2.INTER_NEAREST)
+    image = cv2.resize(canvas, (width, height), interpolation=cv2.INTER_AREA)
+    if kind == 1:
+        image = cv2.GaussianBlur(image, (3, 3), rng.uniform(0.4, 0.7))
+    elif kind == 2:
+        image = cv2.GaussianBlur(image, (5, 5), rng.uniform(0.7, 1.2))
+    low, high = rng.uniform(0, 60), rng.uniform(150, 255)
+    image = np.clip(np.rint(low + image.astype(float) * (high - low) / 255), 0, 255).astype(np.uint8)
+    return image, np.asarray(centers), ids
+
+
+@pytest.mark.parametrize(("seed", "min_tag_px", "least"), [(9600075, 22, 330), (9600286, 32, 200)])
+def test_dense_board_of_small_tags_is_not_extreme_noise(seed, min_tag_px, least):
+    # The cell edges of a full-frame board give its sample differences a spread as wide as extreme noise, but it has
+    # far more equal neighbours. The boxed floor must keep the ordinary cap here (these read 242 of 364 and 52 of 270
+    # tags under the extreme-noise cap).
+    image, centers, ids = _dense_board(seed)
+    detector = NapaDetector(min_tag_px=min_tag_px, max_detections=4096)
+    try:
+        observations = detector.detect(image)
+    finally:
+        detector.close()
+    assert len(observations) >= least
+    matched = set()
+    for observation in observations:
+        distance = np.linalg.norm(centers - observation.corners.mean(axis=0), axis=1)
+        index = int(distance.argmin())
+        assert distance[index] < 2
+        assert (observation.tag_id, observation.hamming) == (ids[index], 0)
+        assert index not in matched
+        matched.add(index)
+
+
 def test_narrow_tall_frame_threaded():
     # Narrow tall frames (width < 64 after downsampling) exercise the deferred-rake row bound under the 48k ARM64
     # Linux threaded threshold (covered under TSan in CI via -DNAPA_LINUX_AARCH64=1).
