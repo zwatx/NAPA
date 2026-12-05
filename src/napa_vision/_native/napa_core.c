@@ -1810,10 +1810,15 @@ static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *
          * cast is little-endian; other NEON targets use the path below. */
         static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
         const uint8x16_t wv = vld1q_u8(weights);
-        uint8x16_t a = vandq_u8(vcltq_u8(vld1q_u8(r), vld1q_u8(t)), wv);
-        uint8x16_t b = vandq_u8(vcltq_u8(vld1q_u8(r + 16), vld1q_u8(t + 16)), wv);
-        uint8x16_t c = vandq_u8(vcltq_u8(vld1q_u8(r + 32), vld1q_u8(t + 32)), wv);
-        uint8x16_t d = vandq_u8(vcltq_u8(vld1q_u8(r + 48), vld1q_u8(t + 48)), wv);
+        uint8x16_t t0 = vld1q_u8(t), t1 = vld1q_u8(t + 16), t2 = vld1q_u8(t + 32), t3 = vld1q_u8(t + 48);
+        if (!vmaxvq_u8(vorrq_u8(vorrq_u8(t0, t1), vorrq_u8(t2, t3)))) {
+            bits[w] = 0;
+            continue;
+        }
+        uint8x16_t a = vandq_u8(vcltq_u8(vld1q_u8(r), t0), wv);
+        uint8x16_t b = vandq_u8(vcltq_u8(vld1q_u8(r + 16), t1), wv);
+        uint8x16_t c = vandq_u8(vcltq_u8(vld1q_u8(r + 32), t2), wv);
+        uint8x16_t d = vandq_u8(vcltq_u8(vld1q_u8(r + 48), t3), wv);
         uint8x16_t pairs = vpaddq_u8(vpaddq_u8(a, b), vpaddq_u8(c, d));
         uint8x16_t octets = vpaddq_u8(pairs, pairs);
         word = vget_lane_u64(vreinterpret_u64_u8(vget_low_u8(octets)), 0);
@@ -1852,6 +1857,10 @@ static void dark_bits_half_pair(const uint8_t *NAPA_RESTRICT r0, const uint8_t *
     for (int w = 0; w < words; w++) {
         const uint8_t *p0 = r0 + 64 * w, *p1 = r1 + 64 * w, *ht = hthr + 32 * w;
         uint8x16_t h0 = vld1q_u8(ht), h1 = vld1q_u8(ht + 16);
+        if (!vmaxvq_u8(vorrq_u8(h0, h1))) {
+            b0[w] = b1[w] = 0;
+            continue;
+        }
         uint8x16_t t0 = vzip1q_u8(h0, h0), t1 = vzip2q_u8(h0, h0);
         uint8x16_t t2 = vzip1q_u8(h1, h1), t3 = vzip2q_u8(h1, h1);
         uint8x16_t a0 = vandq_u8(vcltq_u8(vld1q_u8(p0), t0), wv);
@@ -2652,26 +2661,32 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
                 nxt_h0 = vdupq_n_u8(hu[c1] > nmh ? hu[c1] : nmh);
                 nxt_h1 = vdupq_n_u8(nmh > hd[c1] ? nmh : hd[c1]);
             }
-            uint8x16_t l0 = vminq_u8(vminq_u8(vextq_u8(prev_l0, cur_l0, 15), cur_l0), vextq_u8(cur_l0, nxt_l0, 1));
-            uint8x16_t h0 = vmaxq_u8(vmaxq_u8(vextq_u8(prev_h0, cur_h0, 15), cur_h0), vextq_u8(cur_h0, nxt_h0, 1));
-            uint8x16_t l1 = vminq_u8(vminq_u8(vextq_u8(prev_l1, cur_l1, 15), cur_l1), vextq_u8(cur_l1, nxt_l1, 1));
-            uint8x16_t h1 = vmaxq_u8(vmaxq_u8(vextq_u8(prev_h1, cur_h1, 15), cur_h1), vextq_u8(cur_h1, nxt_h1, 1));
-            uint8x8_t tt8 = vld1_u8(tt + (tx >> 1)), fl8 = vld1_u8(fl + (tx >> 1));
-            uint8x8x2_t ttz = vzip_u8(tt8, tt8), flz = vzip_u8(fl8, fl8);
-            uint8x16_t htile_v = vcombine_u8(ttz.val[0], ttz.val[1]);
-            uint8x16_t hfloor_v = vcombine_u8(flz.val[0], flz.val[1]);
-            uint8x16_t c0 = vsubq_u8(h0, l0);
-            uint8x16_t ok0 = vandq_u8(vcgeq_u8(c0, hfloor_v), vcgeq_u8(c0, vcmin));
-            uint8x8_t s00 = vshrn_n_u16(vmull_u8(vget_low_u8(c0), vcap), 4);
-            uint8x8_t s01 = vshrn_n_u16(vmull_high_u8(c0, vcapq), 4);
-            uint8x16_t cap0 = vbslq_u8(ok0, vsubq_u8(h0, vcombine_u8(s00, s01)), v255);
-            vst1q_u8(out0 + tx, vminq_u8(cap0, htile_v));
-            uint8x16_t c1v = vsubq_u8(h1, l1);
-            uint8x16_t ok1 = vandq_u8(vcgeq_u8(c1v, hfloor_v), vcgeq_u8(c1v, vcmin));
-            uint8x8_t s10 = vshrn_n_u16(vmull_u8(vget_low_u8(c1v), vcap), 4);
-            uint8x8_t s11 = vshrn_n_u16(vmull_high_u8(c1v, vcapq), 4);
-            uint8x16_t cap1 = vbslq_u8(ok1, vsubq_u8(h1, vcombine_u8(s10, s11)), v255);
-            vst1q_u8(out1 + tx, vminq_u8(cap1, htile_v));
+            uint8x8_t tt8 = vld1_u8(tt + (tx >> 1));
+            if (!vget_lane_u64(vreinterpret_u64_u8(tt8), 0)) {
+                vst1q_u8(out0 + tx, vdupq_n_u8(0));
+                vst1q_u8(out1 + tx, vdupq_n_u8(0));
+            } else {
+                uint8x16_t l0 = vminq_u8(vminq_u8(vextq_u8(prev_l0, cur_l0, 15), cur_l0), vextq_u8(cur_l0, nxt_l0, 1));
+                uint8x16_t h0 = vmaxq_u8(vmaxq_u8(vextq_u8(prev_h0, cur_h0, 15), cur_h0), vextq_u8(cur_h0, nxt_h0, 1));
+                uint8x16_t l1 = vminq_u8(vminq_u8(vextq_u8(prev_l1, cur_l1, 15), cur_l1), vextq_u8(cur_l1, nxt_l1, 1));
+                uint8x16_t h1 = vmaxq_u8(vmaxq_u8(vextq_u8(prev_h1, cur_h1, 15), cur_h1), vextq_u8(cur_h1, nxt_h1, 1));
+                uint8x8_t fl8 = vld1_u8(fl + (tx >> 1));
+                uint8x8x2_t ttz = vzip_u8(tt8, tt8), flz = vzip_u8(fl8, fl8);
+                uint8x16_t htile_v = vcombine_u8(ttz.val[0], ttz.val[1]);
+                uint8x16_t hfloor_v = vcombine_u8(flz.val[0], flz.val[1]);
+                uint8x16_t c0 = vsubq_u8(h0, l0);
+                uint8x16_t ok0 = vandq_u8(vcgeq_u8(c0, hfloor_v), vcgeq_u8(c0, vcmin));
+                uint8x8_t s00 = vshrn_n_u16(vmull_u8(vget_low_u8(c0), vcap), 4);
+                uint8x8_t s01 = vshrn_n_u16(vmull_high_u8(c0, vcapq), 4);
+                uint8x16_t cap0 = vbslq_u8(ok0, vsubq_u8(h0, vcombine_u8(s00, s01)), v255);
+                vst1q_u8(out0 + tx, vminq_u8(cap0, htile_v));
+                uint8x16_t c1v = vsubq_u8(h1, l1);
+                uint8x16_t ok1 = vandq_u8(vcgeq_u8(c1v, hfloor_v), vcgeq_u8(c1v, vcmin));
+                uint8x8_t s10 = vshrn_n_u16(vmull_u8(vget_low_u8(c1v), vcap), 4);
+                uint8x8_t s11 = vshrn_n_u16(vmull_high_u8(c1v, vcapq), 4);
+                uint8x16_t cap1 = vbslq_u8(ok1, vsubq_u8(h1, vcombine_u8(s10, s11)), v255);
+                vst1q_u8(out1 + tx, vminq_u8(cap1, htile_v));
+            }
             prev_l0 = cur_l0, cur_l0 = nxt_l0;
             prev_h0 = cur_h0, cur_h0 = nxt_h0;
             prev_l1 = cur_l1, cur_l1 = nxt_l1;
@@ -7043,11 +7058,13 @@ typedef struct gather_job {
 #define ROW_PREFETCH(p, n) ((void)0)
 #endif
 
+enum { GATHER_ROWS = 64 };
+
 static void gather_rest(void *arg, int k, int worker) {
     (void)worker;
     gather_job *job = (gather_job *)arg;
-    const int y1 = (k + 1) * 64 < job->lh ? (k + 1) * 64 : job->lh;
-    for (int y = k * 64; y < y1; y++) {
+    const int y1 = (k + 1) * GATHER_ROWS < job->lh ? (k + 1) * GATHER_ROWS : job->lh;
+    for (int y = k * GATHER_ROWS; y < y1; y++) {
         uint8_t *row = job->det->level + (size_t)y * job->lw;
 #if defined(NAPA_LINUX_AARCH64) && defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
         if ((y & 7) && job->s == 2 && (size_t)job->width * (size_t)job->lh >= 500000 && job->lw <= job->width / 2) {
@@ -7063,6 +7080,31 @@ static void gather_rest(void *arg, int k, int worker) {
         if (y & 7) gather_image_row(row, job->img + (size_t)y * job->s * job->stride, job->lw, job->s, job->width, job->det->ssse3);
         if (job->invert) invert_bytes(row, (size_t)job->lw);
     }
+}
+
+/* Gather the next band before labelling this one: its first tile row supplies
+ * the threshold halo. Joining the first pair to the preceding band gives the
+ * same run order and roots as threshold_rows over the complete level. */
+static int threshold_streamed(gather_job *rake) {
+    napa_detector *det = rake->det;
+    const int lw = rake->lw, lh = rake->lh, bands = (lh + GATHER_ROWS - 1) / GATHER_ROWS;
+    label_context ctx = label_context_for(det);
+    det->diag_n = det->neck_n = 0;
+    int n = 0;
+    gather_rest(rake, 0, 0);
+    for (int k = 0; k < bands; k++) {
+        if (k + 1 < bands) gather_rest(rake, k + 1, 0);
+        const int y = k * GATHER_ROWS, end = y + GATHER_ROWS < lh ? y + GATHER_ROWS : lh;
+        const int ty = y / TILE, first = n;
+        label_context band = ctx;
+        band.runs += first, band.parent += first;
+        n += threshold_context(&band, NULL, lw, lh, 1, 0, 0, ty, (end + TILE - 1) / TILE, ty ? ty - 1 : 0);
+        if (first && first < n) {
+            for (int i = first; i < n; i++) det->parent[i] += first;
+            join_band_pairs(&ctx, lw, lh, 1, y, first, n);
+        }
+    }
+    return n;
 }
 
 /* contrast_floors_raked's job ry + 1: region row ry's every-8th rows raked, then its floors, then those rows inverted
@@ -7097,6 +7139,44 @@ static void floor_rake_job(void *arg, int ry, int worker) {
     if (det->pool != NULL) napa_mutex_unlock(&det->pool->lock);
 }
 
+/* Every regional floor is clamped to the frame's. Once at least half the
+ * frame's pairs give the configured minimum, the frame and all its regions
+ * have that same floor, regardless of the other differences. */
+static int minimum_frame_floor(const uint8_t *level, int lw, int lh, int minimum, double sigmas, int cap) {
+    if (minimum >= cap) return 1;
+    /* floor_from rounds to nearest before applying the minimum. */
+    int limit = 0;
+    while (limit < 63 && (int)(sigmas * (limit + 1) / 0.954 + 0.5) <= minimum) limit++;
+    const int pairs = lw / 2, rows = (lh + 7) / 8;
+    int need = (pairs * rows + 1) / 2;
+    for (int r = 0; r < rows; r++) {
+        /* Visit alternating sample rows first so an early decision spans the frame. */
+        const int y = r < (rows + 1) / 2 ? 16 * r : 16 * (r - (rows + 1) / 2) + 8;
+        const uint8_t *row = level + (size_t)y * lw;
+        int n = 0, k = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+        uint32x4_t sum = vdupq_n_u32(0);
+        uint8x16_t lim = vdupq_n_u8((uint8_t)limit);
+        for (; k + 16 <= pairs; k += 16) {
+            uint8x16x2_t p = vld2q_u8(row + 2 * k);
+            uint8x16_t small = vshrq_n_u8(vcleq_u8(vabdq_u8(p.val[0], p.val[1]), lim), 7);
+            sum = vpadalq_u16(sum, vpaddlq_u8(small));
+        }
+        n = (int)vaddvq_u32(sum);
+#endif
+        for (; k < pairs; k++) {
+            const int diff = row[2 * k] - row[2 * k + 1];
+            n += (unsigned)(diff + limit) <= 2u * (unsigned)limit;
+        }
+        need -= n;
+        if (need <= 0) return 1;
+        /* Little evidence for the minimum in this row: use the full estimator.
+         * This only decides whether to keep looking for the certificate. */
+        if (2 * n < pairs) break;
+    }
+    return 0;
+}
+
 /* Each region's floor into det->floors (from pairs of samples on every 8th row), at most the frame's,
  * which is returned; a region too small to measure takes the frame's. Returns -1 if out of memory. With rake set
  * (threads), the same pool run rakes the every-8th rows and, while floor jobs are left, other rows chunk by chunk,
@@ -7117,6 +7197,11 @@ static int contrast_floors_raked(napa_detector *det, const uint8_t *L, int lw, i
         det->floor_hist_rows = (size_t)rows;
     }
     det->floor_cols = cols, det->floor_rows = rows;
+    if (!rake && minimum_frame_floor(L, lw, lh, min_contrast, sigmas, cap)) {
+        memset(det->floors, min_contrast, (size_t)cols * rows);
+        det->floor_uniform = 1;
+        return min_contrast;
+    }
     floor_job job = {det, L, lw, lh, cols, min_contrast, cap, sigmas, det->floor_hist, rake};
     /* Region rows are independent and the frame histogram is a sum, so threads change nothing. */
     if (rake) {
@@ -9197,7 +9282,8 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
     int base = config->base;
     int split = config->split;
     int shadow = config->shadow;
-    int lazy_rows = 0;
+    int lazy_rows = 0, streamed = 0;
+    gather_job rake = {det, pimg, pw, pstride, level->lw, level->lh, level->s, view.invert};
     det->rake_deferred = 0;
 
     size_t pixels = (size_t)level->lw * level->lh;
@@ -9241,12 +9327,11 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
         sampling->floor_stride = level->s;
         double sigmas = level->s == 1 && !level->last ? 7.0 : NAPA_FLOOR_SIGMAS;
         int cap = level->s == 1 && !level->last ? 255 : NAPA_FLOOR_CAP;
-        const gather_job rake = {det, pimg, pw, pstride, level->lw, level->lh, level->s, view.invert};
         sampling->contrast = contrast_floors_raked(det, sampling->gray, level->lw, level->lh, params->min_contrast, sigmas, cap,
                                                    lazy_rows == 2 ? &rake : NULL);
         if (lazy_rows == 1 && !(sampling->contrast > NAPA_NOISY_FLOOR && level->s > 1 && level->s <= 16)) {
-            gather_job job = {det, pimg, pw, pstride, level->lw, level->lh, level->s, view.invert};
-            pool_run(pool_for(det, pixels), gather_rest, &job, (level->lh + 63) / 64);
+            streamed = base == 2 && !shadow && !split && !det->extrema_wanted && pixels >= 500000;
+            if (!streamed) pool_run(NULL, gather_rest, &rake, (level->lh + GATHER_ROWS - 1) / GATHER_ROWS);
         }
         /* A noisy frame: rake again, averaging each sample's block, and re-measure the noise. */
         if (sampling->contrast > NAPA_NOISY_FLOOR && level->s > 1 && level->s <= 16) {
@@ -9309,7 +9394,7 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
         saved->base = base, saved->boxed = sampling->boxed, saved->valid = 0;
         det->level_extrema_out = saved->tiles;
     }
-    level->nruns = threshold_level(det, level->lw, level->lh, level->s / sampling->floor_stride, split ? 1 + outputs->necks : 0, shadow);
+    level->nruns = streamed ? threshold_streamed(&rake) : threshold_level(det, level->lw, level->lh, level->s / sampling->floor_stride, split ? 1 + outputs->necks : 0, shadow);
     if (level->nruns >= 0 && det->level_extrema_out) saved->valid = 1;
     det->level_view = NULL; /* clear even on threshold allocation failure */
     det->level_extrema_out = NULL, det->level_extrema_in = NULL;
