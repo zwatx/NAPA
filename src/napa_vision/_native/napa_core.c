@@ -11315,8 +11315,10 @@ static int detect_pass(napa_detector *det, const uint8_t *img, int width, int he
         if (halve_frame(det, img, width, height, stride, sx > 1.0, &pw, &ph) != 0) return -2;
         pimg = det->shrunk, pstride = pw;
     }
-    if (det->fast_lens_guide && base == 2 && !shaped && !shadow && !det->extrema_wanted &&
+    if (det->fast_lens_guide && base == 2 && !shaped && !shadow &&
         (size_t)pw * ph >= 2000000) {
+        /* Recovery samples the full frame, including regions outside this crop. */
+        det->extrema_wanted = 0;
         int x0, y0, x1, y1;
         if (!lens_guide_bounds(img, pw, ph, stride, params->min_contrast, &x0, &y0, &x1, &y1)) return 0;
         pimg += (size_t)y0 * stride + x0;
