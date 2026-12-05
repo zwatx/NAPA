@@ -4690,9 +4690,12 @@ static int initial_plateau_peak(const uint32_t *prof, int K, double min_drop) {
     return peak;
 }
 
+static int prefer_coarse_grid(const image_view *im, const vec2 first[4], const vec2 strong[4],
+                              int min_contrast);
+
 /* Fit each side to the outer border edge searched from r_out outside to r_in inside the given quad. Sides taken
  * from the frame edge instead are added to *frame_sides (bit k: side k, from in[k] to in[k + 1]); with frame_sides
- * NULL, a side with no edge fails the fit. outermost: 0 refinement, 1 initial fit. */
+ * NULL, a side with no edge fails the fit. outermost: 0 refinement, 1 initial fit, 2 coarse initial fit. */
 static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in, int min_edge,
                      int outermost, int max_points, double *edge_width, edge_levels *levels, double cells,
                      vec2 alternate[4], vec2 curved[4], vec2 est_lens[4], int *est_ok, double *width_ratio,
@@ -4712,6 +4715,11 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
         cen.y += in[k].y * 0.25;
     }
     double lx[4], ly[4], dx[4], dy[4];
+    double slx[4], sly[4], sdx[4], sdy[4];
+    const int coarse = outermost == 2;
+    /* With coarse native sampling, the threshold outline can move a side
+     * onto a neighbouring edge. Keep both line estimates from these same
+     * profiles until the complete quadrilaterals can be compared. */
     double alx[4], aly[4], adx[4], ady[4];
     double clx[4], cly[4], cdx[4], cdy[4];
     int any_alternate = 0, any_crossed = 0;
@@ -5020,6 +5028,7 @@ retake:
             /* A frame boundary is in pixels, not the lens fit's tangent plane. */
             if (use_lens || frame_sides == NULL || !frame_side(im, a, b, r_out, &lx[k], &ly[k], &dx[k], &dy[k])) return 0;
             *frame_sides |= 1 << k;
+            if (coarse) slx[k] = lx[k], sly[k] = ly[k], sdx[k] = dx[k], sdy[k] = dy[k];
             clx[k] = lx[k], cly[k] = ly[k], cdx[k] = dx[k], cdy[k] = dy[k];
             curves[k].qualified = 0, samples.n[k] = crossing_samples.n[k] = 0;
             side_width[k] = 0, side_widths[k] = 0;
@@ -5073,7 +5082,7 @@ retake:
         }
         double wlo = 0, whi = 0, px0[INITIAL_SIDE_POINTS], py0[INITIAL_SIDE_POINTS], wt0[INITIAL_SIDE_POINTS];
         const int check_strong = outermost && good >= 5 && good <= INITIAL_SIDE_POINTS;
-        if (check_strong) {
+        if (check_strong || coarse) {
             wlo = whi = wt[0];
             for (int i = 0; i < good; i++) {
                 px0[i] = px[i], py0[i] = py[i], wt0[i] = wt[i];
@@ -5121,6 +5130,12 @@ retake:
                 }
             }
         }
+        if (coarse) {
+            for (int i = 0; i < good; i++) wt0[i] *= wt0[i];
+            if (!fit_side_line(px0, py0, wt0, good, reach, &slx[k], &sly[k], &sdx[k], &sdy[k])) {
+                slx[k] = lx[k], sly[k] = ly[k], sdx[k] = dx[k], sdy[k] = dy[k];
+            }
+        }
         if (centred != NULL && !side_crossed) clx[k] = lx[k], cly[k] = ly[k], cdx[k] = dx[k], cdy[k] = dy[k];
         any_crossed |= side_crossed;
         if (alternate != NULL) {
@@ -5145,6 +5160,28 @@ retake:
         }
         double mv = fabs(out[k].x - in[k].x) + fabs(out[k].y - in[k].y);
         if (mv > 4.0 * reach + 2.0) return 0;
+    }
+    if (coarse) {
+        vec2 strong[4];
+        double shift = 0;
+        int complete = 1;
+        for (int k = 0; k < 4; k++) {
+            int j = (k + 3) & 3;
+            double cross = sdx[j] * sdy[k] - sdy[j] * sdx[k];
+            if (fabs(cross) < 0.2) {
+                complete = 0;
+                break;
+            }
+            double t = ((slx[k] - slx[j]) * sdy[k] - (sly[k] - sly[j]) * sdx[k]) / cross;
+            strong[k] = (vec2){slx[j] + t * sdx[j], sly[j] + t * sdy[j]};
+            if (fabs(strong[k].x - in[k].x) + fabs(strong[k].y - in[k].y) > 4 * reach + 2) {
+                complete = 0;
+                break;
+            }
+            shift = fmax(shift, fmax(fabs(strong[k].x - out[k].x), fabs(strong[k].y - out[k].y)));
+        }
+        if (complete && shift > 0.5 && prefer_coarse_grid(im, out, strong, min_edge))
+            memcpy(out, strong, sizeof strong);
     }
     if (use_lens) lens_memo_chain(&lens_view, in, out, plane_out);
     if (centred != NULL) {
@@ -5222,7 +5259,7 @@ static int fit_sides(const image_view *im, const vec2 in[4], vec2 out[4], double
 
 static int fit_initial_sides(const image_view *im, const vec2 in[4], vec2 out[4],
                              double r_out, double r_in, int min_edge, double *width,
-                             double cells, int *frame_sides) {
+                             double cells, int *frame_sides, int coarse) {
     /* A short later side will fail the same fit after sampling earlier sides.
      * Check those lengths before spending profiles; side zero is checked first
      * by the fitter itself. Failed initial-fit outputs are never consumed. */
@@ -5230,6 +5267,9 @@ static int fit_initial_sides(const image_view *im, const vec2 in[4], vec2 out[4]
         double x = in[(k + 1) & 3].x - in[k].x, y = in[(k + 1) & 3].y - in[k].y;
         if (x * x + y * y < 36.0) return 0;
     }
+    if (coarse)
+        return fit_sides_impl(im, in, out, r_out, r_in, min_edge, 2, INITIAL_SIDE_POINTS, width, NULL,
+                              cells, NULL, NULL, NULL, NULL, NULL, frame_sides, NULL);
     return fit_sides_impl(im, in, out, r_out, r_in, min_edge, 1, INITIAL_SIDE_POINTS, width, NULL,
                           cells, NULL, NULL, NULL, NULL, NULL, frame_sides, NULL);
 }
@@ -5955,7 +5995,6 @@ static void grow_quad(const vec2 q[4], double d, vec2 out[4]) {
     }
 }
 
-#ifdef NAPA_LINUX_AARCH64
 /* Cell centres of the standard 8-by-8 grid, in border, ring and payload order. */
 static const double grid8_border_u[64] = {
     0.0625, 0.1875, 0.3125, 0.4375, 0.5625, 0.6875, 0.8125, 0.9375, 0.0625, 0.9375, 0.0625, 0.9375,
@@ -5973,6 +6012,7 @@ static const double grid8_border_v[64] = {
     0.0625, 0.0625, 0.1875, 0.1875, 0.3125, 0.3125, 0.4375, 0.4375, 0.5625, 0.5625, 0.6875, 0.6875,
     0.8125, 0.8125, 0.9375, 0.9375,
 };
+#ifdef NAPA_LINUX_AARCH64
 static const uint8_t grid8_border_index[28] = {
     0, 1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 23,
     24, 31, 32, 39, 40, 47, 48, 55, 56, 57, 58, 59,
@@ -6049,6 +6089,40 @@ static int read_border(const family_layout *L, const image_view *im, const doubl
     int dark = 0;
     for (int i = 0; i < nb; i++) dark += border[i] < thr;
     return dark;
+}
+
+/* Evaluate two independently weighted lines from the same native profiles.
+ * Compare the black rim and the separation of the payload levels before the
+ * first code lookup. No family word is needed to score either grid. */
+static int prefer_coarse_grid(const image_view *im, const vec2 first[4], const vec2 strong[4],
+                              int min_contrast) {
+    double H[2][9], contrast[2], midpoint[2];
+    int count[2];
+    for (int v = 0; v < 2; v++) {
+        double values[64];
+        square_to_quad(v ? strong : first, H[v]);
+        sample_points(im, H[v], grid8_border_u, grid8_border_v, 64, values);
+        double black = median_even(values, 28), white = median_even(values + 28, 36);
+        contrast[v] = white - black;
+        if (contrast[v] < min_contrast) return 0;
+        midpoint[v] = (black + white) * 0.5;
+        count[v] = 0;
+        for (int j = 0; j < 28; j++) count[v] += values[j] < midpoint[v];
+        if (!v && count[v] == 28) return 0;
+    }
+    if (count[1] <= count[0] || count[1] * contrast[1] < count[0] * contrast[0]) return 0;
+    int weak[2] = {0, 0};
+    for (int v = 0; v < 2; v++) {
+        for (int r = 1; r <= 6; r++) for (int c = 1; c <= 6; c++) {
+            vec2 p = project(H[v], (c + 0.5) / 8, (r + 0.5) / 8);
+            double z = sample_bilinear(im, p.x, p.y);
+            weak[v] += fabs(z - midpoint[v]) < contrast[v] / 8;
+        }
+    }
+    /* A corrected word tolerates few ambiguous cells. Require both a more
+     * complete rim and fewer payload centres in the middle quarter of its
+     * measured light range before replacing the ordinary line geometry. */
+    return weak[1] < weak[0] && weak[1] <= 2;
 }
 
 /* The params' min_border_cells counts out of tag36h11's 28 border cells; scale it to the family's. */
@@ -8798,7 +8872,7 @@ static int supported_affine_corner(const image_view *view, const vec2 q[4], doub
 }
 
 static int fit_initial_from_level(const image_view *view, const vec2 rough[4], vec2 fine[4], int s, double scale,
-                                   int min_contrast, double *width, double cells, int *frame_sides, int allow_clipped) {
+                                   int min_contrast, double *width, double cells, int *frame_sides, int allow_clipped, int coarse) {
     double inner = 0.5 * s * scale + 1.0, outer = 1.5 * s * scale + 1.0;
     vec2 corrected[4];
     if (!view->lens && fmax(fabs(rough[2].x - rough[0].x), fabs(rough[2].y - rough[0].y)) >= NAPA_FINAL_POINTS) {
@@ -8808,7 +8882,7 @@ static int fit_initial_from_level(const image_view *view, const vec2 rough[4], v
         outer = fmax(outer, bend);
     }
     return fit_initial_sides(view, rough, fine, outer, inner,
-                             min_contrast, width, cells, frame_sides);
+                             min_contrast, width, cells, frame_sides, coarse);
 }
 
 /* Geometry passed from the early decode into final fitting. It owns no component or queue pointers. */
@@ -9124,7 +9198,8 @@ static void memo_first_fit(const memo_job *j, cand_memo *m, const vec2 rough[4],
     m->edge_w = 0;
     m->fit = (signed char)fit_initial_from_level(j->view, rough, m->fine, j->s, j->smax,
                                                 j->params->min_contrast, &m->edge_w, j->cells, &m->frame_sides,
-                                                j->params->min_tag_px < 16 && j->cells == 8);
+                                                j->params->min_tag_px < 16 && j->cells == 8,
+                                                j->base >= 3 && j->cells == 8 && !piece && !j->shadow);
 }
 
 /* One index of the pre-pass, for the ordinary candidates (det->cands), as the candidate loop treats them: MEMO_CHUNK
@@ -10873,7 +10948,7 @@ static int regrow_and_fit(napa_detector *det, const image_view *view, const napa
     for (int k = 0; k < 4; k++) quad[k].x = pick[k][0] + ox, quad[k].y = pick[k][1] + oy;
     *edge_width = 0;
     return fit_initial_sides(view, quad, fitted, 2.5, 1.5, params->min_contrast, edge_width,
-                             det->fam.cells, NULL);
+                             det->fam.cells, NULL, 0);
 }
 
 static int decode_initial_candidate(napa_detector *det, const image_view *view, const decode_policy *policy,
@@ -11023,7 +11098,8 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
         }
     } else {
         first_fit = fit_initial_from_level(&view, rough, fit.fine, s, smax,
-            params->min_contrast, &fit.edge_w, cells, &fit.frame_sides, params->min_tag_px < 16 && cells == 8);
+            params->min_contrast, &fit.edge_w, cells, &fit.frame_sides, params->min_tag_px < 16 && cells == 8,
+            base >= 3 && cells == 8 && !piece && !shadow);
     }
     if (!first_fit && !piece && !shadow && !extended_shape) {
         int supported_pick[4][2];
@@ -11038,7 +11114,8 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
             if (quiet_zone_passes(&view, supported, 0.5 * s * smax, cells, params->min_contrast, 1, 0)) {
                 fit.edge_w = 0, fit.frame_sides = 0;
                 first_fit = fit_initial_from_level(&view, supported, fit.fine, s, smax,
-                    params->min_contrast, &fit.edge_w, cells, &fit.frame_sides, params->min_tag_px < 16 && cells == 8);
+                    params->min_contrast, &fit.edge_w, cells, &fit.frame_sides, params->min_tag_px < 16 && cells == 8,
+                    base >= 3 && cells == 8);
                 if (first_fit) memcpy(rough, supported, sizeof supported);
             }
         }

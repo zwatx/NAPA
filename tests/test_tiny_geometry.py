@@ -92,3 +92,10 @@ def test_compact_axis_aligned_rim(row, tag_id, hamming, bounds) -> None:
         hit = next(hit for hit in NapaDetector(soft_decode=soft).detect(frame) if hit.tag_id == tag_id)
         assert hit.hamming == hamming
         assert np.linalg.norm(hit.corners - truth, axis=1).max() < 0.25
+
+
+def test_coarse_profiles_on_oblique_board_tag() -> None:
+    frame = cv2.imread(str(FIXTURES / "coarse-oblique.png"), cv2.IMREAD_GRAYSCALE)
+    for threads in (1, 4):
+        hits = NapaDetector(min_tag_px=32, threads=threads).detect(frame)
+        assert (53, 0) in [(hit.tag_id, hit.hamming) for hit in hits]
