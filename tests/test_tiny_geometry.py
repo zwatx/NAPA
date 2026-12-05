@@ -99,3 +99,18 @@ def test_coarse_profiles_on_oblique_board_tag() -> None:
     for threads in (1, 4):
         hits = NapaDetector(min_tag_px=32, threads=threads).detect(frame)
         assert (53, 0) in [(hit.tag_id, hit.hamming) for hit in hits]
+
+
+@pytest.mark.parametrize(
+    ("fixture", "tag_id", "limit", "hamming"),
+    [
+        ("stride-two-split-rim.png", 61, None, 2),
+        ("stride-two-isolated-pixel.png", 239, 0, 0),
+        ("stride-two-stable-angle.png", 93, 0, 0),
+    ],
+)
+@pytest.mark.parametrize("threads", [1, 4])
+def test_stride_two_contour_selection(fixture, tag_id, limit, hamming, threads) -> None:
+    frame = cv2.imread(str(FIXTURES / fixture), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(max_hamming=limit, threads=threads).detect(frame)
+    assert (tag_id, hamming) in [(hit.tag_id, hit.hamming) for hit in hits]

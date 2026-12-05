@@ -499,6 +499,7 @@ typedef struct {
     int borrowed, floor_cols, floor_rows, floor_uniform;
     uint8_t level_contrast_min, rescue_floor, rescue_delta;
     uint8_t level_half; /* the detector's level_half */
+    uint8_t *contour_tiles;
     uint8_t *level_extrema_out;
     napa_run *runs;
     int32_t *parent;
@@ -594,6 +595,9 @@ struct napa_detector {
 
     uint8_t *level; /* owned scratch, even when the finest gray pixels are borrowed */
     const uint8_t *level_view; /* non-owning, only during threshold_level; NULL uses owned scratch */
+    uint8_t *contour_tiles;
+    size_t contour_capacity;
+    int contour_width;
     saved_extrema saved[32]; /* by sampling step, for recovery to reuse where its samples are the same */
     uint8_t *level_extrema_out; /* where this level's extrema go, or NULL */
     const uint8_t *level_extrema_in; /* the saved extrema to reuse, or NULL */
@@ -1067,6 +1071,7 @@ void napa_destroy(napa_detector *det) {
     free(det->fates);
     free(det->level_bits);
     scratch_free(&det->scratch);
+    free(det->contour_tiles);
     free(det->floors);
     free(det->box_rows);
     free(det);
@@ -2249,6 +2254,7 @@ static label_context label_context_for(napa_detector *det) {
         .floor_cols = det->floor_cols, .floor_rows = det->floor_rows, .floor_uniform = det->floor_uniform,
         .level_contrast_min = det->level_contrast_min, .rescue_floor = det->rescue_floor, .rescue_delta = det->rescue_delta,
         .level_half = det->level_half,
+        .contour_tiles = det->contour_width ? det->contour_tiles : NULL,
         .level_extrema_in = det->level_extrema_in, .level_extrema_out = det->level_extrema_out,
         .runs = det->runs, .parent = det->parent, .scratch = &det->scratch, .level_bits = det->level_bits,
         .popcnt = det->popcnt
@@ -2655,6 +2661,23 @@ static NAPA_NOINLINE unsigned tile_row_threshold_plain(const uint8_t *NAPA_RESTR
     return (unsigned)(any != 0) | ((unsigned)(high_floor != 0) << 1);
 }
 
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+static inline uint8x16_t capped_half_threshold(uint8x16_t lo, uint8x16_t hi, uint8x16_t tile, uint8x16_t floor) {
+    uint8x16_t range = vsubq_u8(hi, lo);
+#if NAPA_HALF_CAP == 6
+    /* hi - floor(6 * (hi - lo) / 16) = ceil((5 * hi + 3 * lo) / 8).
+     * Nest the rounded half-additions entirely in byte lanes. */
+    uint8x16_t cap = vrhaddq_u8(hi, vrhaddq_u8(lo, vrhaddq_u8(hi, lo)));
+#else
+    uint8x16_t weight = vdupq_n_u8(NAPA_HALF_CAP);
+    uint8x8_t low = vshrn_n_u16(vmull_u8(vget_low_u8(range), vget_low_u8(weight)), 4);
+    uint8x8_t high = vshrn_n_u16(vmull_high_u8(range, weight), 4);
+    uint8x16_t cap = vsubq_u8(hi, vcombine_u8(low, high));
+#endif
+    return vbslq_u8(vcgeq_u8(range, floor), vminq_u8(tile, cap), tile);
+}
+#endif
+
 /* Fused 3x3 half-tile threshold caps for both half rows of a tile row (when has_two != 0), reading
  * the four half-row extrema rows directly without a min3_max3 scratch buffer, sharing the two middle
  * rows' extrema and tt/fl loads across both outputs, and zero-padding 32 bytes past hw2. */
@@ -2668,8 +2691,7 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
     int tx = 0;
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
     if (has_two && hw2 >= 16) {
-        const uint8x16_t vcmin = vdupq_n_u8(contrast_min), v255 = vdupq_n_u8(255), vcapq = vdupq_n_u8(NAPA_HALF_CAP);
-        const uint8x8_t vcap = vdup_n_u8(NAPA_HALF_CAP);
+        const uint8x16_t vcmin = vdupq_n_u8(contrast_min);
         uint8x16_t ml = vminq_u8(vld1q_u8(lm0), vld1q_u8(lm1));
         uint8x16_t mh = vmaxq_u8(vld1q_u8(hm0), vld1q_u8(hm1));
         uint8x16_t cur_l0 = vminq_u8(vld1q_u8(lu), ml), cur_l1 = vminq_u8(ml, vld1q_u8(ld));
@@ -2706,19 +2728,9 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
                 uint8x8_t fl8 = vld1_u8(fl + (tx >> 1));
                 uint8x8x2_t ttz = vzip_u8(tt8, tt8), flz = vzip_u8(fl8, fl8);
                 uint8x16_t htile_v = vcombine_u8(ttz.val[0], ttz.val[1]);
-                uint8x16_t hfloor_v = vcombine_u8(flz.val[0], flz.val[1]);
-                uint8x16_t c0 = vsubq_u8(h0, l0);
-                uint8x16_t ok0 = vandq_u8(vcgeq_u8(c0, hfloor_v), vcgeq_u8(c0, vcmin));
-                uint8x8_t s00 = vshrn_n_u16(vmull_u8(vget_low_u8(c0), vcap), 4);
-                uint8x8_t s01 = vshrn_n_u16(vmull_high_u8(c0, vcapq), 4);
-                uint8x16_t cap0 = vbslq_u8(ok0, vsubq_u8(h0, vcombine_u8(s00, s01)), v255);
-                vst1q_u8(out0 + tx, vminq_u8(cap0, htile_v));
-                uint8x16_t c1v = vsubq_u8(h1, l1);
-                uint8x16_t ok1 = vandq_u8(vcgeq_u8(c1v, hfloor_v), vcgeq_u8(c1v, vcmin));
-                uint8x8_t s10 = vshrn_n_u16(vmull_u8(vget_low_u8(c1v), vcap), 4);
-                uint8x8_t s11 = vshrn_n_u16(vmull_high_u8(c1v, vcapq), 4);
-                uint8x16_t cap1 = vbslq_u8(ok1, vsubq_u8(h1, vcombine_u8(s10, s11)), v255);
-                vst1q_u8(out1 + tx, vminq_u8(cap1, htile_v));
+                uint8x16_t floor = vmaxq_u8(vcombine_u8(flz.val[0], flz.val[1]), vcmin);
+                vst1q_u8(out0 + tx, capped_half_threshold(l0, h0, htile_v, floor));
+                vst1q_u8(out1 + tx, capped_half_threshold(l1, h1, htile_v, floor));
             }
             prev_l0 = cur_l0, cur_l0 = nxt_l0;
             prev_h0 = cur_h0, cur_h0 = nxt_h0;
@@ -2744,19 +2756,9 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
             uint8x8_t tt8 = vld1_u8(tt + (j >> 1)), fl8 = vld1_u8(fl + (j >> 1));
             uint8x8x2_t ttz = vzip_u8(tt8, tt8), flz = vzip_u8(fl8, fl8);
             uint8x16_t htile_v = vcombine_u8(ttz.val[0], ttz.val[1]);
-            uint8x16_t hfloor_v = vcombine_u8(flz.val[0], flz.val[1]);
-            uint8x16_t c0 = vsubq_u8(h0, l0);
-            uint8x16_t ok0 = vandq_u8(vcgeq_u8(c0, hfloor_v), vcgeq_u8(c0, vcmin));
-            uint8x8_t s00 = vshrn_n_u16(vmull_u8(vget_low_u8(c0), vcap), 4);
-            uint8x8_t s01 = vshrn_n_u16(vmull_high_u8(c0, vcapq), 4);
-            uint8x16_t cap0 = vbslq_u8(ok0, vsubq_u8(h0, vcombine_u8(s00, s01)), v255);
-            vst1q_u8(out0 + j, vminq_u8(cap0, htile_v));
-            uint8x16_t c1v = vsubq_u8(h1, l1);
-            uint8x16_t ok1 = vandq_u8(vcgeq_u8(c1v, hfloor_v), vcgeq_u8(c1v, vcmin));
-            uint8x8_t s10 = vshrn_n_u16(vmull_u8(vget_low_u8(c1v), vcap), 4);
-            uint8x8_t s11 = vshrn_n_u16(vmull_high_u8(c1v, vcapq), 4);
-            uint8x16_t cap1 = vbslq_u8(ok1, vsubq_u8(h1, vcombine_u8(s10, s11)), v255);
-            vst1q_u8(out1 + j, vminq_u8(cap1, htile_v));
+            uint8x16_t floor = vmaxq_u8(vcombine_u8(flz.val[0], flz.val[1]), vcmin);
+            vst1q_u8(out0 + j, capped_half_threshold(l0, h0, htile_v, floor));
+            vst1q_u8(out1 + j, capped_half_threshold(l1, h1, htile_v, floor));
             tx = hw2 & ~1;
         }
     }
@@ -3225,7 +3227,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
 
     /* 3x3 tile neighbourhood, separably and without branches so the loops vectorise: vertically
      * into a row padded by one tile at each end (repeating the edge tile), then horizontally. */
-    uint8_t *nlo = ctx->scratch->nb_lo, *nhi = ctx->scratch->nb_hi, *tt = ctx->scratch->nb_t, *fl = ctx->scratch->nb_f;
+    uint8_t *nlo = ctx->scratch->nb_lo, *nhi = ctx->scratch->nb_hi, *fl = ctx->scratch->nb_f;
     const uint8_t contrast_min = ctx->level_contrast_min;
     /* A tile spans 4 * factor samples of the grid where the floors were measured. */
     int rows = ctx->floor_rows, cols = ctx->floor_cols;
@@ -3240,7 +3242,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
      * the two of the tile row below, and each tile row's extrema are the pairs of its two half rows'. */
     const int half = ctx->level_half && !shadow, hw2 = (lw + 1) / 2, hh2 = (lh + 1) / 2;
     const size_t hs = (size_t)(lw / 2 + 67);
-    uint8_t *const hmin = ctx->scratch->half, *const hmax = hmin + 8 * hs, *const hthr = hmax + 8 * hs;
+    uint8_t *const hmin = ctx->scratch->half, *const hmax = hmin + 8 * hs;
     if (half)
         for (int r = ty0 > 0 ? 2 * ty0 - 2 : 0; r < 2 * ty0 + 2 && r < hh2; r++)
             half_row_minmax(L, lw, lh, r, hmin + (r & 7) * hs, hmax + (r & 7) * hs);
@@ -3253,6 +3255,11 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
             } else tile_row_minmax(L, lw, lw, lh, r, tw, vmin, vmax, tmin, tmax);
         }
     for (int ty = ty0; ty < ty1; ty++) {
+        uint8_t *tt = ctx->scratch->nb_t, *hthr = hmax + 8 * hs;
+        if (ctx->contour_tiles) {
+            tt = ctx->contour_tiles + (size_t)ty * tw;
+            hthr = ctx->contour_tiles + tile_count + (size_t)(2 * ty) * hs;
+        }
         if (half && !saved && ty + 1 < th && 2 * ty + 3 < hh2) {
             const int a = (2 * ty + 2) & 7, b = (2 * ty + 3) & 7;
             uint8_t *tmin = ctx->scratch->tile_min + (size_t)(ty + 1 - base) * tw;
@@ -3325,6 +3332,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                                          calm_valid);
             if (fl_dirty) any = 1;
         }
+
         int y0 = ty * TILE;
         int y1 = y0 + TILE < lh ? y0 + TILE : lh;
         if (!any) continue; /* no contrast anywhere in this tile row: no dark samples, no runs */
@@ -8885,6 +8893,209 @@ static int fit_initial_from_level(const image_view *view, const vec2 rough[4], v
                              min_contrast, width, cells, frame_sides, coarse);
 }
 
+/* Compare models of a standard eight-cell grid without consulting the family
+ * codebook. Within-cell samples should agree with their cell's ink or paper
+ * level. On opposite sides of an ink transition the samples should differ. */
+static double contour_grid_score(const image_view *im, const double H[9], int min_contrast, double *edges) {
+    *edges = 0;
+    double samples[64];
+    sample_points(im, H, grid8_border_u, grid8_border_v, 64, samples);
+    const double black = median_even(samples, 28), white = median_even(samples + 28, 36);
+    const double range = white - black, mid = (white + black) * .5;
+    if (range < min_contrast) return 0;
+    int rim = 0;
+    for (int i = 0; i < 28; i++) rim += samples[i] < mid;
+    if (rim < 12) return 0;
+
+    int light[10][10] = {{0}};
+    for (int i = 0; i < 10; i++)
+        light[0][i] = light[9][i] = light[i][0] = light[i][9] = 1;
+    for (int r = 2; r <= 7; r++) for (int c = 2; c <= 7; c++) {
+        vec2 p = project(H, (c - .5) / 8, (r - .5) / 8);
+        light[r][c] = sample_bilinear(im, p.x, p.y) > mid;
+    }
+
+    /* Each shared edge has two flanking samples. Accumulate the fit of each
+     * of them to its cell and the signed contrast between the adjacent cells. */
+    double energy = 0, signal = 0;
+    for (int axis = 0; axis < 2; axis++) for (int line = 1; line <= 8; line++) {
+        double u[18], v[18], flank[18];
+        for (int i = 0; i < 18; i++) {
+            double along = ((i / 2) + ((i & 1) ? .2 : -.2)) / 8;
+            u[i] = axis ? (line - .5) / 8 : along;
+            v[i] = axis ? along : (line - .5) / 8;
+        }
+        sample_points(im, H, u, v, 18, flank);
+        for (int edge = 0; edge <= 8; edge++) {
+            int a = axis ? light[edge][line] : light[line][edge];
+            int b = axis ? light[edge + 1][line] : light[line][edge + 1];
+            if (edge > 0) {
+                double err = (flank[2 * edge] - (a ? white : black)) / range;
+                energy += fmin(1, err * err);
+            }
+            if (edge < 8) {
+                double err = (flank[2 * edge + 1] - (b ? white : black)) / range;
+                energy += fmin(1, err * err);
+            }
+            signal += (edge > 0 && edge < 8 ? 2 : 1) * (b - a) *
+                      (flank[2 * edge + 1] - flank[2 * edge]) / range;
+        }
+    }
+    *edges = signal;
+    return signal / (1 + energy);
+}
+
+static double contour_score(const image_view *im, int picks[4][2], int min_contrast, double *edges) {
+    *edges = 0;
+    int clipped = 0;
+    vec2 rough[4], fine[4];
+    double width;
+    rough_corners(picks, 2, 1, 1, 0, 0, rough);
+    if (!fit_initial_from_level(im, rough, fine, 2, 1, min_contrast, &width, 8, &clipped, 0, 0) || clipped)
+        return 0;
+    double H[9], inner[9];
+    square_to_quad(fine, H);
+    /* The larger outline can include the one-cell light surround. Both extents
+     * have the same eight-cell ink grid as a possible interpretation. */
+    vec2 q[4];
+    for (int i = 0; i < 4; i++) q[i] = project(H, i == 1 || i == 2 ? .9 : .1, i >= 2 ? .9 : .1);
+    square_to_quad(q, inner);
+    double rim_edges, inner_edges;
+    double rim = contour_grid_score(im, H, min_contrast, &rim_edges);
+    double inset = contour_grid_score(im, inner, min_contrast, &inner_edges);
+    *edges = rim >= inset ? rim_edges : inner_edges;
+    return fmax(0, fmax(rim, inset));
+}
+
+/* Local expansion is measured against the original four-sample tile threshold.
+ * Only a changed sample touching the component can change its contour. Reject
+ * identical neighbourhoods in two-by-two blocks, the size of a cap tile. */
+static int contour_may_change(const napa_detector *det, const component *c, int lw, int lh) {
+    const int tw = det->contour_width;
+    const uint8_t *caps = det->contour_tiles + (size_t)tw * ((lh + 3) / 4);
+    for (int hy = (c->miny - 1) / 2; hy <= (c->maxy + 1) / 2; hy++) {
+        const uint8_t *wide = det->contour_tiles + (size_t)(hy / 2) * tw;
+        const uint8_t *cap = caps + (size_t)hy * (lw / 2 + 67);
+        const uint8_t *row = det->level + (size_t)(2 * hy) * lw;
+        for (int hx = (c->minx - 1) / 2; hx <= (c->maxx + 1) / 2; hx++) {
+            const int upper = wide[hx / 2];
+            if (!upper) continue;
+            const int lower = cap[hx];
+            if (lower >= upper) continue;
+            const int x = 2 * hx;
+            if ((unsigned)(row[x] - lower) < (unsigned)(upper - lower) ||
+                (unsigned)(row[x + 1] - lower) < (unsigned)(upper - lower) ||
+                (unsigned)(row[lw + x] - lower) < (unsigned)(upper - lower) ||
+                (unsigned)(row[lw + x + 1] - lower) < (unsigned)(upper - lower)) return 1;
+        }
+    }
+    return 0;
+}
+
+typedef struct { uint8_t y, left, right; } contour_span;
+
+/* Grow complete runs. Marking a run as soon as it is queued bounds both the
+ * stack and the total work by the accepted area. Keep its horizontal extrema
+ * for the ordinary component geometry, in the original raster tie order. */
+static int grow_contour(const napa_detector *det, const component *c, component *grown,
+                        int ox, int oy, int w, int h, int lw) {
+    uint8_t seen[4096], left[136], right[136] = {0};
+    contour_span stack[1024];
+    memset(seen, 0, (size_t)w * h);
+    memset(left, w, (size_t)h);
+    const int seedx = c->ext[0][0] - ox, seedy = c->ext[0][1] - oy;
+    int count = 0, top = 1;
+    stack[0] = (contour_span){(uint8_t)(seedy - 1), (uint8_t)seedx, (uint8_t)seedx};
+    int seed = 1;
+    while (top) {
+        const contour_span span = stack[--top];
+        for (int dy = seed ? 1 : -1; dy <= 1; dy += 2) {
+            const int y = span.y + dy;
+            const uint8_t *row = det->level + (size_t)(oy + y) * lw + ox;
+            const uint8_t *th = det->contour_tiles + (size_t)((oy + y) / 4) * det->contour_width;
+            uint8_t *mark = seen + y * w;
+            int lo = span.left - !seed, hi = span.right + !seed;
+            for (int x = lo; x <= hi; x++) {
+                if (mark[x] || row[x] >= th[(ox + x) / 4]) continue;
+                if (y == 0 || y == h - 1) return 0;
+                int a = x, b = x;
+                while (a > 0 && row[a - 1] < th[(ox + a - 1) / 4]) a--;
+                while (b + 1 < w && row[b + 1] < th[(ox + b + 1) / 4]) b++;
+                if (!a || b == w - 1) return 0;
+                count += b - a + 1;
+                if (count > 2 * c->count) return 0;
+                memset(mark + a, 1, (size_t)(b - a + 1));
+                if (a < left[y]) left[y] = (uint8_t)a;
+                if (b > right[y]) right[y] = (uint8_t)b;
+                stack[top++] = (contour_span){(uint8_t)y, (uint8_t)a, (uint8_t)b};
+                x = b;
+            }
+        }
+        seed = 0;
+    }
+    if (count <= c->count) return 0;
+    *grown = *c;
+    grown->count = count;
+    grown->work.rows.aspect = 0;
+    for (int k = 0; k < 16; k++) grown->extv[k] = INT32_MIN;
+    for (int y = 0; y < h; y++) {
+        if (left[y] == w) continue;
+        int a = ox + left[y], b = ox + right[y];
+        grown->work.rows.x0 = a, grown->work.rows.x1 = b, grown->work.rows.y = oy + y;
+        comp_flush_row(grown);
+        if (a < grown->minx) grown->minx = a;
+        if (b > grown->maxx) grown->maxx = b;
+        if (oy + y < grown->miny) grown->miny = oy + y;
+        if (oy + y > grown->maxy) grown->maxy = oy + y;
+    }
+    return 1;
+}
+static void finish_candidate_extrema(component *, const napa_run *, const int32_t *, int, const uint64_t *, int);
+static void choose_contour(const napa_detector *det, const image_view *view, component *c, int contrast,
+                           const int32_t *next_run, int tail, int stride) {
+    const int bw = c->maxx - c->minx + 1, bh = c->maxy - c->miny + 1;
+    /* At more than two samples per cell in both axes the capped outline
+     * already resolves the single-cell rim at this level. */
+    if ((!next_run && !c->count) || c->count > 512 || bw > 64 || bh > 64 || (bw > 16 && bh > 16)) return;
+    const int lw = (view->w + 1) / 2, lh = (view->h + 1) / 2;
+    const int padx = bw / 2 + 3, pady = bh / 2 + 3;
+    const int ox = c->minx - padx, oy = c->miny - pady, w = bw + 2 * padx, h = bh + 2 * pady;
+    if (ox < 0 || oy < 0 || ox + w > lw || oy + h > lh || w * h > 4096 ||
+        !contour_may_change(det, c, lw, lh)) return;
+    if (next_run) {
+        finish_candidate_extrema(c, det->runs, next_run, tail, det->level_bits, stride);
+        if (c->count > 512) return;
+    }
+    component grown;
+    if (!grow_contour(det, c, &grown, ox, oy, w, h, lw)) return;
+    int a[4][2], b[4][2];
+    if (memcmp(c->ext, grown.ext, sizeof grown.ext) == 0) return;
+    rough_pick(c, 0, a);
+    rough_pick(&grown, 0, b);
+    if (memcmp(a, b, sizeof a) == 0) return;
+    double area, perimeter;
+    if (rough_quad_too_full(&det->fam, &grown, b, &area, &perimeter)) return;
+    vec2 rough[4];
+    rough_corners(b, 2, 1, 1, 0, 0, rough);
+    if (!quiet_zone_passes(view, rough, 1, 8, contrast, 0, 0)) return;
+    double wide_edges, narrow_edges;
+    double wide = contour_score(view, b, contrast, &wide_edges);
+    if (wide <= 0) return;
+    const double before = bw < bh ? bw : bh;
+    const int gw = grown.maxx - grown.minx + 1, gh = grown.maxy - grown.miny + 1;
+    /* A few isolated newly dark pixels can extend an extremum a full column.
+     * Give credit for better cell resolution only to the extent supported by
+     * the increase in ink area as well as the shorter box dimension. */
+    const double after = fmin(gw < gh ? gw : gh, before * grown.count / c->count);
+    double narrow = contour_score(view, a, contrast, &narrow_edges);
+    /* With unchanged bounds there is no extra geometric extent to explain a
+     * change of angle. Require stronger measured cell transitions as well as
+     * a better overall fit before moving the outline. */
+    int same_box = bw == gw && bh == gh;
+    if ((!same_box || wide_edges > narrow_edges) &&
+        wide * fmin(8, after) > narrow * fmin(8, before)) *c = grown;
+}
+
 /* Geometry passed from the early decode into final fitting. It owns no component or queue pointers. */
 typedef struct {
     vec2 fine[4];
@@ -9202,6 +9413,19 @@ static void memo_first_fit(const memo_job *j, cand_memo *m, const vec2 rough[4],
                                                 j->base >= 3 && j->cells == 8 && !piece && !j->shadow);
 }
 
+static void finish_candidate_extrema(component *c, const napa_run *runs, const int32_t *next_run, int tail,
+                                     const uint64_t *bits, int stride) {
+    for (int e = next_run[tail];; e = next_run[e]) {
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+        __builtin_prefetch(&next_run[next_run[e]], 0, 3);
+        __builtin_prefetch(&runs[next_run[e]], 0, 3);
+#endif
+        comp_add_pair_run(c, &runs[e], bits, stride);
+        if (e == tail) break;
+    }
+    comp_flush_pair(c, bits, stride);
+}
+
 /* One index of the pre-pass, for the ordinary candidates (det->cands), as the candidate loop treats them: MEMO_CHUNK
  * candidates, or one when decoding ahead. */
 static void memo_candidates(void *ctx, int index, int worker) {
@@ -9224,22 +9448,9 @@ static void memo_candidates(void *ctx, int index, int worker) {
     for (int k = index * chunk; k < end; k++) {
         const int ci = j->order ? j->order[k] : k;
         cand_memo *m = &j->memo[ci];
-        if (j->runs != NULL) {
-            /* The extremes assemble_level_candidates left: this candidate's runs, in the order it would have added them. */
+        if (j->runs != NULL && !j->cands[ci].count) {
             component *c = &j->cands[ci];
-            const int32_t *next_run = j->cand_runs, tail = j->cand_run_end[ci];
-            int32_t e = next_run[tail];
-            for (;;) {
-                const int32_t next = next_run[e];
-#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
-                __builtin_prefetch(&next_run[next], 0, 3);
-                __builtin_prefetch(&j->runs[next], 0, 3);
-#endif
-                comp_add_pair_run(c, &j->runs[e], j->bits, j->bit_stride);
-                if (e == tail) break;
-                e = next;
-            }
-            comp_flush_pair(c, j->bits, j->bit_stride);
+            finish_candidate_extrema(c, j->runs, j->cand_runs, j->cand_run_end[ci], j->bits, j->bit_stride);
             c->work.candidate.fate = CANDIDATE_UNTRIED, c->work.candidate.piece_count = 0;
         }
         const component *comp = &j->cands[ci];
@@ -10460,6 +10671,18 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
     }
     /* Cap thresholds by their half-tile neighbourhood on the stride-two finest level. */
     det->level_half = !shadow && base == 2 && level->s == base;
+    det->contour_width = 0;
+    if (det->level_half && !sampling->boxed && !view.invert && !config->shaped &&
+        pw == view.w && ph == view.h && !config->offx && !config->offy && det->fam.width == 8 && det->fam.grid == 8 && det->fam.cells == 8) {
+        size_t bytes = tiles + (size_t)((level->lh + 1) / 2) * (level->lw / 2 + 67);
+        if (bytes > det->contour_capacity) {
+            uint8_t *p = (uint8_t *)realloc(det->contour_tiles, bytes);
+            if (!p) return -2;
+            det->contour_tiles = p;
+            det->contour_capacity = bytes;
+        }
+        det->contour_width = (level->lw + 3) / 4;
+    }
 
     det->level_view = sampling->gray == det->level ? NULL : sampling->gray;
     /* Keyed by sampling step: the passes can start from different steps. On one frame, with one contrast setting, a
@@ -10888,7 +11111,19 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     level->extremes_deferred = listed && level->npieces == 0 && level_pre_pass(det, &config->view, level) &&
         memo_reserve(det, level->ncand);
     if (level->extremes_deferred) {
-        /* fates and piece counts too, once each candidate's extremes are complete */
+        /* Only affected boxes need their final size before numbering the
+         * deferred whole tags. The normal pre-pass completes all other runs. */
+        if (det->contour_width) {
+            const int stride = (level->lw + 63) / 64 + 1;
+            for (int i = 0; i < level->ncand; i++) {
+                choose_contour(det, &config->view, &det->cands[i], config->params->min_contrast,
+                               det->cand_runs, det->cand_run_end[i], stride);
+                if (det->cands[i].count) {
+                    det->cands[i].work.candidate.fate = CANDIDATE_UNTRIED;
+                    det->cands[i].work.candidate.piece_count = 0;
+                }
+            }
+        }
     } else if (paired) {
         const uint64_t *bits = det->level_bits;
         const int stride = (level->lw + 63) / 64 + 1;
@@ -10920,6 +11155,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     if (!paired) for (int ci = 0; ci < level->ncand; ci++) comp_flush_row(&det->cands[ci]);
     /* All row extrema are complete. Candidates now carry rejection stages and piece counts. */
     if (!level->extremes_deferred) for (int ci = 0; ci < level->ncand; ci++) {
+        if (det->contour_width) choose_contour(det, &config->view, &det->cands[ci], config->params->min_contrast, NULL, 0, 0);
         det->cands[ci].work.candidate.fate = CANDIDATE_UNTRIED;
         det->cands[ci].work.candidate.piece_count = 0;
     }
