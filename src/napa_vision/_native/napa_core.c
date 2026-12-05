@@ -4816,7 +4816,8 @@ static int prefer_coarse_grid(const image_view *im, const vec2 first[4], const v
 
 /* A projected corner can leave too few of the scheduled edge profiles on the sensor.
  * Clip the side parameter against the rectangle where both ends of the normal profile
- * are observable. Redistribute initial profiles only when the line lacks three points. */
+ * are observable. Three full profile spacings plus half a spacing at the boundary give the initial
+ * line enough longitudinal support independent of the sampling phase. */
 static NAPA_NOINLINE void space_visible_profiles(const image_view *im, vec2 a, vec2 b, double nx, double ny,
                                                  double outer, double inner, double length, int initial,
                                                  int count, double *margin, double *step) {
@@ -4836,11 +4837,7 @@ static NAPA_NOINLINE void space_visible_profiles(const image_view *im, vec2 a, v
         }
     }
     if ((hi - lo) * length < 3) return;
-    if (initial) {
-        double first = ceil((lo - *margin) / *step - .5);
-        double last = floor((hi - *margin) / *step - .5);
-        if (last - first + 1 >= 3) return;
-    }
+    if (initial && hi - lo >= 3.5 * *step) return;
     *margin = lo;
     *step = (hi - lo) / count;
 }
@@ -4946,9 +4943,10 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
             if (margin > NAPA_SIDE_MARGIN) margin = NAPA_SIDE_MARGIN;
         }
         double dt = (1 - 2 * margin) / np, min_g = min_edge * 0.5 * step * 16777216.0; /* best / (2 step) >= min_edge / 4 */
+        /* Border runs end at the outer pixel face. Redistribute only if the segment extends past that face. */
         if (partial_possible && (clipped_seed || (levels && levels->weak_small_border)) && !im->lens &&
-            (a.x < -reach || b.x < -reach || a.y < -reach || b.y < -reach ||
-             a.x > w - 1 + reach || b.x > w - 1 + reach || a.y > h - 1 + reach || b.y > h - 1 + reach))
+            (a.x < -.5 || b.x < -.5 || a.y < -.5 || b.y < -.5 ||
+             a.x > w - .5 || b.x > w - .5 || a.y > h - .5 || b.y > h - .5))
             space_visible_profiles(im, a, b, nx, ny, r_out, r_in, len, outermost, np, &margin, &dt);
         const double cell_len = len / cells, cross_limit = NAPA_CROSSING_CELLS * len / cells, half_cell = len / (2.0 * cells);
         /* The profile step in 16.16 fixed point, rounded to nearest. */

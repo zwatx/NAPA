@@ -166,3 +166,18 @@ def test_large_clipped_print_keeps_native_rim() -> None:
     (hit,) = NapaDetector(min_tag_px=8).detect(frame)
     assert hit.tag_id == 97
     assert np.linalg.norm(hit.corners - truth, axis=1).max() < 0.2
+
+
+@pytest.mark.parametrize(
+    ("tag_id", "corners", "blur"),
+    [
+        (308, [[5.52899, 3.15838], [41.84605, 12.81642], [21.14848, 127.25362], [-12.06826, 117.49398]], 0.24173),
+        (467, [[122.83034, 107.78545], [113.12428, 131.68501], [-4.20053, 118.34102], [5.67750, 94.79672]], 1.96214),
+        (255, [[18.37927, 40.53592], [-13.36232, -2.02099], [44.34227, -0.16231], [76.52934, 43.13251]], 1.80587),
+    ],
+)
+def test_profile_support_at_clipped_pixel_faces(tag_id, corners, blur) -> None:
+    frame = render_clipped_print(tag_id, corners, blur, 9)
+    (hit,) = NapaDetector(min_tag_px=8).detect(frame)
+    assert hit.tag_id == tag_id
+    assert np.linalg.norm(hit.corners - corners, axis=1).max() < 0.6
