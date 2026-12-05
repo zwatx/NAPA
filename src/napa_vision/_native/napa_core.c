@@ -1212,10 +1212,14 @@ static inline __m128d sample_bilinear_pair(const image_view *im, __m128d x, __m1
     return im->invert ? _mm_sub_pd(_mm_set1_pd(255.0), val) : val;
 }
 #elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
-/* The same pair on AArch64, with the same order and clamps. Truncating to int64 matches (int) on clamped values. */
-static inline float64x2_t sample_bilinear_pair(const image_view *im, float64x2_t x, float64x2_t y) {
-    const uint8_t *img = im->p;
-    const int stride = im->stride;
+/* Separating the clamp and address calculation lets projected samples finish their
+ * divisions before the dependent pixel gathers. Each lane describes one sample. */
+typedef struct {
+    int64x2_t offset;
+    float64x2_t fx, fy;
+} bilinear_pair;
+
+static inline bilinear_pair prepare_bilinear_pair(const image_view *im, float64x2_t x, float64x2_t y) {
     const float64x2_t zero = vdupq_n_f64(0), xmax = vdupq_n_f64(im->w - 1.001), ymax = vdupq_n_f64(im->h - 1.001);
 #ifdef NAPA_LINUX_AARCH64
     x = vbslq_f64(vcgeq_f64(x, zero), x, zero); /* !(x >= 0): also clears NaNs */
@@ -1229,8 +1233,20 @@ static inline float64x2_t sample_bilinear_pair(const image_view *im, float64x2_t
     y = vbslq_f64(vcleq_f64(y, ymax), y, ymax);
 #endif
     const int64x2_t xi = vcvtq_s64_f64(x), yi = vcvtq_s64_f64(y);
-    const uint8_t *pa = img + (size_t)vgetq_lane_s64(yi, 0) * stride + vgetq_lane_s64(xi, 0);
-    const uint8_t *pb = img + (size_t)vgetq_lane_s64(yi, 1) * stride + vgetq_lane_s64(xi, 1);
+    /* Integer image dimensions bound each row index to 32 bits. The byte offset
+     * can be larger, so multiply the row by the stride with a widening multiply. */
+    bilinear_pair pair = {
+        vmlal_n_s32(xi, vmovn_s64(yi), im->stride),
+        vsubq_f64(x, vcvtq_f64_s64(xi)),
+        vsubq_f64(y, vcvtq_f64_s64(yi))
+    };
+    return pair;
+}
+
+static inline float64x2_t read_bilinear_pair(const image_view *im, bilinear_pair pair) {
+    const int stride = im->stride;
+    const uint8_t *pa = im->p + vgetq_lane_s64(pair.offset, 0);
+    const uint8_t *pb = im->p + vgetq_lane_s64(pair.offset, 1);
 #if defined(NAPA_LINUX_AARCH64) && defined(__AARCH64EL__)
     uint16_t u0, u1, l0, l1;
     memcpy(&u0, pa, 2), memcpy(&u1, pb, 2);
@@ -1246,10 +1262,13 @@ static inline float64x2_t sample_bilinear_pair(const image_view *im, float64x2_t
     const float64x2_t p2 = {pa[stride], pb[stride]};
     const float64x2_t d23 = {(pa + stride)[1] - pa[stride], (pb + stride)[1] - pb[stride]};
 #endif
-    const float64x2_t fx = vsubq_f64(x, vcvtq_f64_s64(xi)), fy = vsubq_f64(y, vcvtq_f64_s64(yi));
-    const float64x2_t a = vaddq_f64(p0, vmulq_f64(d01, fx)), b = vaddq_f64(p2, vmulq_f64(d23, fx));
-    const float64x2_t val = vaddq_f64(a, vmulq_f64(vsubq_f64(b, a), fy));
+    const float64x2_t a = vaddq_f64(p0, vmulq_f64(d01, pair.fx)), b = vaddq_f64(p2, vmulq_f64(d23, pair.fx));
+    const float64x2_t val = vaddq_f64(a, vmulq_f64(vsubq_f64(b, a), pair.fy));
     return im->invert ? vsubq_f64(vdupq_n_f64(255.0), val) : val;
+}
+
+static inline float64x2_t sample_bilinear_pair(const image_view *im, float64x2_t x, float64x2_t y) {
+    return read_bilinear_pair(im, prepare_bilinear_pair(im, x, y));
 }
 #endif
 
@@ -5268,18 +5287,34 @@ static void sample_points_impl(const image_view *im, const double H[9], const do
     const float64x2_t h0 = vdupq_n_f64(H[0]), h1 = vdupq_n_f64(H[1]), h2 = vdupq_n_f64(H[2]), h3 = vdupq_n_f64(H[3]);
     const float64x2_t h4 = vdupq_n_f64(H[4]), h5 = vdupq_n_f64(H[5]), h6 = vdupq_n_f64(H[6]), h7 = vdupq_n_f64(H[7]);
     const float64x2_t h8 = vdupq_n_f64(H[8]), one = vdupq_n_f64(1.0);
-    for (; i + 2 <= n; i += 2) {
-        const float64x2_t U = vld1q_f64(u + i), V = vld1q_f64(v + i);
-        const float64x2_t iz = vdivq_f64(one, vaddq_f64(vaddq_f64(vmulq_f64(h6, U), vmulq_f64(h7, V)), h8));
-        const float64x2_t x = vmulq_f64(vaddq_f64(vaddq_f64(vmulq_f64(h0, U), vmulq_f64(h1, V)), h2), iz);
-        const float64x2_t y = vmulq_f64(vaddq_f64(vaddq_f64(vmulq_f64(h3, U), vmulq_f64(h4, V)), h5), iz);
-        if (rawcoords) {
-            rawcoords[i].x = vgetq_lane_f64(x, 0);
-            rawcoords[i].y = vgetq_lane_f64(y, 0);
-            rawcoords[i + 1].x = vgetq_lane_f64(x, 1);
-            rawcoords[i + 1].y = vgetq_lane_f64(y, 1);
+    /* A border profile projects 32 points after checking its payload sample.
+     * Stage their addresses together on the Pi, then issue the pixel gathers. */
+#ifdef NAPA_LINUX_AARCH64
+    enum { BATCH_PAIRS = 16 };
+#else
+    enum { BATCH_PAIRS = 1 };
+#endif
+    while (n - i >= 2) {
+        bilinear_pair samples[BATCH_PAIRS];
+        int pairs = (n - i) / 2;
+        if (pairs > BATCH_PAIRS) pairs = BATCH_PAIRS;
+        for (int j = 0; j < pairs; j++) {
+            int k = i + 2 * j;
+            const float64x2_t U = vld1q_f64(u + k), V = vld1q_f64(v + k);
+            const float64x2_t iz = vdivq_f64(one, vaddq_f64(vaddq_f64(vmulq_f64(h6, U), vmulq_f64(h7, V)), h8));
+            const float64x2_t x = vmulq_f64(vaddq_f64(vaddq_f64(vmulq_f64(h0, U), vmulq_f64(h1, V)), h2), iz);
+            const float64x2_t y = vmulq_f64(vaddq_f64(vaddq_f64(vmulq_f64(h3, U), vmulq_f64(h4, V)), h5), iz);
+            if (rawcoords) {
+                rawcoords[k].x = vgetq_lane_f64(x, 0);
+                rawcoords[k].y = vgetq_lane_f64(y, 0);
+                rawcoords[k + 1].x = vgetq_lane_f64(x, 1);
+                rawcoords[k + 1].y = vgetq_lane_f64(y, 1);
+            }
+            samples[j] = prepare_bilinear_pair(im, x, y);
         }
-        vst1q_f64(out + i, sample_bilinear_pair(im, x, y));
+        for (int j = 0; j < pairs; j++)
+            vst1q_f64(out + i + 2 * j, read_bilinear_pair(im, samples[j]));
+        i += 2 * pairs;
     }
 #endif
     for (; i < n; i++) {
