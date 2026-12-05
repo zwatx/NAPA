@@ -286,7 +286,7 @@ class NapaDetector:
     its extra time; at 22 it takes about as long as ``min_tag_px=32`` and finds more of the narrow tags. The wrong
     direction is worse than not setting it; see the detection guide.
 
-    ``fast_lens_guide=True`` bounds large stride-two scans using sparse contrast samples. It can miss small tags.
+    ``fast_lens_guide=True`` bounds large stride-two scans using sparse contrast samples. It can miss tags.
 
     ``regrow_small_tags=True`` (off by default) finds more small tags, up to about 28 pixels across, whose thin
     border comes apart when the search samples every other pixel: a candidate that doesn't fit or read is regrown

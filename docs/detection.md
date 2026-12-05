@@ -95,7 +95,7 @@ for poses.
 | `recover_small_tags` | `False` | Retry undersized fits and append guarded tag36h11 detections. Experimental. |
 | `camera_gamma` | `None` | Fit corners in linear light for gamma-encoded cameras. tag36h11 only. |
 | `tag_shape` | `None` | `"tall"`/`"wide"`: halve sampled rows/columns for turned tags. Needs `min_tag_px` ≤ 31. |
-| `fast_lens_guide` | `False` | On unshaped stride-two scans of at least two megapixels, check every eighth column on every sixteenth row for contrast. Search a padded rectangle around the edges found. Tags between samples can disappear, including all tags on a frame. Fitting and decoding still use the original image. Shadow recovery uses the full scan. |
+| `fast_lens_guide` | `False` | On unshaped stride-two scans of at least two megapixels, check every eighth column on every sixteenth row for contrast. Search a padded rectangle around the edges found. Tags between samples can disappear, including all tags on a frame. Cropping also changes adaptive thresholds and pyramid depth, which can affect larger tags. Fitting and decoding still use the original image. Shadow recovery uses the full scan. |
 | `regrow_small_tags` | `False` | Regrow small fragmented candidates at full resolution and try them again. Bounded to 32 attempts per pass. |
 | `camera` | `None` | The lens, from the camera's calibration: corners follow distortion. See [Lens distortion](#lens-distortion). |
 | `threads` | 1 | Threads per `detect` call, for lower latency. Same results. See [Threads](#threads). |
