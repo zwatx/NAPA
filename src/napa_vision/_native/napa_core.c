@@ -488,7 +488,7 @@ typedef struct {
     uint16_t *row_edges; /* row-pair labelling: a pair's run edges, in order */
     int32_t *pair_rank;  /* row-pair labelling: two pairs' touchable runs in left-to-right order, then a scratch list */
     size_t row_capacity;
-    uint8_t *tile_min, *tile_max; /* tile extrema: the level's, or a band's tile rows and one on each side */
+    uint8_t *tile_min, *tile_max; /* rolling tile extrema, four rows per plane */
     size_t tile_capacity;
     uint8_t *half; /* a level of half tiles (level_half): HALF_ROWS rows of row / 2 + 67 bytes, see threshold_index_impl */
     uint8_t *calm; /* extreme-noise tile calm/pair-count rings: 8 rows of (row + TILE - 1) / TILE + 1 bytes, see rescue_calm_tiles */
@@ -1152,7 +1152,8 @@ static int ensure_buffers(napa_detector *det, size_t pixels, size_t tiles, size_
         det->slot = (int32_t *)p;
         det->run_capacity = max_runs;
     }
-    if (scratch_reserve(&det->scratch, row, tiles) != 0) return -1;
+    const size_t window_tiles = 4 * ((row + TILE - 1) / TILE);
+    if (scratch_reserve(&det->scratch, row, tiles < window_tiles ? tiles : window_tiles) != 0) return -1;
     if (pixels > det->level_capacity) {
         /* 64 spare bytes: the last row's SIMD compares read up to 63 samples past its end. */
         uint8_t *level = (uint8_t *)realloc(det->level, pixels + 64);
@@ -3098,8 +3099,7 @@ static void join_band_rows(const label_context *ctx, int y, int c, int end) {
  * the run count, or -1 when out of memory. Optional splitting defers the remaining corner contacts
  * (split 1), or also one-sample necks (split 2), in contacts for split_pieces. */
 /* Works over tile rows [ty0, ty1) of the level. Tile extrema come from level_extrema_in when saved; otherwise they are
- * computed here one tile row ahead, into ctx->scratch->tile_min and tile_max, which hold tile rows from `base`
- * on (a band keeps only its own rows and the one on each side). */
+ * computed one tile row ahead. The previous, current, and next rows live in a four-row ring starting at base. */
 /* Count disjoint horizontal and vertical pairs with |delta| <= delta_lim in each 4x4 tile of tile row ty (at most 16
  * per tile), and total pair counts in tot[tx]. Called only when a boxed level has region floor > rescue_floor to tell
  * locally calm tags apart from extreme background noise or fine checkerboards. */
@@ -3349,6 +3349,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
     const uint8_t *saved = ctx->level_extrema_in;
     const size_t tile_count = (size_t)tw * th;
     if (saved) base = 0;
+    const int row_mask = saved ? INT32_MAX : 3; /* saved planes are indexed by absolute row */
     const uint8_t *tile_min = saved ? saved : ctx->scratch->tile_min;
     const uint8_t *tile_max = saved ? saved + tile_count : ctx->scratch->tile_max;
     /* Half tiles (level_half): half row r's extrema live in ring rows r & 7, from the half row above the tile row to
@@ -3361,17 +3362,19 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
             half_row_minmax(L, lw, lh, r, hmin + (r & 7) * hs, hmax + (r & 7) * hs);
     if (!saved)
         for (int r = ty0 > 0 ? ty0 - 1 : 0; r <= ty0 && r < th; r++) {
-            uint8_t *tmin = ctx->scratch->tile_min + (size_t)(r - base) * tw, *tmax = ctx->scratch->tile_max + (size_t)(r - base) * tw;
+            const size_t offset = (size_t)((r - base) & 3) * tw;
+            uint8_t *tmin = ctx->scratch->tile_min + offset, *tmax = ctx->scratch->tile_max + offset;
             if (half) {
                 const int a = (2 * r) & 7, b = 2 * r + 1 < hh2 ? (2 * r + 1) & 7 : a;
                 pair_extrema(hmin + a * hs, hmin + b * hs, hmax + a * hs, hmax + b * hs, hw2, tmin, tmax);
             } else tile_row_minmax(L, lw, lw, lh, r, tw, vmin, vmax, tmin, tmax);
         }
     for (int ty = ty0; ty < ty1; ty++) {
+        const size_t next_slot = (size_t)((ty + 1 - base) & 3) * tw;
         if (half && !saved && ty + 1 < th && 2 * ty + 3 < hh2) {
             const int a = (2 * ty + 2) & 7, b = (2 * ty + 3) & 7;
-            uint8_t *tmin = ctx->scratch->tile_min + (size_t)(ty + 1 - base) * tw;
-            uint8_t *tmax = ctx->scratch->tile_max + (size_t)(ty + 1 - base) * tw;
+            uint8_t *tmin = ctx->scratch->tile_min + next_slot;
+            uint8_t *tmax = ctx->scratch->tile_max + next_slot;
             tile_and_half_row_minmax(L, lw, lh, ty + 1, hmin + a * hs, hmax + a * hs, hmin + b * hs, hmax + b * hs,
                                      tmin, tmax);
         } else {
@@ -3379,7 +3382,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                 for (int r = 2 * ty + 2; r < 2 * ty + 4 && r < hh2; r++)
                     half_row_minmax(L, lw, lh, r, hmin + (r & 7) * hs, hmax + (r & 7) * hs);
             if (!saved && ty + 1 < th) {
-                uint8_t *tmin = ctx->scratch->tile_min + (size_t)(ty + 1 - base) * tw, *tmax = ctx->scratch->tile_max + (size_t)(ty + 1 - base) * tw;
+                uint8_t *tmin = ctx->scratch->tile_min + next_slot, *tmax = ctx->scratch->tile_max + next_slot;
                 if (half) {
                     const int a = (2 * ty + 2) & 7, b = 2 * ty + 3 < hh2 ? (2 * ty + 3) & 7 : a;
                     pair_extrema(hmin + a * hs, hmin + b * hs, hmax + a * hs, hmax + b * hs, hw2, tmin, tmax);
@@ -3401,12 +3404,16 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                 tx = end;
             }
         }
-        const uint8_t *lo_up = tile_min + (size_t)((ty > 0 ? ty - 1 : ty) - base) * tw;
-        const uint8_t *lo_mid = tile_min + (size_t)(ty - base) * tw;
-        const uint8_t *lo_dn = tile_min + (size_t)((ty + 1 < th ? ty + 1 : ty) - base) * tw;
-        const uint8_t *hi_up = tile_max + (size_t)((ty > 0 ? ty - 1 : ty) - base) * tw;
-        const uint8_t *hi_mid = tile_max + (size_t)(ty - base) * tw;
-        const uint8_t *hi_dn = tile_max + (size_t)((ty + 1 < th ? ty + 1 : ty) - base) * tw;
+        const size_t up = (size_t)(((ty > 0 ? ty - 1 : ty) - base) & row_mask) * tw;
+        const size_t mid = (size_t)((ty - base) & row_mask) * tw;
+        const size_t dn = (size_t)(((ty + 1 < th ? ty + 1 : ty) - base) & row_mask) * tw;
+        const uint8_t *lo_up = tile_min + up, *lo_mid = tile_min + mid, *lo_dn = tile_min + dn;
+        const uint8_t *hi_up = tile_max + up, *hi_mid = tile_max + mid, *hi_dn = tile_max + dn;
+        if (ctx->level_extrema_out && !saved) {
+            const size_t at = (size_t)ty * tw;
+            memcpy(ctx->level_extrema_out + at, lo_mid, (size_t)tw);
+            memcpy(ctx->level_extrema_out + tile_count + at, hi_mid, (size_t)tw);
+        }
         const uint8_t rfloor = ctx->rescue_floor ? ctx->rescue_floor : 255;
         int fl_dirty = 0;
         const uint8_t *tile_floors = fl, *half_floors = fl;
@@ -3539,10 +3546,6 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
             prev_y = y, prev_start = start, prev_end = n;
         }
     }
-    if (ctx->level_extrema_out) {
-        memcpy(ctx->level_extrema_out, ctx->scratch->tile_min, tile_count);
-        memcpy(ctx->level_extrema_out + tile_count, ctx->scratch->tile_max, tile_count);
-    }
     return n;
 }
 static int threshold_index_generic(const label_context *ctx, const label_contacts *contacts,
@@ -3593,7 +3596,7 @@ struct napa_band {
 
 typedef struct {
     napa_detector *det;
-    int lw, lh, factor, shadow, tw, th;
+    int lw, lh, factor, shadow;
     const int *first, *need; /* with the deferred rake: band k's rows lie in chunks [first[k], need[k]) */
 } band_job;
 
@@ -3623,8 +3626,7 @@ static void band_free(napa_detector *det) {
 }
 
 /* Each band receives its thread's buffers (runs and parents after those of the thread's earlier bands), shared
- * read-only inputs and its own rows of level_bits. Split contact storage is absent; saved extrema are copied by band
- * below. */
+ * read-only inputs and its own rows of level_bits and optional output extrema. Split contact storage is absent. */
 static void band_label(void *arg, int k, int worker) {
     band_job *job = (band_job *)arg;
     napa_band *b = &job->det->bands[k];
@@ -3640,17 +3642,9 @@ static void band_label(void *arg, int k, int worker) {
         ctx.runs = a->runs + b->at, ctx.parent = a->parent + b->at;
     }
     ctx.scratch = &a->scratch;
-    ctx.level_extrema_out = NULL;
     const int base = b->ty0 > 0 ? b->ty0 - 1 : 0;
     b->n = threshold_context(&ctx, NULL, job->lw, job->lh, job->factor, 0, job->shadow, b->ty0, b->ty1, base);
     if (k != 0 && b->n > 0) a->used += (size_t)b->n;
-    uint8_t *out = job->det->level_extrema_out;
-    if (out != NULL) { /* the band's own rows, saved for a later pass over this level (never set with saved input) */
-        const size_t at = (size_t)b->ty0 * job->tw, count = (size_t)(b->ty1 - b->ty0) * job->tw;
-        const size_t skip = (size_t)(b->ty0 - base) * job->tw, tile_count = (size_t)job->tw * job->th;
-        memcpy(out + at, ctx.scratch->tile_min + skip, count);
-        memcpy(out + tile_count + at, ctx.scratch->tile_max + skip, count);
-    }
 }
 
 /* Band k's runs into the level's arrays at its offset, parents shifted with them. */
@@ -3766,17 +3760,15 @@ static int threshold_banded(napa_detector *det, int lw, int lh, int factor, int 
     }
     for (int k = bands - 1; k > 0; k--)
         if (edge[k] > edge[k + 1] - 4) edge[k] = edge[k + 1] - 4;
-    int most = 0; /* the tallest band's tile rows */
     for (int k = 0; k < bands; k++) {
         napa_band *b = &det->bands[k];
         b->ty0 = edge[k], b->ty1 = edge[k + 1];
-        if (b->ty1 - b->ty0 > most) most = b->ty1 - b->ty0;
     }
-    for (int w = 0; w < det->threads; w++) { /* scratch: a band's tile rows and one on each side */
+    for (int w = 0; w < det->threads; w++) { /* one tile-row ring per worker */
         det->band_arenas[w].used = 0;
-        if (scratch_reserve(&det->band_arenas[w].scratch, (size_t)lw, (size_t)(most + 2) * tw) != 0) return -1;
+        if (scratch_reserve(&det->band_arenas[w].scratch, (size_t)lw, (size_t)4 * tw) != 0) return -1;
     }
-    band_job job = {det, lw, lh, factor, shadow, tw, th, NULL, NULL};
+    band_job job = {det, lw, lh, factor, shadow, NULL, NULL};
     if (det->rake_deferred) {
         const int chunks = (lh + RAKE_CHUNK - 1) / RAKE_CHUNK;
         int first[NAPA_MAX_THREADS * 3], need[NAPA_MAX_THREADS * 3];
