@@ -8266,10 +8266,71 @@ static NAPA_NOINLINE double rough_border_reach(const image_view *view, const vec
     return hi_black - lo_black + hi_white - lo_white <= (lo_white - hi_black) * 0.05 ? bend : 0;
 }
 
+/* Test that the initial profile window brackets a dark border at both ends
+ * of a side. A connected background stroke can pull one extreme well past
+ * the printed corner while the other three corners remain well supported. */
+static int brackets_rough_side(const image_view *view, vec2 a, vec2 b, double inner, double outer, int contrast) {
+    double dx = b.x - a.x, dy = b.y - a.y;
+    double length = vec_length(dx, dy);
+    if (length < NAPA_FINAL_POINTS) return 0;
+    double nx = -dy / length, ny = dx / length;
+    for (int j = 0; j < 2; j++) {
+        double t = 0.25 + 0.5 * j, x = a.x + t * dx, y = a.y + t * dy;
+        if (sample_bilinear(view, x - outer * nx, y - outer * ny) -
+            sample_bilinear(view, x + inner * nx, y + inner * ny) < contrast) return 0;
+    }
+    return 1;
+}
+
+static int supported_affine_corner(const image_view *view, const vec2 q[4], double inner, double outer,
+                                   int contrast, double cells, vec2 corrected[4]) {
+    vec2 residual = {q[0].x + q[2].x - q[1].x - q[3].x, q[0].y + q[2].y - q[1].y - q[3].y};
+    /* The initial fitter permits this much corner movement in L1 distance.
+     * Keep its original proposal when the predicted corner is within reach. */
+    if (fabs(residual.x) + fabs(residual.y) <= 2 * (inner + outer) + 2) return 0;
+    unsigned supported = 0;
+    for (int k = 0; k < 4; k++)
+        if (brackets_rough_side(view, q[k], q[(k + 1) & 3], inner, outer, contrast)) supported |= 1u << k;
+    if (supported == 15) return 0;
+    int found = 0;
+    for (int k = 0; k < 4; k++) {
+        int prev = (k + 3) & 3, next = (k + 1) & 3, opp = (k + 2) & 3;
+        unsigned fixed = (1u << next) | (1u << opp);
+        if ((supported & fixed) != fixed) continue;
+        vec2 pt = {q[prev].x + q[next].x - q[opp].x, q[prev].y + q[next].y - q[opp].y};
+        /* Leave a clipped corner to the existing frame-side fit. */
+        if (pt.x < 0 || pt.y < 0 || pt.x > view->w - 1 || pt.y > view->h - 1) continue;
+        if (!brackets_rough_side(view, q[prev], pt, inner, outer, contrast) ||
+            !brackets_rough_side(view, pt, q[next], inner, outer, contrast)) continue;
+        /* A displaced extreme on an isolated border leaves a quiet zone
+         * beyond the other three corners. Exclude touching prints: their
+         * shared dark corner contacts give ambiguous outline ownership. */
+        int quiet = 1;
+        vec2 quad[4];
+        memcpy(quad, q, sizeof quad);
+        quad[k] = pt;
+        for (int j = 0; j < 4; j++) {
+            if (j == k) continue;
+            vec2 c = quad[j], opposite = quad[(j + 2) & 3];
+            vec2 inset = {(opposite.x - c.x) / (2 * cells), (opposite.y - c.y) / (2 * cells)};
+            if (sample_bilinear(view, c.x - inset.x, c.y - inset.y) -
+                sample_bilinear(view, c.x + inset.x, c.y + inset.y) < contrast) quiet = 0;
+        }
+        if (!quiet) continue;
+        if (found) return 0;
+        memcpy(corrected, q, 4 * sizeof *q);
+        corrected[k] = pt;
+        found = 1;
+    }
+    return found;
+}
+
 static int fit_initial_from_level(const image_view *view, const vec2 rough[4], vec2 fine[4], int s, double scale,
                                    int min_contrast, double *width, double cells, int *frame_sides) {
     double inner = 0.5 * s * scale + 1.0, outer = 1.5 * s * scale + 1.0;
+    vec2 corrected[4];
     if (!view->lens && fmax(fabs(rough[2].x - rough[0].x), fabs(rough[2].y - rough[0].y)) >= NAPA_FINAL_POINTS) {
+        if (supported_affine_corner(view, rough, inner, outer, min_contrast, cells, corrected)) rough = corrected;
         double bend = rough_border_reach(view, rough, cells, min_contrast, inner, outer);
         inner = fmax(inner, bend);
         outer = fmax(outer, bend);
@@ -10044,6 +10105,21 @@ static int reserve_run_lists(napa_detector *det, int nruns) {
     return 1;
 }
 
+/* Orthogonally adjacent dark samples share a component. If the entire box is
+ * dark, its rough rectangle has grown area bw * bh and the same dark count,
+ * so the fill test must reject it whenever fill_limit < 1. Limit this probe to
+ * small boxes on crowded unsplit levels, where building their extrema is costly. */
+static int solid_word_box(const uint64_t *bits, int stride, int x, int y, int bw, int bh) {
+    const int shift = x & 63;
+    if (bw >= 64 || shift + bw > 64) return 0;
+    const uint64_t mask = ((UINT64_C(1) << bw) - 1) << shift;
+    const uint64_t *row = bits + (size_t)y * stride + x / 64;
+    for (int dy = 0; dy < bh; dy++) {
+        if ((row[(size_t)dy * stride] & mask) != mask) return 0;
+    }
+    return 1;
+}
+
 static int assemble_level_candidates(napa_detector *det, const pass_config *config, const pass_outputs *outputs,
                                      candidate_level *level, pass_timer *timer) {
     level->extremes_deferred = 0;
@@ -10143,6 +10219,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     level->ncand = 0;
     /* Unsplit candidate boxes are checked against this stable prefix before extrema. */
     level->covered_prefix = !split ? (outputs->found < outputs->max_out ? outputs->found : outputs->max_out) : 0;
+    const int check_solid = paired && nroots > level->lw && det->fam.fill_limit < 1.0;
     for (int i = 0; i < nroots; i++) {
         det->slot[i] = -1;
         if (B[i].count < 0) continue; /* a piece joined into an earlier one */
@@ -10154,6 +10231,8 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
             if (big >= 4) TRACE(small < min_size ? 1 : big > max_size ? 2 : 3);
             continue;
         }
+        if (check_solid && solid_word_box(det->level_bits, (level->lw + 63) / 64 + 1,
+                                          t_minx, t_miny, bw, bh)) continue;
         /* Without split-piece dependencies, a candidate covered by an earlier level
          * will still be covered when decoded outputs grow later in this level. */
         if ((shadow || !split) && box_covered(det, config, outputs, s, t_minx, t_maxx, t_miny, t_maxy)) continue;
