@@ -642,9 +642,6 @@ struct napa_detector {
     size_t level_bits_capacity;
     size_t run_capacity;
     size_t level_capacity;
-    uint8_t *contour_spare;
-    size_t contour_spare_capacity;
-    int contour_pixels_swapped;
     uint8_t *floors; /* tile contrast floor of each noise region, row-major */
     size_t floor_alloc;
     int floor_cols, floor_rows, floor_uniform; /* uniform: every region has the same floor */
@@ -654,8 +651,8 @@ struct napa_detector {
     struct cand_memo *memo; /* threads: each candidate's rough quad, screen and first fit, worked out in parallel per level */
     int32_t *memo_order;    /* memo_capacity entries: the order the pre-pass takes candidates in when decoding ahead */
     size_t memo_capacity;
-    int32_t *cand_runs, *cand_run_head; /* deferred extrema: next run and first run for each candidate */
-    size_t cand_runs_capacity, cand_run_head_capacity;
+    int32_t *cand_runs; /* deferred extrema: next run in each candidate list */
+    size_t cand_runs_capacity;
     /* threads: a second set of level buffers, so the next level can be labelled while this one's pre-pass reads its own
      * (run_set_swap). runs_swapped: the sets are exchanged; each pass starts by swapping them back. */
     struct {
@@ -670,8 +667,8 @@ struct napa_detector {
         struct cand_memo *memo;
         int32_t *memo_order;
         size_t memo_capacity;
-        int32_t *cand_runs, *cand_run_head;
-        size_t cand_runs_capacity, cand_run_head_capacity;
+        int32_t *cand_runs;
+        size_t cand_runs_capacity;
     } spare;
     int runs_swapped;
     /* contrast_floors_raked left the finest level's other rows to rake (rake_rows), alongside the threshold bands */
@@ -1055,10 +1052,10 @@ void napa_destroy(napa_detector *det) {
         return;
     }
     free_workers(det);
-    free(det->memo_order), free(det->cand_runs), free(det->cand_run_head);
+    free(det->memo_order), free(det->cand_runs);
     free(det->spare.runs), free(det->spare.parent), free(det->spare.slot), free(det->spare.boxes), free(det->spare.level_bits);
     scratch_free(&det->spare.scratch);
-    free(det->spare.cands), free(det->spare.memo), free(det->spare.memo_order), free(det->spare.cand_runs), free(det->spare.cand_run_head);
+    free(det->spare.cands), free(det->spare.memo), free(det->spare.memo_order), free(det->spare.cand_runs);
     free(det->dmemo), free(det->whole_index);
     pool_destroy(det->pool);
     free(det->rake_done);
@@ -1066,7 +1063,6 @@ void napa_destroy(napa_detector *det) {
     free(det->floor_hist);
     for (int i = 0; i < 32; i++) free(det->saved[i].tiles);
     free(det->level);
-    free(det->contour_spare);
     free(det->failed);
     free(det->memo);
     free(det->lens_candidates.entries), free(det->lens_wholes.entries);
@@ -9605,31 +9601,33 @@ static uint64_t contour_dark_row(const uint8_t *row, const uint8_t *tiles, int s
         uint32_t t;
         memcpy(&t, tiles + x / 4, sizeof t);
         uint8x16_t th = vqtbl1q_u8(vreinterpretq_u8_u32(vdupq_n_u32(t)), vld1q_u8(repeat));
-        uint8x16_t dark = vandq_u8(vcltq_u8(vld1q_u8(row + x), th), vld1q_u8(weights));
+        uint8x16_t dark = vandq_u8(vcltq_u8(vld2q_u8(row + 2 * x).val[0], th), vld1q_u8(weights));
         uint8x8_t pairs = vpadd_u8(vget_low_u8(dark), vget_high_u8(dark));
         pairs = vpadd_u8(pairs, pairs);
         mask = vget_lane_u16(vreinterpret_u16_u8(vpadd_u8(pairs, pairs)), 0);
 #else
         mask = 0;
-        for (int i = 0; i < 16; i++) mask |= (unsigned)(row[x + i] < tiles[(x + i) / 4]) << i;
+        for (int i = 0; i < 16; i++) mask |= (unsigned)(row[2 * (x + i)] < tiles[(x + i) / 4]) << i;
 #endif
         bits |= (uint64_t)mask << x;
     }
     return bits;
 }
 
-/* A candidate job keeps this level's samples and thresholds while the next
- * level is sampled in a separate buffer. All fields are read-only. */
+/* Contours use the unboxed, uncropped stride-two level. Its samples remain
+ * available at even coordinates in the caller's image while the next level
+ * reuses the detector's sampling buffer. */
 typedef struct {
-    const uint8_t *level, *contour_tiles;
+    const image_view *source;
+    const uint8_t *contour_tiles;
     const uint64_t *level_bits;
     const napa_run *runs;
     const family_layout *family;
     int contour_width, contour_bit_stride;
 } contour_level;
 
-static contour_level contour_level_for(const napa_detector *det) {
-    return (contour_level){det->level, det->contour_tiles, det->level_bits, det->runs, &det->fam,
+static contour_level contour_level_for(const napa_detector *det, const image_view *source) {
+    return (contour_level){source, det->contour_tiles, det->level_bits, det->runs, &det->fam,
                            det->contour_width, det->contour_bit_stride};
 }
 
@@ -9648,11 +9646,11 @@ static int contour_may_change(const contour_level *det, const component *c, int 
         const int last = ((c->maxy + 1) & ~1) + 1;
         for (int y = (c->miny - 1) & ~1; y <= last; y++) {
             const uint8_t *wide = det->contour_tiles + (size_t)(y / 4) * tw;
-            const uint8_t *row = det->level + (size_t)y * lw;
+            const uint8_t *row = det->source->p + (size_t)(2 * y) * det->source->stride;
             const uint64_t *bits = det->level_bits + (size_t)y * det->contour_bit_stride;
             int x = begin;
-            for (; x < end && x + 16 <= lw; x += 16) {
-                uint64_t ink = contour_dark_row(row + x, wide + x / 4, 16);
+            for (; x < end && 2 * (x + 16) <= det->source->w; x += 16) {
+                uint64_t ink = contour_dark_row(row + 2 * x, wide + x / 4, 16);
                 if (!ink) continue;
                 uint64_t capped = bits[x / 64] >> (x & 63);
                 if ((x & 63) > 48) capped |= bits[x / 64 + 1] << (64 - (x & 63));
@@ -9662,7 +9660,7 @@ static int contour_may_change(const contour_level *det, const component *c, int 
                 if (ink & ~capped & mask) return 1;
             }
             for (; x < end; x++)
-                if (x >= x0 && row[x] < wide[x / 4] && !((bits[x / 64] >> (x & 63)) & 1)) return 1;
+                if (x >= x0 && row[2 * x] < wide[x / 4] && !((bits[x / 64] >> (x & 63)) & 1)) return 1;
         }
         return 0;
     }
@@ -9671,12 +9669,12 @@ static int contour_may_change(const contour_level *det, const component *c, int 
     for (int hy = (c->miny - 1) / 2; hy <= (c->maxy + 1) / 2; hy++) {
         const uint8_t *wide = det->contour_tiles + (size_t)(hy / 2) * tw;
         const uint8_t *cap = caps + (size_t)hy * (lw / 2 + 67);
-        const uint8_t *row = det->level + (size_t)(2 * hy) * lw;
+        const uint8_t *row = det->source->p + (size_t)(4 * hy) * det->source->stride;
         int hx = hx0;
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD) && defined(__AARCH64EL__)
         /* Eight caps cover sixteen samples on each of two rows. Load from an
          * even half-tile boundary so each tile threshold is duplicated twice. */
-        for (int j = hx0 & ~1; j + 8 <= (lw / 2); j += 8) {
+        for (int j = hx0 & ~1; j + 8 <= det->source->w / 4; j += 8) {
             uint32_t tiles;
             memcpy(&tiles, wide + j / 2, sizeof tiles);
             uint8x8_t t = vreinterpret_u8_u32(vdup_n_u32(tiles));
@@ -9684,7 +9682,8 @@ static int contour_may_change(const contour_level *det, const component *c, int 
             if (vmaxv_u8(vclt_u8(lower, upper))) {
                 uint8x16_t lo = vcombine_u8(vzip1_u8(lower, lower), vzip2_u8(lower, lower));
                 uint8x16_t hi = vcombine_u8(vzip1_u8(upper, upper), vzip2_u8(upper, upper));
-                uint8x16_t top = vld1q_u8(row + 2 * j), bot = vld1q_u8(row + lw + 2 * j);
+                uint8x16_t top = vld2q_u8(row + 4 * j).val[0],
+                          bot = vld2q_u8(row + 2 * (size_t)det->source->stride + 4 * j).val[0];
                 uint8x16_t changed = vorrq_u8(vandq_u8(vcgeq_u8(top, lo), vcltq_u8(top, hi)),
                                               vandq_u8(vcgeq_u8(bot, lo), vcltq_u8(bot, hi)));
                 if (vmaxvq_u8(changed)) break; /* scalar check excludes lanes outside the box */
@@ -9699,10 +9698,10 @@ static int contour_may_change(const contour_level *det, const component *c, int 
             const int lower = cap[hx];
             if (lower >= upper) continue;
             const int x = 2 * hx;
-            if ((unsigned)(row[x] - lower) < (unsigned)(upper - lower) ||
-                (unsigned)(row[x + 1] - lower) < (unsigned)(upper - lower) ||
-                (unsigned)(row[lw + x] - lower) < (unsigned)(upper - lower) ||
-                (unsigned)(row[lw + x + 1] - lower) < (unsigned)(upper - lower)) return 1;
+            if ((unsigned)(row[2 * x] - lower) < (unsigned)(upper - lower) ||
+                (unsigned)(row[2 * x + 2] - lower) < (unsigned)(upper - lower) ||
+                (unsigned)(row[2 * (size_t)det->source->stride + 2 * x] - lower) < (unsigned)(upper - lower) ||
+                (unsigned)(row[2 * (size_t)det->source->stride + 2 * x + 2] - lower) < (unsigned)(upper - lower)) return 1;
         }
     }
     return 0;
@@ -9727,7 +9726,7 @@ static inline uint64_t reverse_contour_bits(uint64_t x) {
 #endif
 }
 
-static int grow_contour_rows(const contour_level *det, const component *c, int ox, int oy, int w, int h, int lw,
+static int grow_contour_rows(const contour_level *det, const component *c, int ox, int oy, int w, int h,
                              uint8_t *left, uint8_t *right, int samples) {
     uint64_t dark[136], pending[136] = {0};
     uint8_t loaded[136] = {0}, stack[136];
@@ -9742,7 +9741,7 @@ static int grow_contour_rows(const contour_level *det, const component *c, int o
         uint64_t seeds = pending[y];
         pending[y] = 0;
         if (!loaded[y]) {
-            const uint8_t *row = det->level + (size_t)(oy + y) * lw + x0;
+            const uint8_t *row = det->source->p + (size_t)(2 * (oy + y)) * det->source->stride + 2 * x0;
             const uint8_t *tiles = det->contour_tiles + (size_t)((oy + y) / 4) * det->contour_width + x0 / 4;
             dark[y] = contour_dark_row(row, tiles, samples) & window;
             loaded[y] = 1;
@@ -9774,15 +9773,15 @@ static int grow_contour_rows(const contour_level *det, const component *c, int o
  * stack and the total work by the accepted area. Keep its horizontal extrema
  * for the ordinary component geometry, in the original raster tie order. */
 static int grow_contour(const contour_level *det, const component *c, component *grown,
-                        int ox, int oy, int w, int h, int lw) {
+                        int ox, int oy, int w, int h) {
     uint8_t seen[4096], left[136], right[136] = {0};
     contour_span stack[1024];
     memset(left, w, (size_t)h);
     const int seedx = c->ext[0][0] - ox, seedy = c->ext[0][1] - oy;
     int count;
     int samples = (w + (ox & 3) + 15) & ~15;
-    if (samples <= 64 && (ox & ~3) + samples <= lw) {
-        count = grow_contour_rows(det, c, ox, oy, w, h, lw, left, right, samples);
+    if (samples <= 64 && 2 * ((ox & ~3) + samples) <= det->source->w) {
+        count = grow_contour_rows(det, c, ox, oy, w, h, left, right, samples);
     } else {
         int top = 1;
         count = 0;
@@ -9793,16 +9792,16 @@ static int grow_contour(const contour_level *det, const component *c, component 
             const contour_span span = stack[--top];
             for (int dy = seed ? 1 : -1; dy <= 1; dy += 2) {
                 const int y = span.y + dy;
-                const uint8_t *row = det->level + (size_t)(oy + y) * lw + ox;
+                const uint8_t *row = det->source->p + (size_t)(2 * (oy + y)) * det->source->stride + 2 * ox;
                 const uint8_t *th = det->contour_tiles + (size_t)((oy + y) / 4) * det->contour_width;
                 uint8_t *mark = seen + y * w;
                 int lo = span.left - !seed, hi = span.right + !seed;
                 for (int x = lo; x <= hi; x++) {
-                    if (mark[x] || row[x] >= th[(ox + x) / 4]) continue;
+                    if (mark[x] || row[2 * x] >= th[(ox + x) / 4]) continue;
                     if (y == 0 || y == h - 1) return 0;
                     int a = x, b = x;
-                    while (a > 0 && row[a - 1] < th[(ox + a - 1) / 4]) a--;
-                    while (b + 1 < w && row[b + 1] < th[(ox + b + 1) / 4]) b++;
+                    while (a > 0 && row[2 * (a - 1)] < th[(ox + a - 1) / 4]) a--;
+                    while (b + 1 < w && row[2 * (b + 1)] < th[(ox + b + 1) / 4]) b++;
                     if (!a || b == w - 1) return 0;
                     count += b - a + 1;
                     if (count > 2 * c->count) return 0;
@@ -9855,7 +9854,7 @@ static void choose_contour(const contour_level *det, const image_view *view, com
         if (c->count > 512) return;
     }
     component grown;
-    if (!grow_contour(det, c, &grown, ox, oy, w, h, lw)) return;
+    if (!grow_contour(det, c, &grown, ox, oy, w, h)) return;
     int a[4][2], b[4][2];
     if (memcmp(c->ext, grown.ext, sizeof grown.ext) == 0) return;
     rough_pick(c, 0, a);
@@ -9900,7 +9899,7 @@ static void choose_contours(void *arg, int block, int worker) {
     for (int i = block * 8; i < end; i++) {
         component *c = &det->cands[i];
         choose_contour(&job->level, job->view, c, job->contrast, job->deferred ? det->cand_runs : NULL,
-                       job->deferred ? det->cand_run_head[i] : 0, job->stride);
+                       job->deferred ? c->work.rows.x0 : 0, job->stride);
         if (!job->deferred || c->count) {
             c->work.candidate.fate = CANDIDATE_UNTRIED;
             c->work.candidate.piece_count = 0;
@@ -10073,7 +10072,7 @@ typedef struct memo_job {
     int wholes_now;    /* set-aside candidates are worked out now, into dmemo[det->whole_index[ci]] */
     component *cands;  /* the level's candidate set (cand_set_swap) */
     struct cand_memo *memo;
-    const int32_t *cand_runs, *cand_run_head;
+    const int32_t *cand_runs;
     struct memo_job *coarse; /* indices from coarse_from on are the terminal level's (sample_next_level), else NULL */
     int coarse_from;
     const napa_detection *known_out; /* stored detections at pre-pass dispatch */
@@ -10265,7 +10264,7 @@ static void memo_candidates(void *ctx, int index, int worker) {
         cand_memo *m = &j->memo[ci];
         if (j->runs != NULL && !j->cands[ci].count) {
             component *c = &j->cands[ci];
-            finish_candidate_extrema(c, j->runs, j->cand_runs, j->cand_run_head[ci], j->bits, j->bit_stride);
+            finish_candidate_extrema(c, j->runs, j->cand_runs, c->work.rows.x0, j->bits, j->bit_stride);
             if (j->contour.contour_width)
                 choose_contour(&j->contour, j->view, c, j->params->min_contrast, NULL, 0, j->bit_stride);
             c->work.candidate.fate = CANDIDATE_UNTRIED, c->work.candidate.piece_count = 0;
@@ -11830,17 +11829,8 @@ static void cand_set_swap(napa_detector *det) {
     NAPA_SWAP(int32_t *, det->memo_order, det->spare.memo_order);
     NAPA_SWAP(size_t, det->memo_capacity, det->spare.memo_capacity);
     NAPA_SWAP(int32_t *, det->cand_runs, det->spare.cand_runs);
-    NAPA_SWAP(int32_t *, det->cand_run_head, det->spare.cand_run_head);
     NAPA_SWAP(size_t, det->cand_runs_capacity, det->spare.cand_runs_capacity);
-    NAPA_SWAP(size_t, det->cand_run_head_capacity, det->spare.cand_run_head_capacity);
     det->cands_swapped = !det->cands_swapped;
-}
-/* In-place downsampling would overwrite samples an outstanding contour job
- * is reading. Lend the following level its own smaller pixel buffer. */
-static void contour_pixels_swap(napa_detector *det) {
-    NAPA_SWAP(uint8_t *, det->level, det->contour_spare);
-    NAPA_SWAP(size_t, det->level_capacity, det->contour_spare_capacity);
-    det->contour_pixels_swapped = !det->contour_pixels_swapped;
 }
 #undef NAPA_SWAP
 
@@ -11885,8 +11875,8 @@ static memo_job memo_job_for(napa_detector *det, const pass_config *config, cons
     j.shadow = config->shadow, j.shaped = config->shaped;
     j.sx = config->sx, j.sy = config->sy, j.offx = config->offx, j.offy = config->offy, j.smax = config->smax;
     j.cells = det->fam.cells, j.n = n;
-    if (level->contours_deferred) j.contour = contour_level_for(det);
-    j.cands = det->cands, j.memo = det->memo, j.cand_runs = det->cand_runs, j.cand_run_head = det->cand_run_head;
+    if (level->contours_deferred) j.contour = contour_level_for(det, &config->view);
+    j.cands = det->cands, j.memo = det->memo, j.cand_runs = det->cand_runs;
     return j;
 }
 
@@ -12001,18 +11991,12 @@ static int level_pre_pass(const napa_detector *det, const image_view *view, cons
     return level_pre_pass_possible(det, view, level) && level->ncand >= 2 * MEMO_CHUNK;
 }
 
-/* Room for the candidate run lists (memo_candidates): a next run for each of the level's runs and a head for each of
- * its components. Returns 0 when out of memory. */
+/* One forward link per run. Each retained tail links to itself. */
 static int reserve_run_lists(napa_detector *det, int nruns) {
     if ((size_t)nruns > det->cand_runs_capacity) {
         int32_t *p = (int32_t *)realloc(det->cand_runs, (size_t)nruns * sizeof(int32_t));
         if (p == NULL) return 0;
         det->cand_runs = p, det->cand_runs_capacity = (size_t)nruns;
-    }
-    if ((size_t)nruns > det->cand_run_head_capacity) { /* candidates are at most the components, at most the runs */
-        int32_t *p = (int32_t *)realloc(det->cand_run_head, (size_t)nruns * sizeof(int32_t));
-        if (p == NULL) return 0;
-        det->cand_run_head = p, det->cand_run_head_capacity = (size_t)nruns;
     }
     return 1;
 }
@@ -12050,7 +12034,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     const int paired = !split && !shadow; /* row-pair runs (label_row_pair) */
     /* With threads, the candidates' extremes may be left to the pre-pass: thread each component's runs into a
      * forward list in raster order. Store the first run by root and append at the tail in the box's count.
-     * Candidate selection compacts the heads and closes each retained tail with a self-link. */
+     * Candidate selection consumes each head before replacing its slot with the candidate index. */
     /* A short level can add the extrema as it scans, without building and following run lists. */
     const int listed = paired && level->nruns >= 256 && level_pre_pass_possible(det, &config->view, level) &&
         reserve_run_lists(det, level->nruns);
@@ -12061,7 +12045,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
             int32_t r;
             if (P[i] == i) {
                 r = nroots++;
-                B[r].count = i, det->cand_run_head[r] = i;
+                B[r].count = i, det->slot[r] = i;
                 B[r].minx = R[i].x0, B[r].maxx = R[i].x1;
                 B[r].miny = miny, B[r].maxy = maxy;
             } else {
@@ -12133,6 +12117,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     level->covered_prefix = !split ? (outputs->found < outputs->max_out ? outputs->found : outputs->max_out) : 0;
     const int check_solid = paired && nroots > level->lw && det->fam.fill_limit < 1.0;
     for (int i = 0; i < nroots; i++) {
+        int first_run = listed ? det->slot[i] : 0;
         det->slot[i] = -1;
         if (B[i].count < 0) continue; /* a piece joined into an earlier one */
         int t_minx = B[i].minx, t_maxx = B[i].maxx, t_miny = B[i].miny, t_maxy = B[i].maxy;
@@ -12171,7 +12156,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         c->minx = t_minx, c->maxx = t_maxx, c->miny = t_miny, c->maxy = t_maxy;
         if (listed) {
             next_run[B[i].count] = B[i].count;
-            det->cand_run_head[level->ncand] = det->cand_run_head[i];
+            c->work.rows.x0 = first_run; /* no accumulated row yet: keep the list head here */
         }
         det->slot[i] = level->ncand++;
     }
@@ -12248,7 +12233,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     level->contours_deferred = det->contour_width && level->extremes_deferred && !config->view.lens;
     if (det->contour_width && !level->contours_deferred) {
         contour_job job = { det, &config->view, level->ncand, config->params->min_contrast,
-                            (level->lw + 63) / 64 + 1, level->extremes_deferred, contour_level_for(det) };
+                            (level->lw + 63) / 64 + 1, level->extremes_deferred, contour_level_for(det, &config->view) };
         /* The lens fit shares a memo. Keep its existing raster evaluation order. */
         pool_run(config->view.lens || level->ncand < 32 ? NULL : det->pool, choose_contours, &job,
                  (level->ncand + 7) / 8);
@@ -12674,7 +12659,6 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
              * in this pool too (sample_next_level), in the spare candidate set. */
             const int early = next != NULL && ahead && wholes_all && next->level->last && view.lens == NULL;
             if (early) next->early = 1, next->pool_ctx = &job, job.coarse = &next->coarse, job.coarse_from = jobs;
-            if (next != NULL && level->contours_deferred) contour_pixels_swap(det);
             if (next != NULL) run_set_swap(det); /* the job holds this level's buffers; the next level takes the others */
             if (early) cand_set_swap(det);
             pool_run(det->pool, memo_candidates, &job, jobs);
@@ -13090,7 +13074,6 @@ static int detect_pass(napa_detector *det, const uint8_t *img, int width, int he
 
     const pass_config config = {view, params, pimg, pw, ph, pstride, base, lo, hi,
                                 split, watch, shadow, shaped, sx, sy, offx, offy, smax};
-    if (det->contour_pixels_swapped) contour_pixels_swap(det);
     if (det->runs_swapped) run_set_swap(det); /* the finest level always gets the same set, so the spare stays small */
     if (det->cands_swapped) cand_set_swap(det);
     det->dmemo_ready = 0;
