@@ -28,14 +28,16 @@ def test_extreme_noise(seed):
     np.testing.assert_allclose(observations[0].corners, corners, atol=1.0)
 
 
-@pytest.mark.parametrize("size", [25, 30])
-def test_clean_tag_on_extreme_noisy_background(size):
+@pytest.mark.parametrize(("size", "seed", "blurred"), [(25, 42, False), (30, 42, False), (27, 5, True)])
+def test_clean_tag_on_extreme_noisy_background(size, seed, blurred):
     # A clean small tag embedded inside an extreme-noise background (sigma 55) must still be rescued even though the
     # surrounding region's boxed noise floor exceeds NAPA_FLOOR_CAP, and threaded runs must match single-threaded.
-    rng = np.random.default_rng(42)
+    rng = np.random.default_rng(seed)
     background = 128.0 + rng.normal(0, 55, (241, 321))
     cells = tag_cells(7, quiet_zone_cells=1).astype(float)
     tile = cv2.resize(cells, (size, size), interpolation=cv2.INTER_AREA)
+    if blurred:
+        tile = cv2.GaussianBlur(tile, (0, 0), 0.7)
     background[100 : 100 + size, 140 : 140 + size] = 88.0 + tile * 80.0 + rng.normal(0, 6, tile.shape)
     image = np.clip(background, 0, 255).astype(np.uint8)
     results = []
@@ -48,6 +50,24 @@ def test_clean_tag_on_extreme_noisy_background(size):
         assert [(o.tag_id, o.hamming) for o in observations] == [(7, 0)]
         results.append(observations[0].corners)
     np.testing.assert_array_equal(results[0], results[1])
+
+
+@pytest.mark.parametrize("seed", [1303, 1307, 1583, 21067, 22399, 84427])
+def test_noisy_tag_on_noisier_background(seed):
+    rng = np.random.default_rng(seed)
+    tag_id = int(rng.integers(587))
+    image = 128 + rng.normal(0, 55, (241, 321))
+    size = int(rng.integers(24, 43))
+    x, y = rng.integers(64, 144, 2)
+    cells = tag_cells(tag_id, quiet_zone_cells=1).astype(float)
+    tile = cv2.resize(cells, (size, size), interpolation=cv2.INTER_AREA)
+    image[y : y + size, x : x + size] = 88 + tile * rng.uniform(70, 105) + rng.normal(0, rng.uniform(4, 14), tile.shape)
+    detector = NapaDetector()
+    try:
+        hits = detector.detect(np.clip(image, 0, 255).astype(np.uint8))
+    finally:
+        detector.close()
+    assert [(hit.tag_id, hit.hamming) for hit in hits] == [(tag_id, 0)]
 
 
 def test_calm_rescue_banded_large_frame_thread_identity():
