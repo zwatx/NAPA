@@ -99,9 +99,11 @@ for poses.
 | `camera` | `None` | The lens, from the camera's calibration: corners follow distortion. See [Lens distortion](#lens-distortion). |
 | `threads` | 1 | Threads per `detect` call, for lower latency. Same results. See [Threads](#threads). |
 
-`min_tag_px` sets the sampling step, nothing more. Values giving the same step behave identically (for tag36h11:
-16-21, 22-31, 32-42, …). It does not guarantee detection, does not reject smaller tags, and results need not nest
-when you change it.
+`min_tag_px` sets the proposal sampling step. For tag36h11 and tag36h10, values from 8 through 15 also
+use cubic interpolation to read prints with fewer than 1.8 pixels per cell across their narrower dimension.
+Values in each band (8–15, 16–21, 22–31, 32–42, …) behave identically for these families. Detection still
+depends on contrast, blur and perspective. Smaller tags can be detected, and changing bands can change which
+tags are found.
 
 Tag size always means the square whose corners are reported: the black square on classic families, the white square
 inside the frame on tagStandard, tagCircle, and tagCustom. That side is also what pose solvers take.

@@ -51,6 +51,15 @@ def test_sub_pixel_corners_across_sizes_and_angles(side: int, angle: float) -> N
     assert np.abs(observations[0].corners - corners).max() < 0.6
 
 
+def test_reads_a_tiny_rotated_tag_after_pixel_averaging() -> None:
+    # A nine-pixel print, with optical coverage integrated over each output pixel.
+    image, corners = _scene(42, 9 * 8, angle_deg=32, size=(512, 512))
+    frame = cv2.resize(image, (64, 64), interpolation=cv2.INTER_AREA)
+    (observation,) = NapaDetector(min_tag_px=8).detect(frame)
+    assert observation.tag_id == 42
+    np.testing.assert_allclose(observation.corners, (corners + 0.5) / 8 - 0.5, atol=0.5)
+
+
 def test_accepts_colour_and_strided_frames() -> None:
     image, corners = _scene(5, 100)
     bgr = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
