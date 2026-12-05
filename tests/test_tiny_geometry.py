@@ -206,3 +206,12 @@ def test_stride_two_contour_selection(fixture, tag_id, limit, hamming, threads) 
     frame = cv2.imread(str(FIXTURES / fixture), cv2.IMREAD_GRAYSCALE)
     hits = NapaDetector(max_hamming=limit, threads=threads).detect(frame)
     assert (tag_id, hamming) in [(hit.tag_id, hit.hamming) for hit in hits]
+
+
+@pytest.mark.parametrize(("tag_id", "limit", "bits"), [(516, 0, 0), (516, 1, 0), (32, 1, 1)])
+def test_offset_border_applies_hamming_limit_after_repair(tag_id, limit, bits) -> None:
+    frame = cv2.imread(str(FIXTURES / f"offset-border-{tag_id}.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(max_hamming=limit).detect(frame)
+    assert (tag_id, bits) in [(hit.tag_id, hit.hamming) for hit in hits]
+    if bits:
+        assert tag_id not in [hit.tag_id for hit in NapaDetector(max_hamming=0).detect(frame)]

@@ -7296,6 +7296,12 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     for (int k = 0; k < L->nbits; k++) code = (code << 1) | (grid[L->cell[k]] > thr ? 1u : 0u);
     int max_hamming = params->max_hamming < L->max_hamming ? params->max_hamming : L->max_hamming;
     int soft = L->soft_hamming > max_hamming ? L->soft_hamming : max_hamming;
+    /* A fully resolved rough grid can still be displaced by a border cell. Let
+     * the ordinary refinement inspect its unique family match before applying
+     * a stricter requested correction limit to the measured grid. */
+    if (slack && params->min_tag_px >= 16 && soft < L->recommended_hamming &&
+        signed_area(q) >= 4.0 * W * W)
+        soft = L->recommended_hamming;
     int best = 64;
     int bi = nearest_code(det, code, (slack ? soft : max_hamming) + slack, &best);
     if (bi < 0 && slack == 0 && params->sharpening_x100 > 0 && L->piece_hamming >= 0) {
@@ -12261,7 +12267,24 @@ static int decode_and_refine(napa_detector *det, const image_view *view, const d
     if (out->decoded < 0) return -2;
     PROF_MARK(PROF_DECODE1);
     if (!out->decoded) return 0;
-    out->refined = refine_decoded_candidate(det, view, policy, fit, &out->d, &out->view, timer);
+    /* With a strict caller limit, an offset side can put a provisional read
+     * outside budget until the normal border repair moves it onto the ink.
+     * Only the same ID confirmed within the requested limit can escape. */
+    napa_params provisional_params;
+    decode_policy provisional;
+    const int limit = policy->decode_params->max_hamming;
+    int repair = !policy->shadow && !policy->piece && policy->bit_limit < 0 &&
+        fit->early.hamming > limit && limit < det->fam.recommended_hamming &&
+        policy->params->min_tag_px >= 16 && signed_area(fit->fine) >= 4.0 * det->fam.width * det->fam.width;
+    if (repair) {
+        provisional_params = *policy->decode_params;
+        provisional_params.max_hamming = det->fam.recommended_hamming;
+        provisional = *policy;
+        provisional.decode_params = &provisional_params;
+    }
+    out->refined = refine_decoded_candidate(det, view, repair ? &provisional : policy, fit, &out->d, &out->view, timer);
+    if (repair && out->refined == REFINE_ACCEPTED && (out->d.hamming > limit || out->d.id != fit->early.id))
+        out->refined = REFINE_DECODE_FAILED;
     out->confirmed_one_bit = out->refined == REFINE_ACCEPTED &&
         small_tag_one_bit(det, policy->params, &fit->early) && out->d.id == fit->early.id;
     return out->refined == REFINE_NO_MEMORY ? -2 : 0;
