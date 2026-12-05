@@ -8048,7 +8048,8 @@ static NAPA_NOINLINE double rough_border_reach(const image_view *view, const vec
         double x = 0.5 * (a.x + b.x), y = 0.5 * (a.y + b.y), nx = -sign * dy / len, ny = sign * dx / len;
         double light = sample_bilinear(view, x - reach * nx, y - reach * ny);
         double dark = sample_bilinear(view, x + reach * nx, y + reach * ny);
-        if (light - dark < min_contrast) return 0;
+        /* Clipped plateaus cannot distinguish coverage from exposure or blur. */
+        if (light >= 250 || dark <= 4 || light - dark < min_contrast) return 0;
         lo_white = fmin(lo_white, light), hi_white = fmax(hi_white, light);
         lo_black = fmin(lo_black, dark), hi_black = fmax(hi_black, dark);
         double mid = (light + dark) * 0.5;
@@ -9338,6 +9339,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     /* Confirm the word on the initial reading grid. Its canonical order identifies
      * which two measured ink borders meet at each reported vertex. */
     if (!view->lens && !det->has_camera_gamma && !fit->frame_sides &&
+        fit->lv.black > 4 && fit->lv.white < 250 &&
         fabs(fit->early.corners[0] - fit->early.corners[4]) +
         fabs(fit->early.corners[1] - fit->early.corners[5]) >= NAPA_FINAL_POINTS) {
         vec2 q[4];
