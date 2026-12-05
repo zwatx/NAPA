@@ -22,6 +22,10 @@ The grid is tiled. Tiles without enough dark-to-bright range cannot contain a ta
 The bar rises with measured sensor noise, region by region, so one noisy patch does not blind the rest of the frame.
 On noisy frames samples average their neighbours, except on the finest grid, where that would erase tiny borders.
 
+A sample is dark when it falls below the midpoint of its neighbourhood, 3x3 tiles of 4x4 samples (24 px on a grid of
+every other pixel). On that grid, a sample in the brightest part of its half-tile neighbourhood (12 px) also stays
+light. That keeps a grey quiet zone light beside the black border even when a brighter scene lies just beyond it.
+
 ## 3. Group dark samples into blobs
 
 Rows are processed with SIMD: one instruction compares 16 samples against their thresholds. Runs of dark samples are
@@ -49,7 +53,12 @@ A few shapes need repairs. Each is kept only if the tag still decodes to the sam
 - **Small fragmented tags**, with `regrow_small_tags=True`: follow the fragment's connected dark pixels at full
   resolution and try its outline again, within a fixed attempt budget.
 - **Grey quiet zone**: if the outline was really the margin, retry at its inner eight tenths.
-- **Side one cell out**: move it in a cell and re-fit.
+- **Side one cell out (or in)**: move it in a cell and re-fit, unless one end still lies on the border (such a side
+  pivoted out from that end, and the next repair moves only the corner that left). If the quiet zone outside a bad side
+  reads dark, the side was fitted one cell inward onto the payload and steps outward a cell instead.
+- **One corner out**: a speck of a grey margin can pull a corner onto the margin's edge, along one side or both. If
+  the border reads white there, step that corner in a cell at a time and re-fit. Keep it only if the ID, the
+  corrected bits and a dark border all hold.
 - **Clipped exposure**: the border must be exactly one cell wide; measure the shrink on the tag and undo it.
 - **Blur and tone curves**: blur on gamma-encoded cameras reads tags a few percent small. NAPA measures blur and tone
   per tag after decoding and shifts sides back. [`camera_gamma`](detection.md#camera-gamma) goes further with a value

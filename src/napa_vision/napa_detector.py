@@ -24,6 +24,7 @@ _TAG_SHAPES = {"tall": 1, "wide": 2}  # napa_core.h NAPA_TAG_SHAPE_*
 _MAX_THREADS = 16  # napa_core.c NAPA_MAX_THREADS
 _OPTION_SOFT_DECODE = 1
 _OPTION_ALIGN_CORNERS = 2
+_OPTION_RECOVER_SMALL_TAGS = 4
 _LENS_MODELS = {"brown_conrady": 1, "fisheye": 2}  # napa_core.h NAPA_LENS_*
 
 
@@ -190,6 +191,9 @@ def _library() -> ctypes.CDLL:
         if hasattr(library, "napa_set_tag_shape"):
             library.napa_set_tag_shape.restype = ctypes.c_int
             library.napa_set_tag_shape.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        if hasattr(library, "napa_set_fast_lens_guide"):
+            library.napa_set_fast_lens_guide.restype = ctypes.c_int
+            library.napa_set_fast_lens_guide.argtypes = [ctypes.c_void_p, ctypes.c_int]
         if hasattr(library, "napa_set_regrow_small_tags"):
             library.napa_set_regrow_small_tags.restype = ctypes.c_int
             library.napa_set_regrow_small_tags.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -282,6 +286,8 @@ class NapaDetector:
     its extra time; at 22 it takes about as long as ``min_tag_px=32`` and finds more of the narrow tags. The wrong
     direction is worse than not setting it; see the detection guide.
 
+    ``fast_lens_guide=True`` bounds large stride-two scans using sparse contrast samples. It can miss tags.
+
     ``regrow_small_tags=True`` (off by default) finds more small tags, up to about 28 pixels across, whose thin
     border comes apart when the search samples every other pixel: a candidate that doesn't fit or read is regrown
     from the full-resolution frame and tried again, at most 32 per pass. It found 2-10% more small tags in blurred
@@ -292,6 +298,10 @@ class NapaDetector:
     for ``cv2.fisheye``'s. Each tag's sides are then fitted as straight lines through the lens instead of in pixels,
     which removes most of the corner error a distorting lens causes; the image is never remapped and corners stay in
     the frame's own pixels. Use the calibration made at this resolution; see the detection guide.
+
+    ``recover_small_tags=True`` retries undersized tag36h11 candidates that already have a first fit.
+    It appends guarded reads with up to two bit corrections. Below ``max_hamming=2``, it has no effect.
+    This option is experimental and off by default.
 
     ``align_corners=True`` (experimental, tag36h11 only, off by default) moves the corners of blurred tags onto
     their own picture after decoding. It mainly helps motion blur, costs time on every blurred tag, and has no check
@@ -320,8 +330,10 @@ class NapaDetector:
         shadow_min_tag_px: int | None = None,
         soft_decode: bool = False,
         align_corners: bool = False,
+        recover_small_tags: bool = False,
         camera_gamma: float | None = None,
         tag_shape: str | None = None,
+        fast_lens_guide: bool = False,
         regrow_small_tags: bool = False,
         camera: Any = None,
         threads: int = 1,
@@ -361,8 +373,14 @@ class NapaDetector:
             raise ValueError("soft_decode must be True or False")
         if soft_decode and family != "tag36h11":
             raise ValueError("soft_decode is calibrated for tag36h11 only")
+        if not isinstance(recover_small_tags, bool):
+            raise ValueError("recover_small_tags must be True or False")
+        if recover_small_tags and family != "tag36h11":
+            raise ValueError("recover_small_tags is calibrated for tag36h11 only")
         if not isinstance(align_corners, bool):
             raise ValueError("align_corners must be True or False")
+        if not isinstance(fast_lens_guide, bool):
+            raise ValueError("fast_lens_guide must be True or False")
         if not isinstance(regrow_small_tags, bool):
             raise ValueError("regrow_small_tags must be True or False")
         if align_corners and family != "tag36h11":
@@ -399,12 +417,14 @@ class NapaDetector:
                 raise NativeLibraryError("shadow_min_tag_px requires an updated native library; rebuild napa-vision")
             self._detect = library.napa_detect_shadows_configured
             self._shadow_args = (shadow_min_tag_px,)
-        if soft_decode or align_corners:
+        if soft_decode or align_corners or recover_small_tags:
             if not hasattr(library, "napa_detect_options"):
-                raise NativeLibraryError(
-                    "soft_decode and align_corners require an updated native library; rebuild napa-vision"
-                )
-            options = (_OPTION_SOFT_DECODE if soft_decode else 0) | (_OPTION_ALIGN_CORNERS if align_corners else 0)
+                raise NativeLibraryError("detector options require an updated native library; rebuild napa-vision")
+            options = (
+                (_OPTION_SOFT_DECODE if soft_decode else 0)
+                | (_OPTION_ALIGN_CORNERS if align_corners else 0)
+                | (_OPTION_RECOVER_SMALL_TAGS if recover_small_tags else 0)
+            )
             self._shadow_args = (int(recover_shadows), shadow_min_tag_px or 0, options)
             self._detect = library.napa_detect_options
         if not isinstance(family, str) or family not in families():
@@ -417,6 +437,14 @@ class NapaDetector:
             raise ValueError(f"tag_shape needs fine sampling: min_tag_px from 8 to {limit} for {family}")
         # The family's default keeps chance matches as rare as tag36h11's at 3 bits; larger values are capped.
         max_hamming = layout.recommended_hamming if max_hamming is None else min(max_hamming, layout.max_hamming)
+        self._params = _Params(
+            min_tag_px,
+            max_hamming,
+            min_contrast,
+            min_border_cells,
+            round(float(sharpening) * 100),
+            2 if split_touching == "auto" else int(split_touching),
+        )
         handle = library.napa_create_family(family.encode())
         if not handle:
             raise MemoryError("napa_create_family failed")
@@ -424,6 +452,18 @@ class NapaDetector:
         self._library = library
         self._handle = ctypes.c_void_p(handle)
         try:
+            if recover_small_tags:
+                # Older cores may export napa_detect_options without recognizing the recovery flag.
+                # Probe only the recovery flag with known-good parameters and no shadow threshold.
+                pixel = ctypes.c_uint8()
+                probe_params = _Params(22, 0, 20, 22, 25, 2)
+                status = self._detect(
+                    self._handle, ctypes.byref(pixel), 1, 1, 1, probe_params, None, 0, 0, 0, _OPTION_RECOVER_SMALL_TAGS
+                )
+                if status != 0:
+                    raise NativeLibraryError(
+                        "recover_small_tags requires an updated native library; rebuild napa-vision"
+                    )
             if camera_gamma is not None:
                 if not hasattr(library, "napa_set_camera_gamma"):
                     raise NativeLibraryError("camera_gamma requires an updated native library; rebuild napa-vision")
@@ -432,6 +472,10 @@ class NapaDetector:
                 if not hasattr(library, "napa_set_tag_shape"):
                     raise NativeLibraryError("tag_shape requires an updated native library; rebuild napa-vision")
                 library.napa_set_tag_shape(self._handle, _TAG_SHAPES[tag_shape])
+            if fast_lens_guide:
+                if not hasattr(library, "napa_set_fast_lens_guide"):
+                    raise NativeLibraryError("fast_lens_guide requires an updated native library; rebuild napa-vision")
+                library.napa_set_fast_lens_guide(self._handle, 1)
             if regrow_small_tags:
                 if not hasattr(library, "napa_set_regrow_small_tags"):
                     raise NativeLibraryError(
@@ -452,14 +496,6 @@ class NapaDetector:
             library.napa_destroy(self._handle)
             raise
         self._finalizer = weakref.finalize(self, library.napa_destroy, self._handle)
-        self._params = _Params(
-            min_tag_px,
-            max_hamming,
-            min_contrast,
-            min_border_cells,
-            round(float(sharpening) * 100),
-            2 if split_touching == "auto" else int(split_touching),
-        )
         self._results = (_Detection * max_detections)()
         self._rows = np.ctypeslib.as_array(self._results)  # a numpy view of the same buffer
         self.min_tag_px = min_tag_px
@@ -469,8 +505,10 @@ class NapaDetector:
         self.shadow_min_tag_px = shadow_min_tag_px
         self.soft_decode = soft_decode
         self.align_corners = align_corners
+        self.recover_small_tags = recover_small_tags
         self.camera_gamma = camera_gamma
         self.tag_shape = tag_shape
+        self.fast_lens_guide = fast_lens_guide
         self.regrow_small_tags = regrow_small_tags
         self.camera = camera
         # A calibration that records its resolution only holds at that resolution: check every frame against it.

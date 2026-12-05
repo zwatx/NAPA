@@ -68,8 +68,8 @@ the camera. [Uncertainty](#uncertainty) explains how the numbers are computed.
 ```text
 NapaDetector(*, family="tag36h11", min_tag_px=22, max_hamming=None, min_contrast=20, min_border_cells=22,
              sharpening=0.25, max_detections=64, split_touching="auto", recover_shadows=False,
-             shadow_min_tag_px=None, soft_decode=False, align_corners=False, camera_gamma=None, tag_shape=None,
-             regrow_small_tags=False, camera=None, threads=1)
+             shadow_min_tag_px=None, soft_decode=False, align_corners=False, recover_small_tags=False,
+             camera_gamma=None, tag_shape=None, fast_lens_guide=False, regrow_small_tags=False, camera=None, threads=1)
 ```
 
 The native detector for one tag family. [Choosing settings](detection.md#choosing-settings) and
@@ -90,8 +90,10 @@ feature the loaded native library does not have raises `NativeLibraryError`.
 | `shadow_min_tag_px` | `int` or `None` | Sampling minimum for recovery only, from `min_tag_px` to 30000. Requires `recover_shadows=True`. `None` keeps full sensitivity. |
 | `soft_decode` | `bool` | Experimental, tag36h11 only. Add tiny tags (about 8 to 19 px) read as a whole picture, and tags with a flat patch over part of the payload. They carry `soft_decoded=True` and `hamming=None`. Non-tags can pass. |
 | `align_corners` | `bool` | Experimental, tag36h11 only. Move blurred tags' corners onto their own picture after decoding. Costs time on blurred tags. |
+| `recover_small_tags` | `bool` | Experimental, tag36h11 only. Append guarded reads of undersized candidates from the ordinary scan. Has no effect when the correction budget is below two bits. |
 | `camera_gamma` | `None`, 1 to 4 | Experimental, tag36h11 only. The gamma of a camera that stores gamma-encoded video. Corners are then fitted in linear light. Leave unset for a linear camera. `None` and 1.0 change nothing. |
 | `tag_shape` | `None`, `"tall"`, `"wide"` | `"tall"` halves the rows the search samples, for tags turned about the vertical axis. `"wide"` halves the columns, for a camera on its side. Fitting and decoding read the whole frame. Needs `min_tag_px` of 31 or less for tag36h11. The exact limit depends on the family's width and is reported in the `ValueError`. |
+| `fast_lens_guide` | `bool` | Off by default. Speed up large, sparse lens-calibration frames by searching the rectangle around sampled contrast. It can miss tags between samples or change detections within the cropped search. |
 | `regrow_small_tags` | `bool` | Off by default. Regrow small fragmented candidates (up to about 28 px) at full resolution and try fitting and decoding again, with a budget of 32 attempts per pass. |
 | `camera` | `None`, `CameraCalibration`, `(camera_matrix, distortion)`, `(camera_matrix, distortion, "fisheye")` | The camera's lens. Each tag side is fitted as a straight line through it, so corners on distorted tags land where the lens put them; corners stay in the frame's pixels. OpenCV conventions: the standard model takes 4, 5, 8, 12, or 14 coefficients (tilt terms 0), `"fisheye"` takes `cv2.fisheye`'s 4. A `CameraCalibration` that records `image_size` makes `detect` reject frames of another size. See [Lens distortion](detection.md#lens-distortion). |
 | `threads` | 1 to 16 | Threads one `detect` call may use, the caller's included. Results are identical at every count; only latency changes. See [Threads](detection.md#threads). |
@@ -108,7 +110,7 @@ raises `MemoryError`.
 One instance reuses buffers between calls. Use one instance per camera stream, and do not call it from two threads
 at once. The native call releases the GIL, so separate instances run in parallel. The settings in force are readable
 as attributes (`family`, `min_tag_px`, `max_hamming`, `split_touching`, `recover_shadows`, `shadow_min_tag_px`,
-`soft_decode`, `align_corners`, `camera_gamma`, `tag_shape`, `regrow_small_tags`, `camera`, `threads`).
+`soft_decode`, `align_corners`, `recover_small_tags`, `camera_gamma`, `tag_shape`, `fast_lens_guide`, `regrow_small_tags`, `camera`, `threads`).
 
 ### `FiducialImageObservation`
 

@@ -51,6 +51,32 @@ def test_sub_pixel_corners_across_sizes_and_angles(side: int, angle: float) -> N
     assert np.abs(observations[0].corners - corners).max() < 0.6
 
 
+def test_reads_a_tiny_rotated_tag_after_pixel_averaging() -> None:
+    # A nine-pixel print, with optical coverage integrated over each output pixel.
+    image, corners = _scene(42, 9 * 8, angle_deg=32, size=(512, 512))
+    frame = cv2.resize(image, (64, 64), interpolation=cv2.INTER_AREA)
+    (observation,) = NapaDetector(min_tag_px=8).detect(frame)
+    assert observation.tag_id == 42
+    np.testing.assert_allclose(observation.corners, (corners + 0.5) / 8 - 0.5, atol=0.5)
+
+
+@pytest.mark.parametrize("rotate", [False, True])
+def test_reads_a_sheared_tag_with_a_narrow_border(rotate: bool) -> None:
+    marker = cv2.aruco.generateImageMarker(DICTIONARY, 37, 128)
+    source = np.float32([[0, 0], [128, 0], [128, 128], [0, 128]]) - 0.5
+    corners = np.float32([[60, 30], [72, 70], [72, 170], [60, 130]])
+    # Render at four samples per axis so each native pixel integrates the sheared cells.
+    transform = cv2.getPerspectiveTransform(source, (corners + 0.5) * 4 - 0.5)
+    fine = cv2.warpPerspective(marker, transform, (640, 800), flags=cv2.INTER_NEAREST, borderValue=255)
+    frame = cv2.resize(fine, (160, 200), interpolation=cv2.INTER_AREA)
+    if rotate:
+        corners = np.column_stack((corners[:, 1], frame.shape[1] - 1 - corners[:, 0]))
+        frame = np.rot90(frame)
+    (observation,) = NapaDetector(min_tag_px=8).detect(frame)
+    assert (observation.tag_id, observation.hamming) == (37, 0)
+    np.testing.assert_allclose(observation.corners, corners, atol=0.75)
+
+
 def test_accepts_colour_and_strided_frames() -> None:
     image, corners = _scene(5, 100)
     bgr = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
@@ -418,7 +444,14 @@ def _aprilgrid(ids, *, columns: int, tag_px: int, angle_deg: float, size=(1280, 
 
 @pytest.mark.parametrize(
     ("tag_px", "angle", "min_tag_px", "at_least"),
-    [(48, 0.0, 32, 36), (48, 0.0, 16, 36), (48, 12.0, 16, 33), (36, 8.0, 32, 30), (90, 25.0, 16, 24)],
+    [
+        (48, 0.0, 32, 36),
+        (48, 0.0, 16, 36),
+        (48, 12.0, 16, 33),
+        (48, 12.0, 22, 29),
+        (36, 8.0, 32, 30),
+        (90, 25.0, 16, 24),
+    ],
 )
 def test_split_touching_finds_aprilgrid_tags(tag_px: int, angle: float, min_tag_px: int, at_least: int) -> None:
     ids = list(range(100, 136))
@@ -468,7 +501,7 @@ def test_split_touching_finds_a_tag_touching_one_shape(shape: str, tag_px: int) 
 def test_split_touching_changes_nothing_without_touching_shapes() -> None:
     frames = [_scene(tag_id, side, angle_deg=angle)[0] for tag_id, side, angle in ((3, 40, 10.0), (77, 120, 33.0))]
     frames.append(cv2.GaussianBlur(np.random.default_rng(3).integers(0, 256, (480, 640), dtype=np.uint8), (3, 3), 0))
-    for min_tag_px in (16, 32):
+    for min_tag_px in (16, 22, 32):
         ordinary = NapaDetector(min_tag_px=min_tag_px, split_touching=False)
         split = NapaDetector(min_tag_px=min_tag_px, split_touching=True)
         for frame in frames:

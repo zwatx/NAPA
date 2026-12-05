@@ -6,7 +6,7 @@
 #include <stdio.h>
 
 /* Fit both means and sum squared residuals independently for every split. */
-static int profile_residual_oracle(const int64_t p[11], double min_drop, int *chosen_split) {
+static int profile_residual_oracle(const uint32_t p[11], double min_drop, int *chosen_split) {
     const double unit = 16777216.0;
     double least = INFINITY;
     *chosen_split = -1;
@@ -29,18 +29,17 @@ static int profile_residual_oracle(const int64_t p[11], double min_drop, int *ch
     int64_t largest = INT64_MIN;
     for (int j = 1; j < 10; j++) {
         if (!(j == *chosen_split || j + 1 == *chosen_split)) continue;
-        int64_t derivative = p[j - 1] - p[j + 1];
+        int64_t derivative = (int64_t)p[j - 1] - p[j + 1];
         if (derivative > largest) largest = derivative, peak = j;
     }
     return peak;
 }
 
 static int check_profile_against_residuals(const int values[11], double min_g, int *split) {
-    int64_t p[11], g[11] = {0};
-    for (int i = 0; i < 11; i++) p[i] = (int64_t)values[i] * INT64_C(16777216);
-    for (int j = 1; j < 10; j++) g[j] = p[j - 1] - p[j + 1];
+    uint32_t p[11];
+    for (int i = 0; i < 11; i++) p[i] = (uint32_t)values[i] * UINT32_C(16777216);
     int expected = profile_residual_oracle(p, min_g, split);
-    int actual = initial_plateau_peak(p, g, 11, min_g);
+    int actual = initial_plateau_peak(p, 11, min_g);
     assert(actual == expected);
     return actual;
 }
@@ -130,13 +129,13 @@ static void check_observed_profiles(void) {
         const double truth = phase * 0.2;
         double first_position = 0, first_weight = 0;
         for (int poison = 0; poison < 2; poison++) {
-            int64_t prof[15];
+            uint32_t prof[15];
             for (int j = 0; j < 15; j++) {
                 const double o = -5 + j * step;
                 const double x = bases[side].x + normals[side].x * o, y = bases[side].y + normals[side].y * o;
                 double value = 20 + 100 * erfc((o - truth) / (sqrt(2.0) * 0.8));
                 if (x < 0 || y < 0 || x > 63 || y > 63) value = ((j + poison) & 1) ? 255 : 0;
-                prof[j] = (int64_t)(value * 16777216.0 + 0.5);
+                prof[j] = (uint32_t)(value * 16777216.0 + 0.5);
             }
             double position, weight;
             assert(observed_profile_edge(&im, prof, 15, bases[side], normals[side], 5, step, 120, 20,
@@ -146,8 +145,8 @@ static void check_observed_profiles(void) {
             else assert(position == first_position && weight == first_weight);
         }
     }
-    int64_t prof[11];
-    for (int j = 0; j < 11; j++) prof[j] = (int64_t)((20 + 100 * erfc((j - 5) / sqrt(2.0))) * 16777216.0 + 0.5);
+    uint32_t prof[11];
+    for (int j = 0; j < 11; j++) prof[j] = (uint32_t)((20 + 100 * erfc((j - 5) / sqrt(2.0))) * 16777216.0 + 0.5);
     double position, weight;
     /* A boundary pixel is observed, but a bracket without the symmetric balance window is insufficient. */
     assert(sample_is_observed(&im, 63, 32));
@@ -155,7 +154,7 @@ static void check_observed_profiles(void) {
     assert(observed_profile_edge(&im, prof, 11, (vec2){62, 32}, (vec2){-1, 0}, 5, 1, 120, 20, &position, &weight));
     assert(position == 0);
     assert(!observed_profile_edge(&im, prof, 11, (vec2){64.5, 32}, (vec2){-1, 0}, 5, 1, 120, 20, &position, &weight));
-    for (int j = 0; j < 11; j++) prof[j] = (int64_t)((100 + erfc((j - 5) / sqrt(2.0))) * 16777216.0 + 0.5);
+    for (int j = 0; j < 11; j++) prof[j] = (uint32_t)((100 + erfc((j - 5) / sqrt(2.0))) * 16777216.0 + 0.5);
     assert(!observed_profile_edge(&im, prof, 11, (vec2){60.8, 32}, (vec2){-1, 0}, 5, 1, 101, 20, &position, &weight));
 }
 
