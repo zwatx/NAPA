@@ -5204,12 +5204,17 @@ retake:
                 double slx, sly, sdx, sdy;
                 if (fit_side_line(spx, spy, swt, good, reach, &slx, &sly, &sdx, &sdy) &&
                     fabs(dx[k] * sdy - dy[k] * sdx) >= 0.08) {
-                    int s_tight = 0, s_hi = 0;
+                    int s_tight = 0, s_hi = 0, loses_inlier = 0;
                     double s_sum = 0, l_sum = 0;
                     for (int i = 0; i < good; i++) {
                         if (wt0[i] >= 0.3 * whi) {
                             const double sd_ = fabs((px0[i] - slx) * (-sdy) + (py0[i] - sly) * sdx);
                             const double ld_ = fabs((px0[i] - lx[k]) * (-dy[k]) + (py0[i] - ly[k]) * dx[k]);
+                            /* At native resolution the threshold outline independently measures the
+                             * side direction. Keep its corroborated line if squaring discards a strong inlier. */
+                            if (r_out <= 2.5 && wt0[i] >= 0.5 * whi && ld_ <= 1.0 + 0.1 * reach && sd_ > 1.0 + 0.1 * reach &&
+                                fabs(ex * dy[k] - ey * dx[k]) < fabs(ex * sdy - ey * sdx))
+                                loses_inlier = 1;
                             if (sd_ <= 0.5) {
                                 s_tight++;
                                 if (wt0[i] >= 0.5 * whi) s_hi++;
@@ -5217,7 +5222,7 @@ retake:
                             }
                         }
                     }
-                    if (s_tight >= 3 && s_hi >= 2 && l_sum >= 2.0 * s_sum)
+                    if (!loses_inlier && s_tight >= 3 && s_hi >= 2 && l_sum >= 2.0 * s_sum)
                         lx[k] = slx, ly[k] = sly, dx[k] = sdx, dy[k] = sdy;
                 }
             }
