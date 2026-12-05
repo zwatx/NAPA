@@ -1811,10 +1811,15 @@ static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *
          * cast is little-endian; other NEON targets use the path below. */
         static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
         const uint8x16_t wv = vld1q_u8(weights);
-        uint8x16_t a = vandq_u8(vcltq_u8(vld1q_u8(r), vld1q_u8(t)), wv);
-        uint8x16_t b = vandq_u8(vcltq_u8(vld1q_u8(r + 16), vld1q_u8(t + 16)), wv);
-        uint8x16_t c = vandq_u8(vcltq_u8(vld1q_u8(r + 32), vld1q_u8(t + 32)), wv);
-        uint8x16_t d = vandq_u8(vcltq_u8(vld1q_u8(r + 48), vld1q_u8(t + 48)), wv);
+        uint8x16_t t0 = vld1q_u8(t), t1 = vld1q_u8(t + 16), t2 = vld1q_u8(t + 32), t3 = vld1q_u8(t + 48);
+        if (!vmaxvq_u8(vorrq_u8(vorrq_u8(t0, t1), vorrq_u8(t2, t3)))) {
+            bits[w] = 0;
+            continue;
+        }
+        uint8x16_t a = vandq_u8(vcltq_u8(vld1q_u8(r), t0), wv);
+        uint8x16_t b = vandq_u8(vcltq_u8(vld1q_u8(r + 16), t1), wv);
+        uint8x16_t c = vandq_u8(vcltq_u8(vld1q_u8(r + 32), t2), wv);
+        uint8x16_t d = vandq_u8(vcltq_u8(vld1q_u8(r + 48), t3), wv);
         uint8x16_t pairs = vpaddq_u8(vpaddq_u8(a, b), vpaddq_u8(c, d));
         uint8x16_t octets = vpaddq_u8(pairs, pairs);
         word = vget_lane_u64(vreinterpret_u64_u8(vget_low_u8(octets)), 0);
@@ -1853,6 +1858,10 @@ static void dark_bits_half_pair(const uint8_t *NAPA_RESTRICT r0, const uint8_t *
     for (int w = 0; w < words; w++) {
         const uint8_t *p0 = r0 + 64 * w, *p1 = r1 + 64 * w, *ht = hthr + 32 * w;
         uint8x16_t h0 = vld1q_u8(ht), h1 = vld1q_u8(ht + 16);
+        if (!vmaxvq_u8(vorrq_u8(h0, h1))) {
+            b0[w] = b1[w] = 0;
+            continue;
+        }
         uint8x16_t t0 = vzip1q_u8(h0, h0), t1 = vzip2q_u8(h0, h0);
         uint8x16_t t2 = vzip1q_u8(h1, h1), t3 = vzip2q_u8(h1, h1);
         uint8x16_t a0 = vandq_u8(vcltq_u8(vld1q_u8(p0), t0), wv);
@@ -2653,26 +2662,32 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
                 nxt_h0 = vdupq_n_u8(hu[c1] > nmh ? hu[c1] : nmh);
                 nxt_h1 = vdupq_n_u8(nmh > hd[c1] ? nmh : hd[c1]);
             }
-            uint8x16_t l0 = vminq_u8(vminq_u8(vextq_u8(prev_l0, cur_l0, 15), cur_l0), vextq_u8(cur_l0, nxt_l0, 1));
-            uint8x16_t h0 = vmaxq_u8(vmaxq_u8(vextq_u8(prev_h0, cur_h0, 15), cur_h0), vextq_u8(cur_h0, nxt_h0, 1));
-            uint8x16_t l1 = vminq_u8(vminq_u8(vextq_u8(prev_l1, cur_l1, 15), cur_l1), vextq_u8(cur_l1, nxt_l1, 1));
-            uint8x16_t h1 = vmaxq_u8(vmaxq_u8(vextq_u8(prev_h1, cur_h1, 15), cur_h1), vextq_u8(cur_h1, nxt_h1, 1));
-            uint8x8_t tt8 = vld1_u8(tt + (tx >> 1)), fl8 = vld1_u8(fl + (tx >> 1));
-            uint8x8x2_t ttz = vzip_u8(tt8, tt8), flz = vzip_u8(fl8, fl8);
-            uint8x16_t htile_v = vcombine_u8(ttz.val[0], ttz.val[1]);
-            uint8x16_t hfloor_v = vcombine_u8(flz.val[0], flz.val[1]);
-            uint8x16_t c0 = vsubq_u8(h0, l0);
-            uint8x16_t ok0 = vandq_u8(vcgeq_u8(c0, hfloor_v), vcgeq_u8(c0, vcmin));
-            uint8x8_t s00 = vshrn_n_u16(vmull_u8(vget_low_u8(c0), vcap), 4);
-            uint8x8_t s01 = vshrn_n_u16(vmull_high_u8(c0, vcapq), 4);
-            uint8x16_t cap0 = vbslq_u8(ok0, vsubq_u8(h0, vcombine_u8(s00, s01)), v255);
-            vst1q_u8(out0 + tx, vminq_u8(cap0, htile_v));
-            uint8x16_t c1v = vsubq_u8(h1, l1);
-            uint8x16_t ok1 = vandq_u8(vcgeq_u8(c1v, hfloor_v), vcgeq_u8(c1v, vcmin));
-            uint8x8_t s10 = vshrn_n_u16(vmull_u8(vget_low_u8(c1v), vcap), 4);
-            uint8x8_t s11 = vshrn_n_u16(vmull_high_u8(c1v, vcapq), 4);
-            uint8x16_t cap1 = vbslq_u8(ok1, vsubq_u8(h1, vcombine_u8(s10, s11)), v255);
-            vst1q_u8(out1 + tx, vminq_u8(cap1, htile_v));
+            uint8x8_t tt8 = vld1_u8(tt + (tx >> 1));
+            if (!vget_lane_u64(vreinterpret_u64_u8(tt8), 0)) {
+                vst1q_u8(out0 + tx, vdupq_n_u8(0));
+                vst1q_u8(out1 + tx, vdupq_n_u8(0));
+            } else {
+                uint8x16_t l0 = vminq_u8(vminq_u8(vextq_u8(prev_l0, cur_l0, 15), cur_l0), vextq_u8(cur_l0, nxt_l0, 1));
+                uint8x16_t h0 = vmaxq_u8(vmaxq_u8(vextq_u8(prev_h0, cur_h0, 15), cur_h0), vextq_u8(cur_h0, nxt_h0, 1));
+                uint8x16_t l1 = vminq_u8(vminq_u8(vextq_u8(prev_l1, cur_l1, 15), cur_l1), vextq_u8(cur_l1, nxt_l1, 1));
+                uint8x16_t h1 = vmaxq_u8(vmaxq_u8(vextq_u8(prev_h1, cur_h1, 15), cur_h1), vextq_u8(cur_h1, nxt_h1, 1));
+                uint8x8_t fl8 = vld1_u8(fl + (tx >> 1));
+                uint8x8x2_t ttz = vzip_u8(tt8, tt8), flz = vzip_u8(fl8, fl8);
+                uint8x16_t htile_v = vcombine_u8(ttz.val[0], ttz.val[1]);
+                uint8x16_t hfloor_v = vcombine_u8(flz.val[0], flz.val[1]);
+                uint8x16_t c0 = vsubq_u8(h0, l0);
+                uint8x16_t ok0 = vandq_u8(vcgeq_u8(c0, hfloor_v), vcgeq_u8(c0, vcmin));
+                uint8x8_t s00 = vshrn_n_u16(vmull_u8(vget_low_u8(c0), vcap), 4);
+                uint8x8_t s01 = vshrn_n_u16(vmull_high_u8(c0, vcapq), 4);
+                uint8x16_t cap0 = vbslq_u8(ok0, vsubq_u8(h0, vcombine_u8(s00, s01)), v255);
+                vst1q_u8(out0 + tx, vminq_u8(cap0, htile_v));
+                uint8x16_t c1v = vsubq_u8(h1, l1);
+                uint8x16_t ok1 = vandq_u8(vcgeq_u8(c1v, hfloor_v), vcgeq_u8(c1v, vcmin));
+                uint8x8_t s10 = vshrn_n_u16(vmull_u8(vget_low_u8(c1v), vcap), 4);
+                uint8x8_t s11 = vshrn_n_u16(vmull_high_u8(c1v, vcapq), 4);
+                uint8x16_t cap1 = vbslq_u8(ok1, vsubq_u8(h1, vcombine_u8(s10, s11)), v255);
+                vst1q_u8(out1 + tx, vminq_u8(cap1, htile_v));
+            }
             prev_l0 = cur_l0, cur_l0 = nxt_l0;
             prev_h0 = cur_h0, cur_h0 = nxt_h0;
             prev_l1 = cur_l1, cur_l1 = nxt_l1;
