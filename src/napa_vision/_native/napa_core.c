@@ -11421,10 +11421,12 @@ static double rim_overhang(const image_view *im, double x, double y) {
     return fmax(0, fmax(fmax(-x, x - (im->w - 1)), fmax(-y, y - (im->h - 1))));
 }
 
+typedef enum { RIM_UNSUPPORTED, RIM_CORNERS, RIM_PAYLOAD } rim_use;
+
 /* Decide the reading geometry from the fitted rim before inspecting payload
  * intensities. A grazing extrapolation offers little leverage on an uncertain
  * word. A small adjustment also cannot reveal several off-sensor cells. */
-static int read_on_clipped_rim(const image_view *view, const family_layout *family, const candidate_fit *fit,
+static rim_use clipped_rim_use(const image_view *view, const family_layout *family, const candidate_fit *fit,
                                const napa_params *params, const vec2 measured[4]) {
     double depth = 0, prior_depth = 0, movement = 0;
     for (int k = 0; k < 4; k++) {
@@ -11433,19 +11435,21 @@ static int read_on_clipped_rim(const image_view *view, const family_layout *fami
         prior_depth = fmax(prior_depth, rim_overhang(view, x, y));
         movement = fmax(movement, hypot(measured[k].x - x, measured[k].y - y));
     }
-    if (fit->early.hamming > 1 && depth < 1 && (depth == 0 || prior_depth > .5)) return 0;
+    if (fit->early.hamming > 1 && depth < 1 && (depth == 0 || prior_depth > .5)) return RIM_CORNERS;
     double H[9];
     square_to_quad(measured, H);
     if (fit->early.hamming > params->max_hamming && movement < 2) {
         int missing = 0;
         for (int y = 1; y < CLIP_GRID - 1; y++) for (int x = 1; x < CLIP_GRID - 1; x++) {
             vec2 p = project(H, (x + .5) / CLIP_GRID, (y + .5) / CLIP_GRID);
-            if (!sample_is_observed(view, p.x, p.y) && ++missing > params->max_hamming) return 0;
+            if (!sample_is_observed(view, p.x, p.y) && ++missing > params->max_hamming) return RIM_CORNERS;
         }
     }
     double grid[64], border[28], black, white;
     int dark = read_border(family, view, H, params->min_contrast, grid, border, &black, &white, NULL);
-    return dark >= min_border(family, params->min_border_cells);
+    /* An outline that fails the dark-border measurement supplies neither the
+     * payload grid nor the reported corners. */
+    return dark >= min_border(family, params->min_border_cells) ? RIM_PAYLOAD : RIM_UNSUPPORTED;
 }
 
 static refinement_result refine_decoded_candidate(napa_detector *det, const image_view *view, const decode_policy *policy,
@@ -11453,10 +11457,11 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     const int W = det->fam.width, width = view->w, height = view->h, stride = view->stride;
     const uint8_t *img = view->p;
     vec2 measured_rim[4];
-    int have_rim = W == CLIP_GRID && det->fam.grid == CLIP_GRID && policy->params->min_tag_px < 16 &&
+    const rim_use rim = W == CLIP_GRID && det->fam.grid == CLIP_GRID && policy->params->min_tag_px < 16 &&
         !view->lens && !det->has_camera_gamma && policy->bit_limit < 0 &&
-        measure_clipped_rim(view, &det->fam, fit, measured_rim);
-    if (have_rim && read_on_clipped_rim(view, &det->fam, fit, policy->decode_params, measured_rim)) {
+        measure_clipped_rim(view, &det->fam, fit, measured_rim)
+        ? clipped_rim_use(view, &det->fam, fit, policy->decode_params, measured_rim) : RIM_UNSUPPORTED;
+    if (rim == RIM_PAYLOAD) {
         if (!decode_quad(det, view, measured_rim, policy->decode_params, 0, result, NULL, NULL, NULL))
             return REFINE_DECODE_FAILED;
         /* A provisional orientation can be wrong. Its visible crossings may
@@ -11620,7 +11625,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     }
     /* The ordinary read can confirm the preliminary ID on its own geometry.
      * Report the crossing fit in the orientation of the confirmed word. */
-    if (have_rim && result->id == fit->early.id) {
+    if (rim == RIM_CORNERS && result->id == fit->early.id) {
         int first = 0;
         double nearest = HUGE_VAL;
         for (int k = 0; k < 4; k++) {
