@@ -3437,6 +3437,13 @@ static void join_band_rows(const label_context *ctx, int y, int c, int end) {
  * (split 1), or also one-sample necks (split 2), in contacts for split_pieces. */
 /* Works over tile rows [ty0, ty1) of the level. Tile extrema come from level_extrema_in when saved; otherwise they are
  * computed one tile row ahead. The previous, current, and next rows live in a four-row ring starting at base. */
+#ifdef NAPA_SSE2
+/* Bytes whose absolute difference is at most limit. */
+static inline __m128i sse2_close_bytes(__m128i a, __m128i b, __m128i limit) {
+    __m128i diff = _mm_sub_epi8(_mm_max_epu8(a, b), _mm_min_epu8(a, b));
+    return _mm_cmpeq_epi8(_mm_min_epu8(diff, limit), diff);
+}
+#endif
 /* Count disjoint horizontal and vertical pairs with |delta| <= delta_lim in each 4x4 tile of tile row ty (at most 16
  * per tile), and total pair counts in tot[tx]. Called only when a boxed level has region floor > rescue_floor to tell
  * locally calm tags apart from extreme background noise or fine checkerboards. */
@@ -3469,6 +3476,33 @@ static NAPA_NOINLINE void tile_row_calm(const uint8_t *L, int lw, int lh, int ty
             uint32_t out4 = vget_lane_u32(vreinterpret_u32_u8(vadd_u8(hsum, vsum)), 0);
             memcpy(calm + tx, &out4, 4);
             memcpy(tot + tx, tot4, 4);
+        }
+    }
+#elif defined(NAPA_SSE2)
+    if (h == 4 && delta_lim <= 255) {
+        const __m128i limit = _mm_set1_epi8((char)delta_lim);
+        const __m128i low_byte = _mm_set1_epi16(255), one = _mm_set1_epi16(1);
+        const __m128i zero = _mm_setzero_si128();
+        const uint8_t *row = L + (size_t)y0 * lw;
+        for (; 4 * tx + 16 <= lw; tx += 4) {
+            __m128i a = _mm_loadu_si128((const __m128i *)(row + 4 * tx));
+            __m128i b = _mm_loadu_si128((const __m128i *)(row + 4 * tx + lw));
+            __m128i c = _mm_loadu_si128((const __m128i *)(row + 4 * tx + 2 * lw));
+            __m128i d = _mm_loadu_si128((const __m128i *)(row + 4 * tx + 3 * lw));
+            /* Each match is -1. Keep horizontal matches only at the even byte in each pair. */
+            __m128i ab = _mm_add_epi8(sse2_close_bytes(a, _mm_srli_epi16(a, 8), limit),
+                                      sse2_close_bytes(b, _mm_srli_epi16(b, 8), limit));
+            __m128i cd = _mm_add_epi8(sse2_close_bytes(c, _mm_srli_epi16(c, 8), limit),
+                                      sse2_close_bytes(d, _mm_srli_epi16(d, 8), limit));
+            __m128i horizontal = _mm_and_si128(_mm_add_epi8(ab, cd), low_byte);
+            __m128i vertical = _mm_add_epi8(sse2_close_bytes(a, b, limit), sse2_close_bytes(c, d, limit));
+            __m128i counts = _mm_sub_epi8(zero, _mm_add_epi8(horizontal, vertical));
+            __m128i pairs = _mm_add_epi16(_mm_and_si128(counts, low_byte), _mm_srli_epi16(counts, 8));
+            __m128i tiles = _mm_madd_epi16(pairs, one);
+            tiles = _mm_packus_epi16(_mm_packs_epi32(tiles, zero), zero);
+            int sums = _mm_cvtsi128_si32(tiles);
+            memcpy(calm + tx, &sums, 4);
+            memset(tot + tx, 16, 4);
         }
     }
 #endif
@@ -10105,6 +10139,14 @@ static uint64_t contour_dark_row(const uint8_t *row, const uint8_t *tiles, int s
         uint8x8_t pairs = vpadd_u8(vget_low_u8(dark), vget_high_u8(dark));
         pairs = vpadd_u8(pairs, pairs);
         mask = vget_lane_u16(vreinterpret_u16_u8(vpadd_u8(pairs, pairs)), 0);
+#elif defined(NAPA_SSE2)
+        int thresholds;
+        memcpy(&thresholds, tiles + x / 4, 4);
+        __m128i t = _mm_cvtsi32_si128(thresholds);
+        t = _mm_unpacklo_epi8(t, t);
+        t = _mm_unpacklo_epi8(t, t);
+        __m128i pixels = _mm_loadu_si128((const __m128i *)(row + x));
+        mask = (uint16_t)~_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_max_epu8(pixels, t), pixels));
 #else
         mask = 0;
         for (int i = 0; i < 16; i++) mask |= (unsigned)(row[x + i] < tiles[(x + i) / 4]) << i;
