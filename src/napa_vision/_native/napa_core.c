@@ -8019,6 +8019,10 @@ static int box_is_sparse(int count, int width, int height) {
     return (double)count / ((double)width * height) < 0.2;
 }
 
+static int ordinary_box_in_band(int small, int big, int min_size, int max_size) {
+    return small >= min_size && big <= max_size && big <= 8 * small;
+}
+
 /* Large fine-grid outlines can merge into the background at coarser levels.
  * Defer them until ordinary proposals finish, retaining their finer outlines. */
 static int dense_whole_needs_deferral(int base, int s, int last, int width, int height) {
@@ -12348,7 +12352,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         int slender = config->params->min_tag_px < 16 && W == 8 && s == 1 && !shadow &&
                       small >= W - 2 && big >= 2 * small;
         int outside_band = slender ? (big > max_size && small > hi) || big > 16 * small
-                                   : small < min_size || big > max_size || big > 8 * small;
+                                   : !ordinary_box_in_band(small, big, min_size, max_size);
         if (outside_band) {
             if (big >= 4) TRACE(small < min_size ? 1 : big > max_size ? 2 : 3);
             continue;
@@ -12399,12 +12403,13 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
             int32_t root = joined_root(B, det->piece_root[k]);
             const blob_box *box = &B[root];
             int candidate = det->slot[root];
-            /* Sparse or deferred fine parents contribute extrema without controlling their
-             * pieces' eligibility through a failure fate or the stride-one shortcut. */
-            if (candidate >= 0 && (box_is_sparse(box->count, box->maxx - box->minx + 1,
-                                                box->maxy - box->miny + 1) ||
-                dense_whole_needs_deferral(base, s, level->last, box->maxx - box->minx + 1,
-                                  box->maxy - box->miny + 1))) candidate = -1;
+            int bw = box->maxx - box->minx + 1, bh = box->maxy - box->miny + 1;
+            /* A parent admitted only as an elongated whole can also be a chain of
+             * touching tags. Keep accumulating its outline, but let each split
+             * piece supply its own geometry just as it would outside the size band. */
+            if (candidate >= 0 && (!ordinary_box_in_band(bw < bh ? bw : bh, bw > bh ? bw : bh, min_size, max_size) ||
+                box_is_sparse(box->count, bw, bh) || dense_whole_needs_deferral(base, s, level->last, bw, bh)))
+                candidate = -1;
             det->piece_cand[k] = candidate;
         }
         for (size_t e = 0; e < det->diag_n; e++) {
