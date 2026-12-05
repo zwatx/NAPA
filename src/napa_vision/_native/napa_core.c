@@ -3219,10 +3219,13 @@ static NAPA_FORCE_INLINE uint64_t boundary_word(const label_context *ctx, int lw
     /* Bit x of u2 / d2: column x - 2 of up / dn; of u1 / d1: column x + 1 (rows end in a zero padding word). A
      * diagonal at window x touches columns x - 1 and x; separate_bit_contact keeps it only when the dark sample
      * before it and the one after it are dark too, so it is called for no other. */
+    /* Only opposite diagonals can be separated. Most adjacent word pairs share their rim. */
+    uint64_t diagonals = (u ^ d) & (ul ^ dl) & (u ^ ul);
+    if (!diagonals) return win;
     const uint64_t u2 = u << 2 | (w ? up[w - 1] >> 62 : 0), d2 = d << 2 | (w ? dn[w - 1] >> 62 : 0);
     const uint64_t u1 = u >> 1 | up[w + 1] << 63, d1 = d >> 1 | dn[w + 1] << 63;
-    const uint64_t kept = (ul & ~u & d & ~dl & u2 & d1) | (dl & ~d & u & ~ul & d2 & u1);
-    for (uint64_t diag = win & kept; diag; diag &= diag - 1) {
+    const uint64_t kept = ((ul & u2 & d1) | (dl & d2 & u1)) & diagonals;
+    for (uint64_t diag = kept; diag; diag &= diag - 1) {
         const int x = 64 * w + napa_ctz64(diag);
         if (separate_bit_contact(ctx, lw, lh, factor, up, dn, x - 1, y, (int)(ul >> (x & 63)) & 1))
             win &= ~((uint64_t)1 << (x & 63));
@@ -3269,12 +3272,15 @@ static NAPA_FORCE_INLINE int index_pair(const label_context *ctx, int lw, int lh
         const uint64_t tn = t >> 1 | top[w + 1] << 63, bn = has_bottom ? b >> 1 | bot[w + 1] << 63 : 0;
         /* As in boundary_word: only diagonals whose dark sample before and after are dark too (bit x of tp / bp:
          * column x - 1; of t2 / b2: column x + 2) can be kept apart by separate_bit_contact. */
-        const uint64_t tp = t << 1 | (w ? top[w - 1] >> 63 : 0), t2 = t >> 2 | top[w + 1] << 62;
-        const uint64_t bp = has_bottom ? b << 1 | (w ? bot[w - 1] >> 63 : 0) : 0;
-        const uint64_t b2 = has_bottom ? b >> 2 | bot[w + 1] << 62 : 0;
-        for (uint64_t d = (t & ~b & bn & ~tn & tp & b2) | (b & ~t & tn & ~bn & bp & t2); d; d &= d - 1) {
-            const int at = 64 * w + napa_ctz64(d);
-            if (separate_bit_contact(ctx, lw, lh, factor, top, bot, at, y + 1, (int)(t >> (at & 63)) & 1)) return -1;
+        uint64_t diagonal = (t ^ b) & (tn ^ bn) & (t ^ tn);
+        if (diagonal) {
+            const uint64_t tp = t << 1 | (w ? top[w - 1] >> 63 : 0), t2 = t >> 2 | top[w + 1] << 62;
+            const uint64_t bp = has_bottom ? b << 1 | (w ? bot[w - 1] >> 63 : 0) : 0;
+            const uint64_t b2 = has_bottom ? b >> 2 | bot[w + 1] << 62 : 0;
+            for (uint64_t d = diagonal & ((t & tp & b2) | (b & bp & t2)); d; d &= d - 1) {
+                const int at = 64 * w + napa_ctz64(d);
+                if (separate_bit_contact(ctx, lw, lh, factor, top, bot, at, y + 1, (int)(t >> (at & 63)) & 1)) return -1;
+            }
         }
         const uint64_t e = x ^ (x << 1 | carry);
         carry = x >> 63;
