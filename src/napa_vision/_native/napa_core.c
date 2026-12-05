@@ -7138,7 +7138,7 @@ static NAPA_NOINLINE double visible_rim_contrast(const image_view *im, const dou
  * budget supplies its measured bits as the calibration labels. */
 static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[4],
                                const napa_params *params, int slack, napa_detection *out, double side_level[4],
-                               edge_levels *levels, uint64_t *code_out, const uint64_t *prior, int weak) {
+                               edge_levels *levels, uint64_t *code_out, const uint64_t *prior, int weak, int provisional_bits) {
     const family_layout *L = &det->fam;
     const int W = L->width, o = L->outer, G = L->grid;
     if (signed_area(q) < 0) {
@@ -7296,12 +7296,6 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     for (int k = 0; k < L->nbits; k++) code = (code << 1) | (grid[L->cell[k]] > thr ? 1u : 0u);
     int max_hamming = params->max_hamming < L->max_hamming ? params->max_hamming : L->max_hamming;
     int soft = L->soft_hamming > max_hamming ? L->soft_hamming : max_hamming;
-    /* A fully resolved rough grid can still be displaced by a border cell. Let
-     * the ordinary refinement inspect its unique family match before applying
-     * a stricter requested correction limit to the measured grid. */
-    if (slack && params->min_tag_px >= 16 && soft < L->recommended_hamming &&
-        signed_area(q) >= 4.0 * W * W)
-        soft = L->recommended_hamming;
     int best = 64;
     int bi = nearest_code(det, code, (slack ? soft : max_hamming) + slack, &best);
     if (bi < 0 && slack == 0 && params->sharpening_x100 > 0 && L->piece_hamming >= 0) {
@@ -7329,6 +7323,9 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
             if (worst_wrong >= best_right) bi = -1;
         }
     }
+    /* A wider match may guide a border repair only after the ordinary read has had priority. */
+    if (bi < 0 && provisional_bits > max_hamming && !guarded && (!slack || dark == 4 * (W - 1)))
+        bi = nearest_code(det, code, provisional_bits, &best);
     /* Ignore settings with no match. All settings that match must agree on
      * the code and orientation. Retain the read with the fewest corrections. */
     if (guarded && (bi < 0 || best > 0)) {
@@ -7402,7 +7399,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
 static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
                        const napa_params *params, int slack, napa_detection *out, double side_level[4],
                        edge_levels *levels, uint64_t *code_out) {
-    return decode_sampled_quad(det, im, q, params, slack, out, side_level, levels, code_out, NULL, 0);
+    return decode_sampled_quad(det, im, q, params, slack, out, side_level, levels, code_out, NULL, 0, 0);
 }
 
 /* Points on the inner edge of the square's border along one side (0 top, v = 0, then clockwise), for the square
@@ -10765,12 +10762,17 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
     int weak = fit_in->early.hamming > policy->decode_params->max_hamming && !fit_in->lv.aligned_payload;
     const uint64_t *prior = &fit_in->early_code;
     if (fit_in->early.hamming >= det->fam.max_hamming) prior = NULL;
+    const int repair_bits = policy->bit_limit < 0 && !policy->shadow && !policy->piece &&
+        !fit_in->lv.all_border_dark && weak && policy->params->min_tag_px >= 16 && att->q.cell >= 2
+        ? det->fam.recommended_hamming : 0;
     int decoded_ = decode_sampled_quad(det, rview, att->q.finer, policy->decode_params, 0, &att->q.d,
-                                       att->q.side_level, &att->q.final_lv, &att->code, prior, weak);
+                                       att->q.side_level, &att->q.final_lv, &att->code, prior, weak, repair_bits);
     if (decoded_ && (!within_bit_limit(policy, att->q.d.hamming) ||
                      (policy->bit_limit == 1 && (att->q.d.hamming > 0 || att->fit.early.hamming == 0) &&
                       att->q.d.id != att->fit.early.id)))
         decoded_ = 0;
+    const int pending = decoded_ && repair_bits && att->q.d.hamming > policy->decode_params->max_hamming;
+    if (pending) decoded_ = 0;
     /* The ordinary fit may fail decoding because its edge levels were mixed by blur. Try the independent-light
      * alternate before falling back to centre-of-mass sides. */
     if (!decoded_ && !att->fit.frame_sides && att->q.lv.has_model) {
@@ -10791,7 +10793,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
             uint64_t alt_code = 0;
             if (move > 0.02 &&
                 decode_sampled_quad(det, rview, alt_q, policy->decode_params, 0, &alt_d, alt_side, &alt_lv,
-                                    &alt_code, prior, weak) &&
+                                    &alt_code, prior, weak, 0) &&
                 alt_d.id == att->fit.early.id && redecode_within_limits(det, policy, alt_d.hamming)) {
                 att->q.d = alt_d;
                 memcpy(att->q.side_level, alt_side, sizeof alt_side);
@@ -10816,7 +10818,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
         vec2 rep[4];
         memcpy(rep, centred, sizeof rep);
         int cok = decode_sampled_quad(det, rview, rep, policy->decode_params, 0, &cd, cside, &clv,
-                                      &ccode, prior, weak);
+                                      &ccode, prior, weak, 0);
         if (cok && (!within_bit_limit(policy, cd.hamming) ||
                     (!undersized && cd.id != att->fit.early.id) ||
                     (policy->bit_limit == 1 && (cd.hamming > 0 || att->fit.early.hamming == 0) &&
@@ -10837,6 +10839,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
             decoded_ = 1;
         }
     }
+    if (pending) decoded_ = 1; /* Alternate fits above replace the provisional result only on success. */
     PROF_MARK(PROF_DECODE2);
     att->status = decoded_ ? REFINE_ACCEPTED : REFINE_DECODE_FAILED;
 }
@@ -12181,7 +12184,19 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
     vec2 probe[4];
     fit->lv.weak_small_border = 0; fit->lv.black = 255; fit->lv.white = 0; fit->lv.has_model = 0; fit->lv.model_pending = 0;
     memcpy(probe, fit->fine, sizeof probe);
-    if (decode_quad(det, view, probe, decode_params, 2, &fit->early, NULL, &fit->lv, &fit->early_code)) return 1;
+    const int ordinary = decode_params->max_hamming > det->fam.soft_hamming
+        ? decode_params->max_hamming : det->fam.soft_hamming;
+    const int lookahead = !policy->piece && !policy->shadow && policy->bit_limit < 0 &&
+        params->min_tag_px >= 16 && ordinary < det->fam.recommended_hamming &&
+        fabs(signed_area(probe)) >= 4.0 * W * W ? det->fam.recommended_hamming + 2 : 0;
+    candidate_fit reserve;
+    /* Preserve the ordinary geometry selection before considering a provisional rough fit. */
+    int reserved = decode_sampled_quad(det, view, probe, decode_params, 2, &fit->early, NULL,
+                                       &fit->lv, &fit->early_code, NULL, 0, lookahead);
+    if (reserved) {
+        if (fit->early.hamming <= ordinary + 2) return 1;
+        reserve = *fit;
+    }
     /* The blob can include the white quiet zone when that margin is darker than the
      * background around it (a grey card on a bright wall): then this quad is the margin's
      * outline and the black square is its inner 8/10. Refit there and try once more. */
@@ -12260,7 +12275,8 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
             }
         }
     }
-    return 0;
+    if (reserved) *fit = reserve;
+    return reserved;
 }
 
 /* decode_initial_candidate, then refine_decoded_candidate if it decoded, updating *fit as they do. Returns -2 when out
@@ -12272,23 +12288,11 @@ static int decode_and_refine(napa_detector *det, const image_view *view, const d
     if (out->decoded < 0) return -2;
     PROF_MARK(PROF_DECODE1);
     if (!out->decoded) return 0;
-    /* With a strict caller limit, an offset side can put a provisional read
-     * outside budget until the normal border repair moves it onto the ink.
-     * Only the same ID confirmed within the requested limit can escape. */
-    napa_params provisional_params;
-    decode_policy provisional;
-    const int limit = policy->decode_params->max_hamming;
-    int repair = !fit->lv.all_border_dark && !policy->shadow && !policy->piece && policy->bit_limit < 0 &&
-        fit->early.hamming > limit && limit < det->fam.recommended_hamming &&
-        policy->params->min_tag_px >= 16 && signed_area(fit->fine) >= 4.0 * det->fam.width * det->fam.width;
-    if (repair) {
-        provisional_params = *policy->decode_params;
-        provisional_params.max_hamming = det->fam.recommended_hamming;
-        provisional = *policy;
-        provisional.decode_params = &provisional_params;
-    }
-    out->refined = refine_decoded_candidate(det, view, repair ? &provisional : policy, fit, &out->d, &out->view, timer);
-    if (repair && out->refined == REFINE_ACCEPTED && (out->d.hamming > limit || out->d.id != fit->early.id))
+    out->refined = refine_decoded_candidate(det, view, policy, fit, &out->d, &out->view, timer);
+    if (out->refined == REFINE_ACCEPTED && policy->bit_limit < 0 && !policy->piece && !policy->shadow &&
+        fit->early.hamming > policy->decode_params->max_hamming && !fit->lv.all_border_dark &&
+        policy->params->min_tag_px >= 16 && policy->decode_params->max_hamming < det->fam.recommended_hamming &&
+        (out->d.hamming > policy->decode_params->max_hamming || out->d.id != fit->early.id))
         out->refined = REFINE_DECODE_FAILED;
     out->confirmed_one_bit = out->refined == REFINE_ACCEPTED &&
         small_tag_one_bit(det, policy->params, &fit->early) && out->d.id == fit->early.id;
