@@ -42,11 +42,18 @@ def test_projected_corner_of_clipped_tag() -> None:
         frame = np.rot90(frame)
 
 
-@pytest.mark.parametrize("tag_id", [33, 40])
+@pytest.mark.parametrize("tag_id", [33, 40, 132])
 def test_compact_print_at_one_native_pixel_per_cell(tag_id: int) -> None:
     # Lossless 32x32 crops from the first two ICRA-forward frames.
     frame = cv2.imread(str(FIXTURES / f"icra-{tag_id}.png"), cv2.IMREAD_GRAYSCALE)
     assert tag_id in [hit.tag_id for hit in NapaDetector(min_tag_px=8).detect(frame)]
+
+
+def test_adjacent_weak_compact_reads() -> None:
+    # Lossless crop from ICRA-forward frame 0016. Both partial pixel grids share the same exposure.
+    frame = cv2.imread(str(FIXTURES / "icra-11-12.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(min_tag_px=8).detect(frame)
+    assert {11, 12} <= {hit.tag_id for hit in hits}
 
 
 @pytest.mark.parametrize(("row", "tag_id"), list(enumerate([159, 112, 0, 44, 90, 50, 33])))
@@ -72,3 +79,18 @@ def test_resolved_invalid_payload_cannot_calibrate_its_own_decode() -> None:
     # The original 6x6 payload differs from the nearest family code in five cells.
     frame = cv2.imread(str(FIXTURES / "invalid-compact.png"), cv2.IMREAD_GRAYSCALE)
     assert NapaDetector(min_tag_px=8).detect(frame) == []
+
+
+def test_clipped_short_side_retains_measured_endpoint() -> None:
+    frame = cv2.imread(str(FIXTURES / "clip-111.png"), cv2.IMREAD_GRAYSCALE)
+    detector = NapaDetector(min_tag_px=8)
+    for turns in range(4):
+        (hit,) = detector.detect(np.rot90(frame, turns))
+        assert (hit.tag_id, hit.hamming) == (111, 0)
+
+
+def test_five_flipped_cells_on_an_unresolved_print() -> None:
+    frame = cv2.imread(str(FIXTURES / "invalid-329.png"), cv2.IMREAD_GRAYSCALE)
+    detector = NapaDetector(min_tag_px=8)
+    for turns in range(4):
+        assert detector.detect(np.rot90(frame, turns)) == []
