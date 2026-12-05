@@ -4965,6 +4965,8 @@ retake:
                 memcmp(prof, profiles[previous], (size_t)K * sizeof *prof) == 0) {
                 jl = cached_left, jr = cached_right, cj = cached_center, best = cached_peak;
             } else {
+                /* Both kernels fill g[1..K-2]. Each peak selector returns an index in that
+                 * interval (or rejects the profile), and the lobe expansion stays inside it. */
                 uint32_t g[KMAX];
                 best = 0;
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
@@ -5483,6 +5485,8 @@ static void sample_points_impl(const image_view *im, const double H[9], const do
 }
 
 static void sample_points(const image_view *im, const double H[9], const double *u, const double *v, int n, double *out) {
+    /* The caller fills both coordinate arrays through n-1. For an empty prefix
+     * neither the pair loop nor the scalar tail reads a coordinate. */
     sample_points_impl(im, H, u, v, n, out, NULL);
 }
 
