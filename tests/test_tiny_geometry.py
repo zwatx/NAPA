@@ -261,6 +261,7 @@ def test_large_clipped_print_uses_resolved_outer_edges(side) -> None:
     ("fixture", "tag_id", "limit", "hamming"),
     [
         ("stride-two-split-rim.png", 61, None, 2),
+        ("stride-two-attached-ink.png", 242, 0, 0),
         ("stride-two-isolated-pixel.png", 239, 0, 0),
         ("stride-two-stable-angle.png", 93, 0, 0),
     ],
