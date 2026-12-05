@@ -50,6 +50,24 @@ def test_clean_tag_on_extreme_noisy_background(size):
     np.testing.assert_array_equal(results[0], results[1])
 
 
+@pytest.mark.parametrize("seed", [1303, 1307, 1583, 21067, 22399])
+def test_noisy_tag_on_noisier_background(seed):
+    rng = np.random.default_rng(seed)
+    tag_id = int(rng.integers(587))
+    image = 128 + rng.normal(0, 55, (241, 321))
+    size = int(rng.integers(24, 43))
+    x, y = rng.integers(64, 144, 2)
+    cells = tag_cells(tag_id, quiet_zone_cells=1).astype(float)
+    tile = cv2.resize(cells, (size, size), interpolation=cv2.INTER_AREA)
+    image[y : y + size, x : x + size] = 88 + tile * rng.uniform(70, 105) + rng.normal(0, rng.uniform(4, 14), tile.shape)
+    detector = NapaDetector()
+    try:
+        hits = detector.detect(np.clip(image, 0, 255).astype(np.uint8))
+    finally:
+        detector.close()
+    assert [(hit.tag_id, hit.hamming) for hit in hits] == [(tag_id, 0)]
+
+
 def test_calm_rescue_banded_large_frame_thread_identity():
     # Odd-width frame exceeding 98,304 stride-two samples (351 x 301 = 105,651) crosses both x86 and ARM64
     # banded-threading thresholds; a tag spanning a band boundary must match bit-for-bit across thread counts.
