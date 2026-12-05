@@ -18,6 +18,8 @@ static int threshold_legacy(napa_detector *det, int lw, int lh, int factor, cons
     det->diag_n = det->neck_n = 0;
     int tw = (lw + TILE - 1) / TILE;
     int th = (lh + TILE - 1) / TILE;
+    /* The literal reference materializes the whole level before computing its thresholds. */
+    if (scratch_reserve(&det->scratch, (size_t)lw, (size_t)tw * th)) return -1;
     uint8_t *vmin = det->scratch.row_min, *vmax = det->scratch.row_max, *trow = det->scratch.row_thr;
 
     /* Tile min/max: a vertical pass over each band of TILE rows (contiguous, so it vectorises),
