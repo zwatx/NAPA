@@ -10312,7 +10312,9 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
         int oblique = 0;
         int outside = 0;
         for (int k = 0; k < 4; k++) outside += !sample_is_observed(rview, prior[k].x, prior[k].y);
-        int raster = q.cell < NAPA_SMALL_CELL_PX && !outside &&
+        /* The small-tag mode already measures compact rims on its refined
+         * grid. Preserve that measurement for its full-resolution proposals. */
+        int raster = policy->params->min_tag_px >= 16 && q.cell < NAPA_SMALL_CELL_PX && !outside &&
                      compact_raster_quad(rview, prior, measured, q.final_lv.black, q.final_lv.white);
         if (raster || (policy->params->min_tag_px < 16 &&
             ((tiny_sampling_quad(prior, sample, &oblique, 0) && oblique) || outside == 1) &&
