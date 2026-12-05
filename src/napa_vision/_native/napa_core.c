@@ -8902,8 +8902,12 @@ static double fragment_rim_support(const napa_detector *det, const image_view *v
 
 static void finish_candidate_extrema(component *, const napa_run *, const int32_t *, int, const uint64_t *, int);
 
-static void select_fragment_pair(napa_detector *det, const image_view *view, int index, int count, int contrast,
+enum { FRAGMENT_LOOKAHEAD = 64 };
+
+static void select_fragment_pair(napa_detector *det, const image_view *view, const int *indices, int position,
+                                 int count, int contrast,
                                  const int32_t *next_run, int stride) {
+    const int index = indices ? indices[position] : position;
     component *c = &det->cands[index];
     const int w = c->maxx - c->minx + 1, h = c->maxy - c->miny + 1;
     const int vertical = h > w, width = vertical ? w : h, length = vertical ? h : w;
@@ -8911,7 +8915,9 @@ static void select_fragment_pair(napa_detector *det, const image_view *view, int
 
     /* Root order is raster order. Stop at the end of this strip and bound
      * the search even on a row crowded with small disconnected markings. */
-    for (int j = index + 1; j < count && j - index <= 64; j++) {
+    for (int pos = position + 1; pos < count; pos++) {
+        const int j = indices ? indices[pos] : pos;
+        if (j - index > FRAGMENT_LOOKAHEAD) break;
         component *p = &det->cands[j];
         if (p->miny > c->maxy + 1) break;
         const int pw = p->maxx - p->minx + 1, ph = p->maxy - p->miny + 1;
@@ -9282,6 +9288,8 @@ static void finish_candidate_extrema(component *c, const napa_run *runs, const i
         if (e == tail) break;
     }
     comp_flush_pair(c, bits, stride);
+    c->work.candidate.fate = CANDIDATE_UNTRIED;
+    c->work.candidate.piece_count = 0;
 }
 
 /* One index of the pre-pass, for the ordinary candidates (det->cands), as the candidate loop treats them: MEMO_CHUNK
@@ -9309,7 +9317,6 @@ static void memo_candidates(void *ctx, int index, int worker) {
         if (j->runs != NULL && !j->cands[ci].count) {
             component *c = &j->cands[ci];
             finish_candidate_extrema(c, j->runs, j->cand_runs, j->cand_run_end[ci], j->bits, j->bit_stride);
-            c->work.candidate.fate = CANDIDATE_UNTRIED, c->work.candidate.piece_count = 0;
         }
         const component *comp = &j->cands[ci];
         m->screen = m->fit = -1;
@@ -10791,6 +10798,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     int32_t *P = det->parent;
     blob_box *B = det->boxes;
     int32_t nroots = 0;
+    int narrow_indices[FRAGMENT_LOOKAHEAD], narrow_count = 0;
     const int join_fragments = base == 2 && s == 2 && !shadow && !config->shaped &&
         !config->offx && !config->offy && config->pw == config->view.w && config->ph == config->view.h &&
         W == 8 && det->fam.cells == 8 && det->fam.grid == 8;
@@ -10916,6 +10924,10 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         c->work.rows.y = c->work.rows.pair_y = -1;
         c->minx = t_minx, c->maxx = t_maxx, c->miny = t_miny, c->maxy = t_maxy;
         if (listed) det->cand_run_end[level->ncand] = B[i].count;
+        if (join_fragments && small <= 10 && big >= 3 * small && big <= 64) {
+            if (narrow_count < FRAGMENT_LOOKAHEAD) narrow_indices[narrow_count] = level->ncand;
+            narrow_count++;
+        }
         det->slot[i] = level->ncand++;
     }
     if (!level->ncand && !level->npieces) {
@@ -10959,17 +10971,16 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     /* With threads, each candidate's pre-pass job adds its own runs instead (memo_candidates). */
     level->extremes_deferred = listed && level->npieces == 0 && level_pre_pass(det, &config->view, level) &&
         memo_reserve(det, level->ncand);
+    /* Only narrow boxes can participate. Retain their original positions for
+     * the distance bound. A crowded frame uses the same scan over all boxes
+     * without extending the temporary list or dropping a possible pair. */
+    const int *indices = narrow_count <= FRAGMENT_LOOKAHEAD ? narrow_indices : NULL;
+    const int pair_count = indices ? narrow_count : level->ncand;
     if (level->extremes_deferred) {
-        if (join_fragments) {
-            const int stride = (level->lw + 63) / 64 + 1;
-            for (int i = 0; i < level->ncand; i++) {
-                select_fragment_pair(det, &config->view, i, level->ncand, config->params->min_contrast, det->cand_runs, stride);
-                if (det->cands[i].count) {
-                    det->cands[i].work.candidate.fate = CANDIDATE_UNTRIED;
-                    det->cands[i].work.candidate.piece_count = 0;
-                }
-            }
-        }
+        const int stride = (level->lw + 63) / 64 + 1;
+        for (int pos = 0; pos + 1 < pair_count; pos++)
+            select_fragment_pair(det, &config->view, indices, pos, pair_count, config->params->min_contrast,
+                                 det->cand_runs, stride);
     } else if (paired) {
         const uint64_t *bits = det->level_bits;
         const int stride = (level->lw + 63) / 64 + 1;
@@ -11000,11 +11011,13 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     }
     if (!paired) for (int ci = 0; ci < level->ncand; ci++) comp_flush_row(&det->cands[ci]);
     /* All row extrema are complete. Candidates now carry rejection stages and piece counts. */
-    if (!level->extremes_deferred) for (int ci = 0; ci < level->ncand; ci++) {
-        if (join_fragments)
-            select_fragment_pair(det, &config->view, ci, level->ncand, config->params->min_contrast, NULL, 0);
-        det->cands[ci].work.candidate.fate = CANDIDATE_UNTRIED;
-        det->cands[ci].work.candidate.piece_count = 0;
+    if (!level->extremes_deferred) {
+        for (int pos = 0; pos + 1 < pair_count; pos++)
+            select_fragment_pair(det, &config->view, indices, pos, pair_count, config->params->min_contrast, NULL, 0);
+        for (int ci = 0; ci < level->ncand; ci++) {
+            det->cands[ci].work.candidate.fate = CANDIDATE_UNTRIED;
+            det->cands[ci].work.candidate.piece_count = 0;
+        }
     }
     for (int k = 0; k < level->npieces; k++) {
         det->pieces[k].work.candidate.fate = CANDIDATE_UNTRIED;
