@@ -7154,6 +7154,23 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     if (oblique) {
         vec2 measured[4];
         if (measured_tiny_rim(im, q, measured, 0)) memcpy(sample_quad, measured, sizeof sample_quad);
+    } else if (tiny) {
+        /* A side crossing sensor rows and columns supplies independent ink
+         * coverage measurements. When all four do, centre the sampling grid
+         * between that rim and the fitted quad. Sides within one native row
+         * or column share pixel phase and keep their existing alignment. */
+        int independent = 1;
+        for (int k = 0; k < 4; k++) {
+            vec2 a = q[k], b = q[(k + 1) & 3];
+            if (fmin(fabs(a.x - b.x), fabs(a.y - b.y)) < 1) independent = 0;
+        }
+        vec2 measured[4];
+        if (independent && measured_tiny_rim(im, q, measured, 1)) {
+            for (int k = 0; k < 4; k++) {
+                sample_quad[k].x += 0.5 * (measured[k].x - sample_quad[k].x);
+                sample_quad[k].y += 0.5 * (measured[k].y - sample_quad[k].y);
+            }
+        }
     }
     square_to_quad(tiny ? sample_quad : q, H);
     double grid[256];
