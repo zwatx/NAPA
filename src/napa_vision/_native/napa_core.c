@@ -524,7 +524,7 @@ typedef struct {
     int borrowed, floor_cols, floor_rows, floor_uniform;
     uint8_t level_contrast_min, rescue_floor, rescue_delta, quiet_budget;
     const struct image_view *boxed_source; /* native samples behind a noisy stride-two level */
-    uint8_t level_half; /* the detector's level_half */
+    uint8_t level_half, limit_half_cap;
     uint8_t *contour_tiles;
     uint8_t *level_extrema_out;
     napa_run *runs;
@@ -630,7 +630,8 @@ struct napa_detector {
     int extrema_wanted, extrema_ready;
     uint8_t level_contrast_min, rescue_floor, rescue_delta, quiet_budget;
     const struct image_view *boxed_source; /* native samples behind a noisy stride-two level */
-    uint8_t level_half; /* this level's thresholds are also capped by half-tile neighbourhoods (threshold_index_impl) */
+    uint8_t level_half; /* use the half-tile neighbourhood on the finest stride-two level */
+    uint8_t limit_half_cap; /* dense structure narrows where the half-tile cap may apply */
     label_scratch scratch;
     napa_run *runs;
     int32_t *parent; /* backward union links, then -dense component index - 1 after aggregation */
@@ -2332,7 +2333,8 @@ static label_context label_context_for(napa_detector *det) {
         .floors = det->floors,
         .floor_cols = det->floor_cols, .floor_rows = det->floor_rows, .floor_uniform = det->floor_uniform,
         .level_contrast_min = det->level_contrast_min, .rescue_floor = det->rescue_floor, .rescue_delta = det->rescue_delta,
-        .level_half = det->level_half, .boxed_source = det->boxed_source, .quiet_budget = det->quiet_budget,
+        .level_half = det->level_half, .limit_half_cap = det->limit_half_cap,
+        .boxed_source = det->boxed_source, .quiet_budget = det->quiet_budget,
         .contour_tiles = det->contour_width ? det->contour_tiles : NULL,
         .level_extrema_in = det->level_extrema_in, .level_extrema_out = det->level_extrema_out,
         .runs = det->runs, .parent = det->parent, .scratch = &det->scratch, .level_bits = det->level_bits,
@@ -2694,9 +2696,9 @@ static inline __m128i sse2_tile_threshold(__m128i l, __m128i h, __m128i floor) {
     return _mm_and_si128(sse2_ge_u8(_mm_sub_epi8(h, l), floor), _mm_avg_epu8(l, h));
 }
 
-/* capped_half_threshold's cap, or 255 where the range is under the floor (the caller's minimum with the tile
- * threshold then keeps the tile threshold there). At most three vectors by value, for 32-bit MSVC. */
-static inline __m128i sse2_half_cap(__m128i lo, __m128i hi, __m128i floor) {
+/* The SSE2 twin of capped_half_threshold. At most three vectors by value for 32-bit MSVC. */
+static inline __m128i sse2_half_threshold(__m128i lo, __m128i hi, __m128i floor,
+                                          const __m128i *tile, int limit_half_cap) {
     const __m128i range = _mm_sub_epi8(hi, lo);
 #if NAPA_HALF_CAP == 6
     const __m128i cap = _mm_avg_epu8(hi, _mm_avg_epu8(lo, _mm_avg_epu8(hi, lo)));
@@ -2706,7 +2708,13 @@ static inline __m128i sse2_half_cap(__m128i lo, __m128i hi, __m128i floor) {
     const __m128i high = _mm_srli_epi16(_mm_mullo_epi16(_mm_unpackhi_epi8(range, zero), weight), 4);
     const __m128i cap = _mm_sub_epi8(hi, _mm_packus_epi16(low, high));
 #endif
-    return _mm_or_si128(cap, _mm_cmpeq_epi8(sse2_ge_u8(range, floor), _mm_setzero_si128()));
+    __m128i use_cap = sse2_ge_u8(range, floor);
+    if (limit_half_cap) {
+        const __m128i bright = _mm_avg_epu8(hi, _mm_avg_epu8(hi, _mm_avg_epu8(hi, lo)));
+        use_cap = _mm_and_si128(use_cap, sse2_ge_u8(*tile, bright));
+    }
+    const __m128i no_cap = _mm_cmpeq_epi8(use_cap, _mm_setzero_si128());
+    return _mm_min_epu8(*tile, _mm_or_si128(cap, no_cap));
 }
 
 /* Column extrema of rows a, b and c (minima) and d, e and f (maxima) at x. */
@@ -2915,7 +2923,8 @@ static NAPA_NOINLINE unsigned tile_row_threshold_plain(const uint8_t *NAPA_RESTR
 }
 
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
-static inline uint8x16_t capped_half_threshold(uint8x16_t lo, uint8x16_t hi, uint8x16_t tile, uint8x16_t floor) {
+static inline uint8x16_t capped_half_threshold(uint8x16_t lo, uint8x16_t hi, uint8x16_t tile,
+                                               uint8x16_t floor, int limit_half_cap) {
     uint8x16_t range = vsubq_u8(hi, lo);
 #if NAPA_HALF_CAP == 6
     /* hi - floor(6 * (hi - lo) / 16) = ceil((5 * hi + 3 * lo) / 8).
@@ -2927,9 +2936,28 @@ static inline uint8x16_t capped_half_threshold(uint8x16_t lo, uint8x16_t hi, uin
     uint8x8_t high = vshrn_n_u16(vmull_high_u8(range, weight), 4);
     uint8x16_t cap = vsubq_u8(hi, vcombine_u8(low, high));
 #endif
-    return vbslq_u8(vcgeq_u8(range, floor), vminq_u8(tile, cap), tile);
+    uint8x16_t use_cap = vcgeq_u8(range, floor);
+    if (limit_half_cap) {
+        uint8x16_t bright = vrhaddq_u8(hi, vrhaddq_u8(hi, vrhaddq_u8(hi, lo)));
+        use_cap = vandq_u8(use_cap, vcgeq_u8(tile, bright));
+    }
+    return vbslq_u8(use_cap, vminq_u8(tile, cap), tile);
 }
 #endif
+
+/* Dense printed structure can put mixed edge pixels just below the large
+ * tile's midpoint. Preserve these when the local window also sees paper
+ * clearly above that midpoint. The 1/8 range tolerates near-grey endpoints,
+ * where the original cap still keeps a grey margin light. The SIMD paths
+ * implement hi - ((hi - lo) >> 3) with three rounded averages. */
+static inline uint8_t half_threshold(uint8_t lo, uint8_t hi, uint8_t tile, uint8_t floor,
+                                     uint8_t contrast_min, int limit_half_cap) {
+    const int range = hi - lo;
+    if (range < floor || range < contrast_min ||
+        (limit_half_cap && hi - (range >> 3) > tile)) return tile;
+    const uint8_t cap = (uint8_t)(hi - ((range * NAPA_HALF_CAP) >> 4));
+    return cap < tile ? cap : tile;
+}
 
 /* Fused 3x3 half-tile threshold caps for both half rows of a tile row (when has_two != 0), reading
  * the four half-row extrema rows directly without a min3_max3 scratch buffer, sharing the two middle
@@ -2940,7 +2968,7 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
                                               const uint8_t *NAPA_RESTRICT hm1, const uint8_t *NAPA_RESTRICT hd,
                                               const uint8_t *NAPA_RESTRICT tt, const uint8_t *NAPA_RESTRICT fl,
                                               uint8_t *NAPA_RESTRICT out0, uint8_t *NAPA_RESTRICT out1,
-                                              int hw2, int has_two, uint8_t contrast_min) {
+                                              int hw2, int has_two, uint8_t contrast_min, int limit_half_cap) {
     int tx = 0;
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
     if (has_two && hw2 >= 16) {
@@ -2982,8 +3010,8 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
                 uint8x8x2_t ttz = vzip_u8(tt8, tt8), flz = vzip_u8(fl8, fl8);
                 uint8x16_t htile_v = vcombine_u8(ttz.val[0], ttz.val[1]);
                 uint8x16_t floor = vmaxq_u8(vcombine_u8(flz.val[0], flz.val[1]), vcmin);
-                vst1q_u8(out0 + tx, capped_half_threshold(l0, h0, htile_v, floor));
-                vst1q_u8(out1 + tx, capped_half_threshold(l1, h1, htile_v, floor));
+                vst1q_u8(out0 + tx, capped_half_threshold(l0, h0, htile_v, floor, limit_half_cap));
+                vst1q_u8(out1 + tx, capped_half_threshold(l1, h1, htile_v, floor, limit_half_cap));
             }
             prev_l0 = cur_l0, cur_l0 = nxt_l0;
             prev_h0 = cur_h0, cur_h0 = nxt_h0;
@@ -3010,8 +3038,8 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
             uint8x8x2_t ttz = vzip_u8(tt8, tt8), flz = vzip_u8(fl8, fl8);
             uint8x16_t htile_v = vcombine_u8(ttz.val[0], ttz.val[1]);
             uint8x16_t floor = vmaxq_u8(vcombine_u8(flz.val[0], flz.val[1]), vcmin);
-            vst1q_u8(out0 + j, capped_half_threshold(l0, h0, htile_v, floor));
-            vst1q_u8(out1 + j, capped_half_threshold(l1, h1, htile_v, floor));
+            vst1q_u8(out0 + j, capped_half_threshold(l0, h0, htile_v, floor, limit_half_cap));
+            vst1q_u8(out1 + j, capped_half_threshold(l1, h1, htile_v, floor, limit_half_cap));
             tx = hw2 & ~1;
         }
     }
@@ -3055,8 +3083,8 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
                 const __m128i fl8 = _mm_loadl_epi64((const __m128i *)(fl + (tx >> 1)));
                 const __m128i htile = _mm_unpacklo_epi8(tt8, tt8);
                 const __m128i floor = _mm_max_epu8(_mm_unpacklo_epi8(fl8, fl8), vcmin);
-                _mm_storeu_si128((__m128i *)(out0 + tx), _mm_min_epu8(htile, sse2_half_cap(l0, h0, floor)));
-                _mm_storeu_si128((__m128i *)(out1 + tx), _mm_min_epu8(htile, sse2_half_cap(l1, h1, floor)));
+                _mm_storeu_si128((__m128i *)(out0 + tx), sse2_half_threshold(l0, h0, floor, &htile, limit_half_cap));
+                _mm_storeu_si128((__m128i *)(out1 + tx), sse2_half_threshold(l1, h1, floor, &htile, limit_half_cap));
             }
             prev_l0 = cur_l0, cur_l0 = nxt_l0;
             prev_h0 = cur_h0, cur_h0 = nxt_h0;
@@ -3081,8 +3109,8 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
             const __m128i fl8 = _mm_loadl_epi64((const __m128i *)(fl + (j >> 1)));
             const __m128i htile = _mm_unpacklo_epi8(tt8, tt8);
             const __m128i floor = _mm_max_epu8(_mm_unpacklo_epi8(fl8, fl8), vcmin);
-            _mm_storeu_si128((__m128i *)(out0 + j), _mm_min_epu8(htile, sse2_half_cap(l0, h0, floor)));
-            _mm_storeu_si128((__m128i *)(out1 + j), _mm_min_epu8(htile, sse2_half_cap(l1, h1, floor)));
+            _mm_storeu_si128((__m128i *)(out0 + j), sse2_half_threshold(l0, h0, floor, &htile, limit_half_cap));
+            _mm_storeu_si128((__m128i *)(out1 + j), sse2_half_threshold(l1, h1, floor, &htile, limit_half_cap));
             tx = hw2 & ~1;
         }
     }
@@ -3107,9 +3135,7 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
             l = l0[i + 2] < l ? l0[i + 2] : l;
             h = h0[i] > h ? h0[i] : h;
             h = h0[i + 2] > h ? h0[i + 2] : h;
-            const uint8_t c = (uint8_t)(h - l);
-            const uint8_t cap = c >= fv[i] && c >= contrast_min ? (uint8_t)(h - ((c * NAPA_HALF_CAP) >> 4)) : 255;
-            out0[tx + i] = cap < tv[i] ? cap : tv[i];
+            out0[tx + i] = half_threshold(l, h, tv[i], fv[i], contrast_min, limit_half_cap);
         }
         if (has_two)
             for (int i = 0; i < n; i++) {
@@ -3118,9 +3144,7 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
                 l = l1[i + 2] < l ? l1[i + 2] : l;
                 h = h1[i] > h ? h1[i] : h;
                 h = h1[i + 2] > h ? h1[i + 2] : h;
-                const uint8_t c = (uint8_t)(h - l);
-                const uint8_t cap = c >= fv[i] && c >= contrast_min ? (uint8_t)(h - ((c * NAPA_HALF_CAP) >> 4)) : 255;
-                out1[tx + i] = cap < tv[i] ? cap : tv[i];
+                out1[tx + i] = half_threshold(l, h, tv[i], fv[i], contrast_min, limit_half_cap);
             }
     }
 #endif
@@ -3137,9 +3161,7 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
         if (a > h0) h0 = a;
         if (b > h0) h0 = b;
         const uint8_t fv = fl[tx >> 1], tv = tt[tx >> 1];
-        const uint8_t c0 = (uint8_t)(h0 - l0);
-        const uint8_t cap0 = c0 >= fv && c0 >= contrast_min ? (uint8_t)(h0 - ((c0 * NAPA_HALF_CAP) >> 4)) : 255;
-        out0[tx] = cap0 < tv ? cap0 : tv;
+        out0[tx] = half_threshold(l0, h0, tv, fv, contrast_min, limit_half_cap);
         if (has_two) {
             uint8_t l1 = ml1 < ld[tx] ? ml1 : ld[tx], h1 = mh1 > hd[tx] ? mh1 : hd[tx];
             a = ml0 < ld[x0] ? ml0 : ld[x0], b = ml2 < ld[x2] ? ml2 : ld[x2];
@@ -3148,9 +3170,7 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
             a = mh0 > hd[x0] ? mh0 : hd[x0], b = mh2 > hd[x2] ? mh2 : hd[x2];
             if (a > h1) h1 = a;
             if (b > h1) h1 = b;
-            const uint8_t c1 = (uint8_t)(h1 - l1);
-            const uint8_t cap1 = c1 >= fv && c1 >= contrast_min ? (uint8_t)(h1 - ((c1 * NAPA_HALF_CAP) >> 4)) : 255;
-            out1[tx] = cap1 < tv ? cap1 : tv;
+            out1[tx] = half_threshold(l1, h1, tv, fv, contrast_min, limit_half_cap);
         }
     }
     memset(out0 + hw2, 0, 32);
@@ -3853,7 +3873,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
             const int d = (r0 + 2 < hh2 ? r0 + 2 : has_two ? r0 + 1 : r0) & 7;
             half_rows_threshold(hmin + u * hs, hmin + m0 * hs, hmin + m1 * hs, hmin + d * hs,
                                 hmax + u * hs, hmax + m0 * hs, hmax + m1 * hs, hmax + d * hs,
-                                tt, half_floors, hthr, hthr + hs, hw2, has_two, contrast_min);
+                                tt, half_floors, hthr, hthr + hs, hw2, has_two, contrast_min, ctx->limit_half_cap);
         } else {
             expand4(trow, tt, tw);
             memset(trow + lw, 0, (size_t)(4 * tw + 64 - lw)); /* nothing past the row is dark */
@@ -8921,6 +8941,7 @@ static int contrast_floors_raked(napa_detector *det, const uint8_t *L, int lw, i
         det->floor_hist_rows = (size_t)rows;
     }
     det->floor_cols = cols, det->floor_rows = rows;
+    det->limit_half_cap = 0;
     if (!rake && minimum_frame_floor(L, lw, lh, min_contrast, sigmas, cap)) {
         memset(det->floors, min_contrast, (size_t)cols * rows);
         det->floor_uniform = 1;
@@ -8950,7 +8971,8 @@ static int contrast_floors_raked(napa_detector *det, const uint8_t *L, int lw, i
     int frame = n_all ? floor_from(all, n_all, min_contrast, sigmas, cap) : min_contrast;
     /* The boxed cap is for noise across the frame. A wide spread with this many equal neighbours comes from structure,
      * such as the cells of a dense board of small tags, so the ordinary cap holds; the regions follow the frame below. */
-    if (cap == NAPA_BOXED_FLOOR_CAP && n_all && frame > NAPA_FLOOR_CAP && !noise_spread(all, n_all))
+    det->limit_half_cap = n_all && frame > min_contrast && !noise_spread(all, n_all);
+    if (cap == NAPA_BOXED_FLOOR_CAP && frame > NAPA_FLOOR_CAP && det->limit_half_cap)
         frame = floor_from(all, n_all, min_contrast, sigmas, NAPA_FLOOR_CAP);
     if (cap == NAPA_BOXED_FLOOR_CAP && n_all && frame == cap && min_contrast < cap) {
         /* The regional floors have saturated. Keep using the measured frame noise to

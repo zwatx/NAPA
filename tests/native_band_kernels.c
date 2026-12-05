@@ -132,30 +132,31 @@ static unsigned long check_half_extrema(void) {
  * tile's threshold and, when its half tile's 3x3 neighbourhood has that contrast too, under that neighbourhood's cap. */
 static unsigned long check_half_level(void) {
     static const int sizes[][2] = {{16, 16}, {33, 18}, {70, 21}, {131, 40}, {256, 19}, {67, 130}, {300, 77}};
-    unsigned long cases = 0, capped = 0;
+    unsigned long cases = 0, capped = 0, preserved = 0;
     for (int s = 0; s < (int)(sizeof sizes / sizeof sizes[0]); s++) {
         const int w = sizes[s][0], h = sizes[s][1], tw = (w + 3) / 4, th = (h + 3) / 4, hw = (w + 1) / 2, hh = (h + 1) / 2;
         const size_t pixels = (size_t)w * h;
-        for (int mode = 0; mode < 6; mode++) {
+        for (int mode = 0; mode < 12; mode++) {
+            const int limit_cap = mode >= 6, image_mode = mode % 6;
             napa_detector *det = napa_create();
             assert(det != NULL && ensure_buffers(det, pixels, (size_t)tw * th, (size_t)w, pixels / 2 + (size_t)h + 1) == 0);
             uint8_t *L = det->level;
             for (int y = 0; y < h; y++)
                 for (int x = 0; x < w; x++) {
                     int v = next_byte();
-                    if (mode == 1) v = ((x / 9 + y / 7) & 1) ? 30 + (v & 15) : 130 + (v & 63);
-                    else if (mode == 2) v = (x / 6 + y / 6) % 3 == 0 ? 20 : (x / 6 + y / 6) % 3 == 1 ? 110 + (v & 7) : 235;
-                    else if (mode == 3) v = 128 + (v & 3);
-                    else if (mode == 4) v = x < w / 2 ? (v & 1 ? 0 : 255) : 90;
+                    if (image_mode == 1) v = ((x / 9 + y / 7) & 1) ? 30 + (v & 15) : 130 + (v & 63);
+                    else if (image_mode == 2) v = (x / 6 + y / 6) % 3 == 0 ? 20 : (x / 6 + y / 6) % 3 == 1 ? 110 + (v & 7) : 235;
+                    else if (image_mode == 3) v = 128 + (v & 3);
+                    else if (image_mode == 4) v = x < w / 2 ? (v & 1 ? 0 : 255) : 90;
                     L[(size_t)y * w + x] = (uint8_t)v;
                 }
-            const int regional = mode & 1, cols = regional ? (w + 63) / 64 : 1, rows = regional ? (h + 63) / 64 : 1;
+            const int regional = image_mode & 1, cols = regional ? (w + 63) / 64 : 1, rows = regional ? (h + 63) / 64 : 1;
             det->floors = (uint8_t *)malloc((size_t)cols * rows);
             assert(det->floors != NULL);
             for (int i = 0; i < cols * rows; i++) det->floors[i] = (uint8_t)(regional ? 4 + next_byte() % 40 : 8);
             det->floor_cols = cols, det->floor_rows = rows, det->floor_uniform = !regional;
-            det->level_contrast_min = (uint8_t)(mode == 5 ? 60 : 0);
-            det->level_half = 1;
+            det->level_contrast_min = (uint8_t)(image_mode == 5 ? 60 : 0);
+            det->level_half = 1, det->limit_half_cap = limit_cap;
             const int n = threshold_rows(det, w, h, 1, 0, 0, 0, th, 0);
             assert(n >= 0);
             uint8_t *got = (uint8_t *)calloc(pixels, 1);
@@ -195,7 +196,12 @@ static unsigned long check_half_level(void) {
                     int thr = hi - lo >= floor && hi - lo >= least ? (lo + hi + 1) >> 1 : 0;
                     if (hhi - hlo >= floor && hhi - hlo >= least) {
                         const int cap = hhi - (((hhi - hlo) * NAPA_HALF_CAP) >> 4);
-                        if (cap < thr) thr = cap, capped++;
+                        if (cap < thr) {
+                            if (limit_cap && (7 * hhi + hlo + 7) / 8 > thr) {
+                                const int value = L[(size_t)y * w + x];
+                                preserved += value >= cap && value < thr;
+                            } else thr = cap, capped++;
+                        }
                     }
                     if (got[(size_t)y * w + x] != (L[(size_t)y * w + x] < thr)) {
                         fprintf(stderr, "%dx%d mode %d: sample (%d, %d) differs\n", w, h, mode, x, y);
@@ -207,7 +213,7 @@ static unsigned long check_half_level(void) {
             cases++;
         }
     }
-    assert(capped > 1000);
+    assert(capped > 1000 && preserved > 0);
     return cases;
 }
 
