@@ -9379,6 +9379,7 @@ typedef enum {
 
 /* What decoding and refining a fitted candidate came to (decode_and_refine). */
 typedef struct {
+    int confirmed_one_bit;     /* accepted undersized read confirmed by the early ID */
     int decoded;               /* decode_initial_candidate: 1 decoded, 0 not */
     refinement_result refined; /* refine_decoded_candidate, when decoded */
     napa_detection d;
@@ -9435,7 +9436,6 @@ typedef struct cand_memo {
     vec2 fine[4];
     double edge_w;
     candidate_outcome outcome;
-    candidate_fit fit_after; /* the fit as decode_and_refine left it */
     uint32_t replay;
 } cand_memo;
 
@@ -9447,7 +9447,6 @@ typedef struct delayed_memo {
     vec2 rough[4];
     candidate_fit fit;
     candidate_outcome outcome;
-    candidate_fit fit_after;
 } delayed_memo;
 
 enum { MEMO_CHUNK = 4 };
@@ -9604,7 +9603,6 @@ static void decode_ahead(const memo_job *j, napa_detector *wd, cand_memo *m, con
     const double regrow_extent = regrow_extent_for(0, j->shadow, 0, j->base, j->shaped, s, big_px);
     m->ahead = decode_lens_ahead(j->det, wd, j->view, &policy, &fit, rough, regrow_extent,
                                  &m->outcome, &timing, &wd->lens_candidates, &m->replay) == 0;
-    m->fit_after = fit;
 }
 
 /* The pixel-space fit has no lens memo or parent-fate side effects. */
@@ -11511,6 +11509,8 @@ static int decode_and_refine(napa_detector *det, const image_view *view, const d
     PROF_MARK(PROF_DECODE1);
     if (!out->decoded) return 0;
     out->refined = refine_decoded_candidate(det, view, policy, fit, &out->d, &out->view, timer);
+    out->confirmed_one_bit = out->refined == REFINE_ACCEPTED &&
+        small_tag_one_bit(det, policy->params, &fit->early) && out->d.id == fit->early.id;
     return out->refined == REFINE_NO_MEMORY ? -2 : 0;
 }
 
@@ -11629,7 +11629,6 @@ static void decode_shape_ahead(const memo_job *j, napa_detector *wd, const compo
     const double regrow_extent = regrow_extent_for(regrown, shadow, 0, base, config->shaped, s, big_px);
     dm->ahead = decode_lens_ahead(j->det, wd, j->view, &policy, &fit, dm->rough, regrow_extent,
                                   &dm->outcome, &timing, &wd->lens_wholes, &dm->replay) == 0;
-    dm->fit_after = fit;
 }
 
 enum { PIECE_MIN = 48 };
@@ -11959,10 +11958,10 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         const candidate_outcome *outcome = &computed;
         if (mm && mm->ahead && (view.lens == NULL || take_lens_replay(det, mm->replay, 0))) {
             if (view.lens) LENS_REPLAY_COUNT(det, 5);
-            outcome = &mm->outcome, fit = mm->fit_after; /* decode_ahead's, from the same first fit (mm->fit == 1) */
+            outcome = &mm->outcome; /* decode_ahead's, from the same first fit (mm->fit == 1) */
         } else if (dm && dm->ahead && (view.lens == NULL || take_lens_replay(det, dm->replay, 1))) {
             if (view.lens) LENS_REPLAY_COUNT(det, 6);
-            outcome = &dm->outcome, fit = dm->fit_after; /* decode_whole_ahead's, from the same first fit */
+            outcome = &dm->outcome; /* decode_whole_ahead's, from the same first fit */
         } else if (decode_and_refine(det, &view, &policy, &fit, rough,
                                      regrow_extent_for(regrown, shadow, piece, base, shaped, s, big_px), &computed,
                                      timer) < 0) {
@@ -11976,6 +11975,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             *candidate_fate = extended_shape ? CANDIDATE_ROUGH_REJECTED : CANDIDATE_DECODE_FAILED;
             /* Pieces only read the list. A stricter border failure also cannot prove
              * that an ordinary proposal at another level will fail the caller's check. */
+            /* A failed initial decode leaves the first-fit corners intact. */
             if (!piece && !extended_shape && decode_params == params) remember_failure(det, fit.fine, s);
             continue;
         }
@@ -11990,7 +11990,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         lin_view = outcome->view;
         rview = &lin_view;
         /* An undersized tag's limit as refine_decoded_candidate applied it: one bit under small_tag_one_bit. */
-        const int limit = bit_limit == 0 && small_tag_one_bit(det, params, &fit.early) && d.id == fit.early.id ? 1 : bit_limit;
+        const int limit = bit_limit == 0 && outcome->confirmed_one_bit ? 1 : bit_limit;
         if ((shadow && d.hamming != 0) || (limit >= 0 && d.hamming > limit)) continue;
         if (piece) {
             /* Pieces are many and mostly not tags: correct fewer bits (in tag36h11, three admitted
