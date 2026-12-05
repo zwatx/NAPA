@@ -9610,76 +9610,40 @@ static int fit_initial_from_level(const image_view *view, const vec2 rough[4], v
                              min_contrast, width, cells, frame_sides, coarse, allow_clipped);
 }
 
-/* Compare models of a standard eight-cell grid without consulting the family
- * codebook. Within-cell samples should agree with their cell's ink or paper
- * level. On opposite sides of an ink transition the samples should differ. */
-static double contour_grid_score(const image_view *im, const double H[9], int min_contrast, double *edges) {
-    *edges = 0;
-    double samples[64];
-    sample_points(im, H, grid8_border_u, grid8_border_v, 64, samples);
-    const double black = median_even(samples, 28), white = median_even(samples + 28, 36);
-    const double range = white - black, mid = (white + black) * .5;
-    if (range < min_contrast) return 0;
-    int rim = 0;
-    for (int i = 0; i < 28; i++) rim += samples[i] < mid;
-    if (rim < 12) return 0;
-    int light[10][10] = {{0}};
-    for (int i = 0; i < 10; i++)
-        light[0][i] = light[9][i] = light[i][0] = light[i][9] = 1;
-    sample_points(im, H, grid8_payload_u, grid8_payload_v, 36, samples);
-    for (int r = 0; r < 6; r++) for (int c = 0; c < 6; c++)
-        light[r + 2][c + 2] = samples[6 * r + c] > mid;
-
-    /* Each shared edge has two flanking samples. Accumulate the fit of each
-     * of them to its cell and the signed contrast between the adjacent cells. */
-    double energy = 0, signal = 0;
-    for (int axis = 0; axis < 2; axis++) for (int line = 1; line <= 8; line++) {
-        double u[18], v[18], flank[18];
-        for (int i = 0; i < 18; i++) {
-            double along = ((i / 2) + ((i & 1) ? .2 : -.2)) / 8;
-            u[i] = axis ? (line - .5) / 8 : along;
-            v[i] = axis ? along : (line - .5) / 8;
+/* Sample across each side from the centre of the ink rim to the centre of
+ * the quiet zone. The least-supported side limits the entire contour. */
+static double contour_rim_support(const image_view *im, const double H[9], int min_contrast) {
+    double weakest = 8 * 255;
+    for (int side = 0; side < 4; side++) {
+        double u[16], v[16], samples[16];
+        double edge = side & 1 ? 1 : 0;
+        double offset = (side & 1 ? 0.5 : -0.5) / 8;
+        for (int i = 0; i < 16; i++) {
+            double along = ((i / 2) + 0.5) / 8;
+            double across = edge + (i & 1 ? -offset : offset);
+            u[i] = side < 2 ? along : across;
+            v[i] = side < 2 ? across : along;
         }
-        sample_points(im, H, u, v, 18, flank);
-        for (int edge = 0; edge <= 8; edge++) {
-            int a = axis ? light[edge][line] : light[line][edge];
-            int b = axis ? light[edge + 1][line] : light[line][edge + 1];
-            if (edge > 0) {
-                double err = (flank[2 * edge] - (a ? white : black)) / range;
-                energy += fmin(1, err * err);
-            }
-            if (edge < 8) {
-                double err = (flank[2 * edge + 1] - (b ? white : black)) / range;
-                energy += fmin(1, err * err);
-            }
-            signal += (edge > 0 && edge < 8 ? 2 : 1) * (b - a) *
-                      (flank[2 * edge + 1] - flank[2 * edge]) / range;
-        }
+        sample_points(im, H, u, v, 16, samples);
+        double support = 0;
+        for (int i = 0; i < 16; i += 2) support += samples[i] - samples[i + 1];
+        weakest = fmin(weakest, support);
     }
-    *edges = signal;
-    return signal / (1 + energy);
+    return weakest >= 8 * min_contrast ? weakest : 0;
 }
 
-static double contour_score(const image_view *im, int picks[4][2], int min_contrast, double *edges) {
-    *edges = 0;
+static double contour_score(const image_view *im, int picks[4][2], int min_contrast) {
     int clipped = 0;
     vec2 rough[4], fine[4];
     double width;
     rough_corners(picks, 2, 1, 1, 0, 0, rough);
     if (!fit_initial_from_level(im, rough, fine, 2, 1, min_contrast, &width, 8, &clipped, 0, 0) || clipped)
         return 0;
-    double H[9], inner[9];
+    double H[9];
+    square_to_quad(rough, H);
+    double original = contour_rim_support(im, H, min_contrast);
     square_to_quad(fine, H);
-    /* The larger outline can include the one-cell light surround. Both extents
-     * have the same eight-cell ink grid as a possible interpretation. */
-    vec2 q[4];
-    for (int i = 0; i < 4; i++) q[i] = project(H, i == 1 || i == 2 ? .9 : .1, i >= 2 ? .9 : .1);
-    square_to_quad(q, inner);
-    double rim_edges, inner_edges;
-    double rim = contour_grid_score(im, H, min_contrast, &rim_edges);
-    double inset = contour_grid_score(im, inner, min_contrast, &inner_edges);
-    *edges = rim >= inset ? rim_edges : inner_edges;
-    return fmax(0, fmax(rim, inset));
+    return original + contour_rim_support(im, H, min_contrast);
 }
 
 /* Sixteen samples share four tile thresholds. Compare a whole row of a small
@@ -9955,8 +9919,7 @@ static void choose_contour(const contour_level *det, const image_view *view, com
     vec2 rough[4];
     rough_corners(b, 2, 1, 1, 0, 0, rough);
     if (!quiet_zone_passes(view, rough, 1, 8, contrast, 0, 0)) return;
-    double wide_edges, narrow_edges;
-    double wide = contour_score(view, b, contrast, &wide_edges);
+    double wide = contour_score(view, b, contrast);
     if (wide <= 0) return;
     const double before = bw < bh ? bw : bh;
     const int gw = grown.maxx - grown.minx + 1, gh = grown.maxy - grown.miny + 1;
@@ -9964,13 +9927,8 @@ static void choose_contour(const contour_level *det, const image_view *view, com
      * Give credit for better cell resolution only to the extent supported by
      * the increase in ink area as well as the shorter box dimension. */
     const double after = fmin(gw < gh ? gw : gh, before * grown.count / c->count);
-    double narrow = contour_score(view, a, contrast, &narrow_edges);
-    /* With unchanged bounds there is no extra geometric extent to explain a
-     * change of angle. Require stronger measured cell transitions as well as
-     * a better overall fit before moving the outline. */
-    int same_box = bw == gw && bh == gh;
-    if ((!same_box || wide_edges > narrow_edges) &&
-        wide * fmin(8, after) > narrow * fmin(8, before)) *c = grown;
+    double narrow = contour_score(view, a, contrast);
+    if (wide * fmin(8, after) > narrow * fmin(8, before)) *c = grown;
 }
 
 typedef struct {
