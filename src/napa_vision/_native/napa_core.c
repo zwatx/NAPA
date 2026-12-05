@@ -6334,11 +6334,14 @@ static int tiny_sampling_quad(const vec2 q[4], vec2 sample[4], int *oblique) {
 
 /* The quiet ring is often brighter than a white bit surrounded by dark neighbours.
  * Estimate the two payload levels from the same samples, seeded by the rim midpoint. */
-static double payload_midpoint(const family_layout *family, const double *grid, double midpoint) {
+static double payload_midpoint(const family_layout *family, const double *grid, double midpoint, int compact) {
     double black = 0, white = 0;
     int dark = 0, light = 0;
     for (int k = 0; k < family->nbits; k++) {
         double v = grid[family->cell[k]];
+        /* A sharpened compact cell can overshoot the sensor range. Keep the
+         * class means physical without clipping the actual bit margins. */
+        if (compact) v = fmin(255, fmax(0, v));
         if (v > midpoint) white += v, light++;
         else black += v, dark++;
     }
@@ -6461,13 +6464,17 @@ static NAPA_NOINLINE void unmix_tiny_payload(const image_view *im, const double 
             }
         }
     }
-    /* Compact prints have little independent support for perimeter cells.
-     * Each known black border cell contributes one observation of its ink level. */
+    /* The four interpolation weights sum to one, so summing a normal-matrix
+     * row gives the fractional number of pixels supporting that cell. Fill
+     * only a missing fraction of one native sample with the measured rim ink. */
     if (compact) {
         for (int cell = 0; cell < 64; cell++) {
             if (cell >= 8 && cell < 56 && cell % 8 != 0 && cell % 8 != 7) continue;
-            normal[cell][4] += 1;
-            observations[cell] += black;
+            double support = 0;
+            for (int k = 0; k < 9; k++) support += normal[cell][k];
+            double missing = fmax(0, 1 - support);
+            normal[cell][4] += missing;
+            observations[cell] += missing * black;
         }
     }
     /* Alternate sweep directions so the solution propagates across the grid
@@ -6526,7 +6533,7 @@ static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
         for (int i = 0; i < 28; i++) dispersion += fabs(border[i] - black) / 28;
         for (int i = 0; i < 36; i++) dispersion += fabs(ring[i] - white) / 36;
         const double amplification = 1 + 4 * (params->sharpening_x100 / 100.0);
-        if (white - black - 2 * dispersion < params->min_contrast * amplification * amplification) {
+        if (white - black - dispersion < params->min_contrast * amplification * amplification) {
             tiny = oblique = 0;
             square_to_quad(q, H);
         }
@@ -6624,7 +6631,7 @@ static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
         }
     }
 
-    if (unresolved) thr = payload_midpoint(L, grid, thr);
+    if (unresolved) thr = payload_midpoint(L, grid, thr, !oblique);
     uint64_t code = 0;
     for (int k = 0; k < L->nbits; k++) code = (code << 1) | (grid[L->cell[k]] > thr ? 1u : 0u);
     int max_hamming = params->max_hamming < L->max_hamming ? params->max_hamming : L->max_hamming;
