@@ -10723,7 +10723,7 @@ static void collect_rim_segment(clipped_rim *rim, int axis, double line, double 
     double first = fmax(1, ceil(fmin(t0, t1) + trim)), last = fmin(along - 2, floor(fmax(t0, t1) - trim));
     if (!(first <= last)) return;
     int span = (int)(last - first), step = 1 + span / 24;
-    for (int i = 0; i <= span; i += step) {
+    for (int i = 0; i <= span && rim->count < CLIP_STEPS; i += step) {
         int t = (int)first + i;
         double predicted = z0 + (t - t0) * slope;
         double lo = fmax(0, floor(predicted - width)), hi = fmin(across - 2, floor(predicted + width));
@@ -10750,7 +10750,7 @@ static void collect_rim_segment(clipped_rim *rim, int axis, double line, double 
             observed = position;
             strength = fabs(gradient) * (1 - deviation * deviation / (.55 * .55));
         }
-        if (strength == 0 || rim->count >= CLIP_STEPS) continue;
+        if (strength == 0) continue;
         rim->points[rim->count++] = (rim_crossing){((vertical ? observed : t) - rim->cx) / rim->radius,
             ((vertical ? t : observed) - rim->cy) / rim->radius, strength, line, scale, axis};
     }
@@ -10829,7 +10829,7 @@ static void rim_direction_prior(const clipped_rim *rim, int axis, double prior[2
 }
 
 static int fit_rim_crossings(const clipped_rim *rim, const vec2 seed[4], vec2 measured[4]) {
-    if (rim->count < 12 || rim->count == CLIP_STEPS) return 0;
+    if (rim->count < 12) return 0;
     double prior[2][2] = {{0}}, coeff[8] = {0};
     for (int axis = 0; axis < 2; axis++) rim_direction_prior(rim, axis, prior[axis]);
     /* A point on u = line satisfies (H0 - line*H2) . (x,y,1) = 0.
