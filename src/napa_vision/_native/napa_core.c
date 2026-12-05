@@ -8108,6 +8108,19 @@ static int extend_cut_sides(const family_layout *L, const image_view *im, const 
 static const int16_t comp_dirs[16][2] = {{1, 0},  {2, 1},   {1, 1},   {1, 2},  {0, 1},  {-1, 2}, {-1, 1}, {-2, 1},
                                      {-1, 0}, {-2, -1}, {-1, -1}, {-1, -2}, {0, -1}, {1, -2}, {1, -1}, {2, -1}};
 
+#ifdef NAPA_SSE2
+/* Lanes 0, 2, 4, ... (even) or 1, 3, 5, ... (odd) of the halfwords of a then b: vld2q_s16's two halves. */
+static inline __m128i sse2_even_halves(__m128i a, __m128i b) {
+    return _mm_packs_epi32(_mm_srai_epi32(_mm_slli_epi32(a, 16), 16), _mm_srai_epi32(_mm_slli_epi32(b, 16), 16));
+}
+static inline __m128i sse2_odd_halves(__m128i a, __m128i b) {
+    return _mm_packs_epi32(_mm_srai_epi32(a, 16), _mm_srai_epi32(b, 16));
+}
+static inline __m128i sse2_select16(__m128i mask, __m128i a, __m128i b) {
+    return _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b));
+}
+#endif
+
 /* Each row supplies one supporting endpoint per direction. Compare two
  * rows, then compare the winner to the saved point by projecting their
  * coordinate difference. This needs no separate array of sixteen scores. */
@@ -8139,6 +8152,41 @@ static inline void update_extrema(component *c, int y, int lx, int rx, int ly, i
                 best.val[1] = vbslq_u16(up, best.val[1], old.val[1]);
             }
             vst2q_u16(&c->ext[k][0], best);
+        }
+        c->has_extrema = 1;
+        return;
+    }
+#elif defined(NAPA_SSE2)
+    /* The NEON block's twin. SSE2 has no de-interleaving load: sign-extend each 32-bit lane's low and high
+     * halfword and pack, which keeps every 16-bit pattern exactly. */
+    if (!aspect && c->maxx - c->minx < 8192 && c->maxy - c->miny < 8192) {
+        const __m128i zero = _mm_setzero_si128();
+        for (int k = 0; k < 16; k += 8) {
+            const __m128i d0 = _mm_loadu_si128((const __m128i *)&comp_dirs[k][0]);
+            const __m128i d1 = _mm_loadu_si128((const __m128i *)&comp_dirs[k + 4][0]);
+            const __m128i dx = sse2_even_halves(d0, d1), dy = sse2_odd_halves(d0, d1);
+            const __m128i positive = _mm_cmpgt_epi16(dx, zero);
+            __m128i xt = sse2_select16(positive, _mm_set1_epi16((short)rx), _mm_set1_epi16((short)lx));
+            __m128i yt = _mm_set1_epi16((short)y);
+            if (ly != y) {
+                const __m128i xb = sse2_select16(positive, _mm_set1_epi16((short)rx2), _mm_set1_epi16((short)lx2));
+                const __m128i gain = _mm_add_epi16(dy, _mm_mullo_epi16(dx, _mm_sub_epi16(xb, xt)));
+                const __m128i lower = _mm_cmpgt_epi16(gain, zero);
+                xt = sse2_select16(lower, xb, xt);
+                yt = sse2_select16(lower, _mm_set1_epi16((short)ly), yt);
+            }
+            if (c->has_extrema) {
+                const __m128i o0 = _mm_loadu_si128((const __m128i *)&c->ext[k][0]);
+                const __m128i o1 = _mm_loadu_si128((const __m128i *)&c->ext[k + 4][0]);
+                const __m128i ox = sse2_even_halves(o0, o1), oy = sse2_odd_halves(o0, o1);
+                const __m128i gain = _mm_add_epi16(_mm_mullo_epi16(dx, _mm_sub_epi16(xt, ox)),
+                                                   _mm_mullo_epi16(dy, _mm_sub_epi16(yt, oy)));
+                const __m128i up = _mm_cmpgt_epi16(gain, zero);
+                xt = sse2_select16(up, xt, ox);
+                yt = sse2_select16(up, yt, oy);
+            }
+            _mm_storeu_si128((__m128i *)&c->ext[k][0], _mm_unpacklo_epi16(xt, yt));
+            _mm_storeu_si128((__m128i *)&c->ext[k + 4][0], _mm_unpackhi_epi16(xt, yt));
         }
         c->has_extrema = 1;
         return;
