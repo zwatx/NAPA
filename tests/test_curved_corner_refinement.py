@@ -318,3 +318,15 @@ def test_large_uncalibrated_tag_with_bowed_sides() -> None:
     assert [observation.tag_id for observation in observations] == [57]
     # tag_image uses the official artwork's 180-degree rotation relative to OpenCV.
     assert np.linalg.norm(observations[0].corners - np.roll(expected, 2, axis=0), axis=1).max() < 0.2
+
+
+def test_occluded_straight_rim_keeps_native_corners() -> None:
+    # Preserve the sampling phase of vk/00288 while storing only its tag patch.
+    with np.load(Path(__file__).parent / "fixtures" / "vk-00288-tag181.npz") as data:
+        patch, (x, y) = data["image"], data["xy"]
+        frame = np.full((480, 640), int(data["background"]), np.uint8)
+        frame[y : y + patch.shape[0], x : x + patch.shape[1]] = patch
+    (tag,) = NapaDetector(min_tag_px=32).detect(frame)
+    assert (tag.tag_id, tag.hamming) == (181, 0)
+    truth = [[159.5860, 296.6051], [124.0590, 170.0531], [249.0145, 141.5441], [290.7135, 261.0033]]
+    assert np.linalg.norm(tag.corners - truth, axis=1).max() < 0.05

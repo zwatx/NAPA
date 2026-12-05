@@ -9796,6 +9796,14 @@ static int raster_side(const image_view *im, vec2 a, vec2 b, double cells,
         for (int degree = 2; degree <= 4; degree++)
             if (fit_binary_edge(sample, n, 0.5 * (n - 1), 2.0 / n, degree, s->coeff)) break;
     }
+    /* A short occlusion can dominate a high-order extrapolation at a
+     * corner while leaving a small mean residual. Require support along
+     * the entire visible edge at native pixel precision. */
+    for (int i = 0; i < n; i++) {
+        double u = (first + i * step - s->center) * s->scale;
+        double pred = (((c[4] * u + c[3]) * u + c[2]) * u + c[1]) * u + c[0];
+        if (fabs(pred - sample[i]) > 0.500001) return 0;
+    }
     s->coeff[0] += ay + (s->center - ax) * line_slope;
     s->coeff[1] += line_slope / s->scale;
     return 1;
