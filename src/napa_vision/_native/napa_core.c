@@ -3956,7 +3956,8 @@ static NAPA_NOINLINE int frame_side(const image_view *im, vec2 a, vec2 b, double
 typedef struct {
     double black, white;
     double midpoint[3], independent_midpoint[3], cx, cy, scale;
-    int has_model, model_pending, aligned_payload;
+    int has_model, model_pending;
+    int compact_grid; /* preliminary compact read: shared pixel mixture or exact integer raster */
     unsigned all_border_dark : 1, weak_small_border : 1;
     const family_layout *model_family;
 } edge_levels;
@@ -7104,6 +7105,94 @@ static NAPA_NOINLINE int aligned_payload(const image_view *im, const vec2 q[4], 
     return 1;
 }
 
+enum { COMPACT_GRID_SHARED = 1, COMPACT_GRID_RASTER };
+
+/* For a pixel-aligned, two-level raster, adjacent pixel rows and columns
+ * change only at cell boundaries. Find integer cell centres consistent with
+ * every observed transition. If two compatible raster phases place a centre
+ * on different sides of a transition, the samples are ambiguous. */
+static int raster_centres(int size, uint32_t changes, int centres[8]) {
+    int found = 0;
+    for (int phase = 0; phase < 8; phase++) {
+        int edge[9];
+        uint32_t allowed = 0;
+        for (int k = 0; k <= 8; k++) {
+            edge[k] = (k * size + phase) / 8;
+            allowed |= 1u << edge[k];
+        }
+        if (changes & ~allowed) continue;
+        for (int k = 0; k < 8; k++) {
+            int x = (edge[k] + edge[k + 1] - 1) / 2;
+            if (found) {
+                uint32_t before = (1u << (centres[k] + 1)) - 1;
+                uint32_t after = (1u << (x + 1)) - 1;
+                if (changes & (before ^ after)) return 0;
+            }
+            centres[k] = x;
+        }
+        found = 1;
+    }
+    return found;
+}
+
+static NAPA_NOINLINE int read_compact_raster(const image_view *im, const vec2 q[4], double grid[64],
+                                             double threshold, vec2 bounds[4], int contrast) {
+    int x0 = im->w, y0 = im->h, x1 = -1, y1 = -1;
+    for (int i = 0; i < 4; i++) {
+        vec2 a = q[i], b = q[(i + 1) & 3];
+        if (!(a.x >= 0 && a.x < im->w && a.y >= 0 && a.y < im->h) ||
+            fmin(fabs(a.x - b.x), fabs(a.y - b.y)) >= 1) return 0;
+        if (fabs(a.x - b.x) < fabs(a.y - b.y)) {
+            int edge = (int)ceil(.5 * (a.x + b.x));
+            if (b.y > a.y) x1 = edge - 1;
+            else x0 = edge;
+        } else {
+            int edge = (int)ceil(.5 * (a.y + b.y));
+            if (b.x > a.x) y0 = edge;
+            else y1 = edge - 1;
+        }
+    }
+    int w = x1 - x0 + 1, h = y1 - y0 + 1;
+    if (w < 8 || h < 8 || w > 24 || h > 24 || x0 < 1 || y0 < 1 || x1 >= im->w - 1 || y1 >= im->h - 1) return 0;
+    uint32_t rows[24], columns_changed = 0, rows_changed = 0;
+    const uint8_t *p = im->p + (size_t)y0 * im->stride + x0;
+    int mask = im->invert ? 255 : 0, black = p[0], white = -1;
+    if ((black ^ mask) >= threshold) return 0;
+    for (int y = 0; y < h; y++, p += im->stride) {
+        if (p[0] != black || p[w - 1] != black ||
+            (p[-1] ^ mask) - (black ^ mask) < contrast || (p[w] ^ mask) - (black ^ mask) < contrast) return 0;
+        uint32_t row = 0;
+        for (int x = 0; x < w; x++) {
+            if (p[x] == black) continue;
+            if (white < 0) white = p[x];
+            if (p[x] != white) return 0;
+            row |= 1u << x;
+        }
+        rows[y] = row;
+        if (y && row != rows[y - 1]) rows_changed |= 1u << y;
+        columns_changed |= row ^ (row << 1);
+    }
+    if (rows[0] || rows[h - 1] || white < 0 || (white ^ mask) <= threshold) return 0;
+    const uint8_t *top = im->p + (size_t)(y0 - 1) * im->stride + x0;
+    const uint8_t *bottom = im->p + (size_t)(y1 + 1) * im->stride + x0;
+    for (int x = 0; x < w; x++)
+        if ((top[x] ^ mask) - (black ^ mask) < contrast || (bottom[x] ^ mask) - (black ^ mask) < contrast) return 0;
+    for (int i = 0; i < 4; i++) {
+        bounds[i].x = q[i].x < 0.5 * (x0 + x1) ? x0 - 0.5 : x1 + 0.5;
+        bounds[i].y = q[i].y < 0.5 * (y0 + y1) ? y0 - 0.5 : y1 + 0.5;
+    }
+    int xs[8], ys[8];
+    if (!raster_centres(w, columns_changed, xs) || !raster_centres(h, rows_changed, ys)) return 0;
+    int vertical = fabs(q[1].y - q[0].y) > fabs(q[1].x - q[0].x);
+    for (int r = 1; r < 7; r++) for (int c = 1; c < 7; c++) {
+        int x = vertical ? r : c, y = vertical ? c : r;
+        if ((vertical ? q[3].x : q[1].x) < q[0].x) x = 7 - x;
+        if ((vertical ? q[1].y : q[3].y) < q[0].y) y = 7 - y;
+        grid[8 * r + c] = ((rows[ys[y]] & (1u << xs[x])) ? white : black) ^ mask;
+    }
+    return 1;
+}
+
 /* A clipped quiet ring contains replicated pixels. Use visible ink and paper medians
  * and measure high-frequency noise locally: the mixed second-difference kernel
  * cancels a linear ramp and has L2 norm six. Subtract its amplified median magnitude
@@ -7129,6 +7218,21 @@ static NAPA_NOINLINE double visible_rim_contrast(const image_view *im, const dou
     if (ni < 3 || nw < 3) return 0;
     return select_kth(paper, nw, nw / 2, scratch) - select_kth(ink, ni, ni / 2, scratch) -
            amplification * select_kth(noise, nn, nn / 2, scratch);
+}
+
+static NAPA_NOINLINE void sample_inner_cells(const image_view *im, const double H[9], int W, int G, int o,
+                                             const double *center, double *grid) {
+    double u[256], v[256], val[256];
+    int at[256], n = 0;
+    for (int r = 1 - o; r < W - 1 + o; r++) {
+        for (int c = 1 - o; c < W - 1 + o; c++) {
+            if (o > 0 && r >= 0 && r < W && c >= 0 && c < W && (r == 0 || r == W - 1 || c == 0 || c == W - 1))
+                continue; /* a border cell, already read */
+            u[n] = center[c], v[n] = center[r], at[n++] = (r + o) * G + c + o;
+        }
+    }
+    sample_points(im, H, u, v, n, val);
+    for (int k = 0; k < n; k++) grid[at[k]] = val[k];
 }
 
 /* Decode the tag inside quad q (reordered in place to a consistent winding). `slack` loosens the
@@ -7211,33 +7315,26 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     /* Keep the ordinary read on compact prints with at least two native pixels
      * per cell in area. Oblique cells can still be narrow along one axis. */
     const int unresolved = tiny && (oblique || signed_area(q) < W * W * 2);
-    const int calibrated = !weak && unresolved && !oblique && L->nbits == 36 && prior != NULL &&
+    vec2 raster_bounds[4];
+    const int raster = unresolved && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
+                       !det->soft_capturing && !det->grid_probe && !det->recovery_support &&
+                       read_compact_raster(im, sample_quad, grid, thr, raster_bounds, params->min_contrast);
+    const int calibrated = !raster && !weak && unresolved && !oblique && L->nbits == 36 && prior != NULL &&
                            params->sharpening_x100 > 0 && det->recovery_support == NULL;
-    if (unresolved && !calibrated) {
+    if (unresolved && !calibrated && !raster) {
         double gain = params->sharpening_x100 / 100.0;
         for (int r = 1; r < 7; r++)
             for (int c = 1; c < 7; c++)
                 grid[8 * r + c] = sample_tiny_cell(im, project(H, center[c], center[r]), gain);
-    } else
+    } else if (!raster) {
 #ifdef NAPA_LINUX_AARCH64
-    if (W == 8 && G == 8 && L->cells == 8.0) {
-        double val[36];
-        sample_points(im, H, grid8_payload_u, grid8_payload_v, 36, val);
-        for (int k = 0; k < 36; k++) grid[grid8_payload_index[k]] = val[k];
-    } else
+        if (W == 8 && G == 8 && L->cells == 8.0) {
+            double val[36];
+            sample_points(im, H, grid8_payload_u, grid8_payload_v, 36, val);
+            for (int k = 0; k < 36; k++) grid[grid8_payload_index[k]] = val[k];
+        } else
 #endif
-    {
-        double u[256], v[256], val[256];
-        int at[256], n = 0;
-        for (int r = 1 - o; r < W - 1 + o; r++) {
-            for (int c = 1 - o; c < W - 1 + o; c++) {
-                if (o > 0 && r >= 0 && r < W && c >= 0 && c < W && (r == 0 || r == W - 1 || c == 0 || c == W - 1))
-                    continue; /* a border cell, already read */
-                u[n] = center[c], v[n] = center[r], at[n++] = (r + o) * G + c + o;
-            }
-        }
-        sample_points(im, H, u, v, n, val);
-        for (int k = 0; k < n; k++) grid[at[k]] = val[k];
+            sample_inner_cells(im, H, W, G, o, center, grid);
     }
     if (o > 0) {
         /* The grid's outermost ring, outside the quiet ring. */
@@ -7260,7 +7357,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         for (int k = 0; k < 64; k++) e->grid[k] = (float)grid[k];
     }
     double binary_threshold = -1;
-    if (unresolved && !calibrated) {
+    if (unresolved && !calibrated && !raster) {
         int confirm = weak && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
                       det->recovery_support == NULL;
         unmix_tiny_payload(im, H, grid, !oblique, black, white, L, prior, confirm ? &binary_threshold : NULL);
@@ -7270,7 +7367,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     const int guarded = det->recovery_support != NULL;
     if (params->sharpening_x100 > 0 || guarded)
         memcpy(unsharpened, grid, sizeof(double) * (size_t)(G * G));
-    if (params->sharpening_x100 > 0 && binary_threshold < 0) {
+    if (!raster && params->sharpening_x100 > 0 && binary_threshold < 0) {
         double k = params->sharpening_x100 / 100.0;
 #ifdef NAPA_LINUX_AARCH64
         if (W == 8 && G == 8) {
@@ -7304,11 +7401,11 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         thr = compact_threshold(L, *prior, unsharpened, grid, black, white, params->min_contrast);
     else if (binary_threshold >= 0)
         thr = binary_threshold;
-    else if (unresolved)
+    else if (unresolved && !raster)
         thr = payload_midpoint(L, grid, thr, !oblique);
-    int aligned = slack && unresolved && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
+    int aligned = !raster && slack && unresolved && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
                   aligned_payload(im, sample_quad, grid, thr, white);
-    if (levels != NULL) levels->aligned_payload = aligned;
+    if (levels != NULL) levels->compact_grid = raster ? COMPACT_GRID_RASTER : aligned ? COMPACT_GRID_SHARED : 0;
     uint64_t code = 0;
     for (int k = 0; k < L->nbits; k++) code = (code << 1) | (grid[L->cell[k]] > thr ? 1u : 0u);
     int max_hamming = params->max_hamming < L->max_hamming ? params->max_hamming : L->max_hamming;
@@ -7392,7 +7489,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     int rot = L->rotations[bi];
     /* Observed grid == rot90(canonical, rot); the canonical top-left sits at corner index (4 - rot) % 4. */
     for (int k = 0; k < 4; k++) {
-        vec2 c = q[(k - rot + 4) & 3];
+        vec2 c = (raster ? raster_bounds : q)[(k - rot + 4) & 3];
         out->corners[2 * k] = c.x;
         out->corners[2 * k + 1] = c.y;
     }
@@ -10779,7 +10876,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
     /* An aligned preliminary read has already estimated the shared pixel
      * mixtures without a dictionary. Its measured bits can label the refined
      * samples. On other weak reads fit binary levels to the native pixels. */
-    int weak = fit_in->early.hamming > policy->decode_params->max_hamming && !fit_in->lv.aligned_payload;
+    int weak = fit_in->early.hamming > policy->decode_params->max_hamming && !fit_in->lv.compact_grid;
     const uint64_t *prior = &fit_in->early_code;
     if (fit_in->early.hamming >= det->fam.max_hamming) prior = NULL;
     int decoded_ = decode_sampled_quad(det, rview, att->q.finer, policy->decode_params, 0, &att->q.d,
@@ -12303,6 +12400,14 @@ static int decode_and_refine(napa_detector *det, const image_view *view, const d
         provisional_params.max_hamming = det->fam.recommended_hamming;
         provisional = *policy;
         provisional.decode_params = &provisional_params;
+    }
+    /* These four borders and all payload transitions were located on the
+     * native lattice. An exact read already used the measured final corners. */
+    if (!view->lens && !det->has_camera_gamma && fit->lv.compact_grid == COMPACT_GRID_RASTER && fit->early.hamming == 0) {
+        out->refined = REFINE_ACCEPTED;
+        out->confirmed_one_bit = 0;
+        out->d = fit->early;
+        return 0;
     }
     out->refined = refine_decoded_candidate(det, view, repair ? &provisional : policy, fit, &out->d, &out->view, timer);
     if (repair && out->refined == REFINE_ACCEPTED && (out->d.hamming > limit || out->d.id != fit->early.id))
