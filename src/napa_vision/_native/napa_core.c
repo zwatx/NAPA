@@ -150,7 +150,11 @@ static void pool_drain(napa_pool *pool, int worker) {
         index = pool_claim(pool);
     } while (index >= 0);
     napa_mutex_lock(&pool->lock);
+#if defined(NAPA_LINUX_AARCH64) && defined(__aarch64__)
+    __atomic_store_n(&pool->done, pool->done + completed, __ATOMIC_RELEASE);
+#else
     pool->done += completed;
+#endif
     if (pool->done == pool->jobs) napa_cond_broadcast(&pool->done_cond);
 }
 #else
@@ -260,6 +264,20 @@ static void pool_run(napa_pool *pool, void (*fn)(void *, int, int), void *ctx, i
     pool->generation++;
     napa_cond_broadcast(&pool->work);
     pool_drain(pool, 0);
+#if defined(NAPA_ATOMIC_POOL) && defined(NAPA_LINUX_AARCH64) && defined(__aarch64__)
+    /* The caller often finishes just before another worker publishes the
+     * final result. Give that handoff a short window before sleeping in the
+     * kernel. Pool threads remain asleep between jobs as usual. */
+    if (pool->done < pool->jobs) {
+        const int jobs = pool->jobs;
+        napa_mutex_unlock(&pool->lock);
+        for (int i = 0; i < 512; i++) {
+            if (__atomic_load_n(&pool->done, __ATOMIC_ACQUIRE) >= jobs) break;
+            __asm__ volatile("yield");
+        }
+        napa_mutex_lock(&pool->lock);
+    }
+#endif
     while (pool->done < pool->jobs) napa_cond_wait(&pool->done_cond, &pool->lock);
     napa_mutex_unlock(&pool->lock);
     napa_mutex_unlock(&pool->owner);
@@ -629,8 +647,8 @@ struct napa_detector {
     struct cand_memo *memo; /* threads: each candidate's rough quad, screen and first fit, worked out in parallel per level */
     int32_t *memo_order;    /* memo_capacity entries: the order the pre-pass takes candidates in when decoding ahead */
     size_t memo_capacity;
-    int32_t *cand_runs, *cand_run_end; /* deferred extremes: the candidates' runs grouped by candidate, and each group's end */
-    size_t cand_runs_capacity, cand_run_end_capacity;
+    int32_t *cand_runs, *cand_run_head; /* deferred extrema: next run and first run for each candidate */
+    size_t cand_runs_capacity, cand_run_head_capacity;
     /* threads: a second set of level buffers, so the next level can be labelled while this one's pre-pass reads its own
      * (run_set_swap). runs_swapped: the sets are exchanged; each pass starts by swapping them back. */
     struct {
@@ -645,8 +663,8 @@ struct napa_detector {
         struct cand_memo *memo;
         int32_t *memo_order;
         size_t memo_capacity;
-        int32_t *cand_runs, *cand_run_end;
-        size_t cand_runs_capacity, cand_run_end_capacity;
+        int32_t *cand_runs, *cand_run_head;
+        size_t cand_runs_capacity, cand_run_head_capacity;
     } spare;
     int runs_swapped;
     /* contrast_floors_raked left the finest level's other rows to rake (rake_rows), alongside the threshold bands */
@@ -1030,10 +1048,10 @@ void napa_destroy(napa_detector *det) {
         return;
     }
     free_workers(det);
-    free(det->memo_order), free(det->cand_runs), free(det->cand_run_end);
+    free(det->memo_order), free(det->cand_runs), free(det->cand_run_head);
     free(det->spare.runs), free(det->spare.parent), free(det->spare.slot), free(det->spare.boxes), free(det->spare.level_bits);
     scratch_free(&det->spare.scratch);
-    free(det->spare.cands), free(det->spare.memo), free(det->spare.memo_order), free(det->spare.cand_runs), free(det->spare.cand_run_end);
+    free(det->spare.cands), free(det->spare.memo), free(det->spare.memo_order), free(det->spare.cand_runs), free(det->spare.cand_run_head);
     free(det->dmemo), free(det->whole_index);
     pool_destroy(det->pool);
     free(det->rake_done);
@@ -8774,14 +8792,23 @@ static NAPA_NOINLINE int quiet_zone_passes(const image_view *view, const vec2 ro
 }
 
 /* These decisions are shared by serial candidates and the parallel pre-pass. */
+static double rough_perimeter(int pick[4][2]) {
+    double perimeter = 0;
+    for (int k = 0; k < 4; k++) {
+        int ex = pick[(k + 1) & 3][0] - pick[k][0], ey = pick[(k + 1) & 3][1] - pick[k][1];
+        perimeter += sqrt((double)(ex * ex + ey * ey));
+    }
+    return perimeter;
+}
+
 static int rough_quad_too_full(const family_layout *family, const component *comp, int pick[4][2],
                                double *area, double *perimeter) {
     *area = quad_area_pts(pick);
-    *perimeter = 0;
-    for (int k = 0; k < 4; k++) {
-        int ex = pick[(k + 1) & 3][0] - pick[k][0], ey = pick[(k + 1) & 3][1] - pick[k][1];
-        *perimeter += sqrt((double)(ex * ex + ey * ey));
-    }
+    /* The half-sample rim only increases the available area. A sparse
+     * outline clears the fill test before any of its four square roots. */
+    *perimeter = -1;
+    if (comp->count <= family->fill_limit * (*area + 1.0)) return 0;
+    *perimeter = rough_perimeter(pick);
     return comp->count > family->fill_limit * (*area + 0.5 * *perimeter + 1.0);
 }
 
@@ -9235,7 +9262,7 @@ static int grow_contour(const napa_detector *det, const component *c, component 
 }
 static void finish_candidate_extrema(component *, const napa_run *, const int32_t *, int, const uint64_t *, int);
 static void choose_contour(const napa_detector *det, const image_view *view, component *c, int contrast,
-                           const int32_t *next_run, int tail, int stride) {
+                           const int32_t *next_run, int head, int stride) {
     const int bw = c->maxx - c->minx + 1, bh = c->maxy - c->miny + 1;
     /* At more than two samples per cell in both axes the capped outline
      * already resolves the single-cell rim at this level. */
@@ -9246,7 +9273,7 @@ static void choose_contour(const napa_detector *det, const image_view *view, com
     if (ox < 0 || oy < 0 || ox + w > lw || oy + h > lh || w * h > 4096 ||
         !contour_may_change(det, c, lw, lh)) return;
     if (next_run) {
-        finish_candidate_extrema(c, det->runs, next_run, tail, det->level_bits, stride);
+        finish_candidate_extrema(c, det->runs, next_run, head, det->level_bits, stride);
         if (c->count > 512) return;
     }
     component grown;
@@ -9277,6 +9304,29 @@ static void choose_contour(const napa_detector *det, const image_view *view, com
     int same_box = bw == gw && bh == gh;
     if ((!same_box || wide_edges > narrow_edges) &&
         wide * fmin(8, after) > narrow * fmin(8, before)) *c = grown;
+}
+
+typedef struct {
+    napa_detector *det;
+    const image_view *view;
+    int count, contrast, stride, deferred;
+} contour_job;
+
+static void choose_contours(void *arg, int block, int worker) {
+    (void)worker;
+    contour_job *job = arg;
+    napa_detector *det = job->det;
+    int end = (block + 1) * 8;
+    if (end > job->count) end = job->count;
+    for (int i = block * 8; i < end; i++) {
+        component *c = &det->cands[i];
+        choose_contour(det, job->view, c, job->contrast, job->deferred ? det->cand_runs : NULL,
+                       job->deferred ? det->cand_run_head[i] : 0, job->stride);
+        if (!job->deferred || c->count) {
+            c->work.candidate.fate = CANDIDATE_UNTRIED;
+            c->work.candidate.piece_count = 0;
+        }
+    }
 }
 
 /* Geometry passed from the early decode into final fitting. It owns no component or queue pointers. */
@@ -9370,7 +9420,8 @@ static int whole_is_extended(int base, int s, int last, int undersized_whole, co
 
 /* An extended shape is kept only if it is compact and filled enough to be a tag. A rectangle of aspect eight has
  * area/perimeter^2 = 2/81. */
-static int extended_shape_rejected(const component *comp, double best_area, double perim_q, int slender) {
+static int extended_shape_rejected(const component *comp, int pick[4][2], double best_area, double perim_q, int slender) {
+    if (perim_q < 0) perim_q = rough_perimeter(pick);
     /* For a rectangle with aspect 16, area / perimeter squared is 4/289. */
     double compactness = slender ? 289.0 * best_area - 4.0 * perim_q * perim_q
                                  : 81.0 * best_area - 2.0 * perim_q * perim_q;
@@ -9402,7 +9453,8 @@ static double regrow_extent_for(int regrown, int shadow, int piece, int base, in
  * Piece fits may also hold the distinct PIECE_COVERED and PIECE_BAD_OUTLINE rejections. */
 typedef struct cand_memo {
     int pick[4][2];
-    signed char screen, fit, ahead;
+    signed char screen, fit, ahead, outline; /* 0 unmeasured, 1 usable, -1 too full */
+    double area, perimeter;
     int frame_sides;
     vec2 fine[4];
     double edge_w;
@@ -9443,7 +9495,7 @@ typedef struct memo_job {
     int wholes_now;    /* set-aside candidates are worked out now, into dmemo[det->whole_index[ci]] */
     component *cands;  /* the level's candidate set (cand_set_swap) */
     struct cand_memo *memo;
-    const int32_t *cand_runs, *cand_run_end;
+    const int32_t *cand_runs, *cand_run_head;
     struct memo_job *coarse; /* indices from coarse_from on are the terminal level's (sample_next_level), else NULL */
     int coarse_from;
     const napa_detection *known_out; /* stored detections at pre-pass dispatch */
@@ -9563,7 +9615,7 @@ static void decode_ahead(const memo_job *j, napa_detector *wd, cand_memo *m, con
                          double best_area, double perim_q, const vec2 rough[4]) {
     const int s = j->s;
     const int extended_shape = whole_is_extended(j->base, s, j->last, 0, comp, bw, bh, best_area);
-    if (extended_shape && extended_shape_rejected(comp, best_area, perim_q, j->params->min_tag_px < 16 && j->det->fam.width == 8)) return; /* the loop stops before decoding */
+    if (extended_shape && extended_shape_rejected(comp, m->pick, best_area, perim_q, j->params->min_tag_px < 16 && j->det->fam.width == 8)) return; /* the loop stops before decoding */
     napa_params strict_border;
     const napa_params *decode_params = candidate_decode_params(wd, j->params, extended_shape, 0, &strict_border);
     candidate_fit fit;
@@ -9596,15 +9648,17 @@ static void memo_first_fit(const memo_job *j, cand_memo *m, const vec2 rough[4],
                                                 j->base >= 3 && j->cells == 8 && !piece && !j->shadow);
 }
 
-static void finish_candidate_extrema(component *c, const napa_run *runs, const int32_t *next_run, int tail,
+static void finish_candidate_extrema(component *c, const napa_run *runs, const int32_t *next_run, int head,
                                      const uint64_t *bits, int stride) {
-    for (int e = next_run[tail];; e = next_run[e]) {
+    for (int e = head;;) {
+        const int next = next_run[e];
 #if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
-        __builtin_prefetch(&next_run[next_run[e]], 0, 3);
-        __builtin_prefetch(&runs[next_run[e]], 0, 3);
+        __builtin_prefetch(&next_run[next], 0, 3);
+        __builtin_prefetch(&runs[next], 0, 3);
 #endif
         comp_add_pair_run(c, &runs[e], bits, stride);
-        if (e == tail) break;
+        if (e == next) break;
+        e = next;
     }
     comp_flush_pair(c, bits, stride);
 }
@@ -9633,10 +9687,11 @@ static void memo_candidates(void *ctx, int index, int worker) {
         cand_memo *m = &j->memo[ci];
         if (j->runs != NULL && !j->cands[ci].count) {
             component *c = &j->cands[ci];
-            finish_candidate_extrema(c, j->runs, j->cand_runs, j->cand_run_end[ci], j->bits, j->bit_stride);
+            finish_candidate_extrema(c, j->runs, j->cand_runs, j->cand_run_head[ci], j->bits, j->bit_stride);
             c->work.candidate.fate = CANDIDATE_UNTRIED, c->work.candidate.piece_count = 0;
         }
         const component *comp = &j->cands[ci];
+        m->outline = 0;
         m->screen = m->fit = -1;
         m->ahead = 0;
         m->frame_sides = 0;
@@ -9650,9 +9705,11 @@ static void memo_candidates(void *ctx, int index, int worker) {
         rough_pick(comp, undersized_whole, m->pick);
         if (memo_covered(j, comp, j->s, j->coverage_start)) continue;
         double best_area, perim_q;
-        if (rough_quad_too_full(&det->fam, comp, m->pick, &best_area, &perim_q)) continue;
+        m->outline = rough_quad_too_full(&det->fam, comp, m->pick, &best_area, &perim_q) ? -1 : 1;
+        m->area = best_area, m->perimeter = perim_q;
+        if (m->outline < 0) continue;
         if (whole_is_extended(j->base, j->s, j->last, 0, comp, bw, bh, best_area) &&
-            extended_shape_rejected(comp, best_area, perim_q, j->params->min_tag_px < 16 && j->det->fam.width == 8)) continue;
+            extended_shape_rejected(comp, m->pick, best_area, perim_q, j->params->min_tag_px < 16 && j->det->fam.width == 8)) continue;
         vec2 rough[4];
         rough_corners(m->pick, j->s, j->sx, j->sy, j->offx, j->offy, rough);
         memo_first_fit(j, m, rough, 0, undersized_whole);
@@ -10920,9 +10977,9 @@ static void cand_set_swap(napa_detector *det) {
     NAPA_SWAP(int32_t *, det->memo_order, det->spare.memo_order);
     NAPA_SWAP(size_t, det->memo_capacity, det->spare.memo_capacity);
     NAPA_SWAP(int32_t *, det->cand_runs, det->spare.cand_runs);
-    NAPA_SWAP(int32_t *, det->cand_run_end, det->spare.cand_run_end);
+    NAPA_SWAP(int32_t *, det->cand_run_head, det->spare.cand_run_head);
     NAPA_SWAP(size_t, det->cand_runs_capacity, det->spare.cand_runs_capacity);
-    NAPA_SWAP(size_t, det->cand_run_end_capacity, det->spare.cand_run_end_capacity);
+    NAPA_SWAP(size_t, det->cand_run_head_capacity, det->spare.cand_run_head_capacity);
     det->cands_swapped = !det->cands_swapped;
 }
 #undef NAPA_SWAP
@@ -10968,7 +11025,7 @@ static memo_job memo_job_for(napa_detector *det, const pass_config *config, cons
     j.shadow = config->shadow, j.shaped = config->shaped;
     j.sx = config->sx, j.sy = config->sy, j.offx = config->offx, j.offy = config->offy, j.smax = config->smax;
     j.cells = det->fam.cells, j.n = n;
-    j.cands = det->cands, j.memo = det->memo, j.cand_runs = det->cand_runs, j.cand_run_end = det->cand_run_end;
+    j.cands = det->cands, j.memo = det->memo, j.cand_runs = det->cand_runs, j.cand_run_head = det->cand_run_head;
     return j;
 }
 
@@ -11033,8 +11090,7 @@ static void decode_kept(void *ctx, int index, int worker) {
     cand_memo *m = &j->memo[ci];
     const component *comp = &j->cands[ci];
     const int bw = comp->maxx - comp->minx + 1, bh = comp->maxy - comp->miny + 1;
-    double best_area, perim_q;
-    rough_quad_too_full(&det->fam, comp, m->pick, &best_area, &perim_q); /* false: the pre-pass went on to fit */
+    double best_area = m->area, perim_q = m->perimeter;
     vec2 rough[4];
     rough_corners(m->pick, j->s, j->sx, j->sy, j->offx, j->offy, rough);
     decode_ahead(j, thread_detector(det, worker), m, comp, bw, bh, best_area, perim_q, rough);
@@ -11084,7 +11140,7 @@ static int level_pre_pass(const napa_detector *det, const image_view *view, cons
     return level_pre_pass_possible(det, view, level) && level->ncand >= 2 * MEMO_CHUNK;
 }
 
-/* Room for the candidate run lists (memo_candidates): a next run for each of the level's runs, and a tail for each of
+/* Room for the candidate run lists (memo_candidates): a next run for each of the level's runs and a head for each of
  * its components. Returns 0 when out of memory. */
 static int reserve_run_lists(napa_detector *det, int nruns) {
     if ((size_t)nruns > det->cand_runs_capacity) {
@@ -11092,10 +11148,10 @@ static int reserve_run_lists(napa_detector *det, int nruns) {
         if (p == NULL) return 0;
         det->cand_runs = p, det->cand_runs_capacity = (size_t)nruns;
     }
-    if ((size_t)nruns > det->cand_run_end_capacity) { /* candidates are at most the components, at most the runs */
-        int32_t *p = (int32_t *)realloc(det->cand_run_end, (size_t)nruns * sizeof(int32_t));
+    if ((size_t)nruns > det->cand_run_head_capacity) { /* candidates are at most the components, at most the runs */
+        int32_t *p = (int32_t *)realloc(det->cand_run_head, (size_t)nruns * sizeof(int32_t));
         if (p == NULL) return 0;
-        det->cand_run_end = p, det->cand_run_end_capacity = (size_t)nruns;
+        det->cand_run_head = p, det->cand_run_head_capacity = (size_t)nruns;
     }
     return 1;
 }
@@ -11132,8 +11188,8 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     int32_t nroots = 0;
     const int paired = !split && !shadow; /* row-pair runs (label_row_pair) */
     /* With threads, the candidates' extremes may be left to the pre-pass: thread each component's runs into a
-     * circular list in run order as they resolve (next run in cand_runs; the tail in the box's count, which only
-     * splitting reads), for each candidate's job to walk (memo_candidates). */
+     * forward list in raster order. Store the first run by root and append at the tail in the box's count.
+     * Candidate selection compacts the heads and closes each retained tail with a self-link. */
     /* A short level can add the extrema as it scans, without building and following run lists. */
     const int listed = paired && level->nruns >= 256 && level_pre_pass_possible(det, &config->view, level) &&
         reserve_run_lists(det, level->nruns);
@@ -11144,13 +11200,13 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
             int32_t r;
             if (P[i] == i) {
                 r = nroots++;
-                B[r].count = i, next_run[i] = i;
+                B[r].count = i, det->cand_run_head[r] = i;
                 B[r].minx = R[i].x0, B[r].maxx = R[i].x1;
                 B[r].miny = miny, B[r].maxy = maxy;
             } else {
                 r = -P[P[i]] - 1;
                 const int32_t tail = B[r].count;
-                next_run[i] = next_run[tail], next_run[tail] = i, B[r].count = i;
+                next_run[tail] = i, B[r].count = i;
                 B[r].minx = R[i].x0 < B[r].minx ? R[i].x0 : B[r].minx;
                 B[r].maxx = R[i].x1 > B[r].maxx ? R[i].x1 : B[r].maxx;
                 B[r].maxy = maxy > B[r].maxy ? maxy : B[r].maxy;
@@ -11251,7 +11307,10 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
                              ? (bh > bw ? big / small : -(big / small)) : 0;
         c->work.rows.y = c->work.rows.pair_y = -1;
         c->minx = t_minx, c->maxx = t_maxx, c->miny = t_miny, c->maxy = t_maxy;
-        if (listed) det->cand_run_end[level->ncand] = B[i].count;
+        if (listed) {
+            next_run[B[i].count] = B[i].count;
+            det->cand_run_head[level->ncand] = det->cand_run_head[i];
+        }
         det->slot[i] = level->ncand++;
     }
     if (!level->ncand && !level->npieces) {
@@ -11295,21 +11354,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     /* With threads, each candidate's pre-pass job adds its own runs instead (memo_candidates). */
     level->extremes_deferred = listed && level->npieces == 0 && level_pre_pass(det, &config->view, level) &&
         memo_reserve(det, level->ncand);
-    if (level->extremes_deferred) {
-        /* Only affected boxes need their final size before numbering the
-         * deferred whole tags. The normal pre-pass completes all other runs. */
-        if (det->contour_width) {
-            const int stride = (level->lw + 63) / 64 + 1;
-            for (int i = 0; i < level->ncand; i++) {
-                choose_contour(det, &config->view, &det->cands[i], config->params->min_contrast,
-                               det->cand_runs, det->cand_run_end[i], stride);
-                if (det->cands[i].count) {
-                    det->cands[i].work.candidate.fate = CANDIDATE_UNTRIED;
-                    det->cands[i].work.candidate.piece_count = 0;
-                }
-            }
-        }
-    } else if (paired) {
+    if (paired && !level->extremes_deferred) {
         const uint64_t *bits = det->level_bits;
         const int stride = (level->lw + 63) / 64 + 1;
         /* The candidates' runs, gathered without a branch per run into the blob boxes' storage (no longer read
@@ -11323,12 +11368,12 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         }
         for (int k = 0; k < nl; k++) comp_add_pair_run(&det->cands[list[2 * k + 1]], &R[list[2 * k]], bits, stride);
         for (int ci = 0; ci < level->ncand; ci++) comp_flush_pair(&det->cands[ci], bits, stride);
-    } else if (level->npieces == 0) {
+    } else if (!paired && level->npieces == 0) {
         for (int i = 0; i < level->nruns; i++) {
             int32_t c = det->slot[-P[i] - 1];
             if (c >= 0) comp_add_run(&det->cands[c], &R[i]);
         }
-    } else {
+    } else if (!paired) {
         for (int i = 0; i < level->nruns; i++) {
             int32_t c = det->slot[-P[i] - 1];
             for (; c >= level->ncand; c = det->piece_next[c - level->ncand]) comp_add_run(&det->pieces[c - level->ncand], &R[i]);
@@ -11338,9 +11383,13 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
             if (det->pieces[k].work.rows.y >= 0) comp_flush_row(&det->pieces[k]); /* not: pieces given no runs */
     }
     if (!paired) for (int ci = 0; ci < level->ncand; ci++) comp_flush_row(&det->cands[ci]);
-    /* All row extrema are complete. Candidates now carry rejection stages and piece counts. */
-    if (!level->extremes_deferred) for (int ci = 0; ci < level->ncand; ci++) {
-        if (det->contour_width) choose_contour(det, &config->view, &det->cands[ci], config->params->min_contrast, NULL, 0, 0);
+    if (det->contour_width) {
+        contour_job job = { det, &config->view, level->ncand, config->params->min_contrast,
+                            (level->lw + 63) / 64 + 1, level->extremes_deferred };
+        /* The lens fit shares a memo. Keep its existing raster evaluation order. */
+        pool_run(config->view.lens || level->ncand < 32 ? NULL : det->pool, choose_contours, &job,
+                 (level->ncand + 7) / 8);
+    } else if (!level->extremes_deferred) for (int ci = 0; ci < level->ncand; ci++) {
         det->cands[ci].work.candidate.fate = CANDIDATE_UNTRIED;
         det->cands[ci].work.candidate.piece_count = 0;
     }
@@ -11575,7 +11624,7 @@ static void decode_shape_ahead(const memo_job *j, napa_detector *wd, const compo
     double best_area, perim_q;
     if (rough_quad_too_full(&wd->fam, comp, pick, &best_area, &perim_q)) return;
     const int extended_shape = whole_is_extended(base, s, last, undersized_whole, comp, bw, bh, best_area);
-    if (extended_shape && extended_shape_rejected(comp, best_area, perim_q, config->params->min_tag_px < 16 && wd->fam.width == 8)) return;
+    if (extended_shape && extended_shape_rejected(comp, pick, best_area, perim_q, config->params->min_tag_px < 16 && wd->fam.width == 8)) return;
     napa_params strict_border;
     const napa_params *decode_params = candidate_decode_params(wd, config->params, extended_shape, undersized_whole,
                                                                &strict_border);
@@ -11773,7 +11822,6 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         int k = piece ? (ci - ncand < npieces - fine ? fine + ci - ncand : ci - ncand - (npieces - fine)) : 0;
         /* Redone levels decode only the pieces deferred until neck splitting. */
         if (!delayed && redo && (!piece || (k >= fine && det->pieces[k].work.candidate.fate != CANDIDATE_WAITING_FOR_NECKS))) continue;
-        component comp;
         int t_minx, t_maxx, t_miny, t_maxy;
         napa_params strict_border;
         const napa_params *decode_params = params;
@@ -11785,13 +11833,12 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         component *self = delayed ? &det->fine_wholes[pending_index].shape
                           : piece ? &det->pieces[k] : &det->cands[ci];
         int *candidate_fate = &self->work.candidate.fate;
-        comp = *self;
         const int undersized_whole = !piece && base > 1 &&
-            (comp.maxx - comp.minx + 1 < lo || comp.maxy - comp.miny + 1 < lo);
+            (self->maxx - self->minx + 1 < lo || self->maxy - self->miny + 1 < lo);
         const int bit_limit = undersized_whole ? 0 : -1;
         int extended_shape = 0;
-        if (!delayed && !piece && whole_set_aside(base, lo, s, last, comp.maxx - comp.minx + 1, comp.maxy - comp.miny + 1)) {
-            if (!remember_fine_whole(det, outputs->fine_whole_count, &comp, s, last)) return -2;
+        if (!delayed && !piece && whole_set_aside(base, lo, s, last, self->maxx - self->minx + 1, self->maxy - self->miny + 1)) {
+            if (!remember_fine_whole(det, outputs->fine_whole_count, self, s, last)) return -2;
             outputs->fine_whole_count++;
             /* Terminal entries join the replay after all normal candidates, including
              * entries discovered in this same terminal candidate loop. */
@@ -11817,7 +11864,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
              * bar or a board is a small part of its blob.) Untried, it is decoded if the level is redone. */
             const component *blob = det->piece_cand[k] >= 0 ? &det->cands[det->piece_cand[k]] : NULL;
             if (!outputs->necks && blob && fate == CANDIDATE_FIT_FAILED && blob->work.candidate.piece_count == 1 &&
-                5 * (comp.maxx - comp.minx + 1) * (comp.maxy - comp.miny + 1) >=
+                5 * (self->maxx - self->minx + 1) * (self->maxy - self->miny + 1) >=
                     4 * (blob->maxx - blob->minx + 1) * (blob->maxy - blob->miny + 1)) {
                 *candidate_fate = CANDIDATE_WAITING_FOR_NECKS;
                 continue;
@@ -11827,10 +11874,10 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
                 continue;
             }
         }
-        t_minx = comp.minx, t_maxx = comp.maxx, t_miny = comp.miny, t_maxy = comp.maxy;
+        t_minx = self->minx, t_maxx = self->maxx, t_miny = self->miny, t_maxy = self->maxy;
         int bw = t_maxx - t_minx + 1, bh = t_maxy - t_miny + 1;
         /* Levels run fine to coarse; skip a blob whose centre a finer level already decoded. */
-        double ccx = 0.5 * (comp.minx + comp.maxx) * s * sx + offx, ccy = 0.5 * (comp.miny + comp.maxy) * s * sy + offy;
+        double ccx = 0.5 * (self->minx + self->maxx) * s * sx + offx, ccy = 0.5 * (self->miny + self->maxy) * s * sy + offy;
         const double big_px = s * (bw * sx > bh * sy ? bw * sx : bh * sy);
         /* The earlier check ruled out the initial unsplit prefix; only appended centres
          * can cover this box now. The count guard also keeps pointer arithmetic off NULL. */
@@ -11854,13 +11901,15 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         const delayed_memo *dm = delayed && pending_index < (size_t)det->dmemo_n ? &det->dmemo[pending_index] : NULL;
         int pick[4][2];
         if (mm) memcpy(pick, mm->pick, sizeof pick);
-        else rough_pick(&comp, undersized_whole, pick);
-        double best_area, perim_q;
+        else rough_pick(self, undersized_whole, pick);
+        double best_area = 0, perim_q = 0;
+        const int measured = !piece && mm && mm->outline;
+        if (measured) best_area = mm->area, perim_q = mm->perimeter;
         /* Every tag36h11 code has at least 10 white payload cells, so at most 54/64 of a tag's
          * square is dark (0.85 measured, against the quad grown by the half sample its corner
          * samples sit inside). Solid strokes and filled shapes run well past that. */
-        if (piece_ready ? pm->fit == PIECE_BAD_OUTLINE :
-            rough_quad_too_full(&det->fam, &comp, pick, &best_area, &perim_q)) {
+        if (piece_ready ? pm->fit == PIECE_BAD_OUTLINE : measured ? mm->outline < 0 :
+            rough_quad_too_full(&det->fam, self, pick, &best_area, &perim_q)) {
             PROF_MARK(PROF_QUAD);
             TRACE(6);
             *candidate_fate = CANDIDATE_ROUGH_REJECTED;
@@ -11869,8 +11918,8 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         /* The axis-aligned box grows when a thin tag rotates. Sparse or slender whole
          * proposals use quad-relative fill and compactness; pieces use box-relative area. */
         int low_box_fill = !piece_ready && best_area < 0.3 * bw * bh;
-        extended_shape = !piece && whole_is_extended(base, s, last, undersized_whole, &comp, bw, bh, best_area);
-        if ((piece && low_box_fill) || (extended_shape && extended_shape_rejected(&comp, best_area, perim_q, params->min_tag_px < 16 && det->fam.width == 8))) {
+        extended_shape = !piece && whole_is_extended(base, s, last, undersized_whole, self, bw, bh, best_area);
+        if ((piece && low_box_fill) || (extended_shape && extended_shape_rejected(self, pick, best_area, perim_q, params->min_tag_px < 16 && det->fam.width == 8))) {
             PROF_MARK(PROF_QUAD);
             TRACE(6);
             *candidate_fate = CANDIDATE_ROUGH_REJECTED;
@@ -11890,7 +11939,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             fitted = dm->stage, regrown = dm->regrown, fit = dm->fit;
             memcpy(rough, dm->rough, sizeof rough);
         } else {
-            fitted = first_fit_stage(det, &view, config, &comp, pick, s, last, piece, undersized_whole, extended_shape, mm,
+            fitted = first_fit_stage(det, &view, config, self, pick, s, last, piece, undersized_whole, extended_shape, mm,
                                      rough, &fit, &regrown);
             if (fitted < 0) return -2;
         }
