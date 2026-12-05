@@ -1060,8 +1060,7 @@ void napa_destroy(napa_detector *det) {
     free(det);
 }
 
-/* Half-tile scratch rows: eight of minima and eight of maxima (a ring over half rows), two of thresholds, and one each
- * for the tile thresholds, the floors and the neighbourhood minima and maxima at half-tile spacing. */
+/* Half-tile scratch rows: eight of minima and eight of maxima (a ring over half rows) and two of thresholds. */
 enum { TILE = 4, HALF_ROWS = 18 };
 /* Grows s for level rows of up to `row` samples and up to `tiles` tiles. */
 static int scratch_reserve(label_scratch *s, size_t row, size_t tiles) {
@@ -1528,7 +1527,7 @@ static void gather2(uint8_t *dst, const uint8_t *src, int n) {
     for (; x < n; x++) dst[x] = src[2 * x];
 }
 
-#if defined(NAPA_LINUX_AARCH64) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#if defined(NAPA_LINUX_AARCH64) && defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
 /* gather2 while streaming-prefetching a source row two steps ahead, one cache line per 32 output bytes. */
 static void gather2_pf(uint8_t *NAPA_RESTRICT dst, const uint8_t *NAPA_RESTRICT src,
                        const uint8_t *ahead, int n) {
@@ -9033,6 +9032,9 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
             memcpy(att->q.alternative, rep, sizeof att->q.alternative);
             memcpy(att->q.curved, rep, sizeof att->q.curved);
             att->q.lens_ok = 0;
+            /* The reported quad is now centred: compare its corner 1 before decoding, so a cut side is only
+             * remapped when decoding really reversed the winding. */
+            att->second = centred[1];
             decoded_ = 1;
         }
     }
