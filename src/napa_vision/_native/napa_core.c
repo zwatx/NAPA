@@ -4816,7 +4816,7 @@ static int prefer_coarse_grid(const image_view *im, const vec2 first[4], const v
 
 /* A projected corner can leave too few of the scheduled edge profiles on the sensor.
  * Clip the side parameter against the rectangle where both ends of the normal profile
- * are observable. Three full profile spacings plus half a spacing at the boundary give the initial
+ * are observable. Four full profile spacings give the initial
  * line enough longitudinal support independent of the sampling phase. */
 static NAPA_NOINLINE void space_visible_profiles(const image_view *im, vec2 a, vec2 b, double nx, double ny,
                                                  double outer, double inner, double length, int initial,
@@ -4837,7 +4837,7 @@ static NAPA_NOINLINE void space_visible_profiles(const image_view *im, vec2 a, v
         }
     }
     if ((hi - lo) * length < 3) return;
-    if (initial && hi - lo >= 3.5 * *step) return;
+    if (initial && hi - lo >= 4 * *step) return;
     *margin = lo;
     *step = (hi - lo) / count;
 }
