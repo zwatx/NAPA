@@ -7068,7 +7068,7 @@ static void estimate_axis_fractions(compact_axis *along, const compact_axis *acr
 }
 
 static NAPA_NOINLINE int aligned_payload(const image_view *im, const vec2 q[4], double grid[64],
-                                           double threshold, double white) {
+                                           double threshold, double white, int contrast) {
     /* Only the pooled, axis-aligned preliminary grid has shared fractions. */
     int vertical = q[0].x == q[1].x;
     if (vertical ? (q[0].y != q[3].y || q[2].x != q[3].x || q[1].y != q[2].y)
@@ -7079,20 +7079,31 @@ static NAPA_NOINLINE int aligned_payload(const image_view *im, const vec2 q[4], 
         !compact_axis_samples(vertical ? q[0].x : q[0].y, vertical ? q[3].x : q[3].y,
                               vertical ? im->w : im->h, &rows)) return 0;
 
-    double pixels[COMPACT_SAMPLES][COMPACT_SAMPLES], black = 255;
+    double pixels[COMPACT_SAMPLES][COMPACT_SAMPLES], black = 255, paper = 0;
     for (int y = 0; y < rows.count; y++) {
         for (int x = 0; x < cols.count; x++) {
             int u = cols.first + x, v = rows.first + y;
             const uint8_t *row = im->p + (size_t)(vertical ? u : v) * im->stride;
             double value = row[vertical ? v : u] ^ (im->invert ? 255 : 0);
             black = fmin(black, value);
-            white = fmax(white, value);
+            paper = fmax(paper, value);
             pixels[y][x] = value;
         }
     }
-    if (white <= black) return 0;
-    for (int y = 0; y < rows.count; y++)
-        for (int x = 0; x < cols.count; x++) pixels[y][x] = (pixels[y][x] - black) / (white - black);
+    if (paper <= black) return 0;
+    white = fmax(white, paper);
+    /* Shared-fraction estimation needs actual mixed pixels. A digital crop
+     * with ambiguous rim geometry cannot supply subpixel fractions. */
+    const double band = fmin(contrast, 0.25 * (paper - black));
+    int mixed = 0;
+    for (int y = 0; y < rows.count; y++) {
+        for (int x = 0; x < cols.count; x++) {
+            double value = pixels[y][x];
+            mixed |= value > black + band && value < paper - band;
+            pixels[y][x] = (value - black) / (white - black);
+        }
+    }
+    if (!mixed) return 0;
 
     double bits[64] = {0}; /* the eight-cell print has a one-cell black border */
     for (int y = 1; y < 7; y++)
@@ -7494,7 +7505,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     else if (unresolved && !raster)
         thr = payload_midpoint(L, grid, thr, !oblique);
     int aligned = !raster && slack && unresolved && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
-                  aligned_payload(im, sample_quad, grid, thr, white);
+                  aligned_payload(im, sample_quad, grid, thr, white, params->min_contrast);
     if (levels != NULL) levels->compact_grid = raster ? COMPACT_GRID_RASTER : aligned ? COMPACT_GRID_SHARED : 0;
     uint64_t code = 0;
     for (int k = 0; k < L->nbits; k++) code = (code << 1) | (grid[L->cell[k]] > thr ? 1u : 0u);
