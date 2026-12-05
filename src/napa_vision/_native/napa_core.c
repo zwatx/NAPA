@@ -498,6 +498,7 @@ typedef struct {
     const uint8_t *level, *floors, *level_extrema_in;
     int borrowed, floor_cols, floor_rows, floor_uniform;
     uint8_t level_contrast_min, rescue_floor, rescue_delta;
+    const struct image_view *boxed_source; /* native samples behind a noisy stride-two level */
     uint8_t level_half; /* the detector's level_half */
     uint8_t *level_extrema_out;
     napa_run *runs;
@@ -598,6 +599,7 @@ struct napa_detector {
     const uint8_t *level_extrema_in; /* the saved extrema to reuse, or NULL */
     int extrema_wanted, extrema_ready;
     uint8_t level_contrast_min, rescue_floor, rescue_delta;
+    const struct image_view *boxed_source; /* native samples behind a noisy stride-two level */
     uint8_t level_half; /* this level's thresholds are also capped by half-tile neighbourhoods (threshold_index_impl) */
     label_scratch scratch;
     napa_run *runs;
@@ -1163,7 +1165,7 @@ static int ensure_buffers(napa_detector *det, size_t pixels, size_t tiles, size_
 
 /* The frame as the detector reads it. Reversed families read it inverted, one sample at a time, so the
  * frame is never copied. */
-typedef struct {
+typedef struct image_view {
     const uint8_t *p;
     int w, h, stride, invert;
     const napa_lens *lens; /* NULL: fit straight sides in pixels */
@@ -2247,7 +2249,7 @@ static label_context label_context_for(napa_detector *det) {
         .floors = det->floors,
         .floor_cols = det->floor_cols, .floor_rows = det->floor_rows, .floor_uniform = det->floor_uniform,
         .level_contrast_min = det->level_contrast_min, .rescue_floor = det->rescue_floor, .rescue_delta = det->rescue_delta,
-        .level_half = det->level_half,
+        .level_half = det->level_half, .boxed_source = det->boxed_source,
         .level_extrema_in = det->level_extrema_in, .level_extrema_out = det->level_extrema_out,
         .runs = det->runs, .parent = det->parent, .scratch = &det->scratch, .level_bits = det->level_bits,
         .popcnt = det->popcnt
@@ -3204,6 +3206,97 @@ static NAPA_NOINLINE int rescue_calm_tiles(const uint8_t *L, int lw, int lh, int
     return rescued;
 }
 
+/* A 2x2 mixed difference cancels a constant, a ramp or an axis-aligned edge. With independent
+ * Gaussian sensor noise its expected magnitude is sqrt(8/pi) times the noise sigma. Accept about
+ * 7 levels of local noise across an 8x8 patch. Screen the first four blocks at the looser 9-level
+ * budget so a noisy background rarely needs the other six rows. */
+enum { QUIET_STRIP_SUM = 4 * 14, QUIET_PATCH_SUM = 16 * 11 };
+
+static unsigned quiet_strip_sum(const uint8_t *a, const uint8_t *b) {
+    unsigned sum = 0;
+    for (int i = 0; i < 8; i += 2)
+        sum += (unsigned)abs((a[i] - b[i]) - (a[i + 1] - b[i + 1]));
+    return sum;
+}
+
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+static NAPA_FORCE_INLINE int16x8_t quiet_strip_pair(const uint8_t *a, const uint8_t *b) {
+    const uint8x8x2_t top = vld2_u8(a), bottom = vld2_u8(b);
+    const int16x8_t u = vreinterpretq_s16_u16(vsubl_u8(top.val[0], top.val[1]));
+    const int16x8_t v = vreinterpretq_s16_u16(vsubl_u8(bottom.val[0], bottom.val[1]));
+    return vabdq_s16(u, v);
+}
+
+static NAPA_FORCE_INLINE uint64x2_t quiet_pair_sums(int16x8_t sums) {
+    return vpaddlq_u32(vpaddlq_u16(vreinterpretq_u16_s16(sums)));
+}
+#endif
+
+static NAPA_NOINLINE int native_quiet_row(const image_view *src, int ty, int tw, uint8_t *quiet) {
+    const int y = 8 * ty, whole = src->w / 8;
+    memset(quiet, 0, (size_t)tw);
+    if (y + 8 > src->h) return 0;
+    const uint8_t *row = src->p + (size_t)y * src->stride;
+    int any = 0, tx = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+    for (; tx + 2 <= whole; tx += 2) {
+        const uint8_t *a = row + 8 * tx;
+        int16x8_t sums = quiet_strip_pair(a, a + src->stride);
+        const uint64x2_t first = quiet_pair_sums(sums);
+        const int left = vgetq_lane_u64(first, 0) <= QUIET_STRIP_SUM;
+        const int right = vgetq_lane_u64(first, 1) <= QUIET_STRIP_SUM;
+        if (!(left || right)) continue;
+        for (int j = 2; j < 8; j += 2) {
+            const uint8_t *p = a + (size_t)j * src->stride;
+            sums = vaddq_s16(sums, quiet_strip_pair(p, p + src->stride));
+        }
+        const uint64x2_t total = quiet_pair_sums(sums);
+        quiet[tx] = left && vgetq_lane_u64(total, 0) <= QUIET_PATCH_SUM;
+        quiet[tx + 1] = right && vgetq_lane_u64(total, 1) <= QUIET_PATCH_SUM;
+        any |= quiet[tx] | quiet[tx + 1];
+    }
+#endif
+    for (; tx < whole; tx++) {
+        const uint8_t *a = row + 8 * tx;
+        unsigned sum = quiet_strip_sum(a, a + src->stride);
+        if (sum > QUIET_STRIP_SUM) continue;
+        for (int j = 2; j < 8; j += 2) {
+            const uint8_t *p = a + (size_t)j * src->stride;
+            sum += quiet_strip_sum(p, p + src->stride);
+        }
+        quiet[tx] = sum <= QUIET_PATCH_SUM;
+        any |= quiet[tx];
+    }
+    return any;
+}
+
+/* Lower the floor only in the 3x3 threshold neighbourhood of a quiet native patch. */
+static NAPA_NOINLINE int native_quiet_floors(const image_view *src, int ty, int tw, int th, uint8_t floor, uint8_t *fl,
+                                             uint8_t *ring, int valid[4], int occupied[4]) {
+    const int first = ty > 0 ? ty - 1 : ty, last = ty + 1 < th ? ty + 1 : ty;
+    int any = 0;
+    for (int r = first; r <= last; r++) {
+        const int slot = r & 3;
+        if (valid[slot] != r) {
+            occupied[slot] = native_quiet_row(src, r, tw, ring + (size_t)slot * tw);
+            valid[slot] = r;
+        }
+        any |= occupied[slot];
+    }
+    if (!any) return 0;
+    const uint8_t *up = ring + (size_t)(first & 3) * tw;
+    const uint8_t *mid = ring + (size_t)(ty & 3) * tw;
+    const uint8_t *dn = ring + (size_t)(last & 3) * tw;
+    uint8_t *merged = ring + 4 * (size_t)tw;
+    for (int x = 0; x < tw; x++) merged[x] = up[x] | mid[x] | dn[x];
+    /* Edges replicate the nearest sample. */
+    if (merged[0] || merged[tw > 1 ? 1 : 0]) fl[0] = floor;
+    for (int x = 1; x + 1 < tw; x++)
+        if (merged[x - 1] | merged[x] | merged[x + 1]) fl[x] = floor;
+    if (tw > 1 && (merged[tw - 2] || merged[tw - 1])) fl[tw - 1] = floor;
+    return 1;
+}
+
 static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, const label_contacts *contacts,
                                                   int lw, int lh, int factor, const int split, int shadow, const int hw,
                                                   int ty0, int ty1, int base) {
@@ -3229,7 +3322,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
     /* A tile spans 4 * factor samples of the grid where the floors were measured. */
     int rows = ctx->floor_rows, cols = ctx->floor_cols;
     if (ctx->floor_uniform) memset(fl, ctx->floors[0], (size_t)tw);
-    int floor_row = -1, calm_valid[4] = {-1, -1, -1, -1};
+    int floor_row = -1, calm_valid[4] = {-1, -1, -1, -1}, occupied[4] = {0};
     const uint8_t *saved = ctx->level_extrema_in;
     const size_t tile_count = (size_t)tw * th;
     if (saved) base = 0;
@@ -3292,6 +3385,10 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
         const uint8_t *hi_mid = tile_max + (size_t)(ty - base) * tw;
         const uint8_t *hi_dn = tile_max + (size_t)((ty + 1 < th ? ty + 1 : ty) - base) * tw;
         const uint8_t rfloor = ctx->rescue_floor ? ctx->rescue_floor : 255;
+        int fl_dirty = 0;
+        if (ctx->boxed_source)
+            fl_dirty = native_quiet_floors(ctx->boxed_source, ty, tw, th, rfloor, fl,
+                                           ctx->scratch->calm, calm_valid, occupied);
         uint8_t any = 0, high_floor = 0;
         if (!shadow) {
             const unsigned flags_t = tile_row_threshold_plain(lo_up, lo_mid, lo_dn, hi_up, hi_mid, hi_dn,
@@ -3313,8 +3410,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                 high_floor |= fl[tx] > rfloor;
             }
         }
-        int fl_dirty = 0;
-        if (high_floor) {
+        if (high_floor && !ctx->boxed_source) {
             if (!shadow) {
                 min3_max3(nlo + 1, nhi + 1, lo_up, lo_mid, lo_dn, hi_up, hi_mid, hi_dn, tw);
                 nlo[0] = nlo[1], nhi[0] = nhi[1], nlo[tw + 1] = nlo[tw], nhi[tw + 1] = nhi[tw];
@@ -3326,7 +3422,13 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
         }
         int y0 = ty * TILE;
         int y1 = y0 + TILE < lh ? y0 + TILE : lh;
-        if (!any) continue; /* no contrast anywhere in this tile row: no dark samples, no runs */
+        if (!any) {
+            if (fl_dirty) {
+                if (ctx->floor_uniform) memset(fl, ctx->floors[0], (size_t)tw);
+                else floor_row = -1;
+            }
+            continue;
+        }
         if (half) {
             const int r0 = 2 * ty, has_two = r0 + 1 < hh2;
             const int u = (r0 > 0 ? r0 - 1 : r0) & 7;
@@ -10108,7 +10210,18 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
         saved->base = base, saved->boxed = sampling->boxed, saved->valid = 0;
         det->level_extrema_out = saved->tiles;
     }
+    image_view boxed_source = {pimg, pw, ph, pstride, 0, NULL};
+    det->boxed_source = sampling->boxed && det->level_half && sampling->contrast > det->rescue_floor ? &boxed_source : NULL;
+    /* Where at least one region has an ordinary floor, retain the existing boxed calm-tile test. */
+    if (det->boxed_source && !det->floor_uniform) {
+        for (int i = 0; i < det->floor_cols * det->floor_rows; i++)
+            if (det->floors[i] <= det->rescue_floor) {
+                det->boxed_source = NULL;
+                break;
+            }
+    }
     level->nruns = streamed ? threshold_streamed(&rake) : threshold_level(det, level->lw, level->lh, level->s / sampling->floor_stride, split ? 1 + outputs->necks : 0, shadow);
+    det->boxed_source = NULL;
     if (level->nruns >= 0 && det->level_extrema_out) saved->valid = 1;
     det->level_view = NULL; /* clear even on threshold allocation failure */
     det->level_extrema_out = NULL, det->level_extrema_in = NULL;
