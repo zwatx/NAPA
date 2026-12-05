@@ -6501,8 +6501,8 @@ static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 meas
         if (reporting) {
             vec2 prev = quad[(side + 3) & 3], next = quad[(side + 2) & 3];
             double px = prev.x - a.x, py = prev.y - a.y, qx = next.x - b.x, qy = next.y - b.y;
-            clearance0 = fabs((b.y - a.y) * px - (b.x - a.x) * py) / (fabs(span) * hypot(px, py));
-            clearance1 = fabs((b.y - a.y) * qx - (b.x - a.x) * qy) / (fabs(span) * hypot(qx, qy));
+            clearance0 = fabs((b.y - a.y) * px - (b.x - a.x) * py) / (fabs(span) * vec_length(px, py));
+            clearance1 = fabs((b.y - a.y) * qx - (b.x - a.x) * qy) / (fabs(span) * vec_length(qx, qy));
         }
         int first = (int)fmax(0, ceil(fmin(t0, t1) + 1));
         int last = (int)fmin(along_limit - 1, floor(fmax(t0, t1) - 1));
