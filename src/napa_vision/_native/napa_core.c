@@ -4796,6 +4796,12 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
         int tried[3] = {0, 0, 0}, got[3] = {0, 0, 0}, retaken = 0;
         const double kept_width_sum = width_sum, kept_side_width = side_width[k];
         const int kept_width_n = width_n, kept_side_widths = side_widths[k];
+        /* Adjacent samples of a straight, uniform edge can have identical fixed-point
+         * profiles. Only the lobe calculation depends exclusively on those samples. */
+        uint32_t profiles[2][(KMAX + 3) & ~3];
+        int previous = 0, cached_left = 0, cached_right = 0;
+        uint32_t cached_peak = 0;
+        double cached_center = 0;
 retake:
         side_crossed = 0;
         if (use_lens) lens_profiles(&lside, fit_a, plane[(k + 1) & 3], margin, dt, np, step, &lprof);
@@ -4814,7 +4820,7 @@ retake:
             } else {
                 bx = a.x + (b.x - a.x) * t, by = a.y + (b.y - a.y) * t;
             }
-            uint32_t prof[(KMAX + 3) & ~3]; /* grey levels in 8.24 fixed point */
+            uint32_t *prof = profiles[previous ^ 1]; /* grey levels in 8.24 fixed point */
             double sx0 = bx - pnx * r_out, sy0 = by - pny * r_out;
             /* Whole profile inside the image: skip per-sample clamping, and step in 16.16 fixed point
              * with 12-bit interpolation weights (1/8192 px); the profile and its gradient stay in fixed
@@ -4847,34 +4853,44 @@ retake:
                 }
             }
             /* outside (white) minus inside (black): the outer border edge is a positive peak. */
-            uint32_t g[KMAX], best = 0;
-            for (int j = 1; j < K - 1; j++) {
-                g[j] = prof[j - 1] > prof[j + 1] ? prof[j - 1] - prof[j + 1] : 0;
-                if (g[j] > best) best = g[j];
-            }
-            if (best == 0 || (double)best < min_g) continue;
-            int bj;
-            if (outermost) {
-                bj = initial_plateau_peak(prof, K, min_g);
-                if (bj < 0 || (double)g[bj] < min_g) continue;
-                best = g[bj];
+            int jl, jr;
+            double cj;
+            uint32_t best;
+            if (cached_peak && memcmp(prof, profiles[previous], (size_t)K * sizeof *prof) == 0) {
+                jl = cached_left, jr = cached_right, cj = cached_center, best = cached_peak;
             } else {
-                for (bj = 1; g[bj] != best; bj++) {}
+                uint32_t g[KMAX];
+                best = 0;
+                for (int j = 1; j < K - 1; j++) {
+                    g[j] = prof[j - 1] > prof[j + 1] ? prof[j - 1] - prof[j + 1] : 0;
+                    if (g[j] > best) best = g[j];
+                }
+                if (best == 0 || (double)best < min_g) continue;
+                int bj;
+                if (outermost) {
+                    bj = initial_plateau_peak(prof, K, min_g);
+                    if (bj < 0 || (double)g[bj] < min_g) continue;
+                    best = g[bj];
+                } else {
+                    for (bj = 1; g[bj] != best; bj++) {}
+                }
+                /* Centre of mass of the positive gradient lobe around the peak. For an area-sampled edge
+                 * this is the edge for an isolated symmetric ramp; trimming or squaring the weights biases
+                 * sharp edges. The lobe ends where the gradient changes sign, and the final window is
+                 * capped below half a cell, so the next payload edge never contributes. */
+                jl = jr = bj;
+                uint32_t floor_weight = best / 20;
+                while (jl > 1 && g[jl - 1] > floor_weight) jl--;
+                while (jr < K - 2 && g[jr + 1] > floor_weight) jr++;
+                int64_t sg = 0, sj = 0;
+                for (int j = jl; j <= jr; j++) {
+                    sg += g[j];
+                    sj += (int64_t)g[j] * j;
+                }
+                cj = sg > 0 ? (double)sj / (double)sg : bj;
+                cached_left = jl, cached_right = jr, cached_center = cj, cached_peak = best;
+                previous ^= 1;
             }
-            /* Centre of mass of the positive gradient lobe around the peak. For an area-sampled edge
-             * this is the edge for an isolated symmetric ramp; trimming or squaring the weights biases
-             * sharp edges. The lobe ends where the gradient changes sign, and the final window is
-             * capped below half a cell, so the next payload edge never contributes. */
-            int jl = bj, jr = bj;
-            uint32_t floor_weight = best / 20;
-            while (jl > 1 && g[jl - 1] > floor_weight) jl--;
-            while (jr < K - 2 && g[jr + 1] > floor_weight) jr++;
-            int64_t sg = 0, sj = 0;
-            for (int j = jl; j <= jr; j++) {
-                sg += g[j];
-                sj += (int64_t)g[j] * j;
-            }
-            double cj = sg > 0 ? (double)sj / (double)sg : bj;
             const double mass_cj = cj;
             double acj = 0;
             int alternate_crossing = 0;
@@ -7032,7 +7048,20 @@ static NAPA_FORCE_INLINE int detection_contains(const napa_detection *d, double 
 /* Return the first distance hit as index+1, keeping the common negative search
  * independent of quad loads and the cold footprint calculation. */
 static NAPA_FORCE_INLINE int first_near(const vec2 *centers, int n, double x, double y, double radius) {
-    for (int i = 0; i < n; i++)
+    int i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+    const float64x2_t xx = vdupq_n_f64(x), yy = vdupq_n_f64(y), rr = vdupq_n_f64(radius);
+    /* Skip four distant centres together, then locate the first hit in scalar order. */
+    for (; sizeof(vec2) == 2 * sizeof(double) && n - i >= 4; i += 4) {
+        double xy[8];
+        memcpy(xy, centers + i, sizeof xy);
+        float64x2x2_t a = vld2q_f64(xy), b = vld2q_f64(xy + 4);
+        uint64x2_t ma = vcltq_f64(vaddq_f64(vabdq_f64(a.val[0], xx), vabdq_f64(a.val[1], yy)), rr);
+        uint64x2_t mb = vcltq_f64(vaddq_f64(vabdq_f64(b.val[0], xx), vabdq_f64(b.val[1], yy)), rr);
+        if (vmaxvq_u32(vreinterpretq_u32_u64(vorrq_u64(ma, mb)))) break;
+    }
+#endif
+    for (; i < n; i++)
         if (fabs(centers[i].x - x) + fabs(centers[i].y - y) < radius) return i + 1;
     return 0;
 }
