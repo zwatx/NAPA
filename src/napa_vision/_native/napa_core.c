@@ -3232,8 +3232,24 @@ static NAPA_FORCE_INLINE uint64x2_t quiet_pair_sums(int16x8_t sums) {
 }
 #endif
 
+/* Both scales can use a patch inside the original quiet budget. A moderately
+ * noisy patch supports the 24 px activation gate alone. The 12 px threshold
+ * needs stronger evidence to avoid shrinking a faint border. */
+enum { QUIET_TILE = 1, QUIET_HALF = 2 };
+
+static unsigned quiet_strip_limit(unsigned budget) {
+    return 4 * (budget + (budget + 2) / 4);
+}
+
+static uint8_t quiet_patch(unsigned first, unsigned total, unsigned strip_limit, unsigned patch_limit) {
+    if (first > strip_limit || total > patch_limit) return 0;
+    if (first <= quiet_strip_limit(QUIET_BASE_BUDGET) && total <= 16 * QUIET_BASE_BUDGET)
+        return QUIET_TILE | QUIET_HALF;
+    return QUIET_TILE;
+}
+
 static NAPA_NOINLINE int native_quiet_row(const image_view *src, int ty, int tw, uint8_t *quiet, unsigned budget) {
-    const unsigned strip_limit = 4 * (budget + (budget + 2) / 4), patch_limit = 16 * budget;
+    const unsigned strip_limit = quiet_strip_limit(budget), patch_limit = 16 * budget;
     const int y = 8 * ty, whole = src->w / 8;
     memset(quiet, 0, (size_t)tw);
     if (y + 8 > src->h) return 0;
@@ -3244,28 +3260,28 @@ static NAPA_NOINLINE int native_quiet_row(const image_view *src, int ty, int tw,
         const uint8_t *a = row + 8 * tx;
         int16x8_t sums = quiet_strip_pair(a, a + src->stride);
         const uint64x2_t first = quiet_pair_sums(sums);
-        const int left = vgetq_lane_u64(first, 0) <= strip_limit;
-        const int right = vgetq_lane_u64(first, 1) <= strip_limit;
-        if (!(left || right)) continue;
+        const unsigned left = (unsigned)vgetq_lane_u64(first, 0), right = (unsigned)vgetq_lane_u64(first, 1);
+        if (left > strip_limit && right > strip_limit) continue;
         for (int j = 2; j < 8; j += 2) {
             const uint8_t *p = a + (size_t)j * src->stride;
             sums = vaddq_s16(sums, quiet_strip_pair(p, p + src->stride));
         }
         const uint64x2_t total = quiet_pair_sums(sums);
-        quiet[tx] = left && vgetq_lane_u64(total, 0) <= patch_limit;
-        quiet[tx + 1] = right && vgetq_lane_u64(total, 1) <= patch_limit;
+        quiet[tx] = quiet_patch(left, (unsigned)vgetq_lane_u64(total, 0), strip_limit, patch_limit);
+        quiet[tx + 1] = quiet_patch(right, (unsigned)vgetq_lane_u64(total, 1), strip_limit, patch_limit);
         any |= quiet[tx] | quiet[tx + 1];
     }
 #endif
     for (; tx < whole; tx++) {
         const uint8_t *a = row + 8 * tx;
-        unsigned sum = quiet_strip_sum(a, a + src->stride);
-        if (sum > strip_limit) continue;
+        const unsigned first = quiet_strip_sum(a, a + src->stride);
+        if (first > strip_limit) continue;
+        unsigned sum = first;
         for (int j = 2; j < 8; j += 2) {
             const uint8_t *p = a + (size_t)j * src->stride;
             sum += quiet_strip_sum(p, p + src->stride);
         }
-        quiet[tx] = sum <= patch_limit;
+        quiet[tx] = quiet_patch(first, sum, strip_limit, patch_limit);
         any |= quiet[tx];
     }
     return any;
@@ -3273,7 +3289,8 @@ static NAPA_NOINLINE int native_quiet_row(const image_view *src, int ty, int tw,
 
 /* Lower the floor only in the 3x3 threshold neighbourhood of a quiet native patch. */
 static NAPA_NOINLINE int native_quiet_floors(const label_context *ctx, int ty, int tw, int th, uint8_t floor,
-                                             const uint8_t *original, uint8_t *fl, int valid[4], int occupied[4]) {
+                                             const uint8_t *original, uint8_t *tiles, uint8_t *halves,
+                                             int valid[4], int occupied[4]) {
     uint8_t *ring = ctx->scratch->calm;
     const int first = ty > 0 ? ty - 1 : ty, last = ty + 1 < th ? ty + 1 : ty;
     int any = 0;
@@ -3286,17 +3303,17 @@ static NAPA_NOINLINE int native_quiet_floors(const label_context *ctx, int ty, i
         any |= occupied[slot];
     }
     if (!any) return 0;
-    memcpy(fl, original, (size_t)tw);
     const uint8_t *up = ring + (size_t)(first & 3) * tw;
     const uint8_t *mid = ring + (size_t)(ty & 3) * tw;
     const uint8_t *dn = ring + (size_t)(last & 3) * tw;
     uint8_t *merged = ring + 4 * (size_t)tw;
     for (int x = 0; x < tw; x++) merged[x] = up[x] | mid[x] | dn[x];
-    /* Edges replicate the nearest sample. */
-    if (merged[0] || merged[tw > 1 ? 1 : 0]) fl[0] = floor;
-    for (int x = 1; x + 1 < tw; x++)
-        if (merged[x - 1] | merged[x] | merged[x + 1]) fl[x] = floor;
-    if (tw > 1 && (merged[tw - 2] || merged[tw - 1])) fl[tw - 1] = floor;
+    for (int x = 0; x < tw; x++) {
+        const int left = x > 0 ? x - 1 : x, right = x + 1 < tw ? x + 1 : x;
+        const uint8_t evidence = merged[left] | merged[x] | merged[right];
+        tiles[x] = evidence & QUIET_TILE ? floor : original[x];
+        halves[x] = evidence & QUIET_HALF ? floor : original[x];
+    }
     return 1;
 }
 
@@ -3390,12 +3407,10 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
         const uint8_t rfloor = ctx->rescue_floor ? ctx->rescue_floor : 255;
         int fl_dirty = 0;
         const uint8_t *tile_floors = fl, *half_floors = fl;
-        if (ctx->boxed_source && native_quiet_floors(ctx, ty, tw, th, rfloor, fl, nlo, calm_valid, occupied)) {
-            /* nlo is free on this plain boxed path. A moderately noisy print can admit
-             * the 24 px threshold, but its 12 px cap still needs the regional contrast
-             * evidence: reducing both floors can erode its faint border. */
+        if (ctx->boxed_source && native_quiet_floors(ctx, ty, tw, th, rfloor, fl, nlo, nhi, calm_valid, occupied)) {
+            /* The plain boxed path can use the free neighbourhood scratch for its two floor rows. */
             tile_floors = nlo;
-            if (ctx->quiet_budget == QUIET_BASE_BUDGET) half_floors = nlo;
+            half_floors = nhi;
         }
         uint8_t any = 0, high_floor = 0;
         if (!shadow) {
