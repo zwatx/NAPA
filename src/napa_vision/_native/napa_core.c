@@ -2579,16 +2579,24 @@ static NAPA_NOINLINE void filter_boxed_bridges(const label_context *ctx, int lw,
     if (y == 0 || y + 1 >= lh || 2 * y + 1 >= src->h) return;
     const uint8_t *row = ctx->level + (size_t)y * lw;
     const uint8_t *native = src->p + (size_t)(2 * y) * src->stride;
-    for (int x = 1; x + 1 < lw && 2 * x + 1 < src->w; x++) {
-        if (!bit_at(bits, x)) continue;
-        const int t = half_thr[x / 2];
-        const uint8_t *p = row + x;
-        if (p[-1] < t || p[1] < t || p[-lw] < t || p[lw] < t) continue;
-        int diagonals = (p[-lw-1] < t) + (p[-lw+1] < t) + (p[lw-1] < t) + (p[lw+1] < t);
-        if (diagonals < 2) continue;
-        const uint8_t *a = native + 2 * x, *b = a + src->stride;
-        if ((a[0] < t) + (a[1] < t) + (b[0] < t) + (b[1] < t) < 3)
-            bits[x / 64] &= ~(UINT64_C(1) << (x & 63));
+    const int end = src->w / 2 < lw - 1 ? src->w / 2 : lw - 1;
+    for (int w = 0; 64 * w < end; w++) {
+        uint64_t dark = bits[w];
+        /* Each horizontal pair uses one threshold. Two dark partners
+         * are already connected and neither can be a diagonal bridge. */
+        uint64_t pairs = dark & (dark >> 1) & UINT64_C(0x5555555555555555);
+        for (uint64_t possible = dark & ~(pairs | (pairs << 1)); possible; possible &= possible - 1) {
+            int x = 64 * w + napa_ctz64(possible);
+            if (x == 0 || x >= end) continue;
+            const int t = half_thr[x / 2];
+            const uint8_t *p = row + x;
+            if (p[-1] < t || p[1] < t || p[-lw] < t || p[lw] < t) continue;
+            int diagonals = (p[-lw-1] < t) + (p[-lw+1] < t) + (p[lw-1] < t) + (p[lw+1] < t);
+            if (diagonals < 2) continue;
+            const uint8_t *a = native + 2 * x, *b = a + src->stride;
+            if ((a[0] < t) + (a[1] < t) + (b[0] < t) + (b[1] < t) < 3)
+                bits[w] &= ~(UINT64_C(1) << (x & 63));
+        }
     }
 }
 
