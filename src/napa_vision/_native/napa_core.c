@@ -1468,6 +1468,7 @@ static void sample_at(const image_view *im, const double *x, const double *y, in
 #define NAPA_CROSSING_CELLS 0.6
 /* The final fit takes a profile every 1.5 px along each side, up to this many. */
 #define NAPA_FINAL_POINTS 96
+#define NAPA_SLENDER_ASPECT 4
 /* The final fit leaves out each end of a side: half a search window (which follows the edge's width), at least 3 px
  * and 2% of the side, at most the coarse passes' 12%. Next to a corner the neighbouring side bends the profile. */
 #define NAPA_SIDE_MARGIN 0.12
@@ -9465,11 +9466,26 @@ static int supported_affine_corner(const image_view *view, const vec2 q[4], doub
     return found;
 }
 
+/* The start of a contour can rotate the long diagonal into slots 1 and 3.
+ * On a clipped, narrow silhouette use the visible span for the profile gate. */
+static int long_clipped_outline(const image_view *view, const vec2 q[4]) {
+    if (fmax(fabs(q[3].x - q[1].x), fabs(q[3].y - q[1].y)) < NAPA_FINAL_POINTS) return 0;
+    double left = q[0].x, right = left, top = q[0].y, bottom = top;
+    for (int i = 1; i < 4; i++) {
+        left = fmin(left, q[i].x); right = fmax(right, q[i].x);
+        top = fmin(top, q[i].y); bottom = fmax(bottom, q[i].y);
+    }
+    if (left > 0 && top > 0 && right < view->w - 1 && bottom < view->h - 1) return 0;
+    double width = right - left + 1, height = bottom - top + 1;
+    return fmax(width, height) >= NAPA_SLENDER_ASPECT * fmin(width, height);
+}
+
 static int fit_initial_from_level(const image_view *view, const vec2 rough[4], vec2 fine[4], int s, double scale,
                                    int min_contrast, double *width, double cells, int *frame_sides, int allow_clipped, int coarse) {
     double inner = 0.5 * s * scale + 1.0, outer = 1.5 * s * scale + 1.0;
     vec2 corrected[4];
-    if (!view->lens && fmax(fabs(rough[2].x - rough[0].x), fabs(rough[2].y - rough[0].y)) >= NAPA_FINAL_POINTS) {
+    if (!view->lens && (fmax(fabs(rough[2].x - rough[0].x), fabs(rough[2].y - rough[0].y)) >= NAPA_FINAL_POINTS ||
+                        (allow_clipped && long_clipped_outline(view, rough)))) {
         if (supported_affine_corner(view, rough, inner, outer, min_contrast, cells, allow_clipped, corrected)) rough = corrected;
         double bend = rough_border_reach(view, rough, cells, min_contrast, inner, outer);
         inner = fmax(inner, bend);
@@ -12188,8 +12204,14 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         c->boxed_outline = level->boxed_outlines;
         c->count = 0;
         c->has_extrema = 0;
-        c->work.rows.aspect = config->params->min_tag_px < 16 && W == 8 && !shadow && big >= 4 * small
-                             ? (bh > bw ? big / small : -(big / small)) : 0;
+        c->work.rows.aspect = 0;
+        if (config->params->min_tag_px < 16 && W == 8 && !shadow && big >= NAPA_SLENDER_ASPECT * small) {
+            /* A truncated box cannot measure the tag's aspect. Keep the
+             * directions for the least elongated qualifying outline at an edge. */
+            int interior = t_minx > 0 && t_miny > 0 && t_maxx < level->lw - 1 && t_maxy < level->lh - 1;
+            int slope = interior ? big / small : NAPA_SLENDER_ASPECT;
+            c->work.rows.aspect = bh > bw ? slope : -slope;
+        }
         c->work.rows.y = c->work.rows.pair_y = -1;
         c->minx = t_minx, c->maxx = t_maxx, c->miny = t_miny, c->maxy = t_maxy;
         if (listed) {

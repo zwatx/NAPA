@@ -29,17 +29,21 @@ def test_blurred_rim_intersections(tag_id, truth, limit) -> None:
     assert np.linalg.norm(hit.corners - truth, axis=1).max() < limit
 
 
-def test_projected_corner_of_clipped_tag() -> None:
-    frame = cv2.imread(str(FIXTURES / "blur-558.png"), cv2.IMREAD_GRAYSCALE)
-    truth = [[94.3719, 50.7798], [145.6824, 66.0992], [81.3121, 72.0437], [29.7917, 55.7817]]
+def assert_clipped_corners_in_each_orientation(frame, truth, tag_id, limit):
     detector = NapaDetector(min_tag_px=8)
     truth = np.asarray(truth)
     for _ in range(4):
         (hit,) = detector.detect(frame)
-        assert hit.tag_id == 558
-        assert np.linalg.norm(hit.corners - truth, axis=1).max() < 4.5
+        assert (hit.tag_id, hit.hamming) == (tag_id, 0)
+        assert np.linalg.norm(hit.corners - truth, axis=1).max() < limit
         truth = np.column_stack((truth[:, 1], frame.shape[1] - 1 - truth[:, 0]))
         frame = np.rot90(frame)
+
+
+def test_projected_corner_of_clipped_tag() -> None:
+    frame = cv2.imread(str(FIXTURES / "blur-558.png"), cv2.IMREAD_GRAYSCALE)
+    truth = [[94.3719, 50.7798], [145.6824, 66.0992], [81.3121, 72.0437], [29.7917, 55.7817]]
+    assert_clipped_corners_in_each_orientation(frame, truth, 558, 4.5)
 
 
 @pytest.mark.parametrize("tag_id", [33, 40, 132])
@@ -140,6 +144,12 @@ def render_clipped_print(tag_id, corners, blur):
     transform = cv2.getPerspectiveTransform(source, np.float32(4 * (truth + 0.5) - 0.5))
     raster = cv2.warpPerspective(marker, transform, (512, 512), flags=cv2.INTER_NEAREST, borderValue=255)
     return cv2.GaussianBlur(cv2.resize(raster, (128, 128), interpolation=cv2.INTER_AREA), (5, 5), blur)
+
+
+def test_clipped_elongated_component_preserves_projected_tip() -> None:
+    truth = [[80.01091, 25.29362], [89.27211, -18.73207], [103.50067, 62.37589], [95.00602, 108.37345]]
+    frame = render_clipped_print(562, truth, 0.733199)
+    assert_clipped_corners_in_each_orientation(frame, truth, 562, 0.5)
 
 
 @pytest.mark.parametrize(
