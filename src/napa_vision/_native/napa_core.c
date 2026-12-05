@@ -389,6 +389,8 @@ typedef struct {
     uint32_t *list[6];  /* rotated-code indices, by bucket */
 } code_index;
 
+enum { BORDER_PROFILE_SAMPLES = 33 };
+
 /* The family a detector reads, laid out for decoding. Cells are in grid coordinates: the square's
  * top-left cell is (outer, outer), and the grid spans `grid` cells, the square plus any data rings
  * outside its quiet ring. */
@@ -399,6 +401,7 @@ typedef struct {
     int soft_hamming; /* families whose default corrects fewer bits than 3: the most bits a soft correction may fix */
     int piece_hamming; /* split_touching: the most bits a piece may correct, or -1 if pieces aren't decoded */
     double cells;      /* width as a double */
+    double border_depth[2][BORDER_PROFILE_SAMPLES]; /* profile positions measured from either side */
     double fill_limit; /* largest dark fraction a blob may have of its grown quad */
     double bias_slack; /* border_bias's side-agreement tolerance, relative to tag36h11's */
     int8_t cell[64];   /* each bit's grid index, most significant first */
@@ -791,6 +794,11 @@ static int init_layout(family_layout *L, const napa_family *f, int8_t perm[64]) 
     L->f = f;
     L->width = f->width, L->nbits = f->nbits, L->ncodes = f->ncodes, L->nrot = 4 * f->ncodes;
     L->cells = f->width;
+    for (int j = 0; j < BORDER_PROFILE_SAMPLES; j++) {
+        double t = (-0.5 + 2.0 * j / (BORDER_PROFILE_SAMPLES - 1)) / L->cells;
+        L->border_depth[0][j] = t;
+        L->border_depth[1][j] = 1 - t;
+    }
     /* Each side's clipping estimate averages about (width - 2) / 2 border measurements: allow its noise. */
     L->bias_slack = sqrt(6.0 / (f->width - 2));
     L->max_hamming = (f->min_distance - 1) / 2;
@@ -3777,7 +3785,7 @@ static NAPA_NOINLINE int frame_side(const image_view *im, vec2 a, vec2 b, double
 typedef struct {
     double black, white;
     double midpoint[3], independent_midpoint[3], cx, cy, scale;
-    int has_model, model_pending;
+    int has_model, model_pending, all_border_dark;
     const family_layout *model_family;
 } edge_levels;
 
@@ -4677,13 +4685,21 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
                                                         max_points > 24 ? NAPA_LENS_STRAIGHT_PX : NAPA_LENS_STRAIGHT_COARSE_PX);
     side_samples samples, crossing_samples;
     /* A normal window stays in the frame when every input corner clears its reach. */
-    int partial_possible = 0, needs_partial = 0;
+    int partial_possible = 0, needs_partial = 0, track_lens = 0;
     const double profile_reach = fmax(r_out, r_in);
     for (int k = 0; k < 4; k++)
         partial_possible |= in[k].x < profile_reach || in[k].y < profile_reach ||
             in[k].x > w - 1 - profile_reach || in[k].y > h - 1 - profile_reach;
+    /* Both the straight and curved fits bound each corner's movement from in by 4*reach+2.
+     * A corner farther inside cannot trigger the shared-lens fit, which only runs at the frame. */
+    if (est_lens != NULL && !use_lens) {
+        double pad = 4 * reach + 4;
+        for (int k = 0; k < 4; k++)
+            track_lens |= !(in[k].x >= pad && in[k].y >= pad && in[k].x <= w - 1 - pad && in[k].y <= h - 1 - pad);
+        *est_ok = 0;
+    }
     edge_levels partial_levels = {.black = 255, .white = 0};
-    const family_layout *partial_family = est_lens != NULL && !use_lens && levels != NULL &&
+    const family_layout *partial_family = track_lens && levels != NULL &&
         (levels->model_pending || levels->has_model) ? levels->model_family : NULL;
     int partial_levels_ready = 0;
     double side_width[4] = {0, 0, 0, 0};
@@ -4881,7 +4897,7 @@ retake:
                 side_crossed |= cj != mass_cj;
             }
             wt[good] = (double)best * (1.0 / (1 << 24));
-            if (est_lens != NULL && !use_lens) {
+            if (track_lens) {
                 samples.x[k][good] = px[good], samples.y[k][good] = py[good];
                 samples.w[k][good] = complete ? wt[good] : 0;
                 crossing_samples.x[k][good] = px[good], crossing_samples.y[k][good] = py[good];
@@ -4967,7 +4983,7 @@ retake:
         }
         /* TLS compacts its arrays, so assess curvature from the original weighted samples first. */
         if (curved != NULL) fit_curve_side(&curves[k], fit_a, use_lens ? plane[(k + 1) & 3] : b, px, py, wt, good);
-        if (est_lens != NULL && !use_lens) {
+        if (track_lens) {
             samples.n[k] = crossing_samples.n[k] = good;
             /* Prefer complete gradients. If one side needs recovery, use crossings on all four sides:
              * mixing the two position estimators can make pixel-phase differences look like a lens. */
@@ -5111,7 +5127,7 @@ retake:
         width_ratio[1] = wide;
     }
     if (est_lens != NULL && use_lens) *est_ok = 0; /* the lens is already known */
-    else if (est_lens != NULL) {
+    else if (track_lens) {
         int near_frame = 0, corner_clear[4], side_clear[4];
         for (int k = 0; k < 4; k++) {
             corner_clear[k] = inside_frame(im, out[k]) && inside_frame(im, curved[k]);
@@ -5334,7 +5350,7 @@ static void cubic_through(const vec2 node[4], vec2 c[4]) {
 
 /* Sample 4 <= n <= 64 points (u, v) of the square, evenly spaced along one line of it. Through a lens, four of them are projected
  * and the rest follow the cubic through those, which over the short lines this reads is as good as projecting each. */
-static void quad_sample_line(const image_view *im, const quad_map *m, double *u, double *v, int n, double *out, vec2 *raw) {
+static void quad_sample_line(const image_view *im, const quad_map *m, const double *u, const double *v, int n, double *out, vec2 *raw) {
     if (!m->lens) {
         sample_points_impl(im, m->H, u, v, n, out, raw);
         return;
@@ -5419,8 +5435,6 @@ static double lobe_centroid(const double *prof, int from, int to, int falling) {
     return sj / sg;
 }
 
-enum { BORDER_PROFILE_SAMPLES = 33 };
-
 /* The value at rank k (0-based) in sorted order of a[0..n), without mutating a.
  * Scratch must hold n doubles. Exact selection: the same element a sort would place there. */
 static double select_kth(const double *a, int n, int k, double *scratch) {
@@ -5441,28 +5455,20 @@ static double select_kth(const double *a, int n, int k, double *scratch) {
     return scratch[k];
 }
 
-/* Position along a side and depth inward, in cells; side 0 is the top (v = 0). */
-static vec2 border_uv(double cells, int side, int c, double depth) {
-    double t = depth / cells, a = (c + 0.5) / cells;
-    vec2 uv = {side == 0 ? a : side == 1 ? 1 - t : side == 2 ? a : t,
-               side == 0 ? t : side == 1 ? a : side == 2 ? 1 - t : a};
-    return uv;
-}
-
 /* Sample from half a cell outside the outline to the payload centre. Skip dark payloads before
  * gathering the rest of the profile: they cannot measure the border's inner edge. */
-static int border_profile(const image_view *im, const quad_map *M, double cells, int side, int c, double mid,
+static int border_profile(const image_view *im, const quad_map *M, const family_layout *L, int side, int c, double mid,
                           double prof[BORDER_PROFILE_SAMPLES], vec2 pts[BORDER_PROFILE_SAMPLES]) {
     enum { N = BORDER_PROFILE_SAMPLES };
-    vec2 uv = border_uv(cells, side, c, 1.5), pc = quad_point(M, uv.x, uv.y);
+    const double *depth = L->border_depth[side == 1 || side == 2];
+    const double along = L->cell_center[L->outer + c + 1];
+    const int horizontal = side == 0 || side == 2;
+    vec2 pc = horizontal ? quad_point(M, along, depth[N - 1]) : quad_point(M, depth[N - 1], along);
     double payload = sample_bilinear(im, pc.x, pc.y);
     if (payload < mid) return 0;
-    double us[N - 1], vs[N - 1];
-    for (int j = 0; j < N - 1; j++) {
-        uv = border_uv(cells, side, c, -0.5 + 2.0 * j / (N - 1));
-        us[j] = uv.x; vs[j] = uv.y;
-    }
-    quad_sample_line(im, M, us, vs, N - 1, prof, pts);
+    double fixed[N - 1];
+    for (int j = 0; j < N - 1; j++) fixed[j] = along;
+    quad_sample_line(im, M, horizontal ? fixed : depth, horizontal ? depth : fixed, N - 1, prof, pts);
     pts[N - 1] = pc;
     prof[N - 1] = payload;
     return 1;
@@ -5492,7 +5498,7 @@ static int border_bias(const family_layout *L, const image_view *im, const vec2 
         for (int c = 1; c < L->width - 1; c++) {
             double prof[N];
             vec2 pts[N];
-            if (!border_profile(im, &M, L->cells, side, c, mid, prof, pts)) continue;
+            if (!border_profile(im, &M, L, side, c, mid, prof, pts)) continue;
             /* Outer edge within half a cell of t = 0, inner edge within half a cell of t = 1. */
             double jo = lobe_centroid(prof, 1, N / 2 - 1, 1), ji = lobe_centroid(prof, N / 2 + 1, N - 2, 0);
             if (jo < 0 || ji < 0) continue;
@@ -6207,7 +6213,10 @@ static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
      * or border before the payload cells are worth sampling. */
     int dark = read_border(L, im, H, params->min_contrast, grid, border, &black, &white, NULL);
     if (dark < 0) return 0;
-    if (levels != NULL) { levels->black = black; levels->white = white; levels->has_model = 0; levels->model_pending = 0; }
+    if (levels != NULL) {
+        levels->black = black; levels->white = white; levels->has_model = 0; levels->model_pending = 0;
+        levels->all_border_dark = dark == 4 * (W - 1);
+    }
     double thr = 0.5 * (black + white);
     if (dark < min_border(L, params->min_border_cells) - slack) return 0;
     /* Every other cell of the grid: the payload, and for families with data outside the quiet ring,
@@ -8616,6 +8625,8 @@ static void correct_border_geometry(napa_detector *det, const image_view *rview,
     for (int rep = 0; rep < 3 && !q->cut && bad != 15; rep++) {
         double levels[4][2], end_white = 0.6;
         int corner = -1;
+        /* If every decoded border cell was below the midpoint, no pair of end cells can exceed 0.6. */
+        if (q->final_lv.all_border_dark) break;
         if (side_end_levels(&det->fam, rview, q->finer, policy->params->min_contrast, levels))
             for (int k = 0; k < 4; k++)
                 for (int j = 0; j < 2; j++)
