@@ -6183,6 +6183,66 @@ static int recovery_supported(const napa_detector *det, const vec2 q[4]) {
     return 0;
 }
 
+/* Near one pixel per cell, bilinear interpolation suppresses alternating bits. Cubic
+ * interpolation retains more contrast. Apply the requested sharpening on the pixel
+ * lattice as well, before the samples are unevenly spaced on the projected tag. */
+static double tiny_cubic(double a, double b, double c, double d, double t, double gain) {
+    double cubic = b + 0.5 * t * (c - a + t * (2 * a - 5 * b + 4 * c - d + t * (3 * (b - c) + d - a)));
+    double left = 2 * b - a - c, right = 2 * c - b - d;
+    return cubic + gain * (left + t * (right - left));
+}
+
+static double sample_tiny_cell(const image_view *im, vec2 p, double gain) {
+    if (!(p.x >= 1 && p.x < im->w - 2 && p.y >= 1 && p.y < im->h - 2))
+        return sample_bilinear(im, p.x, p.y);
+    int x = (int)p.x, y = (int)p.y;
+    double rows[4];
+    for (int i = 0; i < 4; i++) {
+        const uint8_t *row = im->p + (size_t)(y + i - 1) * im->stride + x - 1;
+        rows[i] = tiny_cubic(row[0], row[1], row[2], row[3], p.x - x, gain);
+    }
+    double value = tiny_cubic(rows[0], rows[1], rows[2], rows[3], p.y - y, gain);
+    return im->invert ? 255 - value : value;
+}
+
+/* Area divided by the longest edge estimates the least-resolved dimension of a
+ * tilted print. If both diagonal midpoints are within a pixel, the perspective
+ * term is poorly determined. Project the four corners onto a parallelogram for
+ * sampling only, preserving the fitted corners for reporting and refinement. */
+static int tiny_sampling_quad(const vec2 q[4], vec2 sample[4]) {
+    double area = signed_area(q), longest2 = 0;
+    for (int k = 0; k < 4; k++) {
+        double dx = q[k].x - q[(k + 1) & 3].x, dy = q[k].y - q[(k + 1) & 3].y;
+        double length2 = dx * dx + dy * dy;
+        if (length2 > longest2) longest2 = length2;
+    }
+    if (!(area * area < 16.0 * 16.0 * longest2)) return 0;
+    double dx = q[0].x - q[1].x + q[2].x - q[3].x, dy = q[0].y - q[1].y + q[2].y - q[3].y;
+    if (dx * dx + dy * dy < 4) {
+        for (int k = 0; k < 4; k++) {
+            double fraction = (k & 1) ? 0.25 : -0.25;
+            sample[k].x = q[k].x + fraction * dx;
+            sample[k].y = q[k].y + fraction * dy;
+        }
+    } else {
+        memcpy(sample, q, 4 * sizeof *q);
+    }
+    return 1;
+}
+
+/* The quiet ring is often brighter than a white bit surrounded by dark neighbours.
+ * Estimate the two payload levels from the same samples, seeded by the rim midpoint. */
+static double payload_midpoint(const family_layout *family, const double *grid, double midpoint) {
+    double black = 0, white = 0;
+    int dark = 0, light = 0;
+    for (int k = 0; k < family->nbits; k++) {
+        double v = grid[family->cell[k]];
+        if (v > midpoint) white += v, light++;
+        else black += v, dark++;
+    }
+    return dark && light ? 0.5 * (black / dark + white / light) : midpoint;
+}
+
 /* Decode the tag inside quad q (reordered in place to a consistent winding). `slack` loosens the
  * border and Hamming limits, for a cheap early decode on unrefined corners. Optionally reports each
  * side's border level (side_level), the tag's black and white levels, and its matched code in q's
@@ -6199,7 +6259,9 @@ static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
     }
     const double *center = L->cell_center + o + 1;
     double H[9];
-    square_to_quad(q, H);
+    vec2 sample_quad[4];
+    const int tiny = params->min_tag_px < 16 && W == 8 && G == 8 && tiny_sampling_quad(q, sample_quad);
+    square_to_quad(tiny ? sample_quad : q, H);
     double grid[256];
     double border[64];
     double black, white;
@@ -6212,6 +6274,12 @@ static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
     if (dark < min_border(L, params->min_border_cells) - slack) return 0;
     /* Every other cell of the grid: the payload, and for families with data outside the quiet ring,
      * that ring and the data around it. */
+    if (tiny) {
+        double gain = params->sharpening_x100 / 100.0;
+        for (int r = 1; r < 7; r++)
+            for (int c = 1; c < 7; c++)
+                grid[8 * r + c] = sample_tiny_cell(im, project(H, center[c], center[r]), gain);
+    } else
 #ifdef NAPA_LINUX_AARCH64
     if (W == 8 && G == 8 && L->cells == 8.0) {
         double val[36];
@@ -6287,6 +6355,7 @@ static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
         }
     }
 
+    if (tiny) thr = payload_midpoint(L, grid, thr);
     uint64_t code = 0;
     for (int k = 0; k < L->nbits; k++) code = (code << 1) | (grid[L->cell[k]] > thr ? 1u : 0u);
     int max_hamming = params->max_hamming < L->max_hamming ? params->max_hamming : L->max_hamming;
