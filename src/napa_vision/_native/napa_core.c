@@ -8284,7 +8284,9 @@ static int brackets_rough_side(const image_view *view, vec2 a, vec2 b, double in
 static int supported_affine_corner(const image_view *view, const vec2 q[4], double inner, double outer,
                                    int contrast, double cells, vec2 corrected[4]) {
     vec2 residual = {q[0].x + q[2].x - q[1].x - q[3].x, q[0].y + q[2].y - q[1].y - q[3].y};
-    if (fmax(fabs(residual.x), fabs(residual.y)) <= 2 * outer) return 0;
+    /* The initial fitter permits this much corner movement in L1 distance.
+     * Keep its original proposal when the predicted corner is within reach. */
+    if (fabs(residual.x) + fabs(residual.y) <= 2 * (inner + outer) + 2) return 0;
     unsigned supported = 0;
     for (int k = 0; k < 4; k++)
         if (brackets_rough_side(view, q[k], q[(k + 1) & 3], inner, outer, contrast)) supported |= 1u << k;
@@ -8295,6 +8297,8 @@ static int supported_affine_corner(const image_view *view, const vec2 q[4], doub
         unsigned fixed = (1u << next) | (1u << opp);
         if ((supported & fixed) != fixed) continue;
         vec2 pt = {q[prev].x + q[next].x - q[opp].x, q[prev].y + q[next].y - q[opp].y};
+        /* Leave a clipped corner to the existing frame-side fit. */
+        if (pt.x < 0 || pt.y < 0 || pt.x > view->w - 1 || pt.y > view->h - 1) continue;
         if (!brackets_rough_side(view, q[prev], pt, inner, outer, contrast) ||
             !brackets_rough_side(view, pt, q[next], inner, outer, contrast)) continue;
         /* A displaced extreme on an isolated border leaves a quiet zone
