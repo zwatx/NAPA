@@ -211,7 +211,85 @@ static unsigned long check_half_level(void) {
     return cases;
 }
 
+/* An odd-width row has an unpaired byte. At 6 sigma, a difference of
+ * three rounds to 19. Four rounds to 25. Straddle the lower median rank
+ * with both even and odd numbers of pairs, including a partial SIMD lane. */
+static void check_minimum_frame_floor(void) {
+    enum { w = 67, h = 17 };
+    uint8_t image[w * h];
+    for (int height = 9; height <= h; height += 8) {
+        const int rows = (height + 7) / 8, pairs = (w / 2) * rows;
+        const int rank = (pairs + 1) / 2;
+        for (int count = rank - 1; count <= rank + 1; count++) {
+            memset(image, 255, sizeof image);
+            for (int y = 0; y < height; y += 8) {
+                for (int x = 0; x < w / 2; x++) {
+                    int diff = (y / 8) * (w / 2) + x < count ? 3 : 4;
+                    image[y * w + 2 * x] = 100;
+                    image[y * w + 2 * x + 1] = (uint8_t)(x & 1 ? 100 - diff : 100 + diff);
+                }
+            }
+            napa_detector *det = napa_create();
+            assert(det);
+            int frame = contrast_floors(det, image, w, height, 20, 6, 64);
+            assert(frame == (count < rank ? 25 : 20));
+            assert(!minimum_frame_floor(image, w, height, 18, 6, 64));
+            assert(minimum_frame_floor(image, w, height, 20, 6, 20));
+            napa_destroy(det);
+        }
+    }
+}
+
+/* Reusing a detector after split labelling must clear its pending contacts.
+ * A vertical bar crosses both chunk seams; the odd dimensions leave partial
+ * tiles and a final unpaired row. */
+static void check_streamed_band_joins(void) {
+    enum { w = 131, h = 139, src_stride = 2 * w + 1 };
+    uint8_t src[2 * h * src_stride];
+    for (size_t i = 0; i < sizeof src; i++) src[i] = next_byte();
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            if (x < 24 || x >= 64) src[2 * y * src_stride + 2 * x] = x < 9 ? 40 : 200;
+        }
+    }
+    napa_detector *det = napa_create();
+    assert(det && ensure_buffers(det, w * h, ((w + 3) / 4) * ((h + 3) / 4), w, w * h / 2 + h + 1) == 0);
+    const size_t bit_bytes = h * ((w + 63) / 64 + 1) * sizeof(uint64_t);
+    for (int invert = 0; invert <= 1; invert++) {
+        gather_job rake = {det, src, 2 * w - 1, src_stride, w, h, 2, invert};
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+                det->level[y * w + x] = (uint8_t)(src[2 * y * src_stride + 2 * x] ^ (invert ? 255 : 0));
+        assert(contrast_floors(det, det->level, w, h, 20, 6, 64) >= 20);
+        det->level_half = 1, det->level_contrast_min = 48;
+        memset(det->level_bits, 0, bit_bytes);
+        int count = threshold_rows(det, w, h, 1, 0, 0, 0, (h + TILE - 1) / TILE, 0);
+        assert(count > 0);
+        napa_run *runs = malloc((size_t)count * sizeof(*runs));
+        int32_t *roots = malloc((size_t)count * sizeof(*roots));
+        uint64_t *bits = malloc(bit_bytes);
+        assert(runs && roots && bits);
+        memcpy(runs, det->runs, (size_t)count * sizeof(*runs));
+        memcpy(bits, det->level_bits, bit_bytes);
+        for (int i = 0; i < count; i++) roots[i] = find_root(det->parent, i);
+        memset(det->level_bits, 0, bit_bytes);
+        memset(det->level, 0, w * h);
+        for (int y = 0; y < h; y += 8)
+            gather_image_row(det->level + y * w, src + 2 * y * src_stride, w, 2, 2 * w - 1, det->ssse3);
+        det->diag_n = det->neck_n = 1;
+        assert(threshold_streamed(&rake) == count);
+        assert(!det->diag_n && !det->neck_n);
+        assert(!memcmp(runs, det->runs, (size_t)count * sizeof(*runs)));
+        assert(!memcmp(bits, det->level_bits, bit_bytes));
+        for (int i = 0; i < count; i++) assert(roots[i] == find_root(det->parent, i));
+        free(runs), free(roots), free(bits);
+    }
+    napa_destroy(det);
+}
+
 int main(void) {
+    check_minimum_frame_floor();
+    check_streamed_band_joins();
     unsigned long bits = check_dark_bits(), tiles = check_tile_extrema();
     printf("%lu exact dark-bit cases, %lu exact tile-extrema rows passed\n", bits, tiles);
     unsigned long halves = check_half_extrema(), levels = check_half_level();

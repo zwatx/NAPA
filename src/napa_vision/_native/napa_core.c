@@ -7044,11 +7044,13 @@ typedef struct gather_job {
 #define ROW_PREFETCH(p, n) ((void)0)
 #endif
 
+enum { GATHER_ROWS = 64 };
+
 static void gather_rest(void *arg, int k, int worker) {
     (void)worker;
     gather_job *job = (gather_job *)arg;
-    const int y1 = (k + 1) * 64 < job->lh ? (k + 1) * 64 : job->lh;
-    for (int y = k * 64; y < y1; y++) {
+    const int y1 = (k + 1) * GATHER_ROWS < job->lh ? (k + 1) * GATHER_ROWS : job->lh;
+    for (int y = k * GATHER_ROWS; y < y1; y++) {
         uint8_t *row = job->det->level + (size_t)y * job->lw;
 #if defined(NAPA_LINUX_AARCH64) && defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
         if ((y & 7) && job->s == 2 && (size_t)job->width * (size_t)job->lh >= 500000 && job->lw <= job->width / 2) {
@@ -7064,6 +7066,31 @@ static void gather_rest(void *arg, int k, int worker) {
         if (y & 7) gather_image_row(row, job->img + (size_t)y * job->s * job->stride, job->lw, job->s, job->width, job->det->ssse3);
         if (job->invert) invert_bytes(row, (size_t)job->lw);
     }
+}
+
+/* Gather the next band before labelling this one: its first tile row supplies
+ * the threshold halo. Joining the first pair to the preceding band gives the
+ * same run order and roots as threshold_rows over the complete level. */
+static int threshold_streamed(gather_job *rake) {
+    napa_detector *det = rake->det;
+    const int lw = rake->lw, lh = rake->lh, bands = (lh + GATHER_ROWS - 1) / GATHER_ROWS;
+    label_context ctx = label_context_for(det);
+    det->diag_n = det->neck_n = 0;
+    int n = 0;
+    gather_rest(rake, 0, 0);
+    for (int k = 0; k < bands; k++) {
+        if (k + 1 < bands) gather_rest(rake, k + 1, 0);
+        const int y = k * GATHER_ROWS, end = y + GATHER_ROWS < lh ? y + GATHER_ROWS : lh;
+        const int ty = y / TILE, first = n;
+        label_context band = ctx;
+        band.runs += first, band.parent += first;
+        n += threshold_context(&band, NULL, lw, lh, 1, 0, 0, ty, (end + TILE - 1) / TILE, ty ? ty - 1 : 0);
+        if (first && first < n) {
+            for (int i = first; i < n; i++) det->parent[i] += first;
+            join_band_pairs(&ctx, lw, lh, 1, y, first, n);
+        }
+    }
+    return n;
 }
 
 /* contrast_floors_raked's job ry + 1: region row ry's every-8th rows raked, then its floors, then those rows inverted
@@ -9238,7 +9265,8 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
     int base = config->base;
     int split = config->split;
     int shadow = config->shadow;
-    int lazy_rows = 0;
+    int lazy_rows = 0, streamed = 0;
+    gather_job rake = {det, pimg, pw, pstride, level->lw, level->lh, level->s, view.invert};
     det->rake_deferred = 0;
 
     size_t pixels = (size_t)level->lw * level->lh;
@@ -9282,12 +9310,11 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
         sampling->floor_stride = level->s;
         double sigmas = level->s == 1 && !level->last ? 7.0 : NAPA_FLOOR_SIGMAS;
         int cap = level->s == 1 && !level->last ? 255 : NAPA_FLOOR_CAP;
-        const gather_job rake = {det, pimg, pw, pstride, level->lw, level->lh, level->s, view.invert};
         sampling->contrast = contrast_floors_raked(det, sampling->gray, level->lw, level->lh, params->min_contrast, sigmas, cap,
                                                    lazy_rows == 2 ? &rake : NULL);
         if (lazy_rows == 1 && !(sampling->contrast > NAPA_NOISY_FLOOR && level->s > 1 && level->s <= 16)) {
-            gather_job job = {det, pimg, pw, pstride, level->lw, level->lh, level->s, view.invert};
-            pool_run(pool_for(det, pixels), gather_rest, &job, (level->lh + 63) / 64);
+            streamed = base == 2 && !shadow && !split && !det->extrema_wanted && pixels >= 500000;
+            if (!streamed) pool_run(NULL, gather_rest, &rake, (level->lh + GATHER_ROWS - 1) / GATHER_ROWS);
         }
         /* A noisy frame: rake again, averaging each sample's block, and re-measure the noise. */
         if (sampling->contrast > NAPA_NOISY_FLOOR && level->s > 1 && level->s <= 16) {
@@ -9350,7 +9377,7 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
         saved->base = base, saved->boxed = sampling->boxed, saved->valid = 0;
         det->level_extrema_out = saved->tiles;
     }
-    level->nruns = threshold_level(det, level->lw, level->lh, level->s / sampling->floor_stride, split ? 1 + outputs->necks : 0, shadow);
+    level->nruns = streamed ? threshold_streamed(&rake) : threshold_level(det, level->lw, level->lh, level->s / sampling->floor_stride, split ? 1 + outputs->necks : 0, shadow);
     if (level->nruns >= 0 && det->level_extrema_out) saved->valid = 1;
     det->level_view = NULL; /* clear even on threshold allocation failure */
     det->level_extrema_out = NULL, det->level_extrema_in = NULL;
