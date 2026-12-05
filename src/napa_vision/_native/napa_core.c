@@ -8265,10 +8265,52 @@ static NAPA_NOINLINE double rough_border_reach(const image_view *view, const vec
     return hi_black - lo_black + hi_white - lo_white <= (lo_white - hi_black) * 0.05 ? bend : 0;
 }
 
+/* Test that the initial profile window brackets a dark border at both ends
+ * of a side. A connected background stroke can pull one extreme well past
+ * the printed corner while the other three corners remain well supported. */
+static int brackets_rough_side(const image_view *view, vec2 a, vec2 b, double inner, double outer, int contrast) {
+    double dx = b.x - a.x, dy = b.y - a.y;
+    double length = vec_length(dx, dy);
+    if (length < NAPA_FINAL_POINTS) return 0;
+    double nx = -dy / length, ny = dx / length;
+    for (int j = 0; j < 2; j++) {
+        double t = 0.25 + 0.5 * j, x = a.x + t * dx, y = a.y + t * dy;
+        if (sample_bilinear(view, x - outer * nx, y - outer * ny) -
+            sample_bilinear(view, x + inner * nx, y + inner * ny) < contrast) return 0;
+    }
+    return 1;
+}
+
+static int supported_affine_corner(const image_view *view, const vec2 q[4], double inner, double outer,
+                                   int contrast, vec2 corrected[4]) {
+    vec2 residual = {q[0].x + q[2].x - q[1].x - q[3].x, q[0].y + q[2].y - q[1].y - q[3].y};
+    if (fmax(fabs(residual.x), fabs(residual.y)) <= 2 * outer) return 0;
+    unsigned supported = 0;
+    for (int k = 0; k < 4; k++)
+        if (brackets_rough_side(view, q[k], q[(k + 1) & 3], inner, outer, contrast)) supported |= 1u << k;
+    if (supported == 15) return 0;
+    int found = 0;
+    for (int k = 0; k < 4; k++) {
+        int prev = (k + 3) & 3, next = (k + 1) & 3, opp = (k + 2) & 3;
+        unsigned fixed = (1u << next) | (1u << opp);
+        if ((supported & fixed) != fixed) continue;
+        vec2 pt = {q[prev].x + q[next].x - q[opp].x, q[prev].y + q[next].y - q[opp].y};
+        if (!brackets_rough_side(view, q[prev], pt, inner, outer, contrast) ||
+            !brackets_rough_side(view, pt, q[next], inner, outer, contrast)) continue;
+        if (found) return 0;
+        memcpy(corrected, q, 4 * sizeof *q);
+        corrected[k] = pt;
+        found = 1;
+    }
+    return found;
+}
+
 static int fit_initial_from_level(const image_view *view, const vec2 rough[4], vec2 fine[4], int s, double scale,
                                    int min_contrast, double *width, double cells, int *frame_sides) {
     double inner = 0.5 * s * scale + 1.0, outer = 1.5 * s * scale + 1.0;
+    vec2 corrected[4];
     if (!view->lens && fmax(fabs(rough[2].x - rough[0].x), fabs(rough[2].y - rough[0].y)) >= NAPA_FINAL_POINTS) {
+        if (supported_affine_corner(view, rough, inner, outer, min_contrast, corrected)) rough = corrected;
         double bend = rough_border_reach(view, rough, cells, min_contrast, inner, outer);
         inner = fmax(inner, bend);
         outer = fmax(outer, bend);
