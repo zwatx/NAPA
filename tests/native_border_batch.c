@@ -136,11 +136,14 @@ int main(void) {
     const double H[9] = {40,7,10,-3,30,8,0.2,-0.1,1};
     memcpy(M.H,H,sizeof H);
     assert(BORDER_PROFILE_SAMPLES == 33);
-    for (int f = 0; f < NAPA_FAMILY_COUNT; f++) for (int side = 0; side < 4; side++)
-        for (int c = 1; c < napa_families[f].width - 1; c++) {
+    for (int f = 0; f < NAPA_FAMILY_COUNT; f++) {
+        family_layout layout;
+        int8_t perm[64];
+        assert(init_layout(&layout, &napa_families[f], perm) == 0);
+        for (int side = 0; side < 4; side++) for (int c = 1; c < layout.width - 1; c++) {
             double prof[33], cells = napa_families[f].width;
             vec2 pts[33];
-            assert(border_profile(&im,&M,cells,side,c,-1,prof,pts) == 1);
+            assert(border_profile(&im,&M,&layout,side,c,-1,prof,pts) == 1);
             for (int j = 0; j < 33; j++) {
                 double u,v;
                 unit(cells,side,c,-0.5+j/16.0,&u,&v);
@@ -151,12 +154,13 @@ int main(void) {
             }
             /* A rejected payload must not publish a partial profile. */
             memset(prof,0xa5,sizeof prof); memset(pts,0xa5,sizeof pts);
-            assert(border_profile(&im,&M,cells,side,c,256,prof,pts) == 0);
+            assert(border_profile(&im,&M,&layout,side,c,256,prof,pts) == 0);
             const uint8_t *values = (const uint8_t *)prof, *coords = (const uint8_t *)pts;
             for (size_t j = 0; j < sizeof prof; j++) assert(values[j] == 0xa5);
             for (size_t j = 0; j < sizeof pts; j++) assert(coords[j] == 0xa5);
             profiles++;
         }
+    }
     printf("%d sampler cases, %d scalar-oracle points, %d family profiles, %d profile points passed\n",
            cases,points,profiles,profile_points);
     return 0;
