@@ -312,8 +312,18 @@ def test_compact_payload_on_tilted_field_rims(row, tag_id, hamming) -> None:
 
 
 @pytest.mark.parametrize("threads", [1, 4])
-def test_touching_strip_keeps_its_split_tags(threads):
+def test_touching_strip_keeps_its_split_tags(threads: int) -> None:
     # A connected row from raw ICRA 00066 qualifies as one elongated candidate.
     frame = cv2.imread(str(FIXTURES / "touching-strip.png"), cv2.IMREAD_GRAYSCALE)
     hits = NapaDetector(min_tag_px=8, threads=threads).detect(frame)
-    assert {0, 4, 6, 7, 8, 14, 15, 16, 17, 18, 20, 21, 24, 29, 36} <= {hit.tag_id for hit in hits}
+    assert {0, 4, 6, 7, 8, 12, 14, 15, 16, 17, 18, 20, 21, 24, 29, 36} <= {hit.tag_id for hit in hits}
+
+
+@pytest.mark.parametrize(
+    ("name", "tag_id", "hamming"),
+    [("slender-field-45", 45, 0), ("oblique-field-209", 209, 1), ("clipped-field-72", 72, 0)],
+)
+def test_field_payload_on_resolved_geometry(name: str, tag_id: int, hamming: int) -> None:
+    frame = cv2.imread(str(FIXTURES / f"{name}.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(min_tag_px=8).detect(frame)
+    assert (tag_id, hamming) in [(hit.tag_id, hit.hamming) for hit in hits]
