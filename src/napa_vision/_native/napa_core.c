@@ -9921,14 +9921,8 @@ static void choose_contour(const contour_level *det, const image_view *view, com
     if (!quiet_zone_passes(view, rough, 1, 8, contrast, 0, 0)) return;
     double wide = contour_score(view, b, contrast);
     if (wide <= 0) return;
-    const double before = bw < bh ? bw : bh;
-    const int gw = grown.maxx - grown.minx + 1, gh = grown.maxy - grown.miny + 1;
-    /* A few isolated newly dark pixels can extend an extremum a full column.
-     * Give credit for better cell resolution only to the extent supported by
-     * the increase in ink area as well as the shorter box dimension. */
-    const double after = fmin(gw < gh ? gw : gh, before * grown.count / c->count);
     double narrow = contour_score(view, a, contrast);
-    if (wide * fmin(8, after) > narrow * fmin(8, before)) *c = grown;
+    if (wide > narrow) *c = grown;
 }
 
 typedef struct {
