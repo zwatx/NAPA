@@ -9691,8 +9691,14 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
     att->q.final_lv.has_model = 0; att->q.final_lv.model_pending = 0;
     att->code = 0;
     att->second = att->q.finer[1];
+    /* A resolved preliminary grid that needed the family's full correction
+     * radius is weak evidence for calibration. Confirm it from the refined
+     * pixels alone, even when the refined area falls below two pixels per cell. */
+    const uint64_t *prior = &fit_in->early_code;
+    if (fit_in->early.hamming >= det->fam.max_hamming && fabs(signed_area(fit_in->fine)) >= 2 * W * W)
+        prior = NULL;
     int decoded_ = decode_sampled_quad(det, rview, att->q.finer, policy->decode_params, 0, &att->q.d,
-                                       att->q.side_level, &att->q.final_lv, &att->code, &att->fit.early_code);
+                                       att->q.side_level, &att->q.final_lv, &att->code, prior);
     if (decoded_ && (!within_bit_limit(policy, att->q.d.hamming) ||
                      (policy->bit_limit == 1 && (att->q.d.hamming > 0 || att->fit.early.hamming == 0) &&
                       att->q.d.id != att->fit.early.id)))
@@ -9717,7 +9723,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
             uint64_t alt_code = 0;
             if (move > 0.02 &&
                 decode_sampled_quad(det, rview, alt_q, policy->decode_params, 0, &alt_d, alt_side, &alt_lv,
-                                    &alt_code, &att->fit.early_code) &&
+                                    &alt_code, prior) &&
                 alt_d.id == att->fit.early.id && redecode_within_limits(det, policy, alt_d.hamming)) {
                 att->q.d = alt_d;
                 memcpy(att->q.side_level, alt_side, sizeof alt_side);
@@ -9742,7 +9748,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
         vec2 rep[4];
         memcpy(rep, centred, sizeof rep);
         int cok = decode_sampled_quad(det, rview, rep, policy->decode_params, 0, &cd, cside, &clv,
-                                      &ccode, &att->fit.early_code);
+                                      &ccode, prior);
         if (cok && (!within_bit_limit(policy, cd.hamming) ||
                     (!undersized && cd.id != att->fit.early.id) ||
                     (policy->bit_limit == 1 && (cd.hamming > 0 || att->fit.early.hamming == 0) &&

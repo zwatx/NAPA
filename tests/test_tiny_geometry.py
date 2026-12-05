@@ -66,3 +66,9 @@ def test_acute_rim_crossings_on_a_small_field_tag() -> None:
         if hit.tag_id == 0
     ]
     assert min(errors) < 4.3
+
+
+def test_resolved_invalid_payload_cannot_calibrate_its_own_decode() -> None:
+    # The original 6x6 payload differs from the nearest family code in five cells.
+    frame = cv2.imread(str(FIXTURES / "invalid-compact.png"), cv2.IMREAD_GRAYSCALE)
+    assert NapaDetector(min_tag_px=8).detect(frame) == []
