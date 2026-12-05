@@ -6466,6 +6466,58 @@ static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 meas
     return 1;
 }
 
+/* When the border is narrower than two pixels, the payload bleeds into the
+ * inner edge samples. A nearly axis-aligned side still covers a common
+ * fraction of the outer pixel along its length. Measure that coverage
+ * only if the exterior row is light and the border row is uniform. */
+static int compact_raster_quad(const image_view *im, const vec2 prior[4], vec2 out[4],
+                               double black, double white) {
+    const double contrast = white - black;
+    if (contrast < 20) return 0;
+    memcpy(out, prior, 4 * sizeof *out);
+    int axes = 0;
+    for (int k = 0; k < 4; k++) {
+        int next = (k + 1) & 3;
+        vec2 a = prior[k], b = prior[next];
+        int vertical = fabs(a.y - b.y) > fabs(a.x - b.x);
+        axes |= vertical << k;
+        double t0 = vertical ? a.y : a.x, t1 = vertical ? b.y : b.x;
+        double z0 = vertical ? a.x : a.y, z1 = vertical ? b.x : b.y;
+        if (fabs(z1 - z0) > 2 || fabs(t1 - t0) < 6) return 0;
+        int first = (int)ceil(fmin(t0, t1) + 2), last = (int)floor(fmax(t0, t1) - 2);
+        int z = (int)floor(0.5 * (z0 + z1) + 0.5);
+        int dir = ((t1 > t0) != vertical) ? 1 : -1;
+        if (first < 0 || last >= (vertical ? im->h : im->w) || last - first < 2 ||
+            z < 3 || z >= (vertical ? im->w : im->h) - 3) return 0;
+        int step = dir * (vertical ? 1 : im->stride);
+        double side = 0;
+        /* The outermost substantially inked row can be either neighbour of
+         * the rounded prior. Its adjacent exterior must be a quiet zone. */
+        int found = 0;
+        for (int i = -1; i <= 1 && !found; i++) {
+            int pos = z + i * dir;
+            int lo = 255, hi = 0, outside = 255, inside = 255;
+            for (int t = first; t <= last; t++) {
+                const uint8_t *p = im->p + (size_t)(vertical ? t : pos) * im->stride + (vertical ? pos : t);
+                int mask = im->invert ? 255 : 0, v = *p ^ mask;
+                if (v < lo) lo = v;
+                if (v > hi) hi = v;
+                int o = p[-step] ^ mask, n = p[step] ^ mask;
+                if (o < outside) outside = o;
+                if (n < inside) inside = n;
+            }
+            if (outside < white - 0.1 * contrast || hi - lo > 0.1 * contrast ||
+                lo > white - 0.1 * contrast || inside > black + 0.2 * contrast) continue;
+            side = pos + dir * (fmin(1, fmax(0, (lo - black) / contrast)) - 0.5);
+            found = 1;
+        }
+        if (!found) return 0;
+        if (vertical) out[k].x = out[next].x = side;
+        else out[k].y = out[next].y = side;
+    }
+    return axes == 5 || axes == 10;
+}
+
 /* Recover cell levels from the original pixels of an under-resolved grid. A pixel
  * sees a bilinear mixture of four cell centres. Accumulate its least-squares
  * normal equations locally: each centre couples only to its eight neighbours.
@@ -10155,14 +10207,17 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     if (polish_decoded_corners(det, rview, policy, &q, &correction) < 0) return REFINE_NO_MEMORY;
     *result_view = *rview;
     *result = q.d;
-    if (!q.cut && policy->params->min_tag_px < 16 && W == 8 && det->fam.grid == 8) {
+    if (!q.cut && (policy->params->min_tag_px < 16 || q.cell < NAPA_SMALL_CELL_PX) && W == 8 && det->fam.grid == 8) {
         vec2 prior[4], sample[4], measured[4];
         for (int k = 0; k < 4; k++) prior[k] = (vec2){result->corners[2*k], result->corners[2*k+1]};
         int oblique = 0;
         int outside = 0;
         for (int k = 0; k < 4; k++) outside += !sample_is_observed(rview, prior[k].x, prior[k].y);
-        if (((tiny_sampling_quad(prior, sample, &oblique, 0) && oblique) || outside == 1) &&
-            measured_tiny_rim(rview, prior, measured, 1)) {
+        int raster = q.cell < NAPA_SMALL_CELL_PX && !outside &&
+                     compact_raster_quad(rview, prior, measured, q.final_lv.black, q.final_lv.white);
+        if (raster || (policy->params->min_tag_px < 16 &&
+            ((tiny_sampling_quad(prior, sample, &oblique, 0) && oblique) || outside == 1) &&
+            measured_tiny_rim(rview, prior, measured, 1))) {
             for (int k = 0; k < 4; k++) {
                 result->corners[2*k] = measured[k].x;
                 result->corners[2*k+1] = measured[k].y;

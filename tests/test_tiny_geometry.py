@@ -72,3 +72,23 @@ def test_resolved_invalid_payload_cannot_calibrate_its_own_decode() -> None:
     # The original 6x6 payload differs from the nearest family code in five cells.
     frame = cv2.imread(str(FIXTURES / "invalid-compact.png"), cv2.IMREAD_GRAYSCALE)
     assert NapaDetector(min_tag_px=8).detect(frame) == []
+
+
+@pytest.mark.parametrize(
+    ("row", "tag_id", "hamming", "bounds"),
+    [
+        (0, 24, 0, (14.14, 10.87, 24.82, 21.55)),
+        (1, 153, 1, (15.12, 16.937, 25.8, 27.616)),
+        (2, 96, 1, (11.98, 12.943, 22.92, 23.882)),
+    ],
+)
+def test_compact_axis_aligned_rim(row, tag_id, hamming, bounds) -> None:
+    # Independent 40x40 crops from ICRA frames 00013 and 00014.
+    tiles = cv2.imread(str(FIXTURES / "compact-axis-rims.png"), cv2.IMREAD_GRAYSCALE)
+    frame = tiles[40 * row : 40 * (row + 1)]
+    left, top, right, bottom = bounds
+    truth = [[right, bottom], [left, bottom], [left, top], [right, top]]
+    for soft in (False, True):
+        hit = next(hit for hit in NapaDetector(soft_decode=soft).detect(frame) if hit.tag_id == tag_id)
+        assert hit.hamming == hamming
+        assert np.linalg.norm(hit.corners - truth, axis=1).max() < 0.25
