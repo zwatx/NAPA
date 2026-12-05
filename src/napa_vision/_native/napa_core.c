@@ -8282,7 +8282,7 @@ static int brackets_rough_side(const image_view *view, vec2 a, vec2 b, double in
 }
 
 static int supported_affine_corner(const image_view *view, const vec2 q[4], double inner, double outer,
-                                   int contrast, vec2 corrected[4]) {
+                                   int contrast, double cells, vec2 corrected[4]) {
     vec2 residual = {q[0].x + q[2].x - q[1].x - q[3].x, q[0].y + q[2].y - q[1].y - q[3].y};
     if (fmax(fabs(residual.x), fabs(residual.y)) <= 2 * outer) return 0;
     unsigned supported = 0;
@@ -8297,6 +8297,21 @@ static int supported_affine_corner(const image_view *view, const vec2 q[4], doub
         vec2 pt = {q[prev].x + q[next].x - q[opp].x, q[prev].y + q[next].y - q[opp].y};
         if (!brackets_rough_side(view, q[prev], pt, inner, outer, contrast) ||
             !brackets_rough_side(view, pt, q[next], inner, outer, contrast)) continue;
+        /* A displaced extreme on an isolated border leaves a quiet zone
+         * beyond the other three corners. Exclude touching prints: their
+         * shared dark corner contacts give ambiguous outline ownership. */
+        int quiet = 1;
+        vec2 quad[4];
+        memcpy(quad, q, sizeof quad);
+        quad[k] = pt;
+        for (int j = 0; j < 4; j++) {
+            if (j == k) continue;
+            vec2 c = quad[j], opposite = quad[(j + 2) & 3];
+            vec2 inset = {(opposite.x - c.x) / (2 * cells), (opposite.y - c.y) / (2 * cells)};
+            if (sample_bilinear(view, c.x - inset.x, c.y - inset.y) -
+                sample_bilinear(view, c.x + inset.x, c.y + inset.y) < contrast) quiet = 0;
+        }
+        if (!quiet) continue;
         if (found) return 0;
         memcpy(corrected, q, 4 * sizeof *q);
         corrected[k] = pt;
@@ -8310,7 +8325,7 @@ static int fit_initial_from_level(const image_view *view, const vec2 rough[4], v
     double inner = 0.5 * s * scale + 1.0, outer = 1.5 * s * scale + 1.0;
     vec2 corrected[4];
     if (!view->lens && fmax(fabs(rough[2].x - rough[0].x), fabs(rough[2].y - rough[0].y)) >= NAPA_FINAL_POINTS) {
-        if (supported_affine_corner(view, rough, inner, outer, min_contrast, corrected)) rough = corrected;
+        if (supported_affine_corner(view, rough, inner, outer, min_contrast, cells, corrected)) rough = corrected;
         double bend = rough_border_reach(view, rough, cells, min_contrast, inner, outer);
         inner = fmax(inner, bend);
         outer = fmax(outer, bend);
