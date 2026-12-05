@@ -333,7 +333,7 @@ int main(void) {
         int k=t&1?11:15;
         int32_t x=(20<<16)+(rnd()&65535), y=(20<<16)+(rnd()&65535);
         int32_t dx=(int32_t)(rnd()%131071)-65535, dy=(int32_t)(rnd()%131071)-65535;
-        int64_t p[16]; profile_fixed(im,71,x,y,dx,dy,k,p);
+        uint32_t p[16]; profile_fixed(im,71,x,y,dx,dy,k,p);
         for(int j=0;j<k;j++,x+=dx,y+=dy) {
             const uint8_t *q=im+(y>>16)*71+(x>>16);
             int fx=(x>>4)&4095,fy=(y>>4)&4095;

@@ -3668,7 +3668,7 @@ enum { INITIAL_PROFILE_POINTS = 11, REFINEMENT_PROFILE_POINTS = 15 };
 #endif
 
 static NAPA_PROFILE_INLINE void profile_fixed(const uint8_t *img, int stride, int32_t fxp, int32_t fyp, int32_t ixp, int32_t iyp, int K,
-                          int64_t *prof) {
+                          uint32_t *prof) {
 #ifdef NAPA_SSE2
     /* Vectors are built in registers, not stored point by point and loaded back four at a time: a load
      * spanning several smaller pending stores can't be forwarded from them and waits for them to retire.
@@ -3694,8 +3694,7 @@ static NAPA_PROFILE_INLINE void profile_fixed(const uint8_t *img, int stride, in
         __m128i lo = _mm_or_si128(_mm_and_si128(top, low15), _mm_slli_epi32(_mm_and_si128(bot, low15), 16));
         __m128i hi = _mm_or_si128(_mm_srli_epi32(top, 15), _mm_slli_epi32(_mm_srli_epi32(bot, 15), 16));
         __m128i v = _mm_add_epi32(_mm_slli_epi32(_mm_madd_epi16(hi, wy), 15), _mm_madd_epi16(lo, wy));
-        _mm_storeu_si128((__m128i *)(prof + g), _mm_unpacklo_epi32(v, zero));
-        _mm_storeu_si128((__m128i *)(prof + g + 2), _mm_unpackhi_epi32(v, zero));
+        _mm_storeu_si128((__m128i *)(prof + g), v);
     }
 #elif defined(__aarch64__) && defined(__AARCH64EL__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
     /* The scalar formula four samples at a time, all in exact integer arithmetic. Byte pairs move
@@ -3725,8 +3724,8 @@ static NAPA_PROFILE_INLINE void profile_fixed(const uint8_t *img, int stride, in
         const int32x4_t top = vmlal_s16(vshll_n_s16(vget_low_s16(base), 12), vget_low_s16(dx), fx);
         const int32x4_t bot = vmlal_s16(vshll_n_s16(vget_high_s16(base), 12), vget_high_s16(dx), fx);
         const int32x4_t diff = vsubq_s32(bot, top);
-        vst1q_s64(prof + j, vmlal_s32(vshll_n_s32(vget_low_s32(top), 12), vget_low_s32(diff), vget_low_s32(fy)));
-        vst1q_s64(prof + j + 2, vmlal_high_s32(vshll_high_n_s32(top, 12), diff, fy));
+        /* top*4096 + diff*fy lies in [0, 255<<24]. Its low word is the exact result. */
+        vst1q_u32(prof + j, vreinterpretq_u32_s32(vmlaq_s32(vshlq_n_s32(top, 12), diff, fy)));
     }
 #else
     for (int j = 0; j < K; j++, fxp += ixp, fyp += iyp) {
@@ -3735,7 +3734,7 @@ static NAPA_PROFILE_INLINE void profile_fixed(const uint8_t *img, int stride, in
         const uint8_t *q = img + (size_t)y0 * stride + x0;
         int32_t top = (q[0] << 12) + (q[1] - q[0]) * fx;
         int32_t bot = (q[stride] << 12) + ((q + stride)[1] - q[stride]) * fx;
-        prof[j] = ((int64_t)top << 12) + (int64_t)(bot - top) * fy;
+        prof[j] = ((uint32_t)top << 12) + (uint32_t)(bot - top) * (uint32_t)fy;
     }
 #endif
 }
@@ -3743,7 +3742,7 @@ static NAPA_PROFILE_INLINE void profile_fixed(const uint8_t *img, int stride, in
 #if defined(NAPA_LINUX_AARCH64) && defined(__GNUC__) && !defined(__clang__)
 /* Keep both lengths specialized without spilling the surrounding fit state. */
 static NAPA_NOINLINE void profile_fixed_at_edge(const uint8_t *img, int stride, int32_t x, int32_t y,
-                                                int32_t dx, int32_t dy, int count, int64_t *prof) {
+                                                int32_t dx, int32_t dy, int count, uint32_t *prof) {
     if (count == INITIAL_PROFILE_POINTS)
         profile_fixed(img, stride, x, y, dx, dy, INITIAL_PROFILE_POINTS, prof);
     else if (count == REFINEMENT_PROFILE_POINTS)
@@ -4178,7 +4177,7 @@ static int shared_lens_quad(const image_view *im, side_samples *s, const int sid
 
 /* Where the profile's area either side of the half level balances over one pixel each way. A level crossing read off
  * bilinear samples moves with a sharp edge's pixel phase, which on a side along the pixel grid doesn't average out. */
-static double balanced_crossing(const int64_t *prof, int K, double step, double c, double mid) {
+static double balanced_crossing(const uint32_t *prof, int K, double step, double c, double mid) {
     const double h = 1.0 / step, start = c;
     for (int it = 0; it < 3; it++) {
         const double a = c - h, b = c + h;
@@ -4578,9 +4577,9 @@ static NAPA_NOINLINE void lens_profiles(const lens_side *ls, vec2 a, vec2 b, dou
 }
 
 /* Nearest falling midpoint crossing; equal distances retain the first crossing. */
-static double nearest_midpoint_crossing(const int64_t *prof, int K, int jl, int jr, double mid, double center) {
+static double nearest_midpoint_crossing(const uint32_t *prof, int K, int jl, int jr, double mid, double center) {
     double best_c = -1, best_d = 1e9;
-    /* prof holds fixed-point grey levels in [0, 2^33), which a double holds exactly, so for an entry p the tests
+    /* prof holds fixed-point grey levels in [0, 255 * 2^24], which a double holds exactly, so for an entry p the tests
      * (double)p >= mid and (double)p < mid are p >= ceil(mid) and p < ceil(mid): scan in integers and convert only a
      * found crossing. A mid outside the int64 range (or NaN) has no level a profile falls through. */
     if (!(mid >= -9223372036854775808.0 && mid < 9223372036854775808.0)) return -1;
@@ -4599,7 +4598,7 @@ static double nearest_midpoint_crossing(const int64_t *prof, int K, int jl, int 
 /* A partial profile can locate a measured intensity crossing without observing the gradient's whole
  * tail. Only use image-supported samples, including every sample the existing balance correction reads.
  * The caller supplies a midpoint measured from the tag's visible black/white cells. */
-static int observed_profile_edge(const image_view *im, const int64_t *prof, int K, vec2 base, vec2 normal,
+static int observed_profile_edge(const image_view *im, const uint32_t *prof, int K, vec2 base, vec2 normal,
                                  double r_out, double step, double mid, double min_edge,
                                  double *position, double *weight) {
     int lo = K, hi = -1;
@@ -4617,7 +4616,7 @@ static int observed_profile_edge(const image_view *im, const int64_t *prof, int 
     /* The balance estimator needs one observed pixel on each side; a bracket alone is insufficient. */
     if (!(crossing >= 0) || crossing < 1.0 / step || crossing + 1.0 / step > hi - lo) return 0;
     const int j = lo + (int)crossing;
-    const double strength = (double)(prof[j] - prof[j + 1]) / 16777216.0;
+    const double strength = ((double)prof[j] - prof[j + 1]) / 16777216.0;
     /* Same derivative-strength requirement as the ordinary central difference, over one step. */
     if (!(strength >= 0.25 * min_edge * step)) return 0;
     crossing = lo + balanced_crossing(prof + lo, hi - lo + 1, step, crossing, mid);
@@ -4632,15 +4631,15 @@ static int observed_profile_edge(const image_view *im, const int64_t *prof, int 
  * central difference equals its plateau amplitude, so the existing
  * gradient-strength gate applies to the fitted amplitude too. The original
  * gradient-lobe centroid still supplies the subpixel location. */
-static int initial_plateau_peak(const int64_t *prof, const int64_t *g, int K, double min_drop) {
+static int initial_plateau_peak(const uint32_t *prof, int K, double min_drop) {
     int64_t total = 0, left = 0;
     for (int j = 0; j < K; j++) total += prof[j];
     double best_score = 0;
     int split = -1;
     for (int j = 1; j < K; j++) {
         left += prof[j - 1];
-        double product = (double)j * (K - j);
-        double drop = (double)left * (K - j) - (double)(total - left) * j;
+        double product = j * (K - j);
+        double drop = (double)(left * K - total * j);
         if (drop <= 0 || drop < min_drop * product) continue;
         double score = drop * drop / product;
         if (score > best_score) best_score = score, split = j;
@@ -4648,7 +4647,7 @@ static int initial_plateau_peak(const int64_t *prof, const int64_t *g, int K, do
     if (split < 0) return -1;
     int peak = split - 1;
     if (peak < 1) peak = 1;
-    if (split > 1 && peak < K - 2 && g[peak + 1] > g[peak]) peak++;
+    if (split > 1 && peak < K - 2 && (int64_t)prof[peak] - prof[peak + 2] > (int64_t)prof[peak - 1] - prof[peak + 1]) peak++;
     return peak;
 }
 
@@ -4753,6 +4752,11 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
         if (!(step > 0.0 && step < 16384.0)) return 0;
         double ixd = nx * step * 65536.0, iyd = ny * step * 65536.0;
         int32_t ixp = (int32_t)(ixd < 0 ? ixd - 0.5 : ixd + 0.5), iyp = (int32_t)(iyd < 0 ? iyd - 0.5 : iyd + 0.5);
+        /* With a pixel to spare at both ends, rounding the fixed-point profile step
+         * (at most K/2 units of 16.16) cannot leave the bilinear sampling domain. */
+        const double guard = profile_reach + 2;
+        const int interior = !use_lens && a.x >= guard && b.x >= guard && a.y >= guard && b.y >= guard &&
+                             a.x <= w - guard && b.x <= w - guard && a.y <= h - guard && b.y <= h - guard;
         unsigned char zone[MAXP]; /* 0: the middle of the side; 1, 2: the ends the coarse passes leave out */
         int tried[3] = {0, 0, 0}, got[3] = {0, 0, 0}, retaken = 0;
         const double kept_width_sum = width_sum, kept_side_width = side_width[k];
@@ -4775,65 +4779,65 @@ retake:
             } else {
                 bx = a.x + (b.x - a.x) * t, by = a.y + (b.y - a.y) * t;
             }
-            int64_t prof[(KMAX + 3) & ~3]; /* grey levels in 40.24 fixed point */
+            uint32_t prof[(KMAX + 3) & ~3]; /* grey levels in 8.24 fixed point */
             double sx0 = bx - pnx * r_out, sy0 = by - pny * r_out;
-            double sx1 = bx + pnx * r_in, sy1 = by + pny * r_in;
             /* Whole profile inside the image: skip per-sample clamping, and step in 16.16 fixed point
              * with 12-bit interpolation weights (1/8192 px); the profile and its gradient stay in fixed
              * point, with no conversion per sample. The fixed-point
              * walk is checked end to end, since its rounded step can drift past a profile that ends
              * right at the border (the floating-point test comes first and also rejects NaN). */
             int32_t fxp = 0, fyp = 0;
-            const int complete = sx0 >= 0 && sy0 >= 0 && sx1 >= 0 && sy1 >= 0 && sx0 <= w - 1 && sx1 <= w - 1 &&
-                                 sy0 <= h - 1 && sy1 <= h - 1;
-            int inside = complete && sx0 < w - 1 && sx1 < w - 1 && sy0 < h - 1 && sy1 < h - 1;
-            if (inside) {
-                fxp = (int32_t)(sx0 * 65536.0), fyp = (int32_t)(sy0 * 65536.0);
-                int64_t endx = fxp + (int64_t)(K - 1) * pixp, endy = fyp + (int64_t)(K - 1) * piyp;
-                inside = endx >= 0 && endy >= 0 && endx < ((int64_t)(w - 1) << 16) && endy < ((int64_t)(h - 1) << 16);
+            int complete = interior, inside = interior;
+            if (interior) {
+                fxp = (int32_t)(sx0 * 65536.0); fyp = (int32_t)(sy0 * 65536.0);
+            } else {
+                double sx1 = bx + pnx * r_in, sy1 = by + pny * r_in;
+                complete = sx0 >= 0 && sy0 >= 0 && sx1 >= 0 && sy1 >= 0 && sx0 <= w - 1 && sx1 <= w - 1 &&
+                           sy0 <= h - 1 && sy1 <= h - 1;
+                inside = complete && sx0 < w - 1 && sx1 < w - 1 && sy0 < h - 1 && sy1 < h - 1;
+                if (inside) {
+                    fxp = (int32_t)(sx0 * 65536.0); fyp = (int32_t)(sy0 * 65536.0);
+                    int64_t endx = fxp + (int64_t)(K - 1) * pixp, endy = fyp + (int64_t)(K - 1) * piyp;
+                    inside = endx >= 0 && endy >= 0 && endx < ((int64_t)(w - 1) << 16) && endy < ((int64_t)(h - 1) << 16);
+                }
             }
             if (inside) {
                 profile_fixed_at_edge(img, stride, fxp, fyp, pixp, piyp, K, prof);
                 if (im->invert)
-                    for (int j = 0; j < K; j++) prof[j] = ((int64_t)255 << 24) - prof[j];
+                    for (int j = 0; j < K; j++) prof[j] = (255u << 24) - prof[j];
             } else {
                 for (int j = 0; j < K; j++) {
                     double o = -r_out + j * step;
-                    prof[j] = (int64_t)(sample_bilinear(im, bx + pnx * o, by + pny * o) * 16777216.0 + 0.5);
+                    prof[j] = (uint32_t)(sample_bilinear(im, bx + pnx * o, by + pny * o) * 16777216.0 + 0.5);
                 }
             }
             /* outside (white) minus inside (black): the outer border edge is a positive peak. */
-            int64_t best = 0;
-            int bj = -1;
-            int64_t g[KMAX];
+            uint32_t g[KMAX], best = 0;
             for (int j = 1; j < K - 1; j++) {
-                g[j] = prof[j - 1] - prof[j + 1];
-                if (g[j] > best) {
-                    best = g[j];
-                    bj = j;
-                }
+                g[j] = prof[j - 1] > prof[j + 1] ? prof[j - 1] - prof[j + 1] : 0;
+                if (g[j] > best) best = g[j];
             }
+            if (best == 0 || (double)best < min_g) continue;
+            int bj;
             if (outermost) {
-#ifdef NAPA_LINUX_AARCH64
-                /* The plateau can choose only a peak from the gradient above. */
-                if ((double)best < min_g) continue;
-#endif
-                bj = initial_plateau_peak(prof, g, K, min_g);
-                if (bj >= 0) best = g[bj];
+                bj = initial_plateau_peak(prof, K, min_g);
+                if (bj < 0 || (double)g[bj] < min_g) continue;
+                best = g[bj];
+            } else {
+                for (bj = 1; g[bj] != best; bj++) {}
             }
-            /* Normalise by the derivative span so the strength test is independent of the step. */
-            if (bj < 0 || (double)best < min_g) continue;
             /* Centre of mass of the positive gradient lobe around the peak. For an area-sampled edge
              * this is the edge for an isolated symmetric ramp; trimming or squaring the weights biases
              * sharp edges. The lobe ends where the gradient changes sign, and the final window is
              * capped below half a cell, so the next payload edge never contributes. */
             int jl = bj, jr = bj;
-            while (jl > 1 && 20 * g[jl - 1] > best) jl--;
-            while (jr < K - 2 && 20 * g[jr + 1] > best) jr++;
+            uint32_t floor_weight = best / 20;
+            while (jl > 1 && g[jl - 1] > floor_weight) jl--;
+            while (jr < K - 2 && g[jr + 1] > floor_weight) jr++;
             int64_t sg = 0, sj = 0;
             for (int j = jl; j <= jr; j++) {
                 sg += g[j];
-                sj += g[j] * j;
+                sj += (int64_t)g[j] * j;
             }
             double cj = sg > 0 ? (double)sj / (double)sg : bj;
             const double mass_cj = cj;
