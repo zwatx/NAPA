@@ -10043,6 +10043,21 @@ static int reserve_run_lists(napa_detector *det, int nruns) {
     return 1;
 }
 
+/* Orthogonally adjacent dark samples share a component. If the entire box is
+ * dark, its rough rectangle has grown area bw * bh and the same dark count,
+ * so the fill test must reject it whenever fill_limit < 1. Limit this probe to
+ * small boxes on crowded unsplit levels, where building their extrema is costly. */
+static int solid_word_box(const uint64_t *bits, int stride, int x, int y, int bw, int bh) {
+    const int shift = x & 63;
+    if (bw >= 64 || shift + bw > 64) return 0;
+    const uint64_t mask = ((UINT64_C(1) << bw) - 1) << shift;
+    const uint64_t *row = bits + (size_t)y * stride + x / 64;
+    for (int dy = 0; dy < bh; dy++) {
+        if ((row[(size_t)dy * stride] & mask) != mask) return 0;
+    }
+    return 1;
+}
+
 static int assemble_level_candidates(napa_detector *det, const pass_config *config, const pass_outputs *outputs,
                                      candidate_level *level, pass_timer *timer) {
     level->extremes_deferred = 0;
@@ -10142,6 +10157,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     level->ncand = 0;
     /* Unsplit candidate boxes are checked against this stable prefix before extrema. */
     level->covered_prefix = !split ? (outputs->found < outputs->max_out ? outputs->found : outputs->max_out) : 0;
+    const int check_solid = paired && nroots > level->lw && det->fam.fill_limit < 1.0;
     for (int i = 0; i < nroots; i++) {
         det->slot[i] = -1;
         if (B[i].count < 0) continue; /* a piece joined into an earlier one */
@@ -10153,6 +10169,8 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
             if (big >= 4) TRACE(small < min_size ? 1 : big > max_size ? 2 : 3);
             continue;
         }
+        if (check_solid && solid_word_box(det->level_bits, (level->lw + 63) / 64 + 1,
+                                          t_minx, t_miny, bw, bh)) continue;
         /* Without split-piece dependencies, a candidate covered by an earlier level
          * will still be covered when decoded outputs grow later in this level. */
         if ((shadow || !split) && box_covered(det, config, outputs, s, t_minx, t_maxx, t_miny, t_maxy)) continue;
