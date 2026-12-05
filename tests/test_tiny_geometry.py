@@ -99,3 +99,11 @@ def test_coarse_profiles_on_oblique_board_tag() -> None:
     for threads in (1, 4):
         hits = NapaDetector(min_tag_px=32, threads=threads).detect(frame)
         assert (53, 0) in [(hit.tag_id, hit.hamming) for hit in hits]
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_oblique_rim_split_between_overlapping_fragments(threads) -> None:
+    # Penn Tango Bottom frame 00432. The two narrow strips overlap in projection.
+    frame = cv2.imread(str(FIXTURES / "oblique-fragment-pair.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(threads=threads).detect(frame)
+    assert (45, 2) in [(hit.tag_id, hit.hamming) for hit in hits]

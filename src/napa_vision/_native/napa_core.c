@@ -8885,6 +8885,75 @@ static int fit_initial_from_level(const image_view *view, const vec2 rough[4], v
                              min_contrast, width, cells, frame_sides, coarse);
 }
 
+/* Two disconnected narrow strips of the same tilted rim can overlap in the
+ * image while neither strip spans the printed tag. Score their combined
+ * extrema and both separate extrema on the native image before any fit. */
+static double fragment_rim_support(const napa_detector *det, const image_view *view, const component *c,
+                                   int contrast, int *dark) {
+    int pick[4][2];
+    vec2 rough[4];
+    double H[9], grid[64], border[28], black, white;
+    rough_pick(c, 0, pick);
+    rough_corners(pick, 2, 1, 1, 0, 0, rough);
+    square_to_quad(rough, H);
+    *dark = read_border(&det->fam, view, H, contrast, grid, border, &black, &white, NULL);
+    return *dark > 0 ? *dark * (white - black) : 0;
+}
+
+static void finish_candidate_extrema(component *, const napa_run *, const int32_t *, int, const uint64_t *, int);
+
+static void select_fragment_pair(napa_detector *det, const image_view *view, int index, int count, int contrast,
+                                 const int32_t *next_run, int stride) {
+    component *c = &det->cands[index];
+    const int w = c->maxx - c->minx + 1, h = c->maxy - c->miny + 1;
+    const int vertical = h > w, width = vertical ? w : h, length = vertical ? h : w;
+    if (width > 10 || length < 3 * width || length > 64) return;
+
+    /* Root order is raster order. Stop at the end of this strip and bound
+     * the search even on a row crowded with small disconnected markings. */
+    for (int j = index + 1; j < count && j - index <= 64; j++) {
+        component *p = &det->cands[j];
+        if (p->miny > c->maxy + 1) break;
+        const int pw = p->maxx - p->minx + 1, ph = p->maxy - p->miny + 1;
+        const int part_width = vertical ? pw : ph, part_length = vertical ? ph : pw;
+        if (part_width > 10 || part_length < 3 * part_width || part_length > 64) continue;
+        const int overlap_x = (c->maxx < p->maxx ? c->maxx : p->maxx) - (c->minx > p->minx ? c->minx : p->minx) + 1;
+        const int overlap_y = (c->maxy < p->maxy ? c->maxy : p->maxy) - (c->miny > p->miny ? c->miny : p->miny) + 1;
+        const int across = vertical ? overlap_x : overlap_y, along = vertical ? overlap_y : overlap_x;
+        if (2 * across < width || 2 * across < part_width || along <= 0 ||
+            2 * along > length || 2 * along > part_length) continue;
+
+        if (next_run) {
+            if (!c->count) finish_candidate_extrema(c, det->runs, next_run, det->cand_run_end[index], det->level_bits, stride);
+            if (!p->count) finish_candidate_extrema(p, det->runs, next_run, det->cand_run_end[j], det->level_bits, stride);
+        }
+        component merged = *c;
+        if (p->minx < merged.minx) merged.minx = p->minx;
+        if (p->miny < merged.miny) merged.miny = p->miny;
+        if (p->maxx > merged.maxx) merged.maxx = p->maxx;
+        if (p->maxy > merged.maxy) merged.maxy = p->maxy;
+        merged.count += p->count;
+        for (int k = 0; k < 16; k++) {
+            /* comp_flush_row keeps the first extremum in raster order on a tie. */
+            const int earlier = p->ext[k][1] < merged.ext[k][1] ||
+                (p->ext[k][1] == merged.ext[k][1] && p->ext[k][0] < merged.ext[k][0]);
+            if (p->extv[k] > merged.extv[k] || (p->extv[k] == merged.extv[k] && earlier)) {
+                merged.extv[k] = p->extv[k];
+                memcpy(merged.ext[k], p->ext[k], sizeof merged.ext[k]);
+            }
+        }
+        int joined, first, second;
+        const double support = fragment_rim_support(det, view, &merged, contrast, &joined);
+        if (joined < 21) continue; /* At least three quarters of the 28 rim samples must be ink. */
+        const double first_support = fragment_rim_support(det, view, c, contrast, &first);
+        const double second_support = fragment_rim_support(det, view, p, contrast, &second);
+        if (joined > first && joined > second && support > first_support && support > second_support) {
+            *c = merged;
+            return;
+        }
+    }
+}
+
 /* Geometry passed from the early decode into final fitting. It owns no component or queue pointers. */
 typedef struct {
     vec2 fine[4];
@@ -9202,6 +9271,19 @@ static void memo_first_fit(const memo_job *j, cand_memo *m, const vec2 rough[4],
                                                 j->base >= 3 && j->cells == 8 && !piece && !j->shadow);
 }
 
+static void finish_candidate_extrema(component *c, const napa_run *runs, const int32_t *next_run, int tail,
+                                     const uint64_t *bits, int stride) {
+    for (int e = next_run[tail];; e = next_run[e]) {
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+        __builtin_prefetch(&next_run[next_run[e]], 0, 3);
+        __builtin_prefetch(&runs[next_run[e]], 0, 3);
+#endif
+        comp_add_pair_run(c, &runs[e], bits, stride);
+        if (e == tail) break;
+    }
+    comp_flush_pair(c, bits, stride);
+}
+
 /* One index of the pre-pass, for the ordinary candidates (det->cands), as the candidate loop treats them: MEMO_CHUNK
  * candidates, or one when decoding ahead. */
 static void memo_candidates(void *ctx, int index, int worker) {
@@ -9224,22 +9306,9 @@ static void memo_candidates(void *ctx, int index, int worker) {
     for (int k = index * chunk; k < end; k++) {
         const int ci = j->order ? j->order[k] : k;
         cand_memo *m = &j->memo[ci];
-        if (j->runs != NULL) {
-            /* The extremes assemble_level_candidates left: this candidate's runs, in the order it would have added them. */
+        if (j->runs != NULL && !j->cands[ci].count) {
             component *c = &j->cands[ci];
-            const int32_t *next_run = j->cand_runs, tail = j->cand_run_end[ci];
-            int32_t e = next_run[tail];
-            for (;;) {
-                const int32_t next = next_run[e];
-#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
-                __builtin_prefetch(&next_run[next], 0, 3);
-                __builtin_prefetch(&j->runs[next], 0, 3);
-#endif
-                comp_add_pair_run(c, &j->runs[e], j->bits, j->bit_stride);
-                if (e == tail) break;
-                e = next;
-            }
-            comp_flush_pair(c, j->bits, j->bit_stride);
+            finish_candidate_extrema(c, j->runs, j->cand_runs, j->cand_run_end[ci], j->bits, j->bit_stride);
             c->work.candidate.fate = CANDIDATE_UNTRIED, c->work.candidate.piece_count = 0;
         }
         const component *comp = &j->cands[ci];
@@ -10722,6 +10791,9 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     int32_t *P = det->parent;
     blob_box *B = det->boxes;
     int32_t nroots = 0;
+    const int join_fragments = base == 2 && s == 2 && !shadow && !config->shaped &&
+        !config->offx && !config->offy && config->pw == config->view.w && config->ph == config->view.h &&
+        W == 8 && det->fam.cells == 8 && det->fam.grid == 8;
     const int paired = !split && !shadow; /* row-pair runs (label_row_pair) */
     /* With threads, the candidates' extremes may be left to the pre-pass: thread each component's runs into a
      * circular list in run order as they resolve (next run in cand_runs; the tail in the box's count, which only
@@ -10888,7 +10960,16 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     level->extremes_deferred = listed && level->npieces == 0 && level_pre_pass(det, &config->view, level) &&
         memo_reserve(det, level->ncand);
     if (level->extremes_deferred) {
-        /* fates and piece counts too, once each candidate's extremes are complete */
+        if (join_fragments) {
+            const int stride = (level->lw + 63) / 64 + 1;
+            for (int i = 0; i < level->ncand; i++) {
+                select_fragment_pair(det, &config->view, i, level->ncand, config->params->min_contrast, det->cand_runs, stride);
+                if (det->cands[i].count) {
+                    det->cands[i].work.candidate.fate = CANDIDATE_UNTRIED;
+                    det->cands[i].work.candidate.piece_count = 0;
+                }
+            }
+        }
     } else if (paired) {
         const uint64_t *bits = det->level_bits;
         const int stride = (level->lw + 63) / 64 + 1;
@@ -10920,6 +11001,8 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     if (!paired) for (int ci = 0; ci < level->ncand; ci++) comp_flush_row(&det->cands[ci]);
     /* All row extrema are complete. Candidates now carry rejection stages and piece counts. */
     if (!level->extremes_deferred) for (int ci = 0; ci < level->ncand; ci++) {
+        if (join_fragments)
+            select_fragment_pair(det, &config->view, ci, level->ncand, config->params->min_contrast, NULL, 0);
         det->cands[ci].work.candidate.fate = CANDIDATE_UNTRIED;
         det->cands[ci].work.candidate.piece_count = 0;
     }
