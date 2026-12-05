@@ -9728,9 +9728,14 @@ static void choose_contour(const contour_level *det, const image_view *view, com
     if ((!next_run && !c->count) || c->count > 512 || bw > 64 || bh > 64 || (bw > 16 && bh > 16)) return;
     const int lw = (view->w + 1) / 2, lh = (view->h + 1) / 2;
     const int padx = bw / 2 + 3, pady = bh / 2 + 3;
-    const int ox = c->minx - padx, oy = c->miny - pady, w = bw + 2 * padx, h = bh + 2 * pady;
-    if (ox < 0 || oy < 0 || ox + w > lw || oy + h > lh || w * h > 4096 ||
-        !contour_may_change(det, c, lw, lh)) return;
+    if ((bw + 2 * padx) * (bh + 2 * pady) > 4096) return;
+    /* Keep the full two-by-two cap neighbourhood. The growth window may
+     * stop at the frame edge: a contour reaching that boundary is rejected. */
+    if (c->minx < 1 || c->miny < 1 || ((c->maxx + 1) | 1) >= lw || ((c->maxy + 1) | 1) >= lh) return;
+    const int ox = c->minx > padx ? c->minx - padx : 0, oy = c->miny > pady ? c->miny - pady : 0;
+    const int endx = c->maxx + 1 + padx, endy = c->maxy + 1 + pady;
+    const int w = (endx < lw ? endx : lw) - ox, h = (endy < lh ? endy : lh) - oy;
+    if (!contour_may_change(det, c, lw, lh)) return;
     if (next_run) {
         finish_candidate_extrema(c, det->runs, next_run, head, det->level_bits, stride);
         if (c->count > 512) return;
@@ -12273,7 +12278,7 @@ static int decode_and_refine(napa_detector *det, const image_view *view, const d
     napa_params provisional_params;
     decode_policy provisional;
     const int limit = policy->decode_params->max_hamming;
-    int repair = !policy->shadow && !policy->piece && policy->bit_limit < 0 &&
+    int repair = !fit->lv.all_border_dark && !policy->shadow && !policy->piece && policy->bit_limit < 0 &&
         fit->early.hamming > limit && limit < det->fam.recommended_hamming &&
         policy->params->min_tag_px >= 16 && signed_area(fit->fine) >= 4.0 * det->fam.width * det->fam.width;
     if (repair) {
