@@ -1270,6 +1270,8 @@ static void sample_at(const image_view *im, const double *x, const double *y, in
  * With every pixel sampled, tiny tags need the next level's weak signal to be searched at all. */
 #define NAPA_FINEST_CONTRAST_NUM 12
 #define NAPA_FINEST_CONTRAST_DEN 5
+/* Cells below this sampling width retain the pre-crossing side estimate during refinement. */
+#define NAPA_SMALL_CELL_PX 1.8
 /* X-corners are refined only on tags whose edges curve at least this far from straight lines. */
 #define NAPA_CURVED_TAG_MIN 0.3
 /* Short edge runs beside a corner: most samples in a run, the least contrast worth trusting, how far an edge must
@@ -6216,7 +6218,8 @@ static int tiny_sampling_quad(const vec2 q[4], vec2 sample[4]) {
         double length2 = dx * dx + dy * dy;
         if (length2 > longest2) longest2 = length2;
     }
-    if (!(area * area < 16.0 * 16.0 * longest2)) return 0;
+    const double narrow = 8 * NAPA_SMALL_CELL_PX;
+    if (!(area * area < narrow * narrow * longest2)) return 0;
     double dx = q[0].x - q[1].x + q[2].x - q[3].x, dy = q[0].y - q[1].y + q[2].y - q[3].y;
     if (dx * dx + dy * dy < 4) {
         for (int k = 0; k < 4; k++) {
@@ -9015,7 +9018,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
      * through centred recovers both the decode and un-drifted corners without a second pass. */
     vec2 centred[4];
     const int undersized = policy->bit_limit >= 0;
-    const int read_centred = undersized || att->q.cell < 1.8;
+    const int read_centred = undersized || att->q.cell < NAPA_SMALL_CELL_PX;
     if (ok) {
         if (read_centred)
             ok = fit_sides_alternate_centred(rview, att->fit.fine, att->q.finer, att->fit.reach, att->fit.reach,

@@ -100,7 +100,7 @@ for poses.
 | `threads` | 1 | Threads per `detect` call, for lower latency. Same results. See [Threads](#threads). |
 
 `min_tag_px` sets the proposal sampling step. For tag36h11 and tag36h10, values from 8 through 15 also
-use cubic interpolation to read prints with fewer than two pixels per cell across their narrower dimension.
+use cubic interpolation to read prints with fewer than 1.8 pixels per cell across their narrower dimension.
 Values in each band (8–15, 16–21, 22–31, 32–42, …) behave identically for these families. Detection still
 depends on contrast, blur and perspective. Smaller tags can be detected, and changing bands can change which
 tags are found.
