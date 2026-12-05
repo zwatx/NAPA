@@ -7313,11 +7313,11 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     if (dark < min_border(L, params->min_border_cells) - slack) return 0;
     /* Every other cell of the grid: the payload, and for families with data outside the quiet ring,
      * that ring and the data around it. */
-    /* Keep the ordinary read on compact prints with at least two native pixels
+    /* Without an exact raster, compact sampling needs help below two native pixels
      * per cell in area. Oblique cells can still be narrow along one axis. */
     const int unresolved = tiny && (oblique || signed_area(q) < W * W * 2);
     vec2 raster_bounds[4];
-    const int raster = unresolved && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
+    const int raster = tiny && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
                        !det->soft_capturing && !det->grid_probe && !det->recovery_support &&
                        read_compact_raster(im, sample_quad, grid, thr, raster_bounds, params->min_contrast);
     const int calibrated = !raster && !weak && unresolved && !oblique && L->nbits == 36 && prior != NULL &&
