@@ -35,3 +35,10 @@ def test_projected_corner_of_clipped_tag() -> None:
     (hit,) = NapaDetector(min_tag_px=8).detect(frame)
     assert hit.tag_id == 558
     assert np.linalg.norm(hit.corners - truth, axis=1).max() < 4.5
+
+
+@pytest.mark.parametrize("tag_id", [33, 40])
+def test_compact_print_at_one_native_pixel_per_cell(tag_id: int) -> None:
+    # Lossless 32x32 crops from the first two ICRA-forward frames.
+    frame = cv2.imread(str(FIXTURES / f"icra-{tag_id}.png"), cv2.IMREAD_GRAYSCALE)
+    assert tag_id in [hit.tag_id for hit in NapaDetector(min_tag_px=8).detect(frame)]

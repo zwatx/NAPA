@@ -6418,16 +6418,17 @@ static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 meas
     return 1;
 }
 
-/* Recover cell levels from the original pixels of a foreshortened grid. A pixel
+/* Recover cell levels from the original pixels of an under-resolved grid. A pixel
  * sees a bilinear mixture of four cell centres. Accumulate its least-squares
  * normal equations locally: each centre couples only to its eight neighbours.
  * The ordinary interpolated read seeds cells without enough native support. */
-static NAPA_NOINLINE void read_oblique_payload(const image_view *im, const double H[9], double grid[64]) {
+static NAPA_NOINLINE void unmix_tiny_payload(const image_view *im, const double H[9], double grid[64],
+                                             int compact, double black) {
     vec2 a = project(H, 0.5, 0), b = project(H, 0.5, 1);
     vec2 c = project(H, 0, 0.5), d = project(H, 1, 0.5);
     double dv = (b.x-a.x)*(b.x-a.x) + (b.y-a.y)*(b.y-a.y);
     double du = (d.x-c.x)*(d.x-c.x) + (d.y-c.y)*(d.y-c.y);
-    if (fmax(du, dv) < 4 * fmin(du, dv)) return;
+    if (!compact && fmax(du, dv) < 4 * fmin(du, dv)) return;
     double x0 = im->w, y0 = im->h, x1 = 0, y1 = 0;
     for (int k = 0; k < 4; k++) {
         vec2 p = project(H, k == 1 || k == 2, k >= 2);
@@ -6458,6 +6459,15 @@ static NAPA_NOINLINE void read_oblique_payload(const image_view *im, const doubl
                     normal[cell][neighbour] += weight[i] * weight[j];
                 }
             }
+        }
+    }
+    /* Compact prints have little independent support for perimeter cells.
+     * Each known black border cell contributes one observation of its ink level. */
+    if (compact) {
+        for (int cell = 0; cell < 64; cell++) {
+            if (cell >= 8 && cell < 56 && cell % 8 != 0 && cell % 8 != 7) continue;
+            normal[cell][4] += 1;
+            observations[cell] += black;
         }
     }
     /* Alternate sweep directions so the solution propagates across the grid
@@ -6494,7 +6504,7 @@ static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
     double H[9];
     vec2 sample_quad[4];
     int oblique = 0;
-    const int tiny = params->min_tag_px < 16 && W == 8 && G == 8 && tiny_sampling_quad(q, sample_quad, &oblique);
+    int tiny = params->min_tag_px < 16 && W == 8 && G == 8 && tiny_sampling_quad(q, sample_quad, &oblique);
     if (oblique) {
         vec2 measured[4];
         if (measured_tiny_rim(im, q, measured, 0)) memcpy(sample_quad, measured, sizeof sample_quad);
@@ -6505,8 +6515,22 @@ static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
     double black, white;
     /* Border cells and the quiet-zone ring first: most candidates are rejected on their contrast
      * or border before the payload cells are worth sampling. */
-    int dark = read_border(L, im, H, params->min_contrast, grid, border, &black, &white, NULL);
+    double ring[68];
+    int dark = read_border(L, im, H, params->min_contrast, grid, border, &black, &white, tiny ? ring : NULL);
     if (dark < 0) return 0;
+    if (tiny) {
+        /* Pixel sharpening amplifies noise along both image axes. Reserve
+         * that read for separated ink and paper levels after accounting for
+         * the dispersion actually observed on the border and quiet ring. */
+        double dispersion = 0;
+        for (int i = 0; i < 28; i++) dispersion += fabs(border[i] - black) / 28;
+        for (int i = 0; i < 36; i++) dispersion += fabs(ring[i] - white) / 36;
+        const double amplification = 1 + 4 * (params->sharpening_x100 / 100.0);
+        if (white - black - 2 * dispersion < params->min_contrast * amplification * amplification) {
+            tiny = oblique = 0;
+            square_to_quad(q, H);
+        }
+    }
     if (levels != NULL) {
         levels->black = black; levels->white = white; levels->has_model = 0; levels->model_pending = 0;
         levels->all_border_dark = dark == 4 * (W - 1);
@@ -6564,7 +6588,7 @@ static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
         e->black = (float)black, e->white = (float)white, e->order = 1;
         for (int k = 0; k < 64; k++) e->grid[k] = (float)grid[k];
     }
-    if (oblique) read_oblique_payload(im, H, grid);
+    if (unresolved) unmix_tiny_payload(im, H, grid, !oblique, black);
     /* Sharpen the cell samples, as upstream AprilTag does, to undo blur between neighbouring cells. */
     double unsharpened[256];
     const int guarded = det->recovery_support != NULL;
