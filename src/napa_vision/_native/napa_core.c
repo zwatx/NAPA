@@ -10728,9 +10728,14 @@ static void clipped_print_row(const print_edge *edges, int n, int x0, int y, int
     }
 }
 
-static NAPA_NOINLINE int clipped_print_quad(const family_layout *family, const image_view *im, int id,
-                                            const vec2 prior[4], double black, double white, vec2 measured[4]) {
-    if (im->lens || !(white - black >= 20)) return 0;
+typedef struct {
+    int x0, y0, width, last_y;
+    double max_span;
+} print_window;
+
+/* Outside this bounded native window keep using the established rim measurement.
+ * A gradient needs its neighbours, hence the extra one-pixel margin on the sensor. */
+static int clipped_print_window(const image_view *im, const vec2 prior[4], print_window *window) {
     double minx = prior[0].x, maxx = minx, miny = prior[0].y, maxy = miny;
     for (int k = 1; k < 4; k++) {
         minx = fmin(minx, prior[k].x), maxx = fmax(maxx, prior[k].x);
@@ -10739,10 +10744,18 @@ static NAPA_NOINLINE int clipped_print_quad(const family_layout *family, const i
     if (!(minx < im->w && miny < im->h && maxx >= 0 && maxy >= 0)) return 0;
     if (maxx - minx > CLIP_WIDTH - 24 || maxy - miny > CLIP_WIDTH - 24 || im->w < 5 || im->h < 5) return 0;
     int first = (int)fmax(1, floor(minx) - 4), last_x = (int)fmin(im->w - 2, ceil(maxx) + 4);
-    int x0 = first - CLIP_RADIUS, y0 = (int)fmax(1, floor(miny) - 4);
+    int y0 = (int)fmax(1, floor(miny) - 4);
     int width = last_x - first + 1 + 2 * CLIP_RADIUS;
     int last = (int)fmin(im->h - 2, ceil(maxy) + 4);
     if (width <= 2 * CLIP_RADIUS || width > CLIP_WIDTH || y0 > last) return 0;
+    *window = (print_window){first - CLIP_RADIUS, y0, width, last, fmax(maxx - minx, maxy - miny)};
+    return 1;
+}
+
+static NAPA_NOINLINE int clipped_print_quad(const family_layout *family, const image_view *im, int id,
+                                            const vec2 prior[4], const print_window *window, double black,
+                                            double white, vec2 measured[4]) {
+    const int x0 = window->x0, y0 = window->y0, width = window->width, last = window->last_y;
     double H[9], sigma = 1, best = HUGE_VAL;
     int accepted = 0;
     square_to_quad(prior, H);
@@ -10751,7 +10764,7 @@ static NAPA_NOINLINE int clipped_print_quad(const family_layout *family, const i
         for (int k = 0; k < 4; k++) {
             if (!project_checked(H, k == 1 || k == 2, k >= 2, &corners[k]) ||
                 !(fabs(corners[k].x - prior[k].x) + fabs(corners[k].y - prior[k].y) <
-                  .5 * fmax(maxx - minx, maxy - miny)))
+                  .5 * window->max_span))
                 return accepted;
         }
         /* The grid perimeter has 9 horizontal and 9 vertical lines of 8 edges. */
@@ -10979,9 +10992,11 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
         if (policy->params->min_tag_px < 16) {
             int partial = 0;
             for (int k = 0; k < 4; k++) partial |= !inside_frame(rview, prior[k]);
-            if (partial && !rview->lens)
-                measure = clipped_print_quad(&det->fam, rview, result->id, prior, q.final_lv.black, q.final_lv.white,
-                                             measured);
+            print_window window;
+            if (partial && !rview->lens && q.final_lv.white - q.final_lv.black >= 20 &&
+                clipped_print_window(rview, prior, &window))
+                measure = clipped_print_quad(&det->fam, rview, result->id, prior, &window,
+                                             q.final_lv.black, q.final_lv.white, measured);
             else if (!q.cut && ((tiny_sampling_quad(prior, sample, &oblique, 0) && oblique) || outside == 1))
                 measure = measured_tiny_rim(rview, prior, measured, 1);
         } else if (!q.cut && !outside)

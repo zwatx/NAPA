@@ -131,6 +131,17 @@ def test_oblique_rim_split_between_overlapping_fragments(threads) -> None:
     assert (45, 2) in [(hit.tag_id, hit.hamming) for hit in hits]
 
 
+def render_clipped_print(tag_id, corners, blur, kernel, size=128):
+    # Both the template and destination use pixel centres. Downsampling integrates ink coverage.
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
+    marker = cv2.aruco.generateImageMarker(dictionary, tag_id, 128)
+    source = np.float32([[0, 0], [128, 0], [128, 128], [0, 128]]) - 0.5
+    truth = np.asarray(corners)
+    transform = cv2.getPerspectiveTransform(source, np.float32(4 * (truth + 0.5) - 0.5))
+    raster = cv2.warpPerspective(marker, transform, (4 * size, 4 * size), flags=cv2.INTER_NEAREST, borderValue=255)
+    return cv2.GaussianBlur(cv2.resize(raster, (size, size), interpolation=cv2.INTER_AREA), (kernel, kernel), blur)
+
+
 @pytest.mark.parametrize(
     ("tag_id", "corners", "blur", "kernel"),
     [
@@ -143,14 +154,15 @@ def test_oblique_rim_split_between_overlapping_fragments(threads) -> None:
     ],
 )
 def test_visible_print_constrains_projected_corners(tag_id, corners, blur, kernel) -> None:
-    # Both the template and destination use pixel centres. Downsampling integrates ink coverage.
-    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
-    marker = cv2.aruco.generateImageMarker(dictionary, tag_id, 128)
-    source = np.float32([[0, 0], [128, 0], [128, 128], [0, 128]]) - 0.5
-    truth = np.asarray(corners)
-    transform = cv2.getPerspectiveTransform(source, np.float32(4 * (truth + 0.5) - 0.5))
-    raster = cv2.warpPerspective(marker, transform, (512, 512), flags=cv2.INTER_NEAREST, borderValue=255)
-    frame = cv2.GaussianBlur(cv2.resize(raster, (128, 128), interpolation=cv2.INTER_AREA), (kernel, kernel), blur)
+    frame = render_clipped_print(tag_id, corners, blur, kernel)
     (hit,) = NapaDetector(min_tag_px=8).detect(frame)
     assert hit.tag_id == tag_id
-    assert np.linalg.norm(hit.corners - truth, axis=1).max() < 0.30
+    assert np.linalg.norm(hit.corners - corners, axis=1).max() < 0.30
+
+
+def test_large_clipped_print_keeps_native_rim() -> None:
+    truth = [[338.44123, 121.24013], [518.37803, 148.76874], [505.33441, 400.23255], [328.76475, 376.77625]]
+    frame = render_clipped_print(97, truth, 0.30092, 9, size=512)
+    (hit,) = NapaDetector(min_tag_px=8).detect(frame)
+    assert hit.tag_id == 97
+    assert np.linalg.norm(hit.corners - truth, axis=1).max() < 0.2
