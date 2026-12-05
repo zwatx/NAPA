@@ -72,3 +72,11 @@ def test_resolved_invalid_payload_cannot_calibrate_its_own_decode() -> None:
     # The original 6x6 payload differs from the nearest family code in five cells.
     frame = cv2.imread(str(FIXTURES / "invalid-compact.png"), cv2.IMREAD_GRAYSCALE)
     assert NapaDetector(min_tag_px=8).detect(frame) == []
+
+
+def test_clipped_short_side_retains_measured_endpoint() -> None:
+    frame = cv2.imread(str(FIXTURES / "clip-111.png"), cv2.IMREAD_GRAYSCALE)
+    detector = NapaDetector(min_tag_px=8)
+    for turns in range(4):
+        (hit,) = detector.detect(np.rot90(frame, turns))
+        assert (hit.tag_id, hit.hamming) == (111, 0)

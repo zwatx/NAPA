@@ -8655,6 +8655,15 @@ static int brackets_rough_side(const image_view *view, vec2 a, vec2 b, double in
     return 1;
 }
 
+/* A line fit needs three distinct profiles. Check from the visible endpoint
+ * towards the proposed crossing, leaving half a profile clear of the corner. */
+static int visible_profile_span(const image_view *view, vec2 from, vec2 to, double width) {
+    double dx = to.x - from.x, dy = to.y - from.y;
+    double length = vec_length(dx, dy);
+    double span = 2.5 * width;
+    return length >= span && sample_is_observed(view, from.x + span * dx / length, from.y + span * dy / length);
+}
+
 static int supported_affine_corner(const image_view *view, const vec2 q[4], double inner, double outer,
                                    int contrast, double cells, int allow_clipped, vec2 corrected[4]) {
     vec2 residual = {q[0].x + q[2].x - q[1].x - q[3].x, q[0].y + q[2].y - q[1].y - q[3].y};
@@ -8677,7 +8686,9 @@ static int supported_affine_corner(const image_view *view, const vec2 q[4], doub
             vec2 pt = {q[prev].x + q[next].x - q[opp].x, q[prev].y + q[next].y - q[opp].y};
             int vertical = q[clipped].x <= 0 || q[clipped].x >= view->w - 1;
             double tangent = vertical ? fabs(pt.y - q[clipped].y) : fabs(pt.x - q[clipped].x);
-            if (tangent > inner && !sample_is_observed(view, pt.x, pt.y)) {
+            if (tangent > inner && !sample_is_observed(view, pt.x, pt.y) &&
+                visible_profile_span(view, q[prev], pt, inner + outer) &&
+                visible_profile_span(view, q[next], pt, inner + outer)) {
                 memcpy(corrected, q, 4 * sizeof *q);
                 corrected[clipped] = pt;
                 return 1;
