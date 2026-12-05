@@ -10681,7 +10681,7 @@ static int raster_quad(const image_view *im, vec2 q[4], double cells, const edge
 
 /* Each visible crossing of a printed ink edge constrains one coordinate of
  * the inverse homography. Collect the crossings once, in native pixels. */
-enum { CLIP_GRID = 8, CLIP_STEPS = 320 };
+enum { CLIP_GRID = 8, CLIP_STEPS = 320, CLIP_REACH = 8 };
 typedef struct {
     double x, y, strength, line, scale;
     int axis;
@@ -10714,7 +10714,7 @@ static void collect_rim_segment(clipped_rim *rim, int axis, double line, double 
     double normal_scale = ((vertical ? offset.x : offset.y) - z0 - slope * ((vertical ? offset.y : offset.x) - t0)) * 100;
     double scale = fabs(normal_scale);
     if (!(scale > 3 && scale < 300)) return;
-    double width = fmin(8, fmax(2, scale / 15));
+    double width = fmin(CLIP_REACH, fmax(2, scale / 15));
     int polarity = (((normal_scale > 0) == light_before) != view->invert) ? 1 : -1;
     int along = vertical ? view->h : view->w, across = vertical ? view->w : view->h;
     ptrdiff_t dt = vertical ? view->stride : 1, dz = vertical ? 1 : view->stride;
@@ -10760,11 +10760,7 @@ static void collect_rim_segment(clipped_rim *rim, int axis, double line, double 
  * first white cell may sit several cells in when the payload touches the
  * border. Adjacent cells with the same transition share one segment. */
 static void collect_ink_edges(clipped_rim *rim, const int light[64], int axis) {
-    for (int k = 0; k <= CLIP_GRID; k++) {
-        if (k == 0 || k == CLIP_GRID) {
-            collect_rim_segment(rim, axis, k / 8.0, 0, 1, k == 0);
-            continue;
-        }
+    for (int k = 1; k < CLIP_GRID; k++) {
         int signs[8] = {0};
         for (int t = 1; t <= 6; t++) {
             int before = axis ? (k - 1) * 8 + t : t * 8 + k - 1;
@@ -10885,9 +10881,19 @@ static NAPA_NOINLINE int measure_clipped_rim(const image_view *view, const famil
         rim.cy += .25 * seed[k].y;
     }
     if (!partial) return 0;
-    for (int k = 0; k < 4; k++) rim.radius = fmax(rim.radius, fmax(fabs(rim.cx - seed[k].x), fabs(rim.cy - seed[k].y)));
+    double longest2 = 0;
+    for (int k = 0; k < 4; k++) {
+        vec2 a = seed[k], b = seed[(k + 1) & 3];
+        rim.radius = fmax(rim.radius, fmax(fabs(rim.cx - a.x), fabs(rim.cy - a.y)));
+        longest2 = fmax(longest2, (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y));
+    }
     double black = fit->lv.black, white = fit->lv.white;
     if (!(rim.radius > 4 && rim.radius < 128 && white - black >= 20)) return 0;
+    /* If even the narrow dimension spans a full profile per cell, the ordinary
+     * side estimator resolves the rim directly. Interior cell rounding on a
+     * large raster print can otherwise pull the extrapolated corner off it. */
+    double area = signed_area(seed), span = 2 * CLIP_REACH * CLIP_GRID;
+    if (area * area > span * span * longest2) return 0;
     square_to_quad(seed, rim.H);
     int light[64] = {0};
     uint64_t code = family->codes[fit->early.id];
@@ -10911,6 +10917,12 @@ static NAPA_NOINLINE int measure_clipped_rim(const image_view *view, const famil
     rim.contrast = white - black;
     rim.midpoint = .5 * (black + white);
     if (view->invert) rim.midpoint = 255 - rim.midpoint;
+    /* Reserve a native measurement of every visible side before interior
+     * transitions consume the bounded sample buffer. */
+    for (int axis = 0; axis < 2; axis++) {
+        collect_rim_segment(&rim, axis, 0, 0, 1, 1);
+        collect_rim_segment(&rim, axis, 1, 0, 1, 0);
+    }
     collect_ink_edges(&rim, light, 0);
     collect_ink_edges(&rim, light, 1);
     return fit_rim_crossings(&rim, seed, measured);

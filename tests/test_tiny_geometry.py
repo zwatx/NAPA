@@ -178,3 +178,16 @@ def test_clipped_rim_preserves_corner_accuracy(tag_id, corners, blur, limit) -> 
     (hit,) = NapaDetector(min_tag_px=8).detect(frame)
     assert hit.tag_id == tag_id
     assert np.linalg.norm(hit.corners - corners, axis=1).max() <= limit
+
+
+@pytest.mark.parametrize("side", [217, 218, 219])
+def test_large_clipped_print_uses_resolved_outer_edges(side) -> None:
+    # The interior cells round to unequal pixel widths. The visible outer edges remain straight.
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
+    marker = cv2.aruco.generateImageMarker(dictionary, 37, 8)
+    frame = np.full((320, 320), 235, np.uint8)
+    frame[48 : 48 + side, : side - 3] = cv2.resize(marker, (side, side), interpolation=cv2.INTER_NEAREST_EXACT)[:, 3:]
+    truth = np.array([[-3.5, 47.5], [side - 3.5, 47.5], [side - 3.5, side + 47.5], [-3.5, side + 47.5]])
+    (hit,) = NapaDetector(min_tag_px=8).detect(frame)
+    assert hit.tag_id == 37
+    assert np.linalg.norm(hit.corners - truth, axis=1).max() < 0.5
