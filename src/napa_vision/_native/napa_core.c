@@ -7174,6 +7174,26 @@ typedef enum {
     SAMPLE_INTERNAL_ROUGH
 } sampled_allowance;
 
+/* Two adjacent light cells on any side interrupt the rough black outline. An
+ * isolated light sample can be a corner or a local reflection; a gap leaves
+ * an over-budget whole too uncertain to displace independently fitted pieces. */
+static int border_has_gap(const family_layout *L, const double *grid, double threshold) {
+    const int width = L->width, stride = L->grid;
+    const int starts[4] = {0, (width - 1) * stride, 0, width - 1};
+    const int steps[4] = {1, 1, stride, stride};
+    grid += L->outer * (stride + 1);
+    for (int side = 0; side < 4; side++) {
+        const double *p = grid + starts[side];
+        int light = p[0] >= threshold;
+        for (int i = 1; i < width; i++) {
+            int next = p[i * steps[side]] >= threshold;
+            if (light && next) return 1;
+            light = next;
+        }
+    }
+    return 0;
+}
+
 /* Decode the tag inside quad q (reordered in place to a consistent winding). `slack` loosens the
  * border and Hamming limits, for a cheap early decode on unrefined corners. Optionally reports each
  * side's border level (side_level), the tag's black and white levels, and its matched code in q's
@@ -7344,8 +7364,12 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     if (allowance == SAMPLE_INTERNAL_ROUGH && params->min_tag_px >= 16 && soft < L->recommended_hamming &&
         signed_area(q) >= 4.0 * W * W)
         soft = L->recommended_hamming;
-    int best = 64;
-    int bi = nearest_code(det, code, (slack ? soft : max_hamming) + slack, &best);
+    const int limit = (slack ? soft : max_hamming) + slack;
+    const int repair = allowance == SAMPLE_PROVISIONAL_REPAIR && !guarded && L->recommended_hamming > max_hamming;
+    int hard_distance = 64;
+    int hard = nearest_code(det, code, repair ? L->recommended_hamming + slack : limit, &hard_distance);
+    int best = hard_distance;
+    int bi = best <= limit ? hard : -1;
     if (bi < 0 && slack == 0 && params->sharpening_x100 > 0 && L->piece_hamming >= 0) {
         /* Sharpening can flip a cell that read correctly before it. Only an exact code counts here: a corrected one
          * would raise the chance of a false match for a very small gain. Families with short codes don't retry. */
@@ -7372,8 +7396,11 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         }
     }
     /* A wider match may guide a border repair only after the ordinary read has had priority. */
-    if (bi < 0 && allowance == SAMPLE_PROVISIONAL_REPAIR && L->recommended_hamming > max_hamming && !guarded && (!slack || dark == 4 * (W - 1)))
-        bi = nearest_code(det, code, L->recommended_hamming + slack, &best);
+    if (bi < 0 && repair && hard >= 0 && (!slack || dark == 4 * (W - 1) ||
+        !border_has_gap(L, params->sharpening_x100 > 0 ? unsharpened : grid, 0.5 * (black + white)))) {
+        bi = hard;
+        best = hard_distance;
+    }
     /* Ignore settings with no match. All settings that match must agree on
      * the code and orientation. Retain the read with the fewest corrections. */
     if (guarded && (bi < 0 || best > 0)) {

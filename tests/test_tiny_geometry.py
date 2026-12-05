@@ -230,3 +230,16 @@ def test_internally_exact_candidate_retains_rough_read(limit) -> None:
     frame = np.pad(crop, 172, constant_values=240)
     hits = NapaDetector(max_hamming=limit).detect(frame)
     assert (8, 0) in [(hit.tag_id, hit.hamming) for hit in hits]
+
+
+@pytest.mark.parametrize(
+    ("fixture", "pad", "limit", "tag_id", "bits"),
+    [("basler-rough-14.png", 32, 1, 14, 1), ("locus-split-4.png", 0, 0, 4, 0)],
+)
+def test_strict_rough_read_preserves_supported_rims(fixture, pad, limit, tag_id, bits) -> None:
+    # An isolated bright edge sample still supports the Basler outline. The
+    # contiguous gap on Locus leaves the independently fitted split piece eligible.
+    crop = cv2.imread(str(FIXTURES / fixture), cv2.IMREAD_GRAYSCALE)
+    frame = np.pad(crop, pad, constant_values=160)
+    hits = NapaDetector(max_hamming=limit).detect(frame)
+    assert (tag_id, bits) in [(hit.tag_id, hit.hamming) for hit in hits]
