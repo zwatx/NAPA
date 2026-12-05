@@ -10667,7 +10667,9 @@ static int raster_quad(const image_view *im, vec2 q[4], double cells, const edge
  * levels and optical blur along with the projective grid. */
 enum { CLIP_WIDTH = 256, CLIP_RADIUS = 6, CLIP_ROWS = 2 * CLIP_RADIUS + 1 };
 typedef struct {
-    vec2 a, b;
+    vec2 start;
+    double min_y, max_y, slope;
+    float sign;
 } print_edge;
 
 static int project_print_edges(const family_layout *family, int id, const double H[9], print_edge edges[144]) {
@@ -10688,8 +10690,12 @@ static int project_print_edges(const family_layout *family, int id, const double
                          lattice[row][col - 1]};
             int neighbour[4] = {light[row - 1][col], light[row][col + 1], light[row + 1][col],
                                 light[row][col - 1]};
-            for (int k = 0; k < 4; k++)
-                if (neighbour[k]) edges[n++] = (print_edge){p[k], p[(k + 1) & 3]};
+            for (int k = 0; k < 4; k++) {
+                vec2 a = p[k], b = p[(k + 1) & 3];
+                if (!neighbour[k] || a.y == b.y) continue;
+                edges[n++] = (print_edge){a, fmin(a.y, b.y), fmax(a.y, b.y),
+                                          (b.x - a.x) / (b.y - a.y), b.y > a.y ? -.125f : .125f};
+            }
         }
     return n;
 }
@@ -10700,15 +10706,13 @@ static void clipped_print_row(const print_edge *edges, int n, int x0, int y, int
                               int radius, float out[]) {
     float delta[CLIP_WIDTH + 1] = {0}, ink[CLIP_WIDTH];
     for (int i = 0; i < n; i++) {
-        vec2 a = edges[i].a, b = edges[i].b;
-        double lo = fmin(a.y, b.y), hi = fmax(a.y, b.y);
-        if (lo == hi || lo >= y + .5 || hi <= y - .5) continue;
-        double slope = (b.x - a.x) / (b.y - a.y);
+        const print_edge *edge = &edges[i];
+        if (edge->min_y >= y + .5 || edge->max_y <= y - .5) continue;
         for (int j = 0; j < 8; j++) {
             double sy = y + (j + .5) / 8 - .5;
-            if (sy < lo || sy >= hi) continue;
-            double pos = a.x + (sy - a.y) * slope - x0 + .5;
-            float sign = b.y > a.y ? -.125f : .125f;
+            if (sy < edge->min_y || sy >= edge->max_y) continue;
+            double pos = edge->start.x + (sy - edge->start.y) * edge->slope - x0 + .5;
+            float sign = edge->sign;
             if (pos < 0)
                 delta[0] += sign;
             else if (pos < width) {
@@ -10778,12 +10782,16 @@ static NAPA_NOINLINE int clipped_print_quad(const family_layout *family, const i
             norm += 2 * kernel[k];
         }
         for (int k = 0; k <= radius; k++) kernel[k] /= norm;
+        double weights[CLIP_ROWS];
+        for (int k = -radius; k <= radius; k++) weights[k + radius] = kernel[abs(k)];
         float rows[CLIP_ROWS][CLIP_WIDTH];
         double eq[8][9] = {{0}}, photo[3][4] = {{0}}, cost = 0;
         int count = 0;
         for (int j = 0; j < last - y0 + 1 + 2 * radius; j++) {
             clipped_print_row(edges, n, x0, y0 + j - radius, width, kernel, radius, rows[j % CLIP_ROWS]);
             if (j < 2 * radius) continue;
+            const float *convolution[CLIP_ROWS];
+            for (int k = 0; k <= 2 * radius; k++) convolution[k] = rows[(j - 2 * radius + k) % CLIP_ROWS];
             int y = y0 + j - 2 * radius;
             for (int col = CLIP_RADIUS; col < width - CLIP_RADIUS; col++) {
                 int x = x0 + col;
@@ -10794,8 +10802,7 @@ static NAPA_NOINLINE int clipped_print_quad(const family_layout *family, const i
                        v = (ax * (y - H[5]) - ay * (x - H[2])) / det;
                 if (!(u >= -.125 && u <= 1.125 && v >= -.125 && v <= 1.125)) continue;
                 double ink = 0;
-                for (int k = -radius; k <= radius; k++)
-                    ink += kernel[abs(k)] * rows[(j - radius + k) % CLIP_ROWS][col];
+                for (int k = 0; k <= 2 * radius; k++) ink += weights[k] * convolution[k][col];
                 const uint8_t *p = im->p + (size_t)y * im->stride + x;
                 ptrdiff_t stride = im->stride;
                 int sign = im->invert ? -1 : 1;
@@ -10808,14 +10815,16 @@ static NAPA_NOINLINE int clipped_print_quad(const family_layout *family, const i
                              p[-stride - 1]);
                 double lap = sign * (p[1] + p[-1] + p[stride] + p[-stride] - 4 * p[0]);
                 double residual = (im->invert ? 255 - p[0] : p[0]) - (white + (black - white) * ink);
-                double z = 1 / (1 + H[6] * u + H[7] * v);
-                gx *= -z;
-                gy *= -z;
-                double gz = -(gx * x + gy * y);
-                double a[9] = {gx * u, gx * v, gx, gy * u, gy * v, gy, gz * u, gz * v, residual};
+                if (gx != 0 || gy != 0) {
+                    double z = 1 / (1 + H[6] * u + H[7] * v);
+                    gx *= -z;
+                    gy *= -z;
+                    double gz = -(gx * x + gy * y);
+                    double a[9] = {gx * u, gx * v, gx, gy * u, gy * v, gy, gz * u, gz * v, residual};
+                    for (int r = 0; r < 8; r++)
+                        for (int c = r; c < 9; c++) eq[r][c] += a[r] * a[c];
+                }
                 double b[4] = {ink, 1 - ink, sigma * lap, residual};
-                for (int r = 0; r < 8; r++)
-                    for (int c = r; c < 9; c++) eq[r][c] += a[r] * a[c];
                 for (int r = 0; r < 3; r++)
                     for (int c = r; c < 4; c++) photo[r][c] += b[r] * b[c];
                 cost += residual * residual;
