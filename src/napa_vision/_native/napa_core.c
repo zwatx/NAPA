@@ -7195,27 +7195,42 @@ static NAPA_NOINLINE int read_compact_raster(const image_view *im, const vec2 q[
     if (w < 8 || h < 8 || w > 24 || h > 24 || x0 < 1 || y0 < 1 || x1 >= im->w - 1 || y1 >= im->h - 1) return 0;
     uint32_t rows[24], columns_changed = 0, rows_changed = 0;
     const uint8_t *p = im->p + (size_t)y0 * im->stride + x0;
-    int mask = im->invert ? 255 : 0, black = p[0], white = -1;
-    if ((black ^ mask) >= threshold) return 0;
+    const int mask = im->invert ? 255 : 0;
+    int ink_min = 255, ink_max = 0, paper_min = 256, paper_max = 0;
+    int quiet_min = 255;
+    const int cutoff = (int)threshold;
     for (int y = 0; y < h; y++, p += im->stride) {
-        if (p[0] != black || p[w - 1] != black ||
-            (p[-1] ^ mask) - (black ^ mask) < contrast || (p[w] ^ mask) - (black ^ mask) < contrast) return 0;
+        if ((p[0] ^ mask) > cutoff || (p[w - 1] ^ mask) > cutoff) return 0;
+        int left = p[-1] ^ mask, right = p[w] ^ mask;
+        if (left < quiet_min) quiet_min = left;
+        if (right < quiet_min) quiet_min = right;
+        if (quiet_min - (p[0] ^ mask) < contrast) return 0;
         uint32_t row = 0;
         for (int x = 0; x < w; x++) {
-            if (p[x] == black) continue;
-            if (white < 0) white = p[x];
-            if (p[x] != white) return 0;
-            row |= 1u << x;
+            int v = p[x] ^ mask;
+            if (v <= cutoff) {
+                if (v < ink_min) ink_min = v;
+                if (v > ink_max) ink_max = v;
+            } else {
+                if (v < paper_min) paper_min = v;
+                if (v > paper_max) paper_max = v;
+                row |= 1u << x;
+            }
         }
         rows[y] = row;
         if (y && row != rows[y - 1]) rows_changed |= 1u << y;
         columns_changed |= row ^ (row << 1);
     }
-    if (rows[0] || rows[h - 1] || white < 0 || (white ^ mask) <= threshold) return 0;
+    /* Each level's spread must be below the contrast floor, and the gap
+     * between them must still exceed both spreads together. */
+    int ink_spread = ink_max - ink_min, paper_spread = paper_max - paper_min;
+    if (rows[0] || rows[h - 1] || paper_min > 255 || quiet_min - ink_max < contrast ||
+        ink_spread > contrast || paper_spread > contrast ||
+        paper_min - ink_max <= ink_spread + paper_spread) return 0;
     const uint8_t *top = im->p + (size_t)(y0 - 1) * im->stride + x0;
     const uint8_t *bottom = im->p + (size_t)(y1 + 1) * im->stride + x0;
     for (int x = 0; x < w; x++)
-        if ((top[x] ^ mask) - (black ^ mask) < contrast || (bottom[x] ^ mask) - (black ^ mask) < contrast) return 0;
+        if ((top[x] ^ mask) - ink_max < contrast || (bottom[x] ^ mask) - ink_max < contrast) return 0;
     for (int i = 0; i < 4; i++) {
         bounds[i].x = q[i].x < 0.5 * (x0 + x1) ? x0 - 0.5 : x1 + 0.5;
         bounds[i].y = q[i].y < 0.5 * (y0 + y1) ? y0 - 0.5 : y1 + 0.5;
@@ -7227,7 +7242,7 @@ static NAPA_NOINLINE int read_compact_raster(const image_view *im, const vec2 q[
         int x = vertical ? r : c, y = vertical ? c : r;
         if ((vertical ? q[3].x : q[1].x) < q[0].x) x = 7 - x;
         if ((vertical ? q[1].y : q[3].y) < q[0].y) y = 7 - y;
-        grid[8 * r + c] = ((rows[ys[y]] & (1u << xs[x])) ? white : black) ^ mask;
+        grid[8 * r + c] = im->p[(size_t)(y0 + ys[y]) * im->stride + x0 + xs[x]] ^ mask;
     }
     return 1;
 }
@@ -7310,6 +7325,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
                                edge_levels *levels, uint64_t *code_out, const uint64_t *prior, int weak, sampled_allowance allowance) {
     const family_layout *L = &det->fam;
     const int W = L->width, o = L->outer, G = L->grid;
+    if (levels != NULL) levels->compact_grid = 0;
     if (signed_area(q) < 0) {
         vec2 t = q[1];
         q[1] = q[3];
@@ -7489,13 +7505,22 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     if (allowance == SAMPLE_INTERNAL_ROUGH && params->min_tag_px >= 16 && soft < L->recommended_hamming &&
         signed_area(q) >= 4.0 * W * W)
         soft = L->recommended_hamming;
+    /* The raster proves a complete dark border and a unique word. Apply
+     * final correction rules now. An internally exact undersized proposal
+     * may carry a one-bit read to the caller's small-tag policy check. */
+    const int final_raster = raster && !im->lens && !det->has_camera_gamma;
+    if (final_raster) {
+        if (slack && allowance == SAMPLE_INTERNAL_ROUGH && max_hamming == 0) max_hamming = 1;
+        slack = 0;
+        soft = max_hamming;
+    }
     const int limit = (slack ? soft : max_hamming) + slack;
     const int repair = allowance == SAMPLE_PROVISIONAL_REPAIR && !guarded && L->recommended_hamming > max_hamming;
     int hard_distance = 64;
     int hard = nearest_code(det, code, repair ? L->recommended_hamming + slack : limit, &hard_distance);
     int best = hard_distance;
     int bi = best <= limit ? hard : -1;
-    if (bi < 0 && slack == 0 && params->sharpening_x100 > 0 && L->piece_hamming >= 0) {
+    if (bi < 0 && !raster && slack == 0 && params->sharpening_x100 > 0 && L->piece_hamming >= 0) {
         /* Sharpening can flip a cell that read correctly before it. Only an exact code counts here: a corrected one
          * would raise the chance of a false match for a very small gain. Families with short codes don't retry. */
         uint64_t unsharpened_code = 0;
@@ -12469,6 +12494,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
     int reserved = decode_sampled_quad(det, view, probe, decode_params, 2, &fit->early, NULL,
                                        &fit->lv, &fit->early_code, NULL, 0,
                                        lookahead ? SAMPLE_PROVISIONAL_REPAIR : rough_allowance);
+    if (!view->lens && !det->has_camera_gamma && fit->lv.compact_grid == COMPACT_GRID_RASTER) return reserved;
     if (reserved) {
         if (!lookahead || fit->early.hamming <= ordinary + 2) return 1;
         reserve = *fit;
@@ -12491,6 +12517,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
                 fit->edge_w = grown_width, fit->reach = 2.0, fit->frame_sides = 0;
                 return 1;
             }
+            if (!view->lens && !det->has_camera_gamma && fit->lv.compact_grid == COMPACT_GRID_RASTER) return 0;
         }
     }
     double perim = 0;
@@ -12567,10 +12594,10 @@ static int decode_and_refine(napa_detector *det, const image_view *view, const d
     PROF_MARK(PROF_DECODE1);
     if (!out->decoded) return 0;
     /* These four borders and all payload transitions were located on the
-     * native lattice. An exact read already used the measured final corners. */
-    if (!view->lens && !det->has_camera_gamma && fit->lv.compact_grid == COMPACT_GRID_RASTER && fit->early.hamming == 0) {
+     * native lattice. The word and corners already passed final validation. */
+    if (!view->lens && !det->has_camera_gamma && fit->lv.compact_grid == COMPACT_GRID_RASTER) {
         out->refined = REFINE_ACCEPTED;
-        out->confirmed_one_bit = 0;
+        out->confirmed_one_bit = small_tag_one_bit(det, policy->params, &fit->early);
         out->d = fit->early;
         return 0;
     }

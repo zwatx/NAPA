@@ -35,6 +35,29 @@ def test_compact_integer_raster(turns: int, side: int) -> None:
 
 
 @pytest.mark.parametrize(
+    ("flips", "limit", "expected"),
+    [
+        ((), 0, [(42, 0)]),
+        ((0,), 0, []),
+        ((0,), 1, [(42, 1)]),
+        ((0, 1, 2), 3, [(42, 3)]),
+        ((0, 15, 30), 3, []),
+        ((0, 7, 14, 21, 28), 3, []),
+    ],
+)
+def test_near_binary_raster_obeys_final_correction_rules(flips, limit, expected):
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
+    cells = cv2.aruco.generateImageMarker(dictionary, 42, 8)
+    for bit in flips:
+        cells[1 + bit // 6, 1 + bit % 6] ^= 255
+    marker = cv2.resize(cells, (11, 11), interpolation=cv2.INTER_NEAREST)
+    marker[1, 0] = 1
+    frame = np.pad(marker, 25, constant_values=239)
+    hits = NapaDetector(min_tag_px=8, max_hamming=limit).detect(frame)
+    assert [(hit.tag_id, hit.hamming) for hit in hits] == expected
+
+
+@pytest.mark.parametrize(
     ("tag_id", "truth", "limit"),
     [
         (246, [[66.5678, 89.3417], [58.2621, 57.9229], [64.0175, 8.6135], [72.7201, 39.9906]], 1.9),

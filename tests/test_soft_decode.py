@@ -67,7 +67,9 @@ def test_soft_tags_are_marked_and_are_not_exact_matches() -> None:
     assert all(o.hamming is not None for o in found if not o.soft_decoded)
 
 
-@pytest.mark.parametrize("options", [{}, RECOVERY, {"min_tag_px": 8}, {"min_tag_px": 16}, {"min_tag_px": 22, "recover_shadows": False}])
+@pytest.mark.parametrize(
+    "options", [{}, RECOVERY, {"min_tag_px": 8}, {"min_tag_px": 16}, {"min_tag_px": 22, "recover_shadows": False}]
+)
 def test_ordinary_results_come_first_and_are_unchanged(options: dict) -> None:
     image, _ = _tiny_tags(103, 3, side=14)
     plain = NapaDetector(max_detections=64, **options).detect(image)
