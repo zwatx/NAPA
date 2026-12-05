@@ -7069,8 +7069,8 @@ static void estimate_axis_fractions(compact_axis *along, const compact_axis *acr
 
 /* First-pass payload bits only, on compact axis-aligned grids with mixed pixels.
  * Corners stay fixed. Dictionary, Hamming and border checks still decide acceptance. */
-static NAPA_NOINLINE int aligned_payload(const image_view *im, const vec2 q[4], double grid[64],
-                                           double threshold, double white, int contrast) {
+static NAPA_NOINLINE int aligned_payload(const image_view *im, const vec2 q[4], const vec2 measured[4],
+                                         double grid[64], double threshold, double rim_ink, double white, int contrast) {
     int vertical = q[0].x == q[1].x;
     if (vertical ? (q[0].y != q[3].y || q[2].x != q[3].x || q[1].y != q[2].y)
                  : (q[0].y != q[1].y || q[0].x != q[3].x || q[2].y != q[3].y || q[1].x != q[2].x)) return 0;
@@ -7105,6 +7105,18 @@ static NAPA_NOINLINE int aligned_payload(const image_view *im, const vec2 q[4], 
         }
     }
     if (!mixed) return 0;
+
+    /* Pooling a tilted rim can erase a change of pixel phase along an edge.
+     * Trust that approximation only if the payload threshold is consistent
+     * with a half-ink mixture: allow one mixed-pixel band above the interior
+     * midpoint, or the higher ink estimate from a rim contaminated by paper. */
+    double upper_midpoint = 0.5 * (white + fmax(black + 2 * band, rim_ink));
+    if (threshold > upper_midpoint) {
+        for (int i = 0; i < 4; i++) {
+            vec2 a = measured[i], b = measured[(i + 1) % 4];
+            if (fmin(fabs(a.x - b.x), fabs(a.y - b.y)) > 0.5) return 0;
+        }
+    }
 
     double bits[64] = {0}; /* the eight-cell print has a one-cell black border */
     for (int y = 1; y < 7; y++)
@@ -7506,7 +7518,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     else if (unresolved && !raster)
         thr = payload_midpoint(L, grid, thr, !oblique);
     int aligned = !raster && slack && unresolved && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
-                  aligned_payload(im, sample_quad, grid, thr, white, params->min_contrast);
+                  aligned_payload(im, sample_quad, q, grid, thr, black, white, params->min_contrast);
     if (levels != NULL) levels->compact_grid = raster ? COMPACT_GRID_RASTER : aligned ? COMPACT_GRID_SHARED : 0;
     uint64_t code = 0;
     for (int k = 0; k < L->nbits; k++) code = (code << 1) | (grid[L->cell[k]] > thr ? 1u : 0u);

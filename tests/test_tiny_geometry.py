@@ -301,3 +301,11 @@ def test_strict_rough_read_preserves_supported_rims(fixture, pad, limit, tag_id,
     frame = np.pad(crop, pad, constant_values=160)
     hits = NapaDetector(max_hamming=limit).detect(frame)
     assert (tag_id, bits) in [(hit.tag_id, hit.hamming) for hit in hits]
+
+
+@pytest.mark.parametrize(("row", "tag_id", "hamming"), [(0, 46, 1), (1, 46, 2), (2, 46, 1), (3, 15, 0)])
+def test_compact_payload_on_tilted_field_rims(row, tag_id, hamming) -> None:
+    # Independent 24x24 crops from GoPro frames 402, 826, 1192 and RF-test frame 239.
+    tiles = cv2.imread(str(FIXTURES / "compact-mixed-rims.png"), cv2.IMREAD_GRAYSCALE)
+    (hit,) = NapaDetector(min_tag_px=8).detect(tiles[row * 24 : (row + 1) * 24])
+    assert (hit.tag_id, hit.hamming) == (tag_id, hamming)
