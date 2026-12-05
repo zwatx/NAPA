@@ -6471,7 +6471,8 @@ static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 meas
  * normal equations locally: each centre couples only to its eight neighbours.
  * The ordinary interpolated read seeds cells without enough native support. */
 static NAPA_NOINLINE void unmix_tiny_payload(const image_view *im, const double H[9], double grid[64],
-                                             int compact, double black, double *binary_threshold) {
+                                             int compact, double black, double white, const family_layout *family,
+                                             const uint64_t *measured_code, double *binary_threshold) {
     vec2 a = project(H, 0.5, 0), b = project(H, 0.5, 1);
     vec2 c = project(H, 0, 0.5), d = project(H, 1, 0.5);
     double dv = (b.x-a.x)*(b.x-a.x) + (b.y-a.y)*(b.y-a.y);
@@ -6545,6 +6546,20 @@ static NAPA_NOINLINE void unmix_tiny_payload(const image_view *im, const double 
         for (int k = 0; k < 64; k++) {
             ink = fmin(ink, grid[k]);
             paper = fmax(paper, grid[k]);
+        }
+        /* A single unmixed cell can overshoot the paper brightness. When raw
+         * preliminary bits are available, use the brighter of the quiet ring
+         * and the mean radiance of the cells originally read as white. */
+        if (measured_code != NULL) {
+            double sum = 0;
+            int count = 0;
+            for (int k = 0; k < family->nbits; k++) {
+                if ((*measured_code >> (family->nbits - 1 - k)) & 1u) {
+                    sum += grid[family->cell[k]];
+                    count++;
+                }
+            }
+            if (count > 0) paper = fmax(white, sum / count);
         }
         *binary_threshold = 0.5 * (ink + paper);
         for (int k = 0; k < 64; k++) grid[k] = grid[k] > *binary_threshold ? paper : ink;
@@ -6862,7 +6877,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     if (unresolved && !calibrated) {
         int confirm = weak && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
                       det->recovery_support == NULL;
-        unmix_tiny_payload(im, H, grid, !oblique, black, confirm ? &binary_threshold : NULL);
+        unmix_tiny_payload(im, H, grid, !oblique, black, white, L, prior, confirm ? &binary_threshold : NULL);
     }
     /* Sharpen the cell samples, as upstream AprilTag does, to undo blur between neighbouring cells. */
     double unsharpened[256];
