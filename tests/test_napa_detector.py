@@ -60,6 +60,23 @@ def test_reads_a_tiny_rotated_tag_after_pixel_averaging() -> None:
     np.testing.assert_allclose(observation.corners, (corners + 0.5) / 8 - 0.5, atol=0.5)
 
 
+@pytest.mark.parametrize("rotate", [False, True])
+def test_reads_a_sheared_tag_with_a_narrow_border(rotate: bool) -> None:
+    marker = cv2.aruco.generateImageMarker(DICTIONARY, 37, 128)
+    source = np.float32([[0, 0], [128, 0], [128, 128], [0, 128]]) - 0.5
+    corners = np.float32([[60, 30], [72, 70], [72, 170], [60, 130]])
+    # Render at four samples per axis so each native pixel integrates the sheared cells.
+    transform = cv2.getPerspectiveTransform(source, (corners + 0.5) * 4 - 0.5)
+    fine = cv2.warpPerspective(marker, transform, (640, 800), flags=cv2.INTER_NEAREST, borderValue=255)
+    frame = cv2.resize(fine, (160, 200), interpolation=cv2.INTER_AREA)
+    if rotate:
+        corners = np.column_stack((corners[:, 1], frame.shape[1] - 1 - corners[:, 0]))
+        frame = np.rot90(frame)
+    (observation,) = NapaDetector(min_tag_px=8).detect(frame)
+    assert (observation.tag_id, observation.hamming) == (37, 0)
+    np.testing.assert_allclose(observation.corners, corners, atol=0.75)
+
+
 def test_accepts_colour_and_strided_frames() -> None:
     image, corners = _scene(5, 100)
     bgr = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
