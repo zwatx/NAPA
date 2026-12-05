@@ -42,3 +42,11 @@ def test_compact_print_at_one_native_pixel_per_cell(tag_id: int) -> None:
     # Lossless 32x32 crops from the first two ICRA-forward frames.
     frame = cv2.imread(str(FIXTURES / f"icra-{tag_id}.png"), cv2.IMREAD_GRAYSCALE)
     assert tag_id in [hit.tag_id for hit in NapaDetector(min_tag_px=8).detect(frame)]
+
+
+@pytest.mark.parametrize(("row", "tag_id"), list(enumerate([159, 112, 0, 44, 90, 50, 33])))
+def test_refined_compact_read_preserves_payload(row: int, tag_id: int) -> None:
+    # Each 32x32 tile is an independent lossless ICRA-forward crop.
+    tiles = cv2.imread(str(FIXTURES / "compact-refined.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(min_tag_px=8).detect(tiles[32 * row : 32 * (row + 1)])
+    assert tag_id in [hit.tag_id for hit in hits]
