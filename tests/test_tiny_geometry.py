@@ -129,3 +129,46 @@ def test_oblique_rim_split_between_overlapping_fragments(threads) -> None:
     frame = cv2.imread(str(FIXTURES / "oblique-fragment-pair.png"), cv2.IMREAD_GRAYSCALE)
     hits = NapaDetector(threads=threads).detect(frame)
     assert (45, 2) in [(hit.tag_id, hit.hamming) for hit in hits]
+
+
+def render_clipped_print(tag_id, corners, blur):
+    # Both the template and destination use pixel centres. Downsampling integrates ink coverage.
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
+    marker = cv2.aruco.generateImageMarker(dictionary, tag_id, 128)
+    source = np.float32([[0, 0], [128, 0], [128, 128], [0, 128]]) - 0.5
+    truth = np.asarray(corners)
+    transform = cv2.getPerspectiveTransform(source, np.float32(4 * (truth + 0.5) - 0.5))
+    raster = cv2.warpPerspective(marker, transform, (512, 512), flags=cv2.INTER_NEAREST, borderValue=255)
+    return cv2.GaussianBlur(cv2.resize(raster, (128, 128), interpolation=cv2.INTER_AREA), (5, 5), blur)
+
+
+@pytest.mark.parametrize(
+    ("tag_id", "corners", "blur", "limit"),
+    [
+        (
+            20,
+            [[108.13177, 39.61885], [146.34170, 61.89076], [25.78416, 60.29807], [-12.52506, 38.02111]],
+            0.85494,
+            3.18,
+        ),
+        (
+            228,
+            [[68.15905, 65.79051], [105.02175, 78.14600], [21.61096, 103.78589], [-12.69704, 91.63937]],
+            0.76691,
+            3.736,
+        ),
+        (
+            458,
+            [[47.80233, -8.00041], [62.54094, 12.05359], [74.21763, 114.49787], [58.52037, 95.26284]],
+            0.66364,
+            9.139,
+        ),
+        (72, [[44.22250, -1.29985], [71.25716, 35.30092], [30.92854, 40.12748], [4.85492, 3.38330]], 1.20876, 2.201),
+    ],
+)
+def test_clipped_rim_preserves_corner_accuracy(tag_id, corners, blur, limit) -> None:
+    # Each limit allows half a native pixel beyond the reference detector's worst corner.
+    frame = render_clipped_print(tag_id, corners, blur)
+    (hit,) = NapaDetector(min_tag_px=8).detect(frame)
+    assert hit.tag_id == tag_id
+    assert np.linalg.norm(hit.corners - corners, axis=1).max() <= limit

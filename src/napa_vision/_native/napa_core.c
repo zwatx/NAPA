@@ -5186,8 +5186,26 @@ retake:
             width_sum = side_width_sum, width_n = side_width_n; /* this side's few edge points aren't its edge */
             /* Only a caller that tracks the mark (and so measures the side later) may use the frame edge. */
             /* A frame boundary is in pixels, not the lens fit's tangent plane. */
-            if (use_lens || frame_sides == NULL || !frame_side(im, a, b, r_out, &lx[k], &ly[k], &dx[k], &dy[k])) return 0;
-            *frame_sides |= 1 << k;
+            if (use_lens || frame_sides == NULL) return 0;
+            if (frame_side(im, a, b, r_out, &lx[k], &ly[k], &dx[k], &dy[k])) {
+                *frame_sides |= 1 << k;
+            } else {
+                /* A projected vertex, or an outline spanning the entire frame,
+                 * can leave fewer than three observations on a real ink edge.
+                 * Keep its seed direction through a measured point if available.
+                 * A component ending at just one frame corner can still restore
+                 * its clipped extreme from the other contour points. */
+                if (!outermost || !clipped_seed || (inside_frame(im, a) && inside_frame(im, b))) return 0;
+                int projected = 0, left = 0, right = 0, top = 0, bottom = 0;
+                for (int j = 0; j < 4; j++) {
+                    projected |= !sample_is_observed(im, in[j].x, in[j].y);
+                    left |= in[j].x <= 0; right |= in[j].x >= w - 1;
+                    top |= in[j].y <= 0; bottom |= in[j].y >= h - 1;
+                }
+                if (!projected && !(left && right) && !(top && bottom)) return 0;
+                lx[k] = good ? px[0] : a.x; ly[k] = good ? py[0] : a.y;
+                dx[k] = ex; dy[k] = ey;
+            }
             if (coarse) slx[k] = lx[k], sly[k] = ly[k], sdx[k] = dx[k], sdy[k] = dy[k];
             clx[k] = lx[k], cly[k] = ly[k], cdx[k] = dx[k], cdy[k] = dy[k];
             curves[k].qualified = 0, samples.n[k] = crossing_samples.n[k] = 0;
@@ -5324,7 +5342,12 @@ retake:
             if (!lens_from_plane(&lens_view, out[k].x, out[k].y, &out[k])) return 0;
         }
         double mv = fabs(out[k].x - in[k].x) + fabs(out[k].y - in[k].y);
-        if (mv > 4.0 * reach + 2.0) return 0;
+        if (mv > 4.0 * reach + 2.0) {
+            if (!outermost || !clipped_seed || sample_is_observed(im, in[k].x, in[k].y)) return 0;
+            /* Extrapolating a short visible span can move the intersection far
+             * outside the sensor. Keep the proposed vertex for the initial read. */
+            out[k] = in[k];
+        }
     }
     if (coarse) {
         vec2 strong[4];
@@ -10656,10 +10679,257 @@ static int raster_quad(const image_view *im, vec2 q[4], double cells, const edge
     return 1;
 }
 
+/* Each visible crossing of a printed ink edge constrains one coordinate of
+ * the inverse homography. Collect the crossings once, in native pixels. */
+enum { CLIP_GRID = 8, CLIP_STEPS = 320 };
+typedef struct {
+    double x, y, strength, line, scale;
+    int axis;
+} rim_crossing;
+
+typedef struct {
+    const image_view *view;
+    double H[9], cx, cy, radius, midpoint, contrast;
+    rim_crossing points[CLIP_STEPS];
+    int count;
+} clipped_rim;
+
+static vec2 rim_position(const clipped_rim *rim, int axis, double line, double along) {
+    return project(rim->H, axis ? along : line, axis ? line : along);
+}
+
+/* Scan across the edge at integer rows or columns, whichever is closer to
+ * perpendicular. Keep the nearest native level crossing with the expected
+ * polarity and a gradient consistent with the direction of this segment. */
+static void collect_rim_segment(clipped_rim *rim, int axis, double line, double from, double to, int light_before) {
+    const image_view *view = rim->view;
+    vec2 a = rim_position(rim, axis, line, from), b = rim_position(rim, axis, line, to);
+    int vertical = fabs(b.y - a.y) > fabs(b.x - a.x);
+    double t0 = vertical ? a.y : a.x, t1 = vertical ? b.y : b.x;
+    double z0 = vertical ? a.x : a.y, z1 = vertical ? b.x : b.y;
+    double length = fabs(t1 - t0);
+    if (!(length > 1.5 && length < 256)) return;
+    double slope = (z1 - z0) / (t1 - t0);
+    vec2 offset = rim_position(rim, axis, line + .01, (from + to) * .5);
+    double normal_scale = ((vertical ? offset.x : offset.y) - z0 - slope * ((vertical ? offset.y : offset.x) - t0)) * 100;
+    double scale = fabs(normal_scale);
+    if (!(scale > 3 && scale < 300)) return;
+    double width = fmin(8, fmax(2, scale / 15));
+    int polarity = (((normal_scale > 0) == light_before) != view->invert) ? 1 : -1;
+    int along = vertical ? view->h : view->w, across = vertical ? view->w : view->h;
+    ptrdiff_t dt = vertical ? view->stride : 1, dz = vertical ? 1 : view->stride;
+    /* Close to a corner, two blurred edges contribute to the same gradient. */
+    double trim = fmin(length * .28, 1.7);
+    double first = fmax(1, ceil(fmin(t0, t1) + trim)), last = fmin(along - 2, floor(fmax(t0, t1) - trim));
+    if (!(first <= last)) return;
+    int span = (int)(last - first), step = 1 + span / 24;
+    for (int i = 0; i <= span; i += step) {
+        int t = (int)first + i;
+        double predicted = z0 + (t - t0) * slope;
+        double lo = fmax(0, floor(predicted - width)), hi = fmin(across - 2, floor(predicted + width));
+        if (!(lo <= hi)) continue;
+        double nearest = width + 1, observed = 0, strength = 0;
+        for (int j = (int)lo; j <= (int)hi; j++) {
+            const uint8_t *p = view->p + (size_t)t * dt + (size_t)j * dz;
+            double gradient = p[0] - p[dz];
+            if (gradient * polarity <= 3 || (p[0] - rim->midpoint) * polarity < 0 ||
+                (rim->midpoint - p[dz]) * polarity < 0) continue;
+            double f = (p[0] - rim->midpoint) / gradient, position = j + f;
+            /* A sharp pixel records area coverage. When the surrounding
+             * samples reach both plateaus, integrate the two crossing pixels. */
+            if (j > 0 && j + 2 < across && fabs(gradient) > .4 * rim->contrast) {
+                double left = p[-dz], right = p[2 * dz], difference = left - right;
+                if (difference * polarity > .94 * rim->contrast && (p[0] - right) * polarity >= 0 &&
+                    (left - p[dz]) * polarity >= 0)
+                    position = j - .5 + (p[0] + p[dz] - 2 * right) / difference;
+            }
+            double tangent = (1 - f) * (p[dt] - p[-dt]) + f * (p[dz + dt] - p[dz - dt]);
+            double deviation = tangent / (2 * gradient) - slope, distance = fabs(position - predicted);
+            if (fabs(deviation) >= .55 || distance >= nearest) continue;
+            nearest = distance;
+            observed = position;
+            strength = fabs(gradient) * (1 - deviation * deviation / (.55 * .55));
+        }
+        if (strength == 0 || rim->count >= CLIP_STEPS) continue;
+        rim->points[rim->count++] = (rim_crossing){((vertical ? observed : t) - rim->cx) / rim->radius,
+            ((vertical ? t : observed) - rim->cy) / rim->radius, strength, line, scale, axis};
+    }
+}
+
+/* Along each grid line, use transitions attached to the black rim. The
+ * first white cell may sit several cells in when the payload touches the
+ * border. Adjacent cells with the same transition share one segment. */
+static void collect_ink_edges(clipped_rim *rim, const int light[64], int axis) {
+    for (int k = 0; k <= CLIP_GRID; k++) {
+        if (k == 0 || k == CLIP_GRID) {
+            collect_rim_segment(rim, axis, k / 8.0, 0, 1, k == 0);
+            continue;
+        }
+        int signs[8] = {0};
+        for (int t = 1; t <= 6; t++) {
+            int before = axis ? (k - 1) * 8 + t : t * 8 + k - 1;
+            int after = axis ? k * 8 + t : t * 8 + k;
+            signs[t] = light[before] - light[after];
+        }
+        if (k != 1 && k != 7) {
+            int left = 1, right = 6;
+            while (left < 6 && signs[left + 1] == signs[1]) left++;
+            while (right > 1 && signs[right - 1] == signs[6]) right--;
+            for (int t = left + 1; t < right; t++) {
+                if (!signs[t]) continue;
+                int first = signs[t] > 0 ? k : 1, stop = signs[t] > 0 ? 7 : k;
+                for (int c = first; c < stop; c++) {
+                    if (light[axis ? 8 * c + t : 8 * t + c]) { signs[t] = 0; break; }
+                }
+            }
+        }
+        int start = 1, sign = 0;
+        for (int t = 1; t <= 7; t++) {
+            if (sign == signs[t]) continue;
+            if (sign) collect_rim_segment(rim, axis, k / 8.0, start / 8.0, t / 8.0, sign > 0);
+            start = t;
+            sign = signs[t];
+        }
+    }
+}
+
+/* A short visible sliver cannot establish a side's direction. Give it a
+ * weak parallel constraint from the opposite edge, which still has a
+ * measured span. Other crossing equations remain free to show perspective. */
+static void rim_direction_prior(const clipped_rim *rim, int axis, double prior[2]) {
+    double span[2], squared_strength = 0;
+    int count[2] = {0};
+    vec2 tangent[2];
+    for (int end = 0; end < 2; end++) {
+        vec2 a = rim_position(rim, axis, end, 0), b = rim_position(rim, axis, end, 1);
+        double dx = b.x - a.x, dy = b.y - a.y, length = hypot(dx, dy);
+        if (!(length > 1)) return;
+        tangent[end] = (vec2){dx / length, dy / length};
+        double lo = HUGE_VAL, hi = -HUGE_VAL;
+        for (int i = 0; i < rim->count; i++) {
+            const rim_crossing *p = &rim->points[i];
+            if (p->axis != axis || p->line != end) continue;
+            double location = rim->radius * (p->x * tangent[end].x + p->y * tangent[end].y);
+            lo = fmin(lo, location);
+            hi = fmax(hi, location);
+            squared_strength += p->strength * p->strength;
+            count[end]++;
+        }
+        span[end] = fmax(0, hi - lo);
+    }
+    int longer = span[1] > span[0], shorter = 1 - longer;
+    if (count[longer] >= 3 && (count[shorter] < 3 || span[shorter] * CLIP_GRID < span[longer])) {
+        /* An edge crossing half the ink contrast in one native pixel is
+         * resolved even over a short span. Reserve the prior for broad ramps. */
+        double gradient = sqrt(squared_strength / (count[0] + count[1]));
+        double weight = fmin(gradient, fmax(0, rim->contrast * .5 - gradient)) * span[longer] * .5;
+        prior[0] = weight * tangent[longer].x;
+        prior[1] = weight * tangent[longer].y;
+    }
+}
+
+static int fit_rim_crossings(const clipped_rim *rim, const vec2 seed[4], vec2 measured[4]) {
+    if (rim->count < 12 || rim->count == CLIP_STEPS) return 0;
+    double prior[2][2] = {{0}}, coeff[8] = {0};
+    for (int axis = 0; axis < 2; axis++) rim_direction_prior(rim, axis, prior[axis]);
+    /* A point on u = line satisfies (H0 - line*H2) . (x,y,1) = 0.
+     * Reweight these cached equations in native pixels to suppress crossings
+     * from neighbouring ink. No image samples are taken in this solve. */
+    for (int pass = 0; pass < 5; pass++) {
+        double system[8][9] = {{0}};
+        for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++)
+            system[6 + i][6 + j] = prior[0][i] * prior[0][j] + prior[1][i] * prior[1][j];
+        for (int k = 0; k < rim->count; k++) {
+            const rim_crossing *p = &rim->points[k];
+            int base = 3 * p->axis, index[5] = {base, base + 1, base + 2, 6, 7};
+            double row[5] = {p->x, p->y, 1, -p->line * p->x, -p->line * p->y};
+            double weight = p->strength * p->scale;
+            if (pass) {
+                double z = 1 + coeff[6] * p->x + coeff[7] * p->y;
+                double prediction = (coeff[base] * p->x + coeff[base + 1] * p->y + coeff[base + 2]) / z;
+                double error = fabs(prediction - p->line) * p->scale;
+                double cutoff = pass == 1 ? .80 : pass == 2 ? .48 : .30;
+                if (error > cutoff) { double fraction = cutoff / error; weight *= fraction * fraction; }
+            }
+            weight *= weight;
+            for (int i = 0; i < 5; i++) {
+                double factor = row[i] * weight;
+                for (int j = 0; j < 5; j++) system[index[i]][index[j]] += factor * row[j];
+                system[index[i]][8] += factor * p->line;
+            }
+        }
+        if (!solve_8x8(system, coeff)) return 0;
+    }
+    for (int k = 0; k < 4; k++) {
+        double u = k == 1 || k == 2, v = k >= 2;
+        double a = coeff[0] - u * coeff[6], b = coeff[1] - u * coeff[7];
+        double c = coeff[3] - v * coeff[6], d = coeff[4] - v * coeff[7], det = a * d - b * c;
+        double x = ((u - coeff[2]) * d - (v - coeff[5]) * b) / det;
+        double y = (a * (v - coeff[5]) - c * (u - coeff[2])) / det;
+        measured[k] = (vec2){rim->cx + rim->radius * x, rim->cy + rim->radius * y};
+        if (!(hypot(measured[k].x - seed[k].x, measured[k].y - seed[k].y) < rim->radius * .5)) return 0;
+    }
+    return 1;
+}
+
+static NAPA_NOINLINE int measure_clipped_rim(const image_view *view, const family_layout *family,
+                                             const candidate_fit *fit, vec2 measured[4]) {
+    clipped_rim rim;
+    vec2 seed[4];
+    rim.view = view; rim.cx = rim.cy = rim.radius = 0; rim.count = 0;
+    int partial = 0;
+    for (int k = 0; k < 4; k++) {
+        seed[k] = (vec2){fit->early.corners[2 * k], fit->early.corners[2 * k + 1]};
+        partial |= !inside_frame(view, seed[k]);
+        rim.cx += .25 * seed[k].x;
+        rim.cy += .25 * seed[k].y;
+    }
+    if (!partial) return 0;
+    for (int k = 0; k < 4; k++) rim.radius = fmax(rim.radius, fmax(fabs(rim.cx - seed[k].x), fabs(rim.cy - seed[k].y)));
+    double black = fit->lv.black, white = fit->lv.white;
+    if (!(rim.radius > 4 && rim.radius < 128 && white - black >= 20)) return 0;
+    square_to_quad(seed, rim.H);
+    int light[64] = {0};
+    uint64_t code = family->codes[fit->early.id];
+    for (int k = 0; k < family->nbits; k++) light[family->cell[k]] = (int)(code >> (family->nbits - 1 - k) & 1);
+    /* A narrow blurred border contaminates a level taken half a cell away.
+     * Include the quiet margin and the adjoining dark cells when visible. */
+    for (int axis = 0; axis < 2; axis++) for (int end = 0; end < 2; end++) for (int t = 0; t < 8; t++) {
+        double along = (t + .5) / 8, inward = end ? -1 : 1;
+        vec2 border = rim_position(&rim, axis, end + inward / 16, along);
+        vec2 quiet = rim_position(&rim, axis, end - inward / 16, along);
+        vec2 outer = rim_position(&rim, axis, end - 3 * inward / 16, along);
+        if (inside_frame(view, border)) black = fmin(black, sample_bilinear(view, border.x, border.y));
+        if (inside_frame(view, quiet)) white = fmax(white, sample_bilinear(view, quiet.x, quiet.y));
+        if (inside_frame(view, outer)) white = fmax(white, sample_bilinear(view, outer.x, outer.y));
+        int inner = end ? 6 : 1;
+        if (!light[axis ? 8 * inner + t : 8 * t + inner]) {
+            vec2 ink = rim_position(&rim, axis, end + inward / 8, along);
+            if (inside_frame(view, ink)) black = fmin(black, sample_bilinear(view, ink.x, ink.y));
+        }
+    }
+    rim.contrast = white - black;
+    rim.midpoint = .5 * (black + white);
+    if (view->invert) rim.midpoint = 255 - rim.midpoint;
+    collect_ink_edges(&rim, light, 0);
+    collect_ink_edges(&rim, light, 1);
+    return fit_rim_crossings(&rim, seed, measured);
+}
+
 static refinement_result refine_decoded_candidate(napa_detector *det, const image_view *view, const decode_policy *policy,
                                     candidate_fit *fit, napa_detection *result, image_view *result_view, pass_timer *timer) {
     const int W = det->fam.width, width = view->w, height = view->h, stride = view->stride;
     const uint8_t *img = view->p;
+    if (W == CLIP_GRID && det->fam.grid == CLIP_GRID && policy->params->min_tag_px < 16 &&
+        !view->lens && !det->has_camera_gamma && policy->bit_limit < 0) {
+        vec2 measured[4];
+        if (measure_clipped_rim(view, &det->fam, fit, measured) &&
+            decode_quad(det, view, measured, policy->decode_params, 0, result, NULL, NULL, NULL) &&
+            result->id == fit->early.id && result->corners[0] == measured[0].x && result->corners[1] == measured[0].y) {
+            *result_view = *view;
+            return REFINE_ACCEPTED;
+        }
+    }
     /* Confirm the word on the initial reading grid. Its canonical order identifies
      * which two measured ink borders meet at each reported vertex. */
     if (!view->lens && !det->has_camera_gamma && !fit->frame_sides &&
