@@ -1,0 +1,37 @@
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+from napa_vision import NapaDetector
+
+FIXTURES = Path(__file__).with_name("fixtures")
+
+
+def test_resolved_payload_on_tilted_tag() -> None:
+    frame = cv2.imread(str(FIXTURES / "tag339.png"), cv2.IMREAD_GRAYSCALE)
+    (hit,) = NapaDetector(min_tag_px=8).detect(frame)
+    assert hit.tag_id == 339
+
+
+@pytest.mark.parametrize(
+    ("tag_id", "truth", "limit"),
+    [
+        (246, [[66.5678, 89.3417], [58.2621, 57.9229], [64.0175, 8.6135], [72.7201, 39.9906]], 1.9),
+        (285, [[42.8392, 62.8230], [69.9583, 58.8368], [107.6265, 71.8253], [80.5935, 76.9582]], 1.2),
+    ],
+)
+def test_blurred_rim_intersections(tag_id, truth, limit) -> None:
+    frame = cv2.imread(str(FIXTURES / f"blur-{tag_id}.png"), cv2.IMREAD_GRAYSCALE)
+    (hit,) = NapaDetector(min_tag_px=8).detect(frame)
+    assert hit.tag_id == tag_id
+    assert np.linalg.norm(hit.corners - truth, axis=1).max() < limit
+
+
+def test_projected_corner_of_clipped_tag() -> None:
+    frame = cv2.imread(str(FIXTURES / "blur-558.png"), cv2.IMREAD_GRAYSCALE)
+    truth = [[94.3719, 50.7798], [145.6824, 66.0992], [81.3121, 72.0437], [29.7917, 55.7817]]
+    (hit,) = NapaDetector(min_tag_px=8).detect(frame)
+    assert hit.tag_id == 558
+    assert np.linalg.norm(hit.corners - truth, axis=1).max() < 4.5

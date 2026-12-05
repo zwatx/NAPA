@@ -6316,7 +6316,11 @@ static int tiny_sampling_quad(const vec2 q[4], vec2 sample[4], int *oblique) {
     if (!(area * area < narrow * narrow * longest2)) return 0;
     double dx = q[0].x - q[1].x + q[2].x - q[3].x, dy = q[0].y - q[1].y + q[2].y - q[3].y;
     *oblique = longest2 > 2 * fabs(area);
-    if (!*oblique && dx * dx + dy * dy < 4) {
+    /* If an edge stays within one pixel row or column, keep the measured
+     * projective grid: averaging its corners can move a whole row of bits
+     * across a pixel boundary. */
+    double ex = q[1].x - q[0].x, ey = q[1].y - q[0].y;
+    if (!*oblique && fmin(fabs(ex), fabs(ey)) > 1 && dx * dx + dy * dy < 4) {
         for (int k = 0; k < 4; k++) {
             double fraction = (k & 1) ? 0.25 : -0.25;
             sample[k].x = q[k].x + fraction * dx;
@@ -6345,8 +6349,8 @@ static double payload_midpoint(const family_layout *family, const double *grid, 
  * a white-to-black transition the intensity sum estimates the white coverage
  * of two adjacent pixels. Fit a line per side before intersecting the four
  * lines. Very acute intersections amplify small normal errors. */
-static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 measured[4]) {
-    double nx[4], ny[4], intercept[4];
+static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 measured[4], int reporting) {
+    double nx[4], ny[4], intercept[4], confidence[4];
     for (int side = 0; side < 4; side++) {
         const vec2 a = quad[side], b = quad[(side + 1) & 3];
         int vertical = fabs(b.y - a.y) > fabs(b.x - a.x);
@@ -6359,8 +6363,17 @@ static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 meas
         int direction = ((span > 0) != vertical) ? 1 : -1;
         int step = direction * (vertical ? 1 : im->stride);
         double sum_t = 0, sum_z = 0, sum_tt = 0, sum_tz = 0;
+        double clearance0 = 0, clearance1 = 0, strength = 0;
+        if (reporting) {
+            vec2 prev = quad[(side + 3) & 3], next = quad[(side + 2) & 3];
+            double px = prev.x - a.x, py = prev.y - a.y, qx = next.x - b.x, qy = next.y - b.y;
+            clearance0 = fabs((b.y - a.y) * px - (b.x - a.x) * py) / (fabs(span) * hypot(px, py));
+            clearance1 = fabs((b.y - a.y) * qx - (b.x - a.x) * qy) / (fabs(span) * hypot(qx, qy));
+        }
         int count = 0, last = (int)floor(fmax(t0, t1) - 1);
         for (int t = (int)ceil(fmin(t0, t1) + 1); t <= last; t++) {
+            /* Keep the three-pixel profile clear of both adjoining sides at acute corners. */
+            if (reporting && (fabs(t - t0) * clearance0 < 3 || fabs(t - t1) * clearance1 < 3)) continue;
             double z = z0 + (t - t0) * (z1 - z0) / span;
             if (!(z >= 2.5 && z < across_limit - 3.5)) return 0;
             int center = (int)floor(z + 0.5);
@@ -6373,6 +6386,7 @@ static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 meas
             int k = 1;
             while (k < 5 && v[k + 1] > mid) k++;
             if (v[k] < mid || v[k + 1] > mid || v[k] == v[k + 1]) continue;
+            if (reporting) strength += (v[k] - v[k + 1]) / (white - black);
             double coverage = (v[k] + v[k + 1] - 2 * black) / (white - black);
             double offset = k - 3.5 + coverage;
             double along = t - t0, across = center + direction * offset - z0;
@@ -6380,6 +6394,7 @@ static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 meas
             count++;
         }
         if (count < 3) return 0;
+        confidence[side] = strength / count;
         double slope = (count * sum_tz - sum_t * sum_z) / (count * sum_tt - sum_t * sum_t);
         nx[side] = vertical ? 1 : -slope;
         ny[side] = vertical ? -slope : 1;
@@ -6392,6 +6407,13 @@ static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 meas
         measured[i].x = (intercept[i] * ny[j] - intercept[j] * ny[i]) / det;
         measured[i].y = (nx[i] * intercept[j] - nx[j] * intercept[i]) / det;
         if (!(hypot(measured[i].x - quad[i].x, measured[i].y - quad[i].y) * fabs(det) <= 1.5)) return 0;
+        if (reporting) {
+            /* Spread-out transitions carry less information about the crossing.
+             * Attenuate the corner displacement using the less certain side. */
+            double w = sqrt(fmin(1, fmin(confidence[i], confidence[j])));
+            measured[i].x = quad[i].x + w * (measured[i].x - quad[i].x);
+            measured[i].y = quad[i].y + w * (measured[i].y - quad[i].y);
+        }
     }
     return 1;
 }
@@ -6448,7 +6470,8 @@ static NAPA_NOINLINE void read_oblique_payload(const image_view *im, const doubl
             for (int k = 0; k < 9; k++)
                 if (k != 4 && normal[cell][k] != 0)
                     rhs -= normal[cell][k] * grid[cell + 8 * (k / 3 - 1) + k % 3 - 1];
-            grid[cell] = rhs / normal[cell][4];
+            /* Constrain this radiance estimate before it contributes to adjacent cells. */
+            grid[cell] = fmin(255, fmax(0, rhs / normal[cell][4]));
         }
     }
 }
@@ -6474,7 +6497,7 @@ static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
     const int tiny = params->min_tag_px < 16 && W == 8 && G == 8 && tiny_sampling_quad(q, sample_quad, &oblique);
     if (oblique) {
         vec2 measured[4];
-        if (measured_tiny_rim(im, q, measured)) memcpy(sample_quad, measured, sizeof sample_quad);
+        if (measured_tiny_rim(im, q, measured, 0)) memcpy(sample_quad, measured, sizeof sample_quad);
     }
     square_to_quad(tiny ? sample_quad : q, H);
     double grid[256];
@@ -6492,7 +6515,10 @@ static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
     if (dark < min_border(L, params->min_border_cells) - slack) return 0;
     /* Every other cell of the grid: the payload, and for families with data outside the quiet ring,
      * that ring and the data around it. */
-    if (tiny) {
+    /* Keep the ordinary read on compact prints with at least two native pixels
+     * per cell in area. Oblique cells can still be narrow along one axis. */
+    const int unresolved = tiny && (oblique || signed_area(q) < W * W * 2);
+    if (unresolved) {
         double gain = params->sharpening_x100 / 100.0;
         for (int r = 1; r < 7; r++)
             for (int c = 1; c < 7; c++)
@@ -6574,7 +6600,7 @@ static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
         }
     }
 
-    if (tiny) thr = payload_midpoint(L, grid, thr);
+    if (unresolved) thr = payload_midpoint(L, grid, thr);
     uint64_t code = 0;
     for (int k = 0; k < L->nbits; k++) code = (code << 1) | (grid[L->cell[k]] > thr ? 1u : 0u);
     int max_hamming = params->max_hamming < L->max_hamming ? params->max_hamming : L->max_hamming;
@@ -9946,7 +9972,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
         vec2 prior[4], sample[4], measured[4];
         for (int k = 0; k < 4; k++) prior[k] = (vec2){result->corners[2*k], result->corners[2*k+1]};
         int oblique = 0;
-        if (tiny_sampling_quad(prior, sample, &oblique) && oblique && measured_tiny_rim(rview, prior, measured)) {
+        if (tiny_sampling_quad(prior, sample, &oblique) && oblique && measured_tiny_rim(rview, prior, measured, 1)) {
             for (int k = 0; k < 4; k++) {
                 result->corners[2*k] = measured[k].x;
                 result->corners[2*k+1] = measured[k].y;
@@ -10467,7 +10493,9 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         component *c = &det->cands[level->ncand];
         c->count = 0;
         for (int k = 0; k < 16; k++) c->extv[k] = INT32_MIN;
+        /* A truncated box no longer measures the aspect of the print. */
         c->work.rows.aspect = config->params->min_tag_px < 16 && W == 8 && !shadow && big >= 4 * small
+                             && t_minx > 0 && t_miny > 0 && t_maxx < level->lw - 1 && t_maxy < level->lh - 1
                              ? (bh > bw ? big / small : -(big / small)) : 0;
         c->work.rows.y = c->work.rows.pair_y = -1;
         c->minx = t_minx, c->maxx = t_maxx, c->miny = t_miny, c->maxy = t_maxy;
