@@ -80,3 +80,10 @@ def test_clipped_short_side_retains_measured_endpoint() -> None:
     for turns in range(4):
         (hit,) = detector.detect(np.rot90(frame, turns))
         assert (hit.tag_id, hit.hamming) == (111, 0)
+
+
+def test_five_flipped_cells_on_an_unresolved_print() -> None:
+    frame = cv2.imread(str(FIXTURES / "invalid-329.png"), cv2.IMREAD_GRAYSCALE)
+    detector = NapaDetector(min_tag_px=8)
+    for turns in range(4):
+        assert detector.detect(np.rot90(frame, turns)) == []
