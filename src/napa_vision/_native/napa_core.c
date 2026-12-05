@@ -7098,6 +7098,44 @@ static void floor_rake_job(void *arg, int ry, int worker) {
     if (det->pool != NULL) napa_mutex_unlock(&det->pool->lock);
 }
 
+/* Every regional floor is clamped to the frame's. Once at least half the
+ * frame's pairs give the configured minimum, the frame and all its regions
+ * have that same floor, regardless of the other differences. */
+static int minimum_frame_floor(const uint8_t *level, int lw, int lh, int minimum, double sigmas, int cap) {
+    if (minimum >= cap) return 1;
+    /* floor_from rounds to nearest before applying the minimum. */
+    int limit = 0;
+    while (limit < 63 && (int)(sigmas * (limit + 1) / 0.954 + 0.5) <= minimum) limit++;
+    const int pairs = lw / 2, rows = (lh + 7) / 8;
+    int need = (pairs * rows + 1) / 2;
+    for (int r = 0; r < rows; r++) {
+        /* Visit alternating sample rows first so an early decision spans the frame. */
+        const int y = r < (rows + 1) / 2 ? 16 * r : 16 * (r - (rows + 1) / 2) + 8;
+        const uint8_t *row = level + (size_t)y * lw;
+        int n = 0, k = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+        uint32x4_t sum = vdupq_n_u32(0);
+        uint8x16_t lim = vdupq_n_u8((uint8_t)limit);
+        for (; k + 16 <= pairs; k += 16) {
+            uint8x16x2_t p = vld2q_u8(row + 2 * k);
+            uint8x16_t small = vshrq_n_u8(vcleq_u8(vabdq_u8(p.val[0], p.val[1]), lim), 7);
+            sum = vpadalq_u16(sum, vpaddlq_u8(small));
+        }
+        n = (int)vaddvq_u32(sum);
+#endif
+        for (; k < pairs; k++) {
+            const int diff = row[2 * k] - row[2 * k + 1];
+            n += (unsigned)(diff + limit) <= 2u * (unsigned)limit;
+        }
+        need -= n;
+        if (need <= 0) return 1;
+        /* Little evidence for the minimum in this row: use the full estimator.
+         * This only decides whether to keep looking for the certificate. */
+        if (2 * n < pairs) break;
+    }
+    return 0;
+}
+
 /* Each region's floor into det->floors (from pairs of samples on every 8th row), at most the frame's,
  * which is returned; a region too small to measure takes the frame's. Returns -1 if out of memory. With rake set
  * (threads), the same pool run rakes the every-8th rows and, while floor jobs are left, other rows chunk by chunk,
@@ -7118,6 +7156,11 @@ static int contrast_floors_raked(napa_detector *det, const uint8_t *L, int lw, i
         det->floor_hist_rows = (size_t)rows;
     }
     det->floor_cols = cols, det->floor_rows = rows;
+    if (!rake && minimum_frame_floor(L, lw, lh, min_contrast, sigmas, cap)) {
+        memset(det->floors, min_contrast, (size_t)cols * rows);
+        det->floor_uniform = 1;
+        return min_contrast;
+    }
     floor_job job = {det, L, lw, lh, cols, min_contrast, cap, sigmas, det->floor_hist, rake};
     /* Region rows are independent and the frame histogram is a sum, so threads change nothing. */
     if (rake) {
