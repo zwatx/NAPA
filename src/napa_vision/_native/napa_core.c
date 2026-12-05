@@ -29,6 +29,7 @@
 #include <time.h>
 #endif
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3950,7 +3951,8 @@ static NAPA_NOINLINE int frame_side(const image_view *im, vec2 a, vec2 b, double
 typedef struct {
     double black, white;
     double midpoint[3], independent_midpoint[3], cx, cy, scale;
-    int has_model, model_pending, all_border_dark, aligned_payload;
+    int has_model, model_pending, aligned_payload;
+    unsigned all_border_dark : 1, weak_small_border : 1;
     const family_layout *model_family;
 } edge_levels;
 
@@ -4820,13 +4822,44 @@ static int initial_plateau_peak(const uint32_t *prof, int K, double min_drop) {
 static int prefer_coarse_grid(const image_view *im, const vec2 first[4], const vec2 strong[4],
                               int min_contrast);
 
+/* A projected corner can leave too few of the scheduled edge profiles on the sensor.
+ * Clip the side parameter against the rectangle where both ends of the normal profile
+ * are observable. Redistribute initial profiles only when the line lacks three points. */
+static NAPA_NOINLINE void space_visible_profiles(const image_view *im, vec2 a, vec2 b, double nx, double ny,
+                                                 double outer, double inner, double length, int initial,
+                                                 int count, double *margin, double *step) {
+    double lo = *margin, hi = 1 - lo;
+    for (int axis = 0; axis < 2; axis++) {
+        double start = axis ? a.y : a.x;
+        double delta = (axis ? b.y : b.x) - start;
+        double normal = axis ? ny : nx;
+        double lower = fmax(normal * outer, -normal * inner);
+        double upper = (axis ? im->h : im->w) - 1 + fmin(normal * outer, -normal * inner);
+        if (delta == 0) {
+            if (start < lower || start > upper) return;
+        } else {
+            double from = (lower - start) / delta, to = (upper - start) / delta;
+            lo = fmax(lo, fmin(from, to));
+            hi = fmin(hi, fmax(from, to));
+        }
+    }
+    if ((hi - lo) * length < 3) return;
+    if (initial) {
+        double first = ceil((lo - *margin) / *step - .5);
+        double last = floor((hi - *margin) / *step - .5);
+        if (last - first + 1 >= 3) return;
+    }
+    *margin = lo;
+    *step = (hi - lo) / count;
+}
+
 /* Fit each side to the outer border edge searched from r_out outside to r_in inside the given quad. Sides taken
  * from the frame edge instead are added to *frame_sides (bit k: side k, from in[k] to in[k + 1]); with frame_sides
  * NULL, a side with no edge fails the fit. outermost: 0 refinement, 1 initial fit, 2 coarse initial fit. */
 static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in, int min_edge,
                      int outermost, int max_points, double *edge_width, edge_levels *levels, double cells,
                      vec2 alternate[4], vec2 curved[4], vec2 est_lens[4], int *est_ok, double *width_ratio,
-                     int *frame_sides, vec2 centred[4]) {
+                     int *frame_sides, vec2 centred[4], int clipped_seed) {
     const uint8_t *img = im->p;
     const int w = im->w, h = im->h, stride = im->stride;
     double width_sum = 0;
@@ -4921,6 +4954,10 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
             if (margin > NAPA_SIDE_MARGIN) margin = NAPA_SIDE_MARGIN;
         }
         double dt = (1 - 2 * margin) / np, min_g = min_edge * 0.5 * step * 16777216.0; /* best / (2 step) >= min_edge / 4 */
+        if (partial_possible && (clipped_seed || (levels && levels->weak_small_border)) && !im->lens &&
+            (a.x < -reach || b.x < -reach || a.y < -reach || b.y < -reach ||
+             a.x > w - 1 + reach || b.x > w - 1 + reach || a.y > h - 1 + reach || b.y > h - 1 + reach))
+            space_visible_profiles(im, a, b, nx, ny, r_out, r_in, len, outermost, np, &margin, &dt);
         const double cell_len = len / cells, cross_limit = NAPA_CROSSING_CELLS * len / cells, half_cell = len / (2.0 * cells);
         /* The profile step in 16.16 fixed point, rounded to nearest. */
         if (!(step > 0.0 && step < 16384.0)) return 0;
@@ -5388,12 +5425,12 @@ retake:
 static int fit_sides(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in, int min_edge,
                      int outermost, int max_points, double *edge_width, edge_levels *levels, double cells, int *frame_sides) {
     return fit_sides_impl(im, in, out, r_out, r_in, min_edge, outermost, max_points, edge_width, levels, cells,
-                          NULL, NULL, NULL, NULL, NULL, frame_sides, NULL);
+                          NULL, NULL, NULL, NULL, NULL, frame_sides, NULL, 0);
 }
 
 static int fit_initial_sides(const image_view *im, const vec2 in[4], vec2 out[4],
                              double r_out, double r_in, int min_edge, double *width,
-                             double cells, int *frame_sides, int coarse) {
+                             double cells, int *frame_sides, int coarse, int clipped_seed) {
     /* A short later side will fail the same fit after sampling earlier sides.
      * Check those lengths before spending profiles; side zero is checked first
      * by the fitter itself. Failed initial-fit outputs are never consumed. */
@@ -5403,9 +5440,9 @@ static int fit_initial_sides(const image_view *im, const vec2 in[4], vec2 out[4]
     }
     if (coarse)
         return fit_sides_impl(im, in, out, r_out, r_in, min_edge, 2, INITIAL_SIDE_POINTS, width, NULL,
-                              cells, NULL, NULL, NULL, NULL, NULL, frame_sides, NULL);
+                              cells, NULL, NULL, NULL, NULL, NULL, frame_sides, NULL, clipped_seed);
     return fit_sides_impl(im, in, out, r_out, r_in, min_edge, 1, INITIAL_SIDE_POINTS, width, NULL,
-                          cells, NULL, NULL, NULL, NULL, NULL, frame_sides, NULL);
+                          cells, NULL, NULL, NULL, NULL, NULL, frame_sides, NULL, clipped_seed);
 }
 
 /* fit_sides with the alternatives the final fit weighs. est_lens / est_ok: near the frame and without a calibrated
@@ -5415,13 +5452,13 @@ static int fit_initial_sides(const image_view *im, const vec2 in[4], vec2 out[4]
 static int fit_sides_alternate(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in, int min_edge,
                      int outermost, int max_points, double *edge_width, edge_levels *levels, double cells, vec2 alternate[4], vec2 curved[4], vec2 est_lens[4], int *est_ok, double *width_ratio, int *frame_sides) {
     return fit_sides_impl(im, in, out, r_out, r_in, min_edge, outermost, max_points, edge_width, levels, cells,
-                          alternate, curved, est_lens, est_ok, width_ratio, frame_sides, NULL);
+                          alternate, curved, est_lens, est_ok, width_ratio, frame_sides, NULL, 0);
 }
 
 static NAPA_NOINLINE int fit_sides_alternate_centred(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in, int min_edge,
                      int outermost, int max_points, double *edge_width, edge_levels *levels, double cells, vec2 alternate[4], vec2 curved[4], vec2 est_lens[4], int *est_ok, double *width_ratio, int *frame_sides, vec2 centred[4]) {
     return fit_sides_impl(im, in, out, r_out, r_in, min_edge, outermost, max_points, edge_width, levels, cells,
-                          alternate, curved, est_lens, est_ok, width_ratio, frame_sides, centred);
+                          alternate, curved, est_lens, est_ok, width_ratio, frame_sides, centred, 0);
 }
 
 /* The shared-white model denoises geometry after a tag already decodes.
@@ -7031,6 +7068,33 @@ static NAPA_NOINLINE int aligned_payload(const image_view *im, const vec2 q[4], 
     return 1;
 }
 
+/* A clipped quiet ring contains replicated pixels. Use visible ink and paper medians
+ * and measure high-frequency noise locally: the mixed second-difference kernel
+ * cancels a linear ramp and has L2 norm six. Subtract its amplified median magnitude
+ * before applying the normal minimum contrast. */
+static NAPA_NOINLINE double visible_rim_contrast(const image_view *im, const double H[9], const double border[28],
+                                                 const double ring[36], double amplification) {
+    double ink[28], paper[36], noise[64], scratch[64];
+    int ni = 0, nw = 0, nn = 0;
+    for (int i = 0; i < 64; i++) {
+        vec2 pt = project(H, grid8_border_u[i], grid8_border_v[i]);
+        if (!inside_frame(im, pt)) continue;
+        if (i < 28)
+            ink[ni++] = border[i];
+        else
+            paper[nw++] = ring[i - 28];
+        int x = (int)(pt.x + .5), y = (int)(pt.y + .5);
+        ptrdiff_t s = im->stride;
+        const uint8_t *row = im->p + (size_t)y * s + x;
+        noise[nn++] = fabs((double)(4 * row[0] - 2 * (row[-1] + row[1] + row[s] + row[-s]) + row[s + 1] +
+                                    row[s - 1] + row[1 - s] + row[-s - 1])) /
+                      6;
+    }
+    if (ni < 3 || nw < 3) return 0;
+    return select_kth(paper, nw, nw / 2, scratch) - select_kth(ink, ni, ni / 2, scratch) -
+           amplification * select_kth(noise, nn, nn / 2, scratch);
+}
+
 /* Decode the tag inside quad q (reordered in place to a consistent winding). `slack` loosens the
  * border and Hamming limits, for a cheap early decode on unrefined corners. Optionally reports each
  * side's border level (side_level), the tag's black and white levels, and its matched code in q's
@@ -7073,13 +7137,19 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         for (int i = 0; i < 36; i++) dispersion += fabs(ring[i] - white) / 36;
         const double amplification = 1 + 4 * (params->sharpening_x100 / 100.0);
         if (white - black - dispersion < params->min_contrast * amplification * amplification) {
-            tiny = oblique = 0;
-            square_to_quad(q, H);
+            int partial = 0;
+            if (oblique)
+                for (int k = 0; k < 4; k++) partial |= !inside_frame(im, q[k]);
+            if (!partial || visible_rim_contrast(im, H, border, ring, amplification * amplification) < params->min_contrast) {
+                tiny = oblique = 0;
+                square_to_quad(q, H);
+            }
         }
     }
     if (levels != NULL) {
         levels->black = black; levels->white = white; levels->has_model = 0; levels->model_pending = 0;
         levels->all_border_dark = dark == 4 * (W - 1);
+        levels->weak_small_border = params->min_tag_px < 16 && W == 8 && !levels->all_border_dark;
     }
     double thr = 0.5 * (black + white);
     if (dark < min_border(L, params->min_border_cells) - slack) return 0;
@@ -9229,7 +9299,7 @@ static int fit_initial_from_level(const image_view *view, const vec2 rough[4], v
         outer = fmax(outer, bend);
     }
     return fit_initial_sides(view, rough, fine, outer, inner,
-                             min_contrast, width, cells, frame_sides, coarse);
+                             min_contrast, width, cells, frame_sides, coarse, allow_clipped);
 }
 
 /* Two disconnected narrow strips of the same tilted rim can overlap in the
@@ -10592,6 +10662,176 @@ static int raster_quad(const image_view *im, vec2 q[4], double cells, const edge
     return 1;
 }
 
+/* An occluded corner has no local edge to intersect. Register the visible
+ * part of the decoded print to native pixels, estimating the ink and paper
+ * levels and optical blur along with the projective grid. */
+enum { CLIP_WIDTH = 256, CLIP_RADIUS = 6, CLIP_ROWS = 2 * CLIP_RADIUS + 1 };
+typedef struct {
+    vec2 a, b;
+} print_edge;
+
+static int project_print_edges(const family_layout *family, int id, const double H[9], print_edge edges[144]) {
+    int light[10][10] = {{0}};
+    for (int i = 0; i < 10; i++) light[i][0] = light[i][9] = light[0][i] = light[9][i] = 1;
+    for (int k = 0; k < family->nbits; k++) {
+        int cell = family->cell[k];
+        light[cell / 8 + 1][cell % 8 + 1] = (family->codes[id] >> (family->nbits - k - 1)) & 1;
+    }
+    vec2 lattice[9][9];
+    for (int y = 0; y <= 8; y++)
+        for (int x = 0; x <= 8; x++) lattice[y][x] = project(H, x / 8., y / 8.);
+    int n = 0;
+    for (int row = 1; row <= 8; row++)
+        for (int col = 1; col <= 8; col++) {
+            if (light[row][col]) continue;
+            vec2 p[4] = {lattice[row - 1][col - 1], lattice[row - 1][col], lattice[row][col],
+                         lattice[row][col - 1]};
+            int neighbour[4] = {light[row - 1][col], light[row][col + 1], light[row + 1][col],
+                                light[row][col - 1]};
+            for (int k = 0; k < 4; k++)
+                if (neighbour[k]) edges[n++] = (print_edge){p[k], p[(k + 1) & 3]};
+        }
+    return n;
+}
+
+/* Integrate the ink between successive oriented crossings of a scanline.
+ * Accumulating the first differences measures horizontal coverage exactly. */
+static void clipped_print_row(const print_edge *edges, int n, int x0, int y, int width, const double kernel[],
+                              int radius, float out[]) {
+    float delta[CLIP_WIDTH + 1] = {0}, ink[CLIP_WIDTH];
+    for (int i = 0; i < n; i++) {
+        vec2 a = edges[i].a, b = edges[i].b;
+        double lo = fmin(a.y, b.y), hi = fmax(a.y, b.y);
+        if (lo == hi || lo >= y + .5 || hi <= y - .5) continue;
+        double slope = (b.x - a.x) / (b.y - a.y);
+        for (int j = 0; j < 8; j++) {
+            double sy = y + (j + .5) / 8 - .5;
+            if (sy < lo || sy >= hi) continue;
+            double pos = a.x + (sy - a.y) * slope - x0 + .5;
+            float sign = b.y > a.y ? -.125f : .125f;
+            if (pos < 0)
+                delta[0] += sign;
+            else if (pos < width) {
+                int k = (int)pos;
+                float right = (float)(pos - k) * sign;
+                delta[k] += sign - right;
+                delta[k + 1] += right;
+            }
+        }
+    }
+    float sum = 0;
+    for (int x = 0; x < width; x++) ink[x] = (sum += delta[x]);
+    for (int x = radius; x < width - radius; x++) {
+        double v = kernel[0] * ink[x];
+        for (int k = 1; k <= radius; k++) v += kernel[k] * (ink[x - k] + ink[x + k]);
+        out[x] = (float)v;
+    }
+}
+
+static NAPA_NOINLINE int clipped_print_quad(const family_layout *family, const image_view *im, int id,
+                                            const vec2 prior[4], double black, double white, vec2 measured[4]) {
+    if (im->lens || !(white - black >= 20)) return 0;
+    double minx = prior[0].x, maxx = minx, miny = prior[0].y, maxy = miny;
+    for (int k = 1; k < 4; k++) {
+        minx = fmin(minx, prior[k].x), maxx = fmax(maxx, prior[k].x);
+        miny = fmin(miny, prior[k].y), maxy = fmax(maxy, prior[k].y);
+    }
+    if (!(minx < im->w && miny < im->h && maxx >= 0 && maxy >= 0)) return 0;
+    if (maxx - minx > CLIP_WIDTH - 24 || maxy - miny > CLIP_WIDTH - 24 || im->w < 5 || im->h < 5) return 0;
+    int first = (int)fmax(1, floor(minx) - 4), last_x = (int)fmin(im->w - 2, ceil(maxx) + 4);
+    int x0 = first - CLIP_RADIUS, y0 = (int)fmax(1, floor(miny) - 4);
+    int width = last_x - first + 1 + 2 * CLIP_RADIUS;
+    int last = (int)fmin(im->h - 2, ceil(maxy) + 4);
+    if (width <= 2 * CLIP_RADIUS || width > CLIP_WIDTH || y0 > last) return 0;
+    double H[9], sigma = 1, best = HUGE_VAL;
+    int accepted = 0;
+    square_to_quad(prior, H);
+    for (int iter = 0; iter < 12; iter++) {
+        vec2 corners[4];
+        for (int k = 0; k < 4; k++) {
+            if (!project_checked(H, k == 1 || k == 2, k >= 2, &corners[k]) ||
+                !(fabs(corners[k].x - prior[k].x) + fabs(corners[k].y - prior[k].y) <
+                  .5 * fmax(maxx - minx, maxy - miny)))
+                return accepted;
+        }
+        /* The grid perimeter has 9 horizontal and 9 vertical lines of 8 edges. */
+        print_edge edges[144];
+        int n = project_print_edges(family, id, H, edges);
+        /* Quantize unnormalized weights so scalar and SIMD platforms render the same template. */
+        double kernel[CLIP_RADIUS + 1] = {1}, norm = 1;
+        int radius = (int)ceil(3 * sigma);
+        for (int k = 1; k <= radius; k++) {
+            kernel[k] = floor(exp(-.5 * k * k / (sigma * sigma)) * 65536 + .5) / 65536;
+            norm += 2 * kernel[k];
+        }
+        for (int k = 0; k <= radius; k++) kernel[k] /= norm;
+        float rows[CLIP_ROWS][CLIP_WIDTH];
+        double eq[8][9] = {{0}}, photo[3][4] = {{0}}, cost = 0;
+        int count = 0;
+        for (int j = 0; j < last - y0 + 1 + 2 * radius; j++) {
+            clipped_print_row(edges, n, x0, y0 + j - radius, width, kernel, radius, rows[j % CLIP_ROWS]);
+            if (j < 2 * radius) continue;
+            int y = y0 + j - 2 * radius;
+            for (int col = CLIP_RADIUS; col < width - CLIP_RADIUS; col++) {
+                int x = x0 + col;
+                double ax = H[0] - x * H[6], bx = H[1] - x * H[7], ay = H[3] - y * H[6], by = H[4] - y * H[7];
+                double det = ax * by - bx * ay;
+                if (fabs(det) < 1e-12) continue;
+                double u = (by * (x - H[2]) - bx * (y - H[5])) / det,
+                       v = (ax * (y - H[5]) - ay * (x - H[2])) / det;
+                if (!(u >= -.125 && u <= 1.125 && v >= -.125 && v <= 1.125)) continue;
+                double ink = 0;
+                for (int k = -radius; k <= radius; k++)
+                    ink += kernel[abs(k)] * rows[(j - radius + k) % CLIP_ROWS][col];
+                const uint8_t *p = im->p + (size_t)y * im->stride + x;
+                ptrdiff_t stride = im->stride;
+                int sign = im->invert ? -1 : 1;
+                /* Gauss-Newton geometry uses the observed Sobel gradient, including
+                 * the projective denominator. The blur derivative is sigma times the Laplacian. */
+                double gx = .125 * sign *
+                            (2 * (p[1] - p[-1]) + p[stride + 1] - p[stride - 1] + p[1 - stride] - p[-stride - 1]);
+                double gy = .125 * sign *
+                            (2 * (p[stride] - p[-stride]) + p[stride + 1] - p[1 - stride] + p[stride - 1] -
+                             p[-stride - 1]);
+                double lap = sign * (p[1] + p[-1] + p[stride] + p[-stride] - 4 * p[0]);
+                double residual = (im->invert ? 255 - p[0] : p[0]) - (white + (black - white) * ink);
+                double z = 1 / (1 + H[6] * u + H[7] * v);
+                gx *= -z;
+                gy *= -z;
+                double gz = -(gx * x + gy * y);
+                double a[9] = {gx * u, gx * v, gx, gy * u, gy * v, gy, gz * u, gz * v, residual};
+                double b[4] = {ink, 1 - ink, sigma * lap, residual};
+                for (int r = 0; r < 8; r++)
+                    for (int c = r; c < 9; c++) eq[r][c] += a[r] * a[c];
+                for (int r = 0; r < 3; r++)
+                    for (int c = r; c < 4; c++) photo[r][c] += b[r] * b[c];
+                cost += residual * residual;
+                count++;
+            }
+        }
+        if (count < 16) break;
+        /* Only a visible print explained to within 10% normalized RMS can set its missing corner. */
+        cost /= count * (white - black) * (white - black);
+        if (cost < best && cost < .01) {
+            best = cost;
+            accepted = 1;
+            memcpy(measured, corners, sizeof corners);
+        }
+        for (int r = 0; r < 8; r++)
+            for (int c = 0; c < r; c++) eq[r][c] = eq[c][r];
+        for (int r = 0; r < 3; r++)
+            for (int c = 0; c < r; c++) photo[r][c] = photo[c][r];
+        double step[8], light[3];
+        if (!solve_8x8(eq, step) || !solve_3x3(photo, light)) break;
+        for (int k = 0; k < 8; k++) H[k] += step[k];
+        sigma = fmin(2, fmax(.25, sigma + light[2]));
+        black = fmax(0, fmin(255, black + light[0]));
+        white = fmax(0, fmin(255, white + light[1]));
+        if (white - black < 20) break;
+    }
+    return accepted;
+}
+
 static refinement_result refine_decoded_candidate(napa_detector *det, const image_view *view, const decode_policy *policy,
                                     candidate_fit *fit, napa_detection *result, image_view *result_view, pass_timer *timer) {
     const int W = det->fam.width, width = view->w, height = view->h, stride = view->stride;
@@ -10727,7 +10967,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     if (polish_decoded_corners(det, rview, policy, &q, &correction) < 0) return REFINE_NO_MEMORY;
     *result_view = *rview;
     *result = q.d;
-    if (!q.cut && (policy->params->min_tag_px < 16 || q.cell < NAPA_SMALL_CELL_PX) && W == 8 && det->fam.grid == 8) {
+    if ((policy->params->min_tag_px < 16 || (!q.cut && q.cell < NAPA_SMALL_CELL_PX)) && W == 8 && det->fam.grid == 8) {
         vec2 prior[4], sample[4], measured[4];
         for (int k = 0; k < 4; k++) prior[k] = (vec2){result->corners[2*k], result->corners[2*k+1]};
         int oblique = 0;
@@ -10735,11 +10975,19 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
         for (int k = 0; k < 4; k++) outside += !sample_is_observed(rview, prior[k].x, prior[k].y);
         /* The small-tag mode already measures compact rims on its refined
          * grid. Preserve that measurement for its full-resolution proposals. */
-        int raster = policy->params->min_tag_px >= 16 && q.cell < NAPA_SMALL_CELL_PX && !outside &&
-                     compact_raster_quad(rview, prior, measured, q.final_lv.black, q.final_lv.white);
-        if (raster || (policy->params->min_tag_px < 16 &&
-            ((tiny_sampling_quad(prior, sample, &oblique, 0) && oblique) || outside == 1) &&
-            measured_tiny_rim(rview, prior, measured, 1))) {
+        int measure = 0;
+        if (policy->params->min_tag_px < 16) {
+            int partial = 0;
+            for (int k = 0; k < 4; k++) partial |= !inside_frame(rview, prior[k]);
+            if (partial && !rview->lens)
+                measure = clipped_print_quad(&det->fam, rview, result->id, prior, q.final_lv.black, q.final_lv.white,
+                                             measured);
+            else if (!q.cut && ((tiny_sampling_quad(prior, sample, &oblique, 0) && oblique) || outside == 1))
+                measure = measured_tiny_rim(rview, prior, measured, 1);
+        } else if (!q.cut && !outside)
+            measure = compact_raster_quad(rview, prior, measured, q.final_lv.black, q.final_lv.white);
+
+        if (measure) {
             for (int k = 0; k < 4; k++) {
                 result->corners[2*k] = measured[k].x;
                 result->corners[2*k+1] = measured[k].y;
@@ -11405,7 +11653,7 @@ static int regrow_and_fit(napa_detector *det, const image_view *view, const napa
     for (int k = 0; k < 4; k++) quad[k].x = pick[k][0] + ox, quad[k].y = pick[k][1] + oy;
     *edge_width = 0;
     return fit_initial_sides(view, quad, fitted, 2.5, 1.5, params->min_contrast, edge_width,
-                             det->fam.cells, NULL, 0);
+                             det->fam.cells, NULL, 0, 0);
 }
 
 static int decode_initial_candidate(napa_detector *det, const image_view *view, const decode_policy *policy,
@@ -11415,7 +11663,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
     const double cells = det->fam.cells;
     vec2 finer[4];
     vec2 probe[4];
-    fit->lv.black = 255; fit->lv.white = 0; fit->lv.has_model = 0; fit->lv.model_pending = 0;
+    fit->lv.weak_small_border = 0; fit->lv.black = 255; fit->lv.white = 0; fit->lv.has_model = 0; fit->lv.model_pending = 0;
     memcpy(probe, fit->fine, sizeof probe);
     if (decode_quad(det, view, probe, decode_params, 2, &fit->early, NULL, &fit->lv, &fit->early_code)) return 1;
     /* The blob can include the white quiet zone when that margin is darker than the
