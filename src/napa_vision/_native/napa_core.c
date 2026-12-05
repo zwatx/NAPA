@@ -7067,9 +7067,10 @@ static void estimate_axis_fractions(compact_axis *along, const compact_axis *acr
     }
 }
 
+/* First-pass payload bits only, on compact axis-aligned grids with mixed pixels.
+ * Corners stay fixed. Dictionary, Hamming and border checks still decide acceptance. */
 static NAPA_NOINLINE int aligned_payload(const image_view *im, const vec2 q[4], double grid[64],
                                            double threshold, double white, int contrast) {
-    /* Only the pooled, axis-aligned preliminary grid has shared fractions. */
     int vertical = q[0].x == q[1].x;
     if (vertical ? (q[0].y != q[3].y || q[2].x != q[3].x || q[1].y != q[2].y)
                  : (q[0].y != q[1].y || q[0].x != q[3].x || q[2].y != q[3].y || q[1].x != q[2].x)) return 0;

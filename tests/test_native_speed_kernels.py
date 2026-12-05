@@ -58,6 +58,7 @@ def _shape_growth_input(tmp_path: Path, small: bool = False) -> Path:
         "native_pool.c",
         "native_extrema_cache.c",
         "native_nearest_code.c",
+        "native_aligned_payload.c",
     ],
 )
 def test_native_speed_kernels(tmp_path: Path, scalar: bool, source_name: str) -> None:
@@ -116,6 +117,8 @@ def _run_native_kernels(tmp_path: Path, scalar: bool, source_name: str, small_st
         assert "6000 box_rake cases match the block-mean definition" in result.stdout
     elif source_name == "native_extrema_cache.c":
         assert "14 recovery cases at 1 and 4 threads match fresh thresholds, 24 saved levels reused" in result.stdout
+    elif source_name == "native_aligned_payload.c":
+        assert "aligned payload envelope passed" in result.stdout
     elif source_name == "native_nearest_code.c":
         assert "737973 reads match the nearest rotated code at max_bits 0-5" in result.stdout
     elif source_name == "native_borrowed_gray.c":
