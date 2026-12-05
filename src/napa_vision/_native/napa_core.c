@@ -2570,6 +2570,28 @@ static NAPA_FORCE_INLINE void level_row_bits(const label_context *ctx, const uin
     } else dark_bits(L + (size_t)y * lw, trow, lw, bits);
 }
 
+/* A lone dark box in sensor noise can join an intact rim to a distant
+ * component through two diagonal contacts. Keep that bridge only if a
+ * majority of its native samples actually fall below its threshold. */
+static NAPA_NOINLINE void filter_boxed_bridges(const label_context *ctx, int lw, int lh, int y,
+                                              const uint8_t *half_thr, uint64_t *bits) {
+    const image_view *src = ctx->boxed_source;
+    if (y == 0 || y + 1 >= lh || 2 * y + 1 >= src->h) return;
+    const uint8_t *row = ctx->level + (size_t)y * lw;
+    const uint8_t *native = src->p + (size_t)(2 * y) * src->stride;
+    for (int x = 1; x + 1 < lw && 2 * x + 1 < src->w; x++) {
+        if (!bit_at(bits, x)) continue;
+        const int t = half_thr[x / 2];
+        const uint8_t *p = row + x;
+        if (p[-1] < t || p[1] < t || p[-lw] < t || p[lw] < t) continue;
+        int diagonals = (p[-lw-1] < t) + (p[-lw+1] < t) + (p[lw-1] < t) + (p[lw+1] < t);
+        if (diagonals < 2) continue;
+        const uint8_t *a = native + 2 * x, *b = a + src->stride;
+        if ((a[0] < t) + (a[1] < t) + (b[0] < t) + (b[1] < t) < 3)
+            bits[x / 64] &= ~(UINT64_C(1) << (x & 63));
+    }
+}
+
 static NAPA_FORCE_INLINE void level_pair_bits_half(const label_context *ctx, const uint8_t *L, int lw, int lh, int y,
                                                    int has_bottom, const uint8_t *hthr, uint64_t *top, int stride) {
     const int words = (lw + 63) / 64;
@@ -3499,7 +3521,12 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                 const int has_bottom = y + 1 < y1, side = (y >> 1) & 1;
                 uint64_t *top = ctx->level_bits + (size_t)y * stride;
                 if (half) {
-                    level_pair_bits_half(ctx, L, lw, lh, y, has_bottom, hthr + ((y - y0) >> 1) * hs, top, stride);
+                    const uint8_t *thresholds = hthr + ((y - y0) >> 1) * hs;
+                    level_pair_bits_half(ctx, L, lw, lh, y, has_bottom, thresholds, top, stride);
+                    if (ctx->boxed_source && ctx->quiet_budget > QUIET_BASE_BUDGET) {
+                        filter_boxed_bridges(ctx, lw, lh, y, thresholds, top);
+                        if (has_bottom) filter_boxed_bridges(ctx, lw, lh, y + 1, thresholds, top + stride);
+                    }
                 } else {
                     level_row_bits(ctx, L, lw, lh, y, trow, top);
                     top[words] = 0;
@@ -3523,6 +3550,8 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                 memset(trow + lw, 0, (size_t)(4 * tw + 64 - lw));
             }
             level_row_bits(ctx, L, lw, lh, y, trow, bits);
+            if (half && ctx->boxed_source && ctx->quiet_budget > QUIET_BASE_BUDGET)
+                filter_boxed_bridges(ctx, lw, lh, y, hthr + ((y - y0) >> 1) * hs, bits);
             /* Shadow labelling labels each run as it is emitted, against the row above's edge index; split
              * labelling stores the rows' runs unlabelled and joins them below (join_rows). */
             if (!split) index_edges(bits, bits, (lw + 63) / 64, masks[y & 1], prefixes[y & 1], hw);
