@@ -8218,9 +8218,62 @@ static int rough_screen_mode(int s, int last, int shadow, int piece, int undersi
     return strict ? QUIET_ZONE_STRICT : QUIET_ZONE_CHECK;
 }
 
+/* The second difference of three crossings cancels a straight side's offset and slope. */
+static int bowed_crossings(const image_view *view, vec2 a, vec2 b, double nx, double ny, double reach, double mid) {
+    double offset[3];
+    for (int k = 0; k < 3; k++) {
+        double t = 0.25 * (k + 1), x = a.x + t * (b.x - a.x), y = a.y + t * (b.y - a.y);
+        double lo = -reach, hi = reach;
+        if (sample_bilinear(view, x + lo * nx, y + lo * ny) <= mid ||
+            sample_bilinear(view, x + hi * nx, y + hi * ny) >= mid) return 0;
+        while (hi - lo > 0.25) {
+            double pos = 0.5 * (lo + hi);
+            if (sample_bilinear(view, x + pos * nx, y + pos * ny) > mid) lo = pos;
+            else hi = pos;
+        }
+        offset[k] = 0.5 * (lo + hi);
+    }
+    return fabs(offset[1] - 0.5 * (offset[0] + offset[2])) > 1.0;
+}
+
+/* The proposal vertices come from dark pixels. On a bowed side their chord
+ * can run entirely in the quiet zone before reaching the black border. Widen
+ * the first profiles only if all four sides bracket the same two plateaus and
+ * at least one crossing lies outside the normal stride-sized search window. */
+static NAPA_NOINLINE double rough_border_reach(const image_view *view, const vec2 rough[4], double cells,
+                                               int min_contrast, double inner, double outer) {
+    double bend = 0, lo_black = 255, hi_black = 0, lo_white = 255, hi_white = 0;
+    const double sign = signed_area(rough) < 0 ? -1 : 1;
+    for (int k = 0; k < 4; k++) {
+        vec2 a = rough[k], b = rough[(k + 1) & 3];
+        double dx = b.x - a.x, dy = b.y - a.y;
+        if (fmax(fabs(dx), fabs(dy)) < NAPA_FINAL_POINTS) return 0;
+        double len = vec_length(dx, dy), reach = len / (2 * cells);
+        double x = 0.5 * (a.x + b.x), y = 0.5 * (a.y + b.y), nx = -sign * dy / len, ny = sign * dx / len;
+        double light = sample_bilinear(view, x - reach * nx, y - reach * ny);
+        double dark = sample_bilinear(view, x + reach * nx, y + reach * ny);
+        /* Clipped plateaus cannot distinguish coverage from exposure or blur. */
+        if (light >= 250 || dark <= 4 || light - dark < min_contrast) return 0;
+        lo_white = fmin(lo_white, light), hi_white = fmax(hi_white, light);
+        lo_black = fmin(lo_black, dark), hi_black = fmax(hi_black, dark);
+        double mid = (light + dark) * 0.5;
+        if (((reach > inner && sample_bilinear(view, x + inner * nx, y + inner * ny) > mid) ||
+            (reach > outer && sample_bilinear(view, x - outer * nx, y - outer * ny) < mid)) &&
+            bowed_crossings(view, a, b, nx, ny, reach, mid))
+            bend = fmax(bend, reach);
+    }
+    return hi_black - lo_black + hi_white - lo_white <= (lo_white - hi_black) * 0.05 ? bend : 0;
+}
+
 static int fit_initial_from_level(const image_view *view, const vec2 rough[4], vec2 fine[4], int s, double scale,
                                    int min_contrast, double *width, double cells, int *frame_sides) {
-    return fit_initial_sides(view, rough, fine, 1.5 * s * scale + 1.0, 0.5 * s * scale + 1.0,
+    double inner = 0.5 * s * scale + 1.0, outer = 1.5 * s * scale + 1.0;
+    if (!view->lens && fmax(fabs(rough[2].x - rough[0].x), fabs(rough[2].y - rough[0].y)) >= NAPA_FINAL_POINTS) {
+        double bend = rough_border_reach(view, rough, cells, min_contrast, inner, outer);
+        inner = fmax(inner, bend);
+        outer = fmax(outer, bend);
+    }
+    return fit_initial_sides(view, rough, fine, outer, inner,
                              min_contrast, width, cells, frame_sides);
 }
 
@@ -9249,10 +9302,272 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
     att->status = decoded_ ? REFINE_ACCEPTED : REFINE_DECODE_FAILED;
 }
 
+/* A long sharp border can bow farther from its chord than the converged gradient
+ * window. On each integer row (or column for shallow sides), locate the native
+ * light-to-dark crossing. A complete border gives equally spaced observations,
+ * so the least-squares basis is the discrete orthogonal polynomial sequence. */
+enum { RASTER_SIDE_SAMPLES = 1024 };
+
+typedef struct {
+    int vertical;
+    double center, scale, coeff[5], beta[5];
+} raster_curve;
+
+static double raster_value(const raster_curve *s, double along, double *slope) {
+    const double u = (along - s->center) * s->scale;
+    const double *c = s->coeff;
+    *slope = (((4 * c[4] * u + 3 * c[3]) * u + 2 * c[2]) * u + c[1]) * s->scale;
+    return (((c[4] * u + c[3]) * u + c[2]) * u + c[1]) * u + c[0];
+}
+
+/* A binary scanline brackets the border to half a pixel on either side.
+ * Bound the slope with the first and last observations, then tighten each
+ * bound with whichever two pixels violate it most. The midpoint of the two
+ * feasible limiting lines is itself feasible, including on digital plateaus. */
+static int binary_line(const double *y, int n, double c[5]) {
+    double slope_sum = 0, intercept_sum = 0;
+    for (int end = -1; end <= 1; end += 2) {
+        double slope = (y[n - 1] - y[0] + end) / (n - 1);
+        for (int iter = 0;; iter++) {
+            int low = 0, high = 0;
+            double lo = y[0], hi = y[0];
+            for (int i = 1; i < n; i++) {
+                double offset = y[i] - slope * i;
+                if (offset < lo) lo = offset, low = i;
+                if (offset > hi) hi = offset, high = i;
+            }
+            if (hi - lo <= 1.000001) {
+                slope_sum += slope;
+                intercept_sum += 0.5 * (lo + hi);
+                break;
+            }
+            if (iter == 16 || (high - low) * end >= 0) return 0;
+            slope = (y[high] - y[low] - 1) / (high - low);
+        }
+    }
+    double slope = 0.5 * slope_sum;
+    c[0] = 0.5 * intercept_sum + 0.5 * (n - 1) * slope;
+    c[1] = 0.5 * n * slope;
+    c[2] = c[3] = c[4] = 0;
+    return 1;
+}
+
+/* Discrete Remez exchange. A binary edge crossing says the true boundary lies anywhere between two
+ * adjacent pixel centers. On shallow or nearly diagonal sides, ordinary least
+ * squares follows the staircase. Fit the lowest-degree curve lying inside all
+ * those intervals by exchanging the alternating extrema of its residual. */
+static int fit_binary_edge(const double *sample, int n, double center, double scale,
+                           int degree, double coefficients[5]) {
+    int at[6], count = degree + 2;
+    for (int j = 0; j < count; j++) at[j] = j * (n - 1) / (count - 1);
+    for (int iter = 0; iter < 32; iter++) {
+        /* Barycentric weights give the alternating error for these extrema. */
+        double nodes[6], values[6], num = 0, den = 0;
+        for (int j = 0; j < count; j++) nodes[j] = (at[j] - center) * scale;
+        for (int j = 0; j < count; j++) {
+            double w = 1;
+            for (int k = 0; k < count; k++) if (k != j) w /= nodes[j] - nodes[k];
+            num += w * sample[at[j]];
+            den += j & 1 ? -w : w;
+        }
+        double amplitude = num / den;
+        if (fabs(amplitude) > 0.500001) return 0;
+        for (int j = 0; j <= degree; j++)
+            values[j] = sample[at[j]] - (j & 1 ? -amplitude : amplitude);
+        for (int k = 1; k <= degree; k++)
+            for (int j = degree; j >= k; j--)
+                values[j] = (values[j] - values[j - 1]) / (nodes[j] - nodes[j - k]);
+        /* Convert the interpolating polynomial from divided differences to powers of u. */
+        double c[5] = {0};
+        c[0] = values[degree];
+        for (int j = degree - 1; j >= 0; j--) {
+            for (int k = degree - j; k > 0; k--) c[k] = c[k - 1] - nodes[j] * c[k];
+            c[0] = values[j] - nodes[j] * c[0];
+        }
+        double largest = 0;
+        int peak = 0;
+        for (int i = 0; i < n; i++) {
+            double u = (i - center) * scale;
+            double err = sample[i] - ((((c[4] * u + c[3]) * u + c[2]) * u + c[1]) * u + c[0]);
+            if (fabs(err) > fabs(largest)) {
+                largest = err;
+                peak = i;
+            }
+        }
+        if (fabs(largest) <= fabs(amplitude) + 1e-6) {
+            memcpy(coefficients, c, sizeof c);
+            return 1;
+        }
+        int j = 0;
+        while (j < count && at[j] < peak) j++;
+        /* Exchange the extremum of matching sign, preserving alternation. */
+        int same = ((largest > 0) == (amplitude > 0)) != (j & 1);
+        if (!j && !same) {
+            memmove(at + 1, at, (size_t)(count - 1) * sizeof *at);
+            at[0] = peak;
+        } else if (j == count && same) {
+            memmove(at, at + 1, (size_t)(count - 1) * sizeof *at);
+            at[count - 1] = peak;
+        } else {
+            at[same ? j : j - 1] = peak;
+        }
+    }
+    return 0;
+}
+
+static int raster_side(const image_view *im, vec2 a, vec2 b, double cells,
+                       double black, double white, raster_curve *s) {
+    double ax = a.x, ay = a.y, bx = b.x, by = b.y;
+    s->vertical = fabs(b.y - a.y) > fabs(b.x - a.x);
+    if (s->vertical) {
+        ax = a.y, ay = a.x;
+        bx = b.y, by = b.x;
+    }
+    /* The input has positive signed area. On vertical sides the exchanged axes
+     * reverse the winding. dir points from the quiet zone into the black ink. */
+    int dir = (bx > ax) != s->vertical ? 1 : -1;
+    if (bx < ax) {
+        double t = ax;
+        ax = bx, bx = t;
+        t = ay;
+        ay = by, by = t;
+    }
+    double span = bx - ax, cell = span / cells;
+    if (span < NAPA_FINAL_POINTS || cell < 4 || white - black < 1) return 0;
+    int first = (int)ceil(ax + cell * 0.5), last = (int)floor(bx - cell * 0.5);
+    /* Bound work on very large images while keeping the sample grid uniform. */
+    int step = 1 + (last - first) / RASTER_SIDE_SAMPLES;
+    int n = (last - first) / step + 1;
+    if (n < 16) return 0;
+    last = first + (n - 1) * step;
+    s->center = 0.5 * (first + last);
+    s->scale = 2.0 / (n * step);
+    for (int k = 0; k < 5; k++)
+        s->beta[k] = k ? (1.0 - (double)(k * k) / (n * n)) * (k * k) / (4.0 * k * k - 1.0) : 0;
+    double norm[5] = {0}, sum[5] = {0}, yy = 0, sample[RASTER_SIDE_SAMPLES];
+    int binary = 1;
+    double mid = 0.5 * (white + black);
+    if (im->invert) mid = 255 - mid;
+    const int stride = s->vertical ? 1 : im->stride;
+    const int limit = s->vertical ? im->w : im->h;
+    if (first < 0 || last >= (s->vertical ? im->h : im->w)) return 0;
+    const double line_slope = (by - ay) / span;
+    int across = (int)(ay + (first - ax) * line_slope);
+    const int increasing = im->invert;
+    for (int i = 0; i < n; i++) {
+        const int along = first + i * step;
+        const double line = ay + (along - ax) * line_slope;
+        const int lo = (int)floor(line - cell), hi = (int)ceil(line + cell);
+        if (lo < 2 || hi >= limit - 2 || across < lo || across > hi) return 0;
+        const uint8_t *row = s->vertical ? im->p + (size_t)along * im->stride : im->p + along;
+        while (across > lo && across < hi && ((row[(size_t)across * stride] < mid) != increasing)) across -= dir;
+        while (across > lo && across < hi && ((row[(size_t)(across + dir) * stride] >= mid) != increasing)) across += dir;
+        if (across <= lo || across >= hi) return 0;
+        int light = row[(size_t)across * stride], dark = row[(size_t)(across + dir) * stride];
+        double contrast = white - black;
+        int outside = row[(size_t)(across - dir) * stride], inside = row[(size_t)(across + 2 * dir) * stride];
+        /* Coverage treats each pixel as a mixture of two plateaus. Keep the
+         * inferred coverage error below 0.05 pixel at both ends of the ramp. */
+        int observed_white = increasing ? 255 - outside : outside;
+        int observed_black = increasing ? 255 - inside : inside;
+        if (fabs(observed_white - white) + fabs(observed_black - black) > 0.05 * contrast || light == dark) return 0;
+        /* The sum of the two mixed pixels estimates their combined light coverage. */
+        double coverage = (light + dark - 2.0 * inside) / (outside - inside);
+        double y = across + dir * (coverage - 0.5) - line;
+        binary &= light == outside && dark == inside;
+        sample[i] = y;
+        double u = (along - s->center) * s->scale, prev = 0, cur = 1;
+        for (int k = 0; k < 5; k++) {
+            norm[k] += cur * cur;
+            sum[k] += y * cur;
+            double next = u * cur - s->beta[k] * prev;
+            prev = cur, cur = next;
+        }
+        yy += y * y;
+    }
+    for (int k = 0; k < 5; k++) {
+        s->coeff[k] = sum[k] / norm[k];
+        yy -= sum[k] * s->coeff[k];
+    }
+    if (yy > 0.25 * n) return 0; /* deviations exceed native-pixel quantization */
+    /* Keep higher orders only when their energy exceeds digitization noise. */
+    for (int k = 4; k >= 2; k--) {
+        if (sum[k] * s->coeff[k] > 3.0 * log(n) * fmax(yy / n, 1e-4)) break;
+        s->coeff[k] = 0;
+    }
+    /* Convert the discrete orthogonal coefficients to powers of normalized position. */
+    double *c = s->coeff;
+    c[0] -= s->beta[1] * c[2] - s->beta[1] * s->beta[3] * c[4];
+    c[1] -= (s->beta[1] + s->beta[2]) * c[3];
+    c[2] -= (s->beta[1] + s->beta[2] + s->beta[3]) * c[4];
+    if (binary && !binary_line(sample, n, c)) {
+        for (int degree = 2; degree <= 4; degree++)
+            if (fit_binary_edge(sample, n, 0.5 * (n - 1), 2.0 / n, degree, s->coeff)) break;
+    }
+    s->coeff[0] += ay + (s->center - ax) * line_slope;
+    s->coeff[1] += line_slope / s->scale;
+    return 1;
+}
+
+static int raster_quad(const image_view *im, vec2 q[4], double cells, const edge_levels *lv) {
+    raster_curve sides[4];
+    int bowed = 0;
+    for (int k = 0; k < 4; k++) {
+        if (!raster_side(im, q[k], q[(k + 1) & 3], cells, lv->black, lv->white, &sides[k])) return 0;
+        /* On [-1, 1] the chord midpoint minus the curve midpoint is c2 + c4. */
+        bowed |= fabs(sides[k].coeff[2] + sides[k].coeff[4]) > NAPA_CURVED_TAG_MIN;
+    }
+    if (!bowed) return 0;
+    for (int k = 0; k < 4; k++) {
+        vec2 p = q[k];
+        for (int iter = 0; iter < 6; iter++) {
+            double f[2], gx[2], gy[2];
+            for (int j = 0; j < 2; j++) {
+                raster_curve *s = &sides[(k + 3 + j) & 3];
+                double slope, val = raster_value(s, s->vertical ? p.y : p.x, &slope);
+                f[j] = (s->vertical ? p.x : p.y) - val;
+                gx[j] = s->vertical ? 1 : -slope;
+                gy[j] = s->vertical ? -slope : 1;
+            }
+            if (fabs(f[0]) + fabs(f[1]) < 1e-6) break;
+            double cross = gx[0] * gy[1] - gx[1] * gy[0];
+            if (fabs(cross) < 0.2 || iter == 5) return 0;
+            p.x -= (f[0] * gy[1] - f[1] * gy[0]) / cross;
+            p.y -= (gx[0] * f[1] - gx[1] * f[0]) / cross;
+            if (!inside_frame(im, p) || fabs(p.x - q[k].x) + fabs(p.y - q[k].y) > 2.0 / (cells * sides[k].scale)) return 0;
+        }
+        q[k] = p;
+    }
+    return 1;
+}
+
 static refinement_result refine_decoded_candidate(napa_detector *det, const image_view *view, const decode_policy *policy,
                                     candidate_fit *fit, napa_detection *result, image_view *result_view, pass_timer *timer) {
     const int W = det->fam.width, width = view->w, height = view->h, stride = view->stride;
     const uint8_t *img = view->p;
+    /* Confirm the word on the initial reading grid. Its canonical order identifies
+     * which two measured ink borders meet at each reported vertex. */
+    if (!view->lens && !det->has_camera_gamma && !fit->frame_sides &&
+        fit->lv.black > 4 && fit->lv.white < 250 &&
+        fabs(fit->early.corners[0] - fit->early.corners[4]) +
+        fabs(fit->early.corners[1] - fit->early.corners[5]) >= NAPA_FINAL_POINTS) {
+        vec2 q[4];
+        for (int k = 0; k < 4; k++)
+            q[k] = (vec2){fit->early.corners[2 * k], fit->early.corners[2 * k + 1]};
+        vec2 reading[4];
+        memcpy(reading, q, sizeof reading);
+        if (raster_quad(view, q, det->fam.cells, &fit->lv) &&
+            decode_quad(det, view, reading, policy->decode_params, 0, result, NULL, NULL, NULL) &&
+            result->id == fit->early.id && result->hamming == 0 &&
+            result->corners[0] == reading[0].x && result->corners[1] == reading[0].y) {
+            for (int k = 0; k < 4; k++) {
+                result->corners[2 * k] = q[k].x;
+                result->corners[2 * k + 1] = q[k].y;
+            }
+            *result_view = *view;
+            return REFINE_ACCEPTED;
+        }
+    }
     /* An exact undersized tag may correct one bit (small_tag_one_bit): raise its decodes' limit to one. */
     decode_policy one_bit_policy;
     napa_params one_bit;
