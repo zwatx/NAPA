@@ -1528,7 +1528,7 @@ static void gather2(uint8_t *dst, const uint8_t *src, int n) {
     for (; x < n; x++) dst[x] = src[2 * x];
 }
 
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#if defined(NAPA_LINUX_AARCH64) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
 /* gather2 while streaming-prefetching a source row two steps ahead, one cache line per 32 output bytes. */
 static void gather2_pf(uint8_t *NAPA_RESTRICT dst, const uint8_t *NAPA_RESTRICT src,
                        const uint8_t *ahead, int n) {
