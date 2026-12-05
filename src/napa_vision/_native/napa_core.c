@@ -3232,24 +3232,26 @@ static NAPA_FORCE_INLINE uint64x2_t quiet_pair_sums(int16x8_t sums) {
 }
 #endif
 
-/* Both scales can use a patch inside the original quiet budget. A moderately
- * noisy patch supports the 24 px activation gate alone. The 12 px threshold
- * needs stronger evidence to avoid shrinking a faint border. */
+/* A moderately noisy patch can support the 24 px activation threshold. The
+ * 12 px threshold needs a quieter patch to avoid shrinking a faint border. */
 enum { QUIET_TILE = 1, QUIET_HALF = 2 };
 
 static unsigned quiet_strip_limit(unsigned budget) {
     return 4 * (budget + (budget + 2) / 4);
 }
 
-static uint8_t quiet_patch(unsigned first, unsigned total, unsigned strip_limit, unsigned patch_limit) {
+static uint8_t quiet_patch(unsigned first, unsigned total, unsigned strip_limit, unsigned patch_limit, unsigned half_budget) {
     if (first > strip_limit || total > patch_limit) return 0;
-    if (first <= quiet_strip_limit(QUIET_BASE_BUDGET) && total <= 16 * QUIET_BASE_BUDGET)
+    if (first <= quiet_strip_limit(half_budget) && total <= 16 * half_budget)
         return QUIET_TILE | QUIET_HALF;
     return QUIET_TILE;
 }
 
 static NAPA_NOINLINE int native_quiet_row(const image_view *src, int ty, int tw, uint8_t *quiet, unsigned budget) {
     const unsigned strip_limit = quiet_strip_limit(budget), patch_limit = 16 * budget;
+    /* The half-width neighbourhood covers a quarter of the area. Give it a
+     * quarter of the extra noise allowance, leaving the baseline budget intact. */
+    const unsigned half_budget = QUIET_BASE_BUDGET + (budget - QUIET_BASE_BUDGET) / 4;
     const int y = 8 * ty, whole = src->w / 8;
     memset(quiet, 0, (size_t)tw);
     if (y + 8 > src->h) return 0;
@@ -3267,8 +3269,8 @@ static NAPA_NOINLINE int native_quiet_row(const image_view *src, int ty, int tw,
             sums = vaddq_s16(sums, quiet_strip_pair(p, p + src->stride));
         }
         const uint64x2_t total = quiet_pair_sums(sums);
-        quiet[tx] = quiet_patch(left, (unsigned)vgetq_lane_u64(total, 0), strip_limit, patch_limit);
-        quiet[tx + 1] = quiet_patch(right, (unsigned)vgetq_lane_u64(total, 1), strip_limit, patch_limit);
+        quiet[tx] = quiet_patch(left, (unsigned)vgetq_lane_u64(total, 0), strip_limit, patch_limit, half_budget);
+        quiet[tx + 1] = quiet_patch(right, (unsigned)vgetq_lane_u64(total, 1), strip_limit, patch_limit, half_budget);
         any |= quiet[tx] | quiet[tx + 1];
     }
 #endif
@@ -3281,7 +3283,7 @@ static NAPA_NOINLINE int native_quiet_row(const image_view *src, int ty, int tw,
             const uint8_t *p = a + (size_t)j * src->stride;
             sum += quiet_strip_sum(p, p + src->stride);
         }
-        quiet[tx] = quiet_patch(first, sum, strip_limit, patch_limit);
+        quiet[tx] = quiet_patch(first, sum, strip_limit, patch_limit, half_budget);
         any |= quiet[tx];
     }
     return any;

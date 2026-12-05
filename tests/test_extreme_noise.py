@@ -52,7 +52,7 @@ def test_clean_tag_on_extreme_noisy_background(size, seed, blurred):
     np.testing.assert_array_equal(results[0], results[1])
 
 
-@pytest.mark.parametrize("seed", [1303, 1307, 1583, 21067, 22399])
+@pytest.mark.parametrize("seed", [1303, 1307, 1583, 21067, 22399, 84427])
 def test_noisy_tag_on_noisier_background(seed):
     rng = np.random.default_rng(seed)
     tag_id = int(rng.integers(587))
