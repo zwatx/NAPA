@@ -67,15 +67,29 @@ def test_soft_tags_are_marked_and_are_not_exact_matches() -> None:
     assert all(o.hamming is not None for o in found if not o.soft_decoded)
 
 
-@pytest.mark.parametrize("options", [{}, RECOVERY, {"min_tag_px": 16}, {"min_tag_px": 22, "recover_shadows": False}])
+@pytest.mark.parametrize("options", [{}, RECOVERY, {"min_tag_px": 8}, {"min_tag_px": 16}, {"min_tag_px": 22, "recover_shadows": False}])
 def test_ordinary_results_come_first_and_are_unchanged(options: dict) -> None:
     image, _ = _tiny_tags(103, 3, side=14)
     plain = NapaDetector(max_detections=64, **options).detect(image)
     soft = NapaDetector(soft_decode=True, max_detections=64, **options).detect(image)
+    _assert_ordinary_prefix(plain, soft)
+
+
+def test_soft_capture_preserves_compact_raster_read() -> None:
+    image = np.full((64, 64), 239, np.uint8)
+    family = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
+    image[25:36, 25:36] = cv2.aruco.generateImageMarker(family, 42, 11)
+    plain = NapaDetector(min_tag_px=8).detect(image)
+    assert [(o.tag_id, o.hamming) for o in plain] == [(42, 0)]
+    _assert_ordinary_prefix(plain, NapaDetector(min_tag_px=8, soft_decode=True).detect(image))
+
+
+def _assert_ordinary_prefix(plain, soft) -> None:
+    assert len(soft) >= len(plain)
     assert not any(o.soft_decoded for o in plain)
     assert not any(o.soft_decoded for o in soft[: len(plain)])
     assert all(o.soft_decoded for o in soft[len(plain) :])
-    for a, b in zip(plain, soft, strict=False):
+    for a, b in zip(plain, soft[: len(plain)], strict=True):
         assert (a.tag_id, a.hamming, a.decision_margin) == (b.tag_id, b.hamming, b.decision_margin)
         assert np.array_equal(a.corners, b.corners)
 

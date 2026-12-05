@@ -7382,7 +7382,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     const int unresolved = tiny && (oblique || signed_area(q) < W * W * 2);
     vec2 raster_bounds[4];
     const int raster = tiny && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
-                       !det->soft_capturing && !det->grid_probe && !det->recovery_support &&
+                       !det->grid_probe && !det->recovery_support &&
                        read_compact_raster(im, sample_quad, grid, thr, raster_bounds, params->min_contrast);
     const int calibrated = !raster && !weak && unresolved && !oblique && L->nbits == 36 && prior != NULL &&
                            params->sharpening_x100 > 0 && det->recovery_support == NULL;
@@ -7412,8 +7412,17 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     }
     if (side_level != NULL) border_side_levels(L, grid, black, white, side_level);
     if (det->soft_capturing) {
-        soft_capture(det, q, black, white, grid);
-        blocked_capture(det, q, black, white, grid);
+        /* Soft scoring uses sampled intensities even when the ordinary word
+         * came directly from a measured digital raster. */
+        double sampled[64];
+        const double *soft_grid = grid;
+        if (raster) {
+            memcpy(sampled, grid, sizeof sampled);
+            sample_inner_cells(im, H, W, G, o, center, sampled);
+            soft_grid = sampled;
+        }
+        soft_capture(det, q, black, white, soft_grid);
+        blocked_capture(det, q, black, white, soft_grid);
     }
     if (det->grid_probe != NULL) {
         soft_candidate *e = det->grid_probe;
