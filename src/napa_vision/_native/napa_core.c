@@ -12377,9 +12377,9 @@ static rim_use clipped_rim_use(const image_view *view, const family_layout *fami
 }
 
 /* Each corner shares a side with independent subpixel crossings when an
- * opposite pair traverses sensor rows or columns. For a single tilted side,
- * require the weakest rim contrast to improve by a full contrast threshold
- * per sample before using the native fit on a corrected word. */
+ * opposite pair traverses sensor rows or columns. For a single tilted side
+ * whose closure error stays within one pixel, require the weakest rim contrast
+ * to improve by a full contrast threshold per sample on a corrected word. */
 static int native_compact_corners(const image_view *view, const vec2 prior[4], int corrected,
                                   int min_contrast, vec2 measured[4]) {
     /* Fewer than two native pixel areas per cell leaves the rim's phase
@@ -12387,7 +12387,8 @@ static int native_compact_corners(const image_view *view, const vec2 prior[4], i
      * the ordinary side fits already agree at native sampling precision. */
     const double warp_x = prior[0].x - prior[1].x + prior[2].x - prior[3].x;
     const double warp_y = prior[0].y - prior[1].y + prior[2].y - prior[3].y;
-    if (signed_area(prior) >= 2 * CLIP_GRID * CLIP_GRID || warp_x * warp_x + warp_y * warp_y <= 0.25) return 0;
+    const double warp2 = warp_x * warp_x + warp_y * warp_y;
+    if (signed_area(prior) >= 2 * CLIP_GRID * CLIP_GRID || warp2 <= 0.25) return 0;
     int tilted = 0;
     for (int k = 0; k < 4; k++) {
         const vec2 a = prior[k], b = prior[(k + 1) & 3];
@@ -12395,7 +12396,7 @@ static int native_compact_corners(const image_view *view, const vec2 prior[4], i
     }
     const int opposing = (tilted & 5) == 5 || (tilted & 10) == 10;
     if ((!opposing && (!tilted || !corrected)) || !measured_tiny_rim(view, prior, measured, 1)) return 0;
-    if (!opposing) {
+    if (!opposing && warp2 <= 1) {
         double h[9];
         square_to_quad(prior, h);
         const double before = contour_rim_support(view, h, min_contrast);
