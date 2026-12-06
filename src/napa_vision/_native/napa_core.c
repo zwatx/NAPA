@@ -4384,6 +4384,7 @@ typedef struct {
     double midpoint[3], independent_midpoint[3], cx, cy, scale;
     int has_model, model_pending;
     int compact_grid; /* preliminary compact read: shared pixel mixture or integer raster */
+    int final_raster; /* the integer raster passed final validation on the native lattice */
     int supported_word; /* the early read independently supports the measured code */
     uint64_t sampled_word; /* preliminary payload before sharpening */
     uint64_t stable_cells; /* preliminary cell signs preserved by sharpening */
@@ -6221,6 +6222,15 @@ static void quad_map_init(const image_view *im, const vec2 q[4], quad_map *m) {
     if (departure < NAPA_LENS_BIAS_STRAIGHT_PX) return;
     m->lens = 1;
     memcpy(m->H, Hp, sizeof Hp);
+}
+
+/* Whether the lens moves this tag off its plain homography by enough to matter, by quad_map_init's test. A tag it
+ * leaves straight reads on the native pixel lattice as it would without a lens. */
+static int lens_bends(const image_view *im, const vec2 q[4]) {
+    if (im->lens == NULL) return 0;
+    quad_map m;
+    quad_map_init(im, q, &m);
+    return m.lens;
 }
 
 static inline vec2 quad_point(const quad_map *m, double u, double v) {
@@ -8379,7 +8389,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     const int W = L->width, o = L->outer, G = L->grid;
     int weak = support == SAMPLE_WEAK || support == SAMPLE_WEAK_RESOLVED;
     if (levels != NULL) {
-        levels->compact_grid = 0, levels->supported_word = 0;
+        levels->compact_grid = 0, levels->final_raster = 0, levels->supported_word = 0;
         levels->sampled_word = 0;
         levels->stable_cells = 0;
         levels->uncertain_cells = levels->provisional_errors = 0;
@@ -8482,8 +8492,10 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     /* The integrated cell read models blur in linear light: with a camera
      * gamma only the linearized copy qualifies. */
     const int linear_light = !det->has_camera_gamma || im->p == det->linear_frame;
+    /* The compact tools read native pixels through the plain homography, as every sampler here does. */
+    const int bent = (native_compact || unresolved) && lens_bends(im, q);
     const int allow_integrated = raster != COMPACT_GRID_RASTER && native_compact && L->nbits == 36 &&
-        !det->grid_probe && !det->recovery_support && !im->lens && linear_light;
+        !det->grid_probe && !det->recovery_support && !bent && linear_light;
     if (raster == COMPACT_GRID_UNVERIFIED_RASTER) {
         /* Between whole pixel pitches, integer cell centres hold only if a
          * common translation of two levels explains the native pixels. */
@@ -8602,7 +8614,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
          * independent level where its preliminary label was uncertain. */
         double direct[36], weight[36];
         uint64_t uncertain = 0;
-        uint64_t inspect = early_samples && !im->lens ? early_samples->uncertain_cells : 0;
+        uint64_t inspect = early_samples && !bent ? early_samples->uncertain_cells : 0;
         while (inspect) {
             const int bit = napa_ctz64(inspect);
             inspect &= inspect - 1;
@@ -8639,7 +8651,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     /* The raster proves a complete dark border and a unique word. Apply
      * final correction rules now. An internally exact undersized proposal
      * may carry a one-bit read to the caller's small-tag policy check. */
-    const int final_raster = raster == COMPACT_GRID_RASTER && !im->lens && !det->has_camera_gamma;
+    const int final_raster = raster == COMPACT_GRID_RASTER && !bent && !det->has_camera_gamma;
     if (final_raster) {
         if (slack && allowance == SAMPLE_INTERNAL_ROUGH && max_hamming == 0) max_hamming = 1;
         slack = 0;
@@ -8662,7 +8674,10 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
                                     grid, unsharpened, &thr, &raster, &code, &hard_distance,
                                     &integrated, &integrated_word, &other_word)
         : nearest_code(det, code, search_limit, &hard_distance);
-    if (levels != NULL) levels->compact_grid = raster ? raster : aligned ? COMPACT_GRID_SHARED : 0;
+    if (levels != NULL) {
+        levels->compact_grid = raster ? raster : aligned ? COMPACT_GRID_SHARED : 0;
+        levels->final_raster = final_raster;
+    }
     int best = hard_distance;
     int bi = best <= limit ? hard : -1;
     if (bi < 0 && !raster && slack == 0 && params->sharpening_x100 > 0 && L->piece_hamming >= 0) {
@@ -12379,7 +12394,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
     if (fit_in->early.hamming >= det->fam.max_hamming) prior = NULL;
     const int repair = policy->bit_limit < 0 && !policy->shadow && !policy->piece &&
         !fit_in->lv.all_border_dark && weak && att->q.cell >= 2 &&
-        (policy->params->min_tag_px >= 16 || (!rview->lens && !det->has_camera_gamma)) &&
+        (policy->params->min_tag_px >= 16 || (!det->has_camera_gamma && !lens_bends(rview, att->q.finer))) &&
         policy->decode_params->max_hamming < det->fam.recommended_hamming;
     int decoded_ = decode_sampled_quad(det, rview, att->q.finer, policy->decode_params, 0, &att->q.d,
                                        att->q.side_level, &att->q.final_lv, &att->code, prior,
@@ -13053,7 +13068,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     const uint8_t *img = view->p;
     vec2 measured_rim[4];
     const rim_use rim = W == CLIP_GRID && det->fam.grid == CLIP_GRID && policy->params->min_tag_px < 16 &&
-        !view->lens && !det->has_camera_gamma && policy->bit_limit < 0 &&
+        !det->has_camera_gamma && policy->bit_limit < 0 && !lens_bends(view, fit->fine) &&
         measure_clipped_rim(view, &det->fam, fit, measured_rim)
         ? clipped_rim_use(view, &det->fam, fit, policy->decode_params, measured_rim) : RIM_UNSUPPORTED;
     if (rim == RIM_PAYLOAD) {
@@ -13070,7 +13085,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     }
     /* Confirm the word on the initial reading grid. Its canonical order identifies
      * which two measured ink borders meet at each reported vertex. */
-    if (!view->lens && !det->has_camera_gamma && !fit->frame_sides &&
+    if (!det->has_camera_gamma && !fit->frame_sides &&
         fit->lv.black > 4 && fit->lv.white < 250 &&
         fabs(fit->early.corners[0] - fit->early.corners[4]) +
         fabs(fit->early.corners[1] - fit->early.corners[5]) >= NAPA_FINAL_POINTS) {
@@ -13079,7 +13094,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
             q[k] = (vec2){fit->early.corners[2 * k], fit->early.corners[2 * k + 1]};
         vec2 reading[4];
         memcpy(reading, q, sizeof reading);
-        if (raster_quad(view, q, det->fam.cells, &fit->lv) &&
+        if (raster_quad(view, q, det->fam.cells, &fit->lv) && !lens_bends(view, q) &&
             decode_quad(det, view, reading, policy->decode_params, 0, result, NULL, NULL, NULL) &&
             result->id == fit->early.id && result->hamming == 0 &&
             result->corners[0] == reading[0].x && result->corners[1] == reading[0].y) {
@@ -13216,15 +13231,16 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
         /* Rim measurements assume linear light: with a camera gamma that is
          * the linearized view only. */
         const int linear_light = !det->has_camera_gamma || rview == &lin_view;
+        const int bent = policy->params->min_tag_px < 16 && lens_bends(rview, prior);
         const int raster_eligible = policy->params->min_tag_px >= 16 ||
-            (!rview->lens && linear_light && warp_x * warp_x + warp_y * warp_y > 0.25);
+            (!bent && linear_light && warp_x * warp_x + warp_y * warp_y > 0.25);
         int raster = raster_eligible && q.cell < NAPA_SMALL_CELL_PX && !outside &&
                      compact_raster_quad(rview, prior, measured, q.final_lv.black, q.final_lv.white);
         const int compact = policy->params->min_tag_px < 16 && tiny_sampling_quad(prior, sample, &oblique, 0, 0);
         /* Wider cells already have resolved crossings on the linearized
          * image. A clipped corner alone does not call for the compact fit. */
         const int clipped_compact = outside == 1 && (rview != &lin_view || compact);
-        const int native = !raster && compact && !oblique && !outside && !rview->lens && linear_light &&
+        const int native = !raster && compact && !oblique && !outside && !bent && linear_light &&
             native_compact_corners(rview, prior, q.d.hamming > 0, policy->params->min_contrast, measured);
         if (raster || native || (policy->params->min_tag_px < 16 && ((compact && oblique) || clipped_compact) &&
             measured_tiny_rim(rview, prior, measured, 1))) {
@@ -13938,16 +13954,15 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
     const int internal = ordinary < det->fam.recommended_hamming &&
         (policy->bit_limit >= 0 || params->max_hamming >= det->fam.recommended_hamming);
     const int lookahead = !internal && !policy->piece && !policy->shadow && policy->bit_limit < 0 &&
-        ordinary < det->fam.recommended_hamming &&
-        (params->min_tag_px >= 16 || (!view->lens && !det->has_camera_gamma)) &&
-        fabs(signed_area(probe)) >= 4.0 * W * W;
+        ordinary < det->fam.recommended_hamming && fabs(signed_area(probe)) >= 4.0 * W * W &&
+        (params->min_tag_px >= 16 || (!det->has_camera_gamma && !lens_bends(view, probe)));
     const sampled_allowance rough_allowance = internal ? SAMPLE_INTERNAL_ROUGH : SAMPLE_CALLER_LIMIT;
     candidate_fit reserve;
     /* Preserve the ordinary geometry selection before considering a provisional rough fit. */
     int reserved = decode_sampled_quad(det, view, probe, decode_params, 2, &fit->early, NULL,
                                        &fit->lv, &fit->early_code, NULL, NULL, SAMPLE_NORMAL,
                                        lookahead ? SAMPLE_PROVISIONAL_REPAIR : rough_allowance);
-    if (!view->lens && !det->has_camera_gamma && fit->lv.compact_grid == COMPACT_GRID_RASTER) return reserved;
+    if (fit->lv.final_raster) return reserved;
     if (reserved) {
         if (!lookahead || fit->early.hamming <= ordinary + 2) return 1;
         reserve = *fit;
@@ -13970,7 +13985,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
                 fit->edge_w = grown_width, fit->reach = 2.0, fit->frame_sides = 0;
                 return 1;
             }
-            if (!view->lens && !det->has_camera_gamma && fit->lv.compact_grid == COMPACT_GRID_RASTER) return 0;
+            if (fit->lv.final_raster) return 0;
         }
     }
     double perim = 0;
@@ -14048,7 +14063,7 @@ static int decode_and_refine(napa_detector *det, const image_view *view, const d
     if (!out->decoded) return 0;
     /* These four borders and all payload transitions were located on the
      * native lattice. The word and corners already passed final validation. */
-    if (!view->lens && !det->has_camera_gamma && fit->lv.compact_grid == COMPACT_GRID_RASTER) {
+    if (fit->lv.final_raster) {
         out->refined = REFINE_ACCEPTED;
         out->confirmed_one_bit = small_tag_one_bit(det, policy->params, &fit->early);
         out->d = fit->early;

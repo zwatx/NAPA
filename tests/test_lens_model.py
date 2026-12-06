@@ -1,4 +1,5 @@
 import ctypes
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -138,6 +139,24 @@ def test_a_lens_that_bends_nothing_leaves_results_unchanged() -> None:
         other = _detect(image, camera=camera)
         assert [o.tag_id for o in other] == [o.tag_id for o in plain] == [42]
         np.testing.assert_array_equal(other[0].corners, plain[0].corners)
+
+
+def test_a_lens_that_bends_nothing_leaves_compact_tags_unchanged() -> None:
+    # Nine-pixel tags from a generated dense board. Under a camera the compact reads and rim measurements were all
+    # switched off, which lost tags read without one and moved others' corners.
+    image = cv2.imread(str(Path(__file__).with_name("fixtures") / "lens-compact-board.png"), cv2.IMREAD_GRAYSCALE)
+    height, width = image.shape
+    camera = (np.array([[600.0, 0.0, width / 2], [0.0, 600.0, height / 2], [0.0, 0.0, 1.0]]), np.zeros(5))
+
+    def read(**options) -> list[tuple[int, int, np.ndarray]]:
+        hits = NapaDetector(min_tag_px=8, max_hamming=3, max_detections=4096, **options).detect(image)
+        return sorted(((o.tag_id, o.hamming, np.asarray(o.corners)) for o in hits), key=lambda r: (r[0], *r[2].mean(0)))
+
+    plain, other = read(), read(camera=camera)
+    assert len(plain) > 100
+    assert [(i, h) for i, h, _ in other] == [(i, h) for i, h, _ in plain]
+    for (_, _, a), (_, _, b) in zip(other, plain, strict=True):
+        np.testing.assert_array_equal(a, b)
 
 
 @pytest.mark.parametrize(
