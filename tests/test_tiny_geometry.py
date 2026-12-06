@@ -466,6 +466,16 @@ def test_offset_border_applies_hamming_limit_after_repair(tag_id, limit, bits) -
         assert tag_id not in [hit.tag_id for hit in NapaDetector(max_hamming=0).detect(frame)]
 
 
+def test_ordinary_rough_read_may_resolve_to_another_id() -> None:
+    # Generated board 9401479 (no ID 326 on it): one corner of a 15-pixel tag's first fit is 4.5 px off, and that
+    # quad reads ID 326 at four bits, within the H2 limit plus slack. Refinement reads ID 540 exactly; only
+    # provisional reads must keep their ID.
+    frame = cv2.imread(str(FIXTURES / "rough-id-switch-540.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(min_tag_px=22, max_hamming=2, max_detections=4096).detect(frame)
+    assert (540, 0) in [(hit.tag_id, hit.hamming) for hit in hits]
+    assert 326 not in [hit.tag_id for hit in hits]
+
+
 @pytest.mark.parametrize("limit", [0, 1, 3])
 def test_internally_exact_candidate_retains_rough_read(limit) -> None:
     # The 40-pixel crop needs the larger frame's sampling stride.

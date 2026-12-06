@@ -14055,8 +14055,12 @@ static int decode_and_refine(napa_detector *det, const image_view *view, const d
         return 0;
     }
     out->refined = refine_decoded_candidate(det, view, policy, fit, &out->d, &out->view, timer);
+    /* A preliminary read past the ordinary limit plus slack was admitted provisionally: only the same ID confirmed
+     * within the requested limit escapes. An ordinary rough read may still resolve to another ID after refinement. */
+    const int ordinary = policy->decode_params->max_hamming > det->fam.soft_hamming
+        ? policy->decode_params->max_hamming : det->fam.soft_hamming;
     if (out->refined == REFINE_ACCEPTED && policy->bit_limit < 0 && !policy->piece && !policy->shadow &&
-        fit->early.hamming > policy->decode_params->max_hamming && !fit->lv.all_border_dark &&
+        fit->early.hamming > ordinary + 2 && !fit->lv.all_border_dark &&
         policy->params->min_tag_px >= 16 && policy->decode_params->max_hamming < det->fam.recommended_hamming &&
         (out->d.hamming > policy->decode_params->max_hamming || out->d.id != fit->early.id))
         out->refined = REFINE_DECODE_FAILED;
