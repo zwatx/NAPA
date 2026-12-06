@@ -1229,6 +1229,11 @@ static inline double sample_bilinear(const image_view *im, double x, double y) {
 }
 
 #ifdef NAPA_SSE2
+/* Lanes of a where mask is set, of b elsewhere. */
+static inline __m128i sse2_select(__m128i mask, __m128i a, __m128i b) {
+    return _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b));
+}
+
 /* sample_bilinear at two points at once: the scalar operation order and NaN-safe clamps, so the same values. */
 static inline __m128d sample_bilinear_pair(const image_view *im, __m128d x, __m128d y) {
     const uint8_t *img = im->p;
@@ -5371,6 +5376,40 @@ static int observed_profile_edge(const image_view *im, const uint32_t *prof, int
  * gradient-strength gate applies to the fitted amplitude too. The original
  * gradient-lobe centroid still supplies the subpixel location. */
 static int initial_plateau_peak(const uint32_t *prof, int K, double min_drop) {
+#ifdef NAPA_SSE2
+    if (K < 16) {
+        /* Two splits at a time with the same rounded products and quotients.
+         * The sums stay below 2^36 and their multiples by K below 2^40, so the
+         * integer drop is exact in a double. Pad lane K has drop zero. */
+        double before[17];
+        int64_t sum = 0;
+        for (int j = 0; j < K; j++) before[j] = (double)sum, sum += prof[j];
+        before[K] = (double)sum;
+        const __m128d zero = _mm_setzero_pd(), total = _mm_set1_pd((double)sum), size = _mm_set1_pd((double)K);
+        const __m128d least = _mm_set1_pd(min_drop);
+        __m128d scores[8], best = zero;
+        for (int j = 1, p = 0; j < K; j += 2, p++) {
+            const double second = j + 1 < K ? (double)((j + 1) * (K - j - 1)) : 1.0;
+            const __m128d product = _mm_set_pd(second, (double)(j * (K - j)));
+            const __m128d drop = _mm_sub_pd(_mm_mul_pd(_mm_loadu_pd(before + j), size),
+                                            _mm_mul_pd(total, _mm_set_pd(j + 1, j)));
+            const __m128d kept = _mm_andnot_pd(_mm_cmplt_pd(drop, _mm_mul_pd(least, product)), _mm_cmpgt_pd(drop, zero));
+            scores[p] = _mm_and_pd(kept, _mm_div_pd(_mm_mul_pd(drop, drop), product));
+            best = _mm_max_pd(best, scores[p]);
+        }
+        best = _mm_max_pd(best, _mm_unpackhi_pd(best, best));
+        if (!(_mm_cvtsd_f64(best) > 0)) return -1;
+        /* Kept scores are positive: the first maximum is the scalar loop's split. */
+        best = _mm_unpacklo_pd(best, best);
+        unsigned first = 0;
+        for (int j = 1, p = 0; j < K; j += 2, p++) first |= (unsigned)_mm_movemask_pd(_mm_cmpeq_pd(scores[p], best)) << j;
+        const int split = napa_ctz64(first);
+        int peak = split - 1;
+        if (peak < 1) peak = 1;
+        if (split > 1 && peak < K - 2 && (int64_t)prof[peak] - prof[peak + 2] > (int64_t)prof[peak - 1] - prof[peak + 1]) peak++;
+        return peak;
+    }
+#endif
     int64_t total = 0, left = 0;
     for (int j = 0; j < K; j++) total += prof[j];
     double best_score = 0;
@@ -5626,6 +5665,27 @@ retake:
                 uint32x4_t tail_g = vqsubq_u32(vld1q_u32(prof + K - 6), vld1q_u32(prof + K - 4));
                 vst1q_u32(g + K - 5, tail_g);
                 best = vmaxvq_u32(vmaxq_u32(max_g, tail_g));
+#elif defined(NAPA_SSE2)
+                /* The NEON block's twin. Flip the sign bits for unsigned
+                 * comparisons; a lane's difference is kept only when positive. */
+                const __m128i sign = _mm_set1_epi32(INT32_MIN);
+                __m128i max_g = sign;
+                for (int j = 1;; j += 4) {
+                    if (j > K - 5) j = K - 5;
+                    const __m128i before = _mm_loadu_si128((const __m128i *)(prof + j - 1));
+                    const __m128i after = _mm_loadu_si128((const __m128i *)(prof + j + 1));
+                    const __m128i gradient = _mm_and_si128(
+                        _mm_cmpgt_epi32(_mm_xor_si128(before, sign), _mm_xor_si128(after, sign)), _mm_sub_epi32(before, after));
+                    _mm_storeu_si128((__m128i *)(g + j), gradient);
+                    const __m128i flipped = _mm_xor_si128(gradient, sign);
+                    max_g = sse2_select(_mm_cmpgt_epi32(flipped, max_g), flipped, max_g);
+                    if (j == K - 5) break;
+                }
+                __m128i other = _mm_shuffle_epi32(max_g, _MM_SHUFFLE(1, 0, 3, 2));
+                max_g = sse2_select(_mm_cmpgt_epi32(other, max_g), other, max_g);
+                other = _mm_shuffle_epi32(max_g, _MM_SHUFFLE(2, 3, 0, 1));
+                max_g = sse2_select(_mm_cmpgt_epi32(other, max_g), other, max_g);
+                best = (uint32_t)_mm_cvtsi128_si32(max_g) ^ UINT32_C(0x80000000);
 #else
                 for (int j = 1; j < K - 1; j++) {
                     g[j] = prof[j - 1] > prof[j + 1] ? prof[j - 1] - prof[j + 1] : 0;
@@ -5647,8 +5707,26 @@ retake:
                  * capped below half a cell, so the next payload edge never contributes. */
                 jl = jr = bj;
                 uint32_t floor_weight = best / 20;
+#ifdef NAPA_SSE2
+                {
+                    /* Bit j: g[j] > floor_weight, for 1 <= j <= K - 2. The lobe is the run of
+                     * set bits either side of bj; bit 0 stays clear and stops the left walk. */
+                    const __m128i sign = _mm_set1_epi32(INT32_MIN);
+                    const __m128i floor_flipped = _mm_set1_epi32((int32_t)(floor_weight ^ UINT32_C(0x80000000)));
+                    unsigned above = 0;
+                    for (int j = 1;; j += 4) {
+                        if (j > K - 5) j = K - 5;
+                        const __m128i v = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(g + j)), sign);
+                        above |= (unsigned)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(v, floor_flipped))) << j;
+                        if (j == K - 5) break;
+                    }
+                    jr = bj + napa_ctz64(~(uint64_t)(above >> (bj + 1)));
+                    jl = 64 - napa_clz64((~above & ((1u << bj) - 1)) | 1u);
+                }
+#else
                 while (jl > 1 && g[jl - 1] > floor_weight) jl--;
                 while (jr < K - 2 && g[jr + 1] > floor_weight) jr++;
+#endif
                 int64_t sg = 0, sj = 0;
                 for (int j = jl; j <= jr; j++) {
                     sg += g[j];
@@ -8532,11 +8610,6 @@ static int extend_cut_sides(const family_layout *L, const image_view *im, const 
 static const int16_t comp_dirs[16][2] = {{1, 0},  {2, 1},   {1, 1},   {1, 2},  {0, 1},  {-1, 2}, {-1, 1}, {-2, 1},
                                      {-1, 0}, {-2, -1}, {-1, -1}, {-1, -2}, {0, -1}, {1, -2}, {1, -1}, {2, -1}};
 
-#ifdef NAPA_SSE2
-static inline __m128i sse2_select(__m128i mask, __m128i a, __m128i b) {
-    return _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b));
-}
-#endif
 
 /* Each row supplies one supporting endpoint per direction. Compare two
  * rows, then compare the winner to the saved point by projecting their
