@@ -7,7 +7,7 @@ at their boundary. Line numbers are from `origin/master` (a9311ea), which has th
 The bar is the one PhotonVision's maintainers applied to PR #2694: correctness first, then anything that reads as
 model-written, which their AI policy treats as grounds to close a PR.
 
-The per-range detail is in `parts/B.md` to `parts/E.md` (part A, the header and JNI boundary, is still pending), and the repro programs are in `repro-*/`. This file merges
+The per-range detail is in `parts/A.md` to `parts/E.md`, and the repro programs are in `repro-*/`. This file merges
 those and keeps only what was checked.
 
 ## How it was checked
@@ -400,12 +400,104 @@ Under PhotonVision's AI policy these get a PR closed on sight. One comment per p
 - **Per-tag string compare:** `5771` runs `strcmp(det->fam.f->name, "tag36h11")` on every tag. Use a `family_layout`
   flag. Also say in the header that default corner refinement differs for tag36h11.
 
-## Header, JNI and Python boundary
+## Header, JNI and Python boundary (lines 1-1160, `napa_core.h`, families, `napa_jni.cpp`, ctypes)
 
-Not reviewed yet: lines 1-1160 of `napa_core.c` (thread pool, family loading, create/destroy, buffers, trace and
-profile hooks), `napa_core.h` as a whole, `families.h`, `families/*.h`, `napa_jni.cpp` and the ctypes glue. That
-review will follow as `parts/A.md`. The entry points JNI calls are covered above: the size checks (should-fix 1),
-the `-2` contract (should-fix 6) and `napa_set_threads`/`napa_set_lens` (fine as is).
+No blockers. Two repros were clean. `repro-A/fam.c` creates and destroys every family under ASan and UBSan.
+`repro-A/pool.c` runs detection under TSan at 1, 4, 16 and 2 threads, with identical results at every count.
+
+### Should-fix A1. A lens turns off the threaded candidate pre-pass
+
+- **Where:** `napa_core.c:326` and `napa_core.c:7142`.
+- **Current text:**
+  ```c
+  lens_memo *memo;     /* the detector's cache ..., updated even through a const napa_lens */
+  ...
+  if (det->pool != NULL && view.lens == NULL && !redo && ncand >= 2 * MEMO_CHUNK) {
+  ```
+- **Problem:** there is one lens memo per detector, and it is mutated through a const pointer, so the parallel pre-pass
+  (`memo_candidates`) is skipped on every frame once `napa_set_lens` is called. This applies even for lenses too straight
+  for the lens path to matter. PhotonVision's `NapaDetector` sets Brown-Conrady whenever the camera is calibrated, so the
+  Pi with threads > 1 runs this stage serially.
+- **Why a maintainer cares:** that is the configuration that ships, and mutable state behind `const` is a review flag on
+  its own.
+- **Fix:**
+  - Remove `memo` from `napa_lens` and carry a `lens_memo *` in `image_view`.
+  - Give each memo job its own memo.
+  - Drop `view.lens == NULL` from the condition.
+
+  Results stay identical, because the memo is only a cache keyed on corners.
+- **Verified:** I checked the gate in the code. The Pi time cost is not measured.
+
+### Should-fix A2. `recommended_hamming` is documented wrong
+
+- **Where:** `napa_core.h:53`, repeated at `napa_core.c:296` and `napa_detector.py:418`.
+- **Current text:** "chance matches no likelier than tag36h11's at 3".
+- **Problem:** `init_layout` (618-641) actually uses a fixed 1e-4 threshold, and its own comment at 621 says "about three
+  times tag36h11's". tag36h11 at 3 is 3.71e-5, while tag36h10 gets 2 at 9.01e-5 (`repro-A/fam.c`).
+- **Fix:** correct the docs and keep the behaviour:
+  ```c
+  /* a default for max_hamming: the most bits whose chance-match rate stays at or under 1e-4 per decode (tag36h11 at 3 is 3.7e-5) */
+  ```
+
+### Should-fix A3. Unused trace and profile instrumentation
+
+- **Where:** `napa_core.c:1091-1140` and `25-28`. The exported functions are `napa_trace_read` and `napa_profile_read`.
+- **Problem:**
+  - Nothing in the tree reads them except archived copies under `benchmarks/results/`.
+  - There are 14 `TRACE(` and 18 `PROF_MARK(` call sites, and `TRACE` reads the caller's locals by name.
+  - Both use unsynchronised globals that race once threads are on.
+- **Fix:** delete both blocks, every call site and `pass_timer`, and profile with `perf` on the Pi. Then renumber the
+  `CANDIDATE_*` enum, whose values 2-4 are gaps left by this code.
+
+### Should-fix A4. Python shims for an older native library that ships in the same wheel
+
+- **Where:** `napa_detector.py:125-215` and `385-457`, which hold 23 `hasattr(library, ...)` branches. The header line
+  `napa_core.h:58` "Libraries predating this query require a rebuild to use split_touching." goes with them.
+- **Problem:** the binding loads the `.so` built from this tree. Only a `NAPA_CORE_LIBRARY` override pointing at an old
+  build can reach these branches.
+- **Fix:** declare every symbol unconditionally, make the `napa_params_size` check mandatory, and delete the "predating"
+  sentence.
+
+### Should-fix A5. Constants defined far from their single use
+
+- **Where:** `napa_core.c:920-1090`, which holds 101 `NAPA_*` macros. 65 of them are used exactly once, for example
+  `NAPA_SOFT_MIN_NCC` is defined at 1023 and used at 8107.
+- **Fix:** move each one next to its user, or into the file that owns that stage. This goes with should-fix 11 on
+  provenance.
+
+### Nits
+
+- **`napa_core.c:302` `int8_t cell[64];`** overflows for grids 12-16, which `init_layout` allows (`L->grid > 16` at 600).
+  It is latent: shipped families stop at grid 11, cell 116. Use `uint8_t`.
+- **`napa_core.c:188-191`:** the `pool_run` comment defends concurrent use that the header forbids. Use
+  `/* Serial if another caller holds the workers. */`
+- **`napa_core.c:861`:** the comment says `(row + 63) / 64 + 1` words, but the code allocates `row / 64 + 2`. Fix the
+  comment.
+- **`napa_core.c:647`** restates the code.
+- **`napa_core.c:636`** "the 21h7 families": there is only one 21h7 family.
+- **`napa_core.c:1033` `NAPA_SOFT_IDS 587`:** add a compile-time tie to tag36h11's code count.
+- **`napa_core.h:30`** "0 (the default): off": both bindings default to 2, so say so.
+- **`napa_core.h:26`:** the "out of 28" border-cell count is scaled to other families. Say so.
+- **`napa_core.h:15`** has no `dllimport` branch, so on Windows the JNI DLL may re-export every `napa_*` symbol.
+  Unverified: no Windows build was run.
+- **`napa_core.h:82-83`** "Shadow recovery adds no further napa_params changes. Callers must build against the napa_params
+  layout in this header." is filler.
+- **`napa_detector.py:489`:** the under-16 px check duplicates the core's own.
+- **`napa_jni.cpp:163`:** the `thread_local` 1024-detection buffer is about 90 KB per thread, and truncation at the cap is
+  silent. Either is fine under PhotonVision's 127-target cap; note it in the javadoc, or size the buffer at 128.
+
+### Fine as is
+
+- **Thread pool (53-205):** generation counter, drain under lock, and join-on-partial-create.
+- **`nearest_code` multi-index hashing:** pigeonhole-sound for the bit budgets it is called with.
+- **`build_index`, `init_layout` and `load_family`:** they leak nothing on partial allocation failure.
+- **`napa_destroy`:** frees every owned buffer.
+- **`scratch_reserve` and `ensure_buffers`:** `size_t` throughout.
+- **`sample_bilinear`:** clamps NaN and uses `(size_t)y0 * stride`.
+- **`families.h` and `families/*.h`:** generated, with the upstream BSD notice kept and "do not edit".
+- **JNI:** `static_assert`s tie the Java constants to the C ones, there is no exception path, and strings and nulls are
+  handled correctly.
+- **ctypes:** the struct layouts match the header, guarded by `napa_params_size`.
 
 ## Fine as is: leave these alone
 
@@ -460,6 +552,8 @@ the `-2` contract (should-fix 6) and `napa_set_threads`/`napa_set_lens` (fine as
 - **Align corners:** `NAPA_OPTION_ALIGN_CORNERS`, `tone_aligned_quad` and `tone_picture`. The project already decided
   it is never a default.
 - **`napa_detect_shadows`** (an alias).
+- **`NAPA_TRACE`/`NAPA_PROFILE` instrumentation** and its exported `napa_trace_read`/`napa_profile_read` (A3).
+- **The Python `hasattr` version shims** (A4).
 
 That is roughly 900 lines and two of the four most-flagged comment clusters. If any of it must stay, move it behind
 `-DNAPA_EXPERIMENTAL` into its own file with its own header.
