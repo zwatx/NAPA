@@ -179,7 +179,7 @@ def test_coarse_first_fit_preserves_border_on_dense_print(tag_id, minimum, cente
     assert [(hit.tag_id, hit.hamming) for hit in near] == [(tag_id, 0)]
 
 
-@pytest.mark.parametrize(("tag_id", "hamming"), [(193, 2), (216, 1)])
+@pytest.mark.parametrize(("tag_id", "hamming"), [(193, 2), (216, 1), (366, 0)])
 @pytest.mark.parametrize("turns", range(4))
 def test_native_border_fit_resists_neighbouring_edges(tag_id, hamming, turns) -> None:
     frame = cv2.imread(str(FIXTURES / f"dense-rim-{tag_id}.png"), cv2.IMREAD_GRAYSCALE)

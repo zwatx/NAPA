@@ -4434,6 +4434,42 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
     return 1;
 }
 
+/* A compact side has six profiles. When the window ends between the first
+ * and second cells, the falling edge beyond a white payload cell is only
+ * partially observed. Equal support for that edge and the confirmed rim can
+ * put the TLS line between them with neither edge represented. */
+static NAPA_NOINLINE int fit_unresolved_side(double px[], double py[], double wt[], double reach,
+                                             vec2 a, vec2 b, double nx, double ny, double cell,
+                                             double *lx, double *ly, double *dx, double *dy) {
+    enum { HALF = INITIAL_SIDE_POINTS / 2 };
+    double x[HALF], y[HALF], w[HALF];
+    int kept = 0;
+    for (int i = 0; i < INITIAL_SIDE_POINTS; i++) {
+        const double offset = (px[i] - a.x) * nx + (py[i] - a.y) * ny;
+        if (fabs(offset) <= 0.5) {
+            if (kept == HALF) {
+                kept = 0;
+                break;
+            }
+            x[kept] = px[i], y[kept] = py[i], w[kept++] = wt[i];
+        } else if (offset < cell) {
+            kept = 0;
+            break;
+        }
+    }
+    if (!fit_side_line(px, py, wt, INITIAL_SIDE_POINTS, reach, lx, ly, dx, dy)) return 0;
+    if (kept == HALF) {
+        /* Only move a line that misses the seed inward along its entire
+         * length. A line crossing the seed can describe a genuine tilt. */
+        const double alignment = *dx * ny - *dy * nx;
+        const double da = ((*lx - a.x) * -(*dy) + (*ly - a.y) * *dx) * alignment;
+        const double db = ((*lx - b.x) * -(*dy) + (*ly - b.y) * *dx) * alignment;
+        if (da > 0.5 && db > 0.5)
+            return fit_side_line(x, y, w, kept, reach, lx, ly, dx, dy);
+    }
+    return 1;
+}
+
 /* Wide profiles can cross a nearby cell. Require a majority within half a
  * native pixel of a line through two samples before discarding a crossing. */
 static int fit_profile_majority(const double px[], const double py[], const double wt[], int n, double reach,
@@ -5723,7 +5759,10 @@ retake:
                 if (wt[i] > whi) whi = wt[i];
             }
         }
-        if (!fit_side_line(px, py, wt, good, reach, &lx[k], &ly[k], &dx[k], &dy[k]))
+        if (!outermost && !use_lens && good == INITIAL_SIDE_POINTS && reach > cell_len && reach < 2 * cell_len &&
+            levels && levels->all_border_dark && levels->supported_word) {
+            if (!fit_unresolved_side(px, py, wt, reach, a, b, nx, ny, cell_len, &lx[k], &ly[k], &dx[k], &dy[k])) return 0;
+        } else if (!fit_side_line(px, py, wt, good, reach, &lx[k], &ly[k], &dx[k], &dy[k]))
             return 0;
         /* Fit the same profiles with stronger weights when edge strengths differ substantially or
          * the profile windows overlap on a coarse level. In the latter case the stronger line
