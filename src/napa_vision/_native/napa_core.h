@@ -21,7 +21,9 @@ typedef struct napa_detector napa_detector;
 
 typedef struct {
     int min_tag_px;       /* smallest black-square side to guarantee, in pixels (8-30000) */
-    int max_hamming;      /* corrected payload bits (0-3), capped by the family (napa_family_layout) */
+    int max_hamming;      /* corrected payload bits (0-3), capped by the family (napa_family_layout). Families
+                           * with close codes correct bits past their safe limit only if they are the least
+                           * certain readings. 0: exact codes only */
     int min_contrast;     /* grey levels between tag black and the white quiet zone (1-255) */
     int min_border_cells; /* dark border cells required out of 28 (0-28) */
     int sharpening_x100;  /* cell sharpening strength x100 (0-100); upstream AprilTag uses 25 */
@@ -50,7 +52,9 @@ typedef struct {
     int reversed;     /* the square prints white inside a black frame (tagStandard, tagCircle, tagCustom) */
     int min_distance; /* minimum Hamming distance between codes */
     int max_hamming;  /* the most payload bits napa_params.max_hamming may correct: larger values are capped */
-    int recommended_hamming; /* a default for max_hamming: chance matches no likelier than tag36h11's at 3 */
+    int recommended_hamming; /* a default for max_hamming: bits corrected outright while chance matches stay at
+                              * most 1e-4 per candidate, or, for families with close codes, the most bits the
+                              * least-certain correction may fix */
     int8_t x[64], y[64];
 } napa_family_layout;
 

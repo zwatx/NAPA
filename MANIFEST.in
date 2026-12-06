@@ -1,4 +1,4 @@
-include LICENSE NOTICE THIRD_PARTY_NOTICES CMakeLists.txt
+include LICENSE LICENSE-QUESTNAV NOTICE THIRD_PARTY_NOTICES CMakeLists.txt
 recursive-include examples *.c *.py *.md
 include benchmarks/corpus.example.json
 recursive-include docs *.md

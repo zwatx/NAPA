@@ -399,8 +399,9 @@ enum { BORDER_PROFILE_SAMPLES = 33 };
 typedef struct {
     const napa_family *f;
     int width, outer, grid, nbits, ncodes, nrot, max_hamming;
-    int recommended_hamming; /* the default correction: chance matches no likelier than tag36h11's at 3 */
-    int soft_hamming; /* families whose default corrects fewer bits than 3: the most bits a soft correction may fix */
+    int hard_hamming;        /* the most bits corrected outright: chance matches at most 1e-4 per candidate */
+    int soft_hamming;        /* families with close codes: the most bits, least certain ones only, or 0 */
+    int recommended_hamming; /* the default max_hamming: soft_hamming if the family has one, else hard_hamming */
     int piece_hamming; /* split_touching: the most bits a piece may correct, or -1 if pieces aren't decoded */
     double cells;      /* width as a double */
     double border_depth[2][BORDER_PROFILE_SAMPLES]; /* profile positions measured from either side */
@@ -834,8 +835,8 @@ static int init_layout(family_layout *L, const napa_family *f, int8_t perm[64]) 
         }
     }
     /* How likely a random pattern is to fall within h bits of some rotated code: nrot * sum_k C(n, k) / 2^n,
-     * with three-bit corrections counted only for touching cells (errors_connected). Recommend the
-     * largest h whose chance is at most 1e-4, about three times tag36h11's at its default of 3. */
+     * with three-bit corrections counted only for touching cells (errors_connected). Correct outright up to
+     * the largest h whose chance is at most 1e-4, about three times tag36h11's at 3. */
     double placements[4] = {1, f->nbits, 0.5 * f->nbits * (f->nbits - 1), 0};
     for (int a = 0; a < f->nbits; a++)
         for (int b = a + 1; b < f->nbits; b++)
@@ -848,7 +849,7 @@ static int init_layout(family_layout *L, const napa_family *f, int8_t perm[64]) 
     L->piece_hamming = -1;
     for (int h = 0; h <= 3 && h <= L->max_hamming; h++) {
         chance += L->nrot * placements[h] / ldexp(1.0, f->nbits);
-        if (h == 0 || chance <= 1e-4) L->recommended_hamming = h;
+        if (h == 0 || chance <= 1e-4) L->hard_hamming = h;
         /* split_touching proposes many more blobs, mostly not tags: its pieces may correct only as many
          * bits as keep chance matches no likelier than tag36h11's at 2 (2.3e-5). Short codes (tag16h5,
          * the 21h7 families) match random pieces too often even exactly, and aren't split. */
@@ -857,7 +858,8 @@ static int init_layout(family_layout *L, const napa_family *f, int8_t perm[64]) 
     }
     /* Families that can't afford three hard corrections get soft ones (decode_quad), up to 3 bits. */
     int cap = L->max_hamming < 3 ? L->max_hamming : 3;
-    L->soft_hamming = L->recommended_hamming < cap ? cap : 0;
+    L->soft_hamming = L->hard_hamming < cap ? cap : 0;
+    L->recommended_hamming = L->soft_hamming ? L->soft_hamming : L->hard_hamming;
     return 0;
 }
 
@@ -1730,12 +1732,9 @@ static void box_rake2_part(void *arg, int k, int worker) {
 }
 #endif
 
-/* The averaging rake: level[y][x] = mean of the s x s image block centred on (x * s, y * s), clipped
- * to the image. Each sample stands for its whole block, so sensor noise drops by a factor of s, and a
- * border cell's core still leaves every sample at least two thirds dark. Needs s <= 16 (16-bit sums)
- * and two scratch rows of w samples: acc (column sums) and hs (horizontal box sums).
- * The dense detector keeps stride-one proposals unfiltered for tiny tags, then uses a 3x3 kernel
- * at stride two to recover low-contrast tags. Edge fitting and decoding always read the original. */
+/* The averaging rake: level[y][x] = mean of the kernel x kernel image block centred on (x * s, y * s), clipped
+ * to the image. kernel is s, or 3 at stride 2 when the base stride is 1. Sensor noise drops by a factor of kernel. Needs
+ * kernel <= 16 (16-bit sums) and two scratch rows of w samples: acc (column sums) and hs (horizontal box sums). */
 static void box_rake(uint8_t *level, int lw, int lh, const uint8_t *img, int w, int h, int stride, int s, int kernel,
                      uint16_t *acc, uint16_t *hs) {
     int half = (kernel - 1) / 2;
@@ -1821,8 +1820,7 @@ static void box_rake(uint8_t *level, int lw, int lh, const uint8_t *img, int w, 
 }
 
 /* Bit x of bits[x / 64] is set where row[x] < thr[x], for x < lw; thr is zero (no sample is dark)
- * from lw up to the next multiple of 64, and both rows are readable that far. One compare and
- * movemask turn 16 samples into 16 bits (SSE2, which every x86-64 CPU has; NEON on ARM). */
+ * from lw up to the next multiple of 64, and both rows are readable that far. */
 static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *bits) {
     int words = (lw + 63) / 64;
     for (int w = 0; w < words; w++) {
@@ -2469,13 +2467,10 @@ static NAPA_FORCE_INLINE int edges_before(const uint64_t *mask, const int32_t *p
     return prefix[q >> 6] - INDEX_POPCOUNT(hw, mask[q >> 6] >> (q & 63));
 }
 
-/* Label one complete run using the row's original ranks and union order.
- * Its complete record is already stored when contact checks inspect it.
- * Edges alternate start/end+1. Inclusive word counts minus the suffix from q give
- * counts before q, including at word and sentinel boundaries. Counts before b.x0
- * and b.x1+2 give the eight-connected range above; ordinary indexing then trims
- * supported corner contacts. Visit b and its neighbors in raster order so backward
- * roots retain the original packed order. Single-row runs need no row-pair mask. */
+/* Join run b (row y) to the runs of row y - 1 it touches. The previous row's edge mask alternates run
+ * starts and ends + 1, so edge counts before b.x0 and b.x1 + 2 give the 8-connected range of runs above.
+ * Outside shadow labelling, a corner contact at either end is dropped if separate_corner_contact says so. b takes its first neighbour's
+ * parent, so roots stay at the earliest run. */
 static NAPA_FORCE_INLINE void label_indexed_run(const label_context *ctx, int lw, int lh, int factor,
                                   int b, int prev_start, const uint64_t *mask, const int32_t *prefix, int shadow, int hw) {
     napa_run *R = ctx->runs;
@@ -2794,15 +2789,12 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
 }
 
 /* ---- Row-pair labelling: ordinary detection (no split, no shadow).
- * Labelling runs of each row pair's union follows PR23's row-pair scan,
- * 7735f7a2e41b40584cd48a7f07c0bd947c4993c2 (same project/license), extended to keep corner contacts exact.
- *
  * Rows go in pairs from each tile row's first row, so a pair's top row y is even; a level's odd last row
  * is a pair alone. A run of the pair's union (samples where either row is dark) is one 8-connected
  * piece of the two rows, unless the rows meet inside it only diagonally at a corner that single-row
  * labelling keeps apart (separate_corner_contact). A pair without such a corner is labelled as its
  * union runs (napa_run.rows 1, 2 or 3), about half as many union-find nodes as single rows. A pair
- * with one (a few percent of pairs) keeps its single-row runs, top row first (rows 1, y their own
+ * with one keeps its single-row runs, top row first (rows 1, y their own
  * row), joined exactly as single-row labelling joins them. Either way the runs the next pair can
  * touch (all union runs, or the bottom row's runs) are disjoint and separated by columns where the
  * pair's bottom row is empty, which makes the window test in join_above exact.
@@ -3092,8 +3084,9 @@ static void join_band_rows(const label_context *ctx, int y, int c, int end) {
 /* Threshold the level and label its dark samples as runs joined by union-find. Adjacent-row runs
  * connect within one sample, except supported filled-corner contacts in ordinary detection. Returns
  * the run count, or -1 when out of memory. Optional splitting defers the remaining corner contacts
- * (split 1), or also one-sample necks (split 2), in contacts for split_pieces. */
-/* Works over tile rows [ty0, ty1) of the level. Tile extrema come from level_extrema_in when saved; otherwise they are
+ * (split 1), or also one-sample necks (split 2), in contacts for split_pieces.
+ *
+ * Works over tile rows [ty0, ty1) of the level. Tile extrema come from level_extrema_in when saved; otherwise they are
  * computed here one tile row ahead, into ctx->scratch->tile_min and tile_max, which hold tile rows from `base`
  * on (a band keeps only its own rows and the one on each side). */
 /* Count disjoint horizontal and vertical pairs with |delta| <= delta_lim in each 4x4 tile of tile row ty (at most 16
@@ -3419,14 +3412,13 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
 }
 static int threshold_index_generic(const label_context *ctx, const label_contacts *contacts,
                                    int lw, int lh, int factor, int split, int shadow, int ty0, int ty1, int base) {
-    /* Keep the common ordinary loop free of recovery-mode branches. */
+    /* Constant flags give the ordinary case its own copy without the split and shadow branches. */
     if (!split && !shadow) return threshold_index_impl(ctx, contacts, lw, lh, factor, 0, 0, 0, ty0, ty1, base);
     return threshold_index_impl(ctx, contacts, lw, lh, factor, split, shadow, 0, ty0, ty1, base);
 }
 #ifdef NAPA_SSSE3_DISPATCH
 __attribute__((target("popcnt"))) static int threshold_index_popcnt(const label_context *ctx, const label_contacts *contacts,
                                    int lw, int lh, int factor, int split, int shadow, int ty0, int ty1, int base) {
-    /* Keep the common ordinary loop free of recovery-mode branches. */
     if (!split && !shadow) return threshold_index_impl(ctx, contacts, lw, lh, factor, 0, 0, 1, ty0, ty1, base);
     return threshold_index_impl(ctx, contacts, lw, lh, factor, split, shadow, 1, ty0, ty1, base);
 }
@@ -3832,7 +3824,7 @@ struct fine_whole {
     int stride, terminal;
 };
 
-/* Keep the rare illumination fit's sample arrays off the hot refinement stack. */
+/* Not inlined: its sample arrays would enlarge every refinement's stack frame for a rarely taken path. */
 static NAPA_NOINLINE void refresh_edge_light(const image_view *im, const vec2 q[4], edge_levels *levels, int visible_only);
 
 enum { INITIAL_SIDE_POINTS = 6 };
@@ -3898,9 +3890,10 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
     return 1;
 }
 
+
 /* Final edge samples can follow a lens-curved border rather than a straight line.
  * Fit normal displacement in pixels against tangent position / side length - 0.5.
- * Keep TLS unless the same raw samples strongly support a quadratic model. */
+ * The straight (total least squares) line stands unless the samples clearly favour a quadratic. */
 typedef struct {
     vec2 a;
     double ex, ey, nx, ny, len, c[3];
@@ -3930,7 +3923,7 @@ static void fit_curve_side(curve_side *s, vec2 a, vec2 b, const double *px, cons
         m[0] += w, m[1] += w * u, m[2] += w * u2, m[3] += w * u3, m[4] += w * u4;
         v[0] += wy, v[1] += wy * u, v[2] += wy * u2;
     }
-    /* Require meaningful weighted support across the side and a conditioned tangent spread. */
+    /* Each half of the side needs 15% of the weight, and the samples a spread along it, for a stable curve. */
     if (!(m[0] > 0) || half[0] < 0.15 * m[0] || half[1] < 0.15 * m[0]) return;
     double variance = m[2] / m[0] - (m[1] / m[0]) * (m[1] / m[0]);
     if (!(variance >= 0.02)) return;
@@ -4046,7 +4039,7 @@ static inline int inside_frame(const image_view *view, vec2 p) {
     return p.x >= 1.0 && p.y >= 1.0 && p.x <= view->w - 2.0 && p.y <= view->h - 2.0;
 }
 
-/* Observation domain in pixel-center coordinates, independent of the sampler's address guard. */
+/* Whether (x, y) lies within the image's pixel centres, where samples are real rather than clamped. */
 static inline int sample_is_observed(const image_view *im, double x, double y) {
     return x >= 0 && y >= 0 && x <= im->w - 1 && y <= im->h - 1;
 }
@@ -4544,7 +4537,7 @@ static void lens_memo_chain(const lens_frame *f, const vec2 in[4], const vec2 ou
 /* One side as the lens draws it: at knots about NAPA_LENS_KNOT_PX apart, the pixel, its rate along the side, the side's
  * pixel normal there (oriented like the caller's), and the plane offset per pixel moved along that normal. Profiles
  * between knots interpolate them (cubic Hermite for the position), which costs far less than projecting every profile and
- * is exact to well under a thousandth of a pixel. */
+ * stays within a few thousandths of a pixel of it. */
 enum { NAPA_LENS_KNOTS = 33 };
 typedef struct {
     int m;
@@ -4633,9 +4626,8 @@ static double nearest_midpoint_crossing(const uint32_t *prof, int K, int jl, int
     return best_c;
 }
 
-/* A partial profile can locate a measured intensity crossing without observing the gradient's whole
- * tail. Only use image-supported samples, including every sample the existing balance correction reads.
- * The caller supplies a midpoint measured from the tag's visible black/white cells. */
+/* The edge in a profile the frame cuts short: where it crosses mid, the level between the tag's visible black
+ * and white cells. Every sample used, including those balanced_crossing reads, lies inside the image. */
 static int observed_profile_edge(const image_view *im, const uint32_t *prof, int K, vec2 base, vec2 normal,
                                  double r_out, double step, double mid, double min_edge,
                                  double *position, double *weight) {
@@ -4651,7 +4643,7 @@ static int observed_profile_edge(const image_view *im, const uint32_t *prof, int
     mid *= 16777216.0;
     double crossing = nearest_midpoint_crossing(prof + lo, hi - lo + 1, 1, hi - lo - 1,
                                                 mid, r_out / step - lo);
-    /* The balance estimator needs one observed pixel on each side; a bracket alone is insufficient. */
+    /* balanced_crossing reads a pixel's worth of samples on each side of the crossing. */
     if (!(crossing >= 0) || crossing < 1.0 / step || crossing + 1.0 / step > hi - lo) return 0;
     const int j = lo + (int)crossing;
     const double strength = ((double)prof[j] - prof[j + 1]) / 16777216.0;
@@ -4663,12 +4655,10 @@ static int observed_profile_edge(const image_view *im, const uint32_t *prof, int
     return 1;
 }
 
-/* Rank falling two-plateau fits of an initial profile by their reduction
- * in squared residuals: n_left*n_right/K * (white-black)^2. This ranks
- * splits; it does not certify a dark landing. A sharp sampled step's
- * central difference equals its plateau amplitude, so the existing
- * gradient-strength gate applies to the fitted amplitude too. The original
- * gradient-lobe centroid still supplies the subpixel location. */
+/* The split of an initial profile into a white then a black plateau that most reduces the squared residual,
+ * n_left * n_right / K * (white - black)^2. A sharp step's central difference equals its plateau amplitude,
+ * so min_drop is the caller's gradient limit; the subpixel position comes from the gradient
+ * lobe's centroid, not from here. */
 static int initial_plateau_peak(const uint32_t *prof, int K, double min_drop) {
     int64_t total = 0, left = 0;
     for (int j = 0; j < K; j++) total += prof[j];
@@ -4718,7 +4708,10 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
     /* Through a known lens the sides are fitted where they are straight: in the plane facing the tag (lens_frame). */
     lens_frame lens_view;
     vec2 plane[4], plane_out[4];
-    const int use_lens = im->lens != NULL && !outermost && lens_frame_init(im->lens, in, &lens_view, plane,
+    /* The frame edge isn't straight in the lens plane, so a tag with a side on it (marked by the first fit, which is
+     * always in pixels) is fitted in pixels. */
+    const int frame_cut = frame_sides != NULL && *frame_sides != 0;
+    const int use_lens = im->lens != NULL && !outermost && !frame_cut && lens_frame_init(im->lens, in, &lens_view, plane,
                                                         max_points > 24 ? NAPA_LENS_STRAIGHT_PX : NAPA_LENS_STRAIGHT_COARSE_PX);
     side_samples samples, crossing_samples;
     /* A normal window stays in the frame when every input corner clears its reach. */
@@ -5222,9 +5215,7 @@ static int fit_sides(const image_view *im, const vec2 in[4], vec2 out[4], double
 static int fit_initial_sides(const image_view *im, const vec2 in[4], vec2 out[4],
                              double r_out, double r_in, int min_edge, double *width,
                              double cells, int *frame_sides) {
-    /* A short later side will fail the same fit after sampling earlier sides.
-     * Check those lengths before spending profiles; side zero is checked first
-     * by the fitter itself. Failed initial-fit outputs are never consumed. */
+    /* The fitter rejects any side under 6 px, but only once it reaches it: check sides 1-3 before sampling. */
     for (int k = 1; k < 4; k++) {
         double x = in[(k + 1) & 3].x - in[k].x, y = in[(k + 1) & 3].y - in[k].y;
         if (x * x + y * y < 36.0) return 0;
@@ -5249,10 +5240,8 @@ static NAPA_NOINLINE int fit_sides_alternate_centred(const image_view *im, const
                           alternate, curved, est_lens, est_ok, width_ratio, frame_sides, centred);
 }
 
-/* The shared-white model denoises geometry after a tag already decodes.
- * When ordinary final decoding fails, retain recovery from independent light
- * planes. This cold refit uses the same input quad, image, samples and window;
- * it does not rerun proposals or add a frame pass. */
+/* The sides fitted again against the midpoint of separately fitted black and white light planes, instead of one
+ * whose slope follows the white ring. Tried when the final decode fails. */
 static NAPA_NOINLINE int fit_independent_alternate(const image_view *im, const vec2 in[4], vec2 alternate[4],
                          double reach, int min_edge, double cells, const edge_levels *levels) {
     edge_levels independent = *levels;
@@ -5312,8 +5301,8 @@ static inline int project_checked(const double H[9], double u, double v, vec2 *o
     return 1;
 }
 
-/* Project/sample two points with the scalar operation order and NaN-safe clamps.
- * All families, including inverted families, retain the same floating-point values. */
+/* Samples the image at H's projection of n points, two at a time, in sample_bilinear's operation order so the SIMD and scalar paths
+ * give identical values. */
 static void sample_points_impl(const image_view *im, const double H[9], const double *u, const double *v, int n,
                                double *out, vec2 *rawcoords) {
     int i = 0;
@@ -5622,8 +5611,8 @@ static int border_bias(const family_layout *L, const image_view *im, const vec2 
     if (!n) return 0;
     *delta = sum / n;
     /* Clipping moves every side alike. Sides that disagree mean the border simply isn't one cell
-     * wide (a rasterised tag whose cells were rounded to whole pixels): leave such a tag alone. */
-    /* disagreement: the worst side's distance from the mean, as a share of what is allowed (1 = at the limit). */
+     * wide (a rasterised tag whose cells were rounded to whole pixels): leave such a tag alone.
+     * *disagreement is the worst side's distance from the mean, as a share of what is allowed (1 = at the limit). */
     *disagreement = 0;
     for (int side = 0; side < 4; side++) {
         if (!side_n[side]) continue;
@@ -6055,9 +6044,9 @@ static int min_border(const family_layout *L, int min_border_cells) {
     return (min_border_cells * 4 * (L->width - 1) + 14) / 28;
 }
 
-/* Fit a local illumination plane with bounded asymmetric least-squares iterations.
- * Mixed samples are biased toward the other colour: downweight dark white-ring samples and
- * bright black-border samples. This estimates local levels; it does not assume a flat exposure. */
+/* A plane through the light levels of one colour's samples: a least-squares fit, then three reweighted passes.
+ * Samples mixed with the other colour pull toward it, so after the first pass dark white-ring samples and bright
+ * black-border samples are down-weighted. */
 static int light_plane(double points[][3], int n, int white, double out[3]) {
     out[0] = out[1] = out[2] = 0;
     for (int pass = 0; pass < 4; pass++) {
@@ -6140,12 +6129,12 @@ static void edge_light_model(const family_layout *L, const double H[9], const ve
             if (!(black >= 0 && white <= 255 && white > black)) return;
         }
         for (int k = 0; k < 3; k++) levels->midpoint[k] = 0.5 * (b[k] + w[k]);
-        /* Thin border samples mix with payload under blur. For normal print,
-         * use the white quiet ring's spatial drift, retaining both fitted levels.
-         * Image inversion does not preserve this multiplicative-light model. */
+        /* Thin border samples mix with payload under blur. For normal print the midpoint keeps its centre level
+         * but takes its slope from the white ring; fit_independent_alternate uses the plain one. Inverting the
+         * image breaks this multiplicative-light model. */
         if (!L->f->reversed) {
             memcpy(levels->independent_midpoint, levels->midpoint, sizeof levels->midpoint);
-            double scale = levels->midpoint[0] / w[0]; /* validated white > black >= 0 at every corner */
+            double scale = levels->midpoint[0] / w[0];
             for (int k = 1; k < 3; k++) levels->midpoint[k] = scale * w[k];
         }
         levels->has_model = 1;
@@ -6577,10 +6566,13 @@ static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
     if (tiny) thr = payload_midpoint(L, grid, thr);
     uint64_t code = 0;
     for (int k = 0; k < L->nbits; k++) code = (code << 1) | (grid[L->cell[k]] > thr ? 1u : 0u);
-    int max_hamming = params->max_hamming < L->max_hamming ? params->max_hamming : L->max_hamming;
-    int soft = L->soft_hamming > max_hamming ? L->soft_hamming : max_hamming;
+    /* max_hamming caps every corrected bit. Past hard_hamming, wrong bits must be the least certain ones. */
+    int soft = params->max_hamming < L->max_hamming ? params->max_hamming : L->max_hamming;
+    int hard = soft < L->hard_hamming ? soft : L->hard_hamming;
     int best = 64;
-    int bi = nearest_code(det, code, (slack ? soft : max_hamming) + slack, &best);
+    /* The early read on unrefined corners only screens candidates, so it searches the family's whole soft range. */
+    int early = soft > L->soft_hamming ? soft : L->soft_hamming;
+    int bi = nearest_code(det, code, (slack ? early : hard) + slack, &best);
     if (bi < 0 && slack == 0 && params->sharpening_x100 > 0 && L->piece_hamming >= 0) {
         /* Sharpening can flip a cell that read correctly before it. Only an exact code counts here: a corrected one
          * would raise the chance of a false match for a very small gain. Families with short codes don't retry. */
@@ -6589,7 +6581,7 @@ static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
         int unsharpened_best = 64, match = nearest_code(det, unsharpened_code, 0, &unsharpened_best);
         if (match >= 0) bi = match, best = unsharpened_best, code = unsharpened_code, memcpy(grid, unsharpened, sizeof(double) * (size_t)(G * G));
     }
-    if (bi < 0 && slack == 0 && soft > max_hamming) {
+    if (bi < 0 && slack == 0 && soft > hard) {
         /* Soft decision, for families whose codes are too close for more hard corrections: accept up to
          * `soft` wrong bits only if they are exactly the least certain readings (nearest the threshold),
          * as blur and compression make them. A random pattern's wrong bits are that set by chance only
@@ -7052,8 +7044,8 @@ static int box_is_sparse(int count, int width, int height) {
     return (double)count / ((double)width * height) < 0.2;
 }
 
-/* Large fine-grid outlines can merge into the background at coarser levels.
- * Defer them until ordinary proposals finish, retaining their finer outlines. */
+/* Large outlines on the finest grids can merge into the background at coarser levels, so they are held back and
+ * fitted from the fine outline with the last level's candidates. */
 static int dense_whole_needs_deferral(int base, int s, int last, int width, int height) {
     return base == 1 && s <= 2 && !last && width > 72 && height > 72;
 }
@@ -7180,8 +7172,7 @@ static int corners_touch(const image_view *view, const napa_detection *d, double
     return dark >= 3;
 }
 
-/* Coverage is queried for every proposal. Compute each accepted centre once, preserving
- * corner summation order; caches have the same logical lengths as their output buffers. */
+/* Stores detection index's centre, growing *centers as needed: coverage tests read it for every proposal. */
 static int save_center(vec2 **centers, size_t *capacity, int index, const napa_detection *d) {
     if ((size_t)index >= *capacity) {
         size_t cap = *capacity ? 2 * *capacity : 64;
@@ -7201,8 +7192,8 @@ static int save_center(vec2 **centers, size_t *capacity, int index, const napa_d
     return 1;
 }
 
-/* A centre-distance hit alone does not establish overlap for an oblique tag.
- * Only suppress a point in the decoded convex footprint; accept either winding. */
+/* Whether (x, y) lies inside the detection's quad, either winding. A nearby centre alone isn't enough: an
+ * oblique tag's centre can be close to a point outside it. */
 static NAPA_FORCE_INLINE int detection_contains(const napa_detection *d, double x, double y) {
     int positive = 0, negative = 0;
     for (int k = 0; k < 4; k++) {
@@ -7218,8 +7209,7 @@ static NAPA_FORCE_INLINE int detection_contains(const napa_detection *d, double 
     return positive || negative;
 }
 
-/* Return the first distance hit as index+1, keeping the common negative search
- * independent of quad loads and the cold footprint calculation. */
+/* 1 + the index of the first centre within radius of (x, y), or 0. */
 static NAPA_FORCE_INLINE int first_near(const vec2 *centers, int n, double x, double y, double radius) {
     int i = 0;
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
@@ -7239,8 +7229,7 @@ static NAPA_FORCE_INLINE int first_near(const vec2 *centers, int n, double x, do
     return 0;
 }
 
-/* Start at a known distance hit, then search only its unvisited tail. Every centre
- * is tested once even when the first close tag has a disjoint oblique footprint. */
+/* Whether a detection from index start on, with its centre within radius, contains (x, y). */
 static NAPA_NOINLINE int covered_tail(const napa_detection *out, const vec2 *centers, int n, int start,
                                      double x, double y, double radius) {
     for (int i = start; i < n;) {
@@ -7595,10 +7584,9 @@ static int failed_before(const napa_detector *det, const vec2 q[4], int s, doubl
     return 0;
 }
 
-/* A sparsely sampled small outline can retain three box corners while its
- * fourth rough pick lies along an edge or inside the box. Complete that corner
- * from the same component; never read a tag ID or introduce a second fit.
- * Keep the old seed unless the completed quad has the established winding. */
+/* A small outline sampled sparsely can have three rough picks at box corners and the fourth along an edge or
+ * inside the box: move the fourth to the box corner the other three leave free. Returns 0, leaving pick
+ * unchanged, unless the result is convex and wound positively. */
 static int complete_small_outline(int pick[4][2], int minx, int maxx, int miny, int maxy) {
     if (minx >= maxx || miny >= maxy) return 0;
     unsigned seen = 0;
@@ -7618,7 +7606,6 @@ static int complete_small_outline(int pick[4][2], int minx, int maxx, int miny, 
         }
     }
     if (missing < 0) return 0;
-    /* Three unique corners imply exactly one absent bit. */
     unsigned absent = 15u ^ seen;
     int corner = 0;
     while (!(absent & (1u << corner))) corner++;
@@ -7746,8 +7733,6 @@ static double tone_straight_shift(double s) {
     return 0.015747 + s * (-0.166991 + s * (0.386275 + s * 0.339914));
 }
 
-/* The tag's picture against its code, blurred separately along each axis and passed through a quadratic tone curve.
- * Returns the residual, and the tone terms through c. */
 /* across[r][i] for lattice column i * step: the cells of each row, blurred along it. Sums per column rather
  * than per sample so they vectorize; each still adds its terms in the same order, so the rounding doesn't change. */
 static void tone_across(const float cells[10][10], const float (*blur)[10], int step, float across[10][32]) {
@@ -7782,6 +7767,9 @@ static void tone_across(const float cells[10][10], const float (*blur)[10], int 
             for (int i = cols; i < (cols + 3) / 4 * 4; i++) across[r][i] = 0;
 }
 
+/* The tag's picture against its code, blurred separately along each axis and passed through a quadratic tone curve.
+ * Returns the residual, and the tone terms through c. y must be standardized over the samples, which makes
+ * the residual count - (c[1] * v[0] + c[2] * v[1]). */
 static double tone_fit(const float y[NAPA_SOFT_AREA], const float across[10][32], const tone_kernel *kernel, int step, double c[3]) {
     double m[5] = {0, 0, 0, 0, 0}, v[2] = {0, 0}, a[3][4];
     int count = 0;
@@ -8325,10 +8313,9 @@ static NAPA_NOINLINE void rough_corners(int pick[4][2], int s, double sx, double
     }
 }
 
-/* A maximum-area inscribed quad can slide a corner along a long side, leaving
- * another component extremum beyond the short side's outward fit window. After
- * that fit fails, restore the nearest endpoint from the retained support point.
- * Bound the replacement by the fitter's existing movement limit and keep convex winding. */
+/* A maximum-area inscribed quad can slide a corner along a long side, leaving a component extremum beyond
+ * the short side's outward fit window. After that fit fails, move the nearest corner to the extremum, if it
+ * moves no more than move_limit and the quad stays convex. */
 static int restore_rough_corner(const component *comp, int pick[4][2], double step_x, double step_y,
                                 double outward, double move_limit) {
     double most = outward;
@@ -8540,7 +8527,7 @@ static int fit_initial_from_level(const image_view *view, const vec2 rough[4], v
                              min_contrast, width, cells, frame_sides);
 }
 
-/* Geometry passed from the early decode into final fitting. It owns no component or queue pointers. */
+/* Geometry passed from the early decode into final fitting. */
 typedef struct {
     vec2 fine[4];
     double reach, edge_w;
@@ -8974,6 +8961,7 @@ static int params_valid(const napa_params *params) {
         params->sharpening_x100 >= 0 && params->sharpening_x100 <= 100 &&
         params->split_touching >= 0 && params->split_touching <= 2;
 }
+
 
 /* The converged profile and its alternate geometric hypotheses. */
 typedef struct {
@@ -9931,7 +9919,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
         if (!extend_cut_sides(&det->fam, rview, q.finer, q.cut, code, q.final_lv.black, q.final_lv.white, extended) ||
             !decode_quad(det, rview, extended, policy->decode_params, 0, &d1, NULL, NULL, NULL) ||
             !within_bit_limit(policy, d1.hamming) || d1.id != q.d.id) {
-            return REFINE_CUT_FAILED; /* cut extension failed without changing the component fate */
+            return REFINE_CUT_FAILED;
         }
         q.d = d1;
         memcpy(q.finer, extended, sizeof q.finer);
@@ -10428,8 +10416,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
      * established finer candidates. Defer these additions and hold them to stricter decodes
      * (an exact payload, or one bit under small_tag_one_bit). */
     int min_size = base > 1 && s == base ? (5 * W + 4) / 8 : lo;
-    /* Overlapping size bands retain tilted tags. Large fine-grid outlines wait until
-     * established proposals finish, because they can merge into their background later. */
+    /* Size bands overlap so a tilted tag falls in at least one. */
     int max_size = level->last ? 1 << 30 : hi;
     level->ncand = 0;
     /* Unsplit candidate boxes are checked against this stable prefix before extrema. */
@@ -10441,7 +10428,6 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         int t_minx = B[i].minx, t_maxx = B[i].maxx, t_miny = B[i].miny, t_maxy = B[i].maxy;
         int bw = t_maxx - t_minx + 1, bh = t_maxy - t_miny + 1;
         int big = bw > bh ? bw : bh, small = bw < bh ? bw : bh;
-        /* Larger fine-grid wholes are retained below; split pieces keep their size cap. */
         /* At native resolution the short dimension can still carry one sample
          * per cell when the long side is well outside this scale band. */
         int slender = config->params->min_tag_px < 16 && W == 8 && s == 1 && !shadow &&
@@ -10701,12 +10687,9 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
     const double big_px = s * (bw * sx > bh * sy ? bw * sx : bh * sy);
     candidate_fit fit = *out;
     rough_corners(pick, s, sx, sy, offx, offy, rough);
-    /* Ordinary rough corners are dark samples. A completed small corner is a
-     * geometric hypothesis from the same component bounds, not a new dark sample.
-     * Retain the established mostly-outward fit window and final payload validation. */
     /* Sparse paired border samples reject noise before the expensive edge profiles.
      * Permit one weak side and leave terminal proposals unscreened: their ring can have
-     * local clutter that a later level would normally resolve. Final decode is unchanged. */
+     * local clutter that a later level would normally resolve. */
     const int screen_mode = rough_screen_mode(s, last, shadow, piece, undersized_whole, params->min_border_cells);
     if (screen_mode != QUIET_ZONE_SKIP) {
         /* A tag's quiet zone is brighter than its border all the way round; the interior
@@ -10970,7 +10953,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         const int delayed = ci >= ordinary_count;
         const size_t pending_index = delayed ? (size_t)(ci - ordinary_count) : 0;
         const int piece = !delayed && ci >= ncand;
-        /* A saved outline retains its original coordinate grid and terminal fit policy. */
+        /* A saved outline keeps the sampling step and terminal flag it was found with. */
         const int s = delayed ? det->fine_wholes[pending_index].stride : level_stride;
         const int last = delayed ? det->fine_wholes[pending_index].terminal : terminal_level;
         const int coverage_start = delayed ? 0 : covered_prefix;
@@ -10978,6 +10961,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         int k = piece ? (ci - ncand < npieces - fine ? fine + ci - ncand : ci - ncand - (npieces - fine)) : 0;
         /* Redone levels decode only the pieces deferred until neck splitting. */
         if (!delayed && redo && (!piece || (k >= fine && det->pieces[k].work.candidate.fate != CANDIDATE_WAITING_FOR_NECKS))) continue;
+
         component comp;
         int t_minx, t_maxx, t_miny, t_maxy;
         napa_params strict_border;
@@ -11037,8 +11021,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         /* Levels run fine to coarse; skip a blob whose centre a finer level already decoded. */
         double ccx = 0.5 * (comp.minx + comp.maxx) * s * sx + offx, ccy = 0.5 * (comp.miny + comp.maxy) * s * sy + offy;
         const double big_px = s * (bw * sx > bh * sy ? bw * sx : bh * sy);
-        /* The earlier check ruled out the initial unsplit prefix; only appended centres
-         * can cover this box now. The count guard also keeps pointer arithmetic off NULL. */
+        /* Detections found before this level were checked when its candidates were collected; test the newer ones. */
         int covered_count = outputs->found < outputs->max_out ? outputs->found : outputs->max_out;
         const cand_memo *pm = piece && pieces_prepared ? &det->memo[k] : NULL;
         const int piece_ready = pm && (pm->fit != -1 || pm->screen >= 0);
@@ -11082,8 +11065,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             continue;
         }
         if (extended_shape) {
-            /* Extended wholes retain rough rejection so their additional fitting
-             * does not change split-piece eligibility. */
+            /* Still rough-rejected as far as split pieces are concerned, whatever the extra fit finds. */
             *candidate_fate = CANDIDATE_ROUGH_REJECTED;
             if (covered_footprint(det->shape_out, det->shape_centers, outputs->shape_found,
                                   ccx, ccy, 0.3 * big_px + 2.0)) continue;
@@ -11196,7 +11178,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             if (!save_center(&det->shape_centers, &det->shape_center_capacity, outputs->shape_found, &d)) return -2;
             det->shape_out[outputs->shape_found++] = d;
             TRACE(12);
-            continue; /* No ordinary coverage, output count or restart decision changes. */
+            continue;
         }
         TRACE(12);
         *candidate_fate = CANDIDATE_DECODED;
