@@ -11318,12 +11318,23 @@ typedef struct {
     uint64_t early_code;
 } candidate_fit;
 
-/* Only the parts set by the first fit are needed for a second read. */
+/* The parts set by the first fit: all that a second read or a deferred
+ * candidate needs. Levels and the early read come from the decode that follows. */
 typedef struct recovery_fit {
     vec2 fine[4];
     double reach, edge_w;
     int frame_sides;
 } recovery_fit;
+
+static void save_fit_geometry(recovery_fit *saved, const candidate_fit *fit) {
+    memcpy(saved->fine, fit->fine, sizeof saved->fine);
+    saved->reach = fit->reach, saved->edge_w = fit->edge_w, saved->frame_sides = fit->frame_sides;
+}
+
+static void load_fit_geometry(candidate_fit *fit, const recovery_fit *saved) {
+    memcpy(fit->fine, saved->fine, sizeof fit->fine);
+    fit->reach = saved->reach, fit->edge_w = saved->edge_w, fit->frame_sides = saved->frame_sides;
+}
 
 static void remember_recovery_fit(napa_detector *det, const candidate_fit *fit) {
     if (det->recovery_count == det->recovery_capacity) {
@@ -11339,9 +11350,7 @@ static void remember_recovery_fit(napa_detector *det, const candidate_fit *fit) 
         }
         det->recovery_fits = next, det->recovery_capacity = cap;
     }
-    recovery_fit *saved = &det->recovery_fits[det->recovery_count++];
-    memcpy(saved->fine, fit->fine, sizeof saved->fine);
-    saved->reach = fit->reach, saved->edge_w = fit->edge_w, saved->frame_sides = fit->frame_sides;
+    save_fit_geometry(&det->recovery_fits[det->recovery_count++], fit);
 }
 
 typedef struct {
@@ -11448,7 +11457,7 @@ typedef struct delayed_memo {
     signed char stage, regrown, ahead;
     uint32_t replay;
     vec2 rough[4];
-    candidate_fit fit;
+    recovery_fit fit;
     candidate_outcome outcome;
 } delayed_memo;
 
@@ -13964,7 +13973,8 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
     const double cells = det->fam.cells;
     const int bw = comp->maxx - comp->minx + 1, bh = comp->maxy - comp->miny + 1;
     const double big_px = s * (bw * sx > bh * sy ? bw * sx : bh * sy);
-    candidate_fit fit = *out;
+    recovery_fit fit;
+    save_fit_geometry(&fit, out);
     rough_corners(pick, s, sx, sy, offx, offy, rough);
     /* Ordinary rough corners are dark samples. A completed small corner is a
      * geometric hypothesis from the same component bounds, not a new dark sample.
@@ -14022,7 +14032,7 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
         if (regrown < 0) return -2;
         if (regrown) first_fit = 1, fit.reach = 2.0, fit.frame_sides = 0;
     }
-    *out = fit, *regrown_out = regrown;
+    load_fit_geometry(out, &fit), *regrown_out = regrown;
     return first_fit;
 }
 
@@ -14057,7 +14067,8 @@ static void decode_shape_ahead(const memo_job *j, napa_detector *wd, const compo
     const int stage = first_fit_stage(wd, j->view, config, comp, pick, s, last, 0, undersized_whole, extended_shape, NULL,
                                       dm->rough, &fit, &regrown);
     if (stage < 0) return;
-    dm->stage = (signed char)stage, dm->regrown = (signed char)regrown, dm->fit = fit;
+    dm->stage = (signed char)stage, dm->regrown = (signed char)regrown;
+    save_fit_geometry(&dm->fit, &fit);
     if (!stage) return;
     const double big_px = s * (bw * config->sx > bh * config->sy ? bw * config->sx : bh * config->sy);
     const decode_policy policy = {config->params, decode_params, shadow, 0, undersized_whole ? 0 : -1};
@@ -14377,7 +14388,8 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         PROF_MARK(PROF_QUAD);
         int regrown = 0, fitted;
         if (dm && dm->stage >= 0) { /* decode_whole_ahead's */
-            fitted = dm->stage, regrown = dm->regrown, fit = dm->fit;
+            fitted = dm->stage, regrown = dm->regrown;
+            load_fit_geometry(&fit, &dm->fit);
             memcpy(rough, dm->rough, sizeof rough);
         } else {
             fitted = first_fit_stage(det, &view, config, self, pick, s, last, piece, undersized_whole, extended_shape, mm,
