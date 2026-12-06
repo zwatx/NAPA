@@ -43,6 +43,9 @@
 #include <emmintrin.h>
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
 #include <tmmintrin.h>
+#if !defined(_MSC_VER)
+#include <smmintrin.h>
+#endif
 #define NAPA_SSSE3_DISPATCH 1 /* SSSE3 isn't baseline x86-64: compiled per function, chosen at runtime */
 #ifdef _MSC_VER
 #include <intrin.h> /* clang-cl: __cpuid (see cpu_features) */
@@ -532,6 +535,9 @@ typedef struct {
     const label_scratch *scratch;
     uint64_t *level_bits;
     int popcnt; /* the CPU has POPCNT: label with threshold_index_popcnt */
+#ifdef NAPA_SSSE3_DISPATCH
+    int ssse3;
+#endif
 } label_context;
 
 /* Only serial split labelling can grow and append these deferred contacts. */
@@ -2458,6 +2464,9 @@ static label_context label_context_for(napa_detector *det) {
         .level_extrema_in = det->level_extrema_in, .level_extrema_out = det->level_extrema_out,
         .runs = det->runs, .parent = det->parent, .scratch = &det->scratch, .level_bits = det->level_bits,
         .popcnt = det->popcnt
+#ifdef NAPA_SSSE3_DISPATCH
+        , .ssse3 = det->ssse3
+#endif
     };
     return ctx;
 }
@@ -3170,7 +3179,8 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
     if (has_two && hw2 >= 16) {
         const __m128i vcmin = _mm_set1_epi8((char)contrast_min), zero = _mm_setzero_si128();
         __m128i ml, mh;
-        sse2_column_extrema(lm0, lm1, lm1, hm0, hm1, hm1, 0, &ml, &mh);
+        ml = _mm_min_epu8(_mm_loadu_si128((const __m128i *)lm0), _mm_loadu_si128((const __m128i *)lm1));
+        mh = _mm_max_epu8(_mm_loadu_si128((const __m128i *)hm0), _mm_loadu_si128((const __m128i *)hm1));
         __m128i cur_l0 = _mm_min_epu8(_mm_loadu_si128((const __m128i *)lu), ml);
         __m128i cur_l1 = _mm_min_epu8(ml, _mm_loadu_si128((const __m128i *)ld));
         __m128i cur_h0 = _mm_max_epu8(_mm_loadu_si128((const __m128i *)hu), mh);
@@ -3181,7 +3191,8 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
             __m128i nxt_l0, nxt_l1, nxt_h0, nxt_h1;
             if (tx + 32 <= hw2) {
                 __m128i nml, nmh;
-                sse2_column_extrema(lm0, lm1, lm1, hm0, hm1, hm1, tx + 16, &nml, &nmh);
+                nml = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(lm0 + tx + 16)), _mm_loadu_si128((const __m128i *)(lm1 + tx + 16)));
+                nmh = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(hm0 + tx + 16)), _mm_loadu_si128((const __m128i *)(hm1 + tx + 16)));
                 nxt_l0 = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(lu + tx + 16)), nml);
                 nxt_l1 = _mm_min_epu8(nml, _mm_loadu_si128((const __m128i *)(ld + tx + 16)));
                 nxt_h0 = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(hu + tx + 16)), nmh);
@@ -3195,14 +3206,16 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
                 nxt_h0 = sse2_after(hu[c1] > nmh ? hu[c1] : nmh);
                 nxt_h1 = sse2_after(nmh > hd[c1] ? nmh : hd[c1]);
             }
-            const __m128i tt8 = _mm_loadl_epi64((const __m128i *)(tt + (tx >> 1)));
-            if (_mm_movemask_epi8(_mm_cmpeq_epi8(tt8, zero)) == 0xffff) {
+            uint64_t tt64;
+            memcpy(&tt64, tt + (tx >> 1), sizeof tt64);
+            if (!tt64) {
                 _mm_storeu_si128((__m128i *)(out0 + tx), zero);
                 _mm_storeu_si128((__m128i *)(out1 + tx), zero);
             } else {
                 const __m128i l0 = sse2_min3_h(prev_l0, cur_l0, nxt_l0), h0 = sse2_max3_h(prev_h0, cur_h0, nxt_h0);
                 const __m128i l1 = sse2_min3_h(prev_l1, cur_l1, nxt_l1), h1 = sse2_max3_h(prev_h1, cur_h1, nxt_h1);
                 const __m128i fl8 = _mm_loadl_epi64((const __m128i *)(fl + (tx >> 1)));
+                const __m128i tt8 = _mm_loadl_epi64((const __m128i *)(tt + (tx >> 1)));
                 const __m128i htile = _mm_unpacklo_epi8(tt8, tt8);
                 const __m128i floor = _mm_max_epu8(_mm_unpacklo_epi8(fl8, fl8), vcmin);
                 _mm_storeu_si128((__m128i *)(out0 + tx), sse2_half_threshold(l0, h0, floor, &htile, limit_half_cap));
@@ -3218,7 +3231,8 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
             const uint8_t pml = lm0[p] < lm1[p] ? lm0[p] : lm1[p], pmh = hm0[p] > hm1[p] ? hm0[p] : hm1[p];
             const uint8_t rml = lm0[r] < lm1[r] ? lm0[r] : lm1[r], rmh = hm0[r] > hm1[r] ? hm0[r] : hm1[r];
             __m128i cml, cmh;
-            sse2_column_extrema(lm0, lm1, lm1, hm0, hm1, hm1, j, &cml, &cmh);
+            cml = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(lm0 + j)), _mm_loadu_si128((const __m128i *)(lm1 + j)));
+            cmh = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(hm0 + j)), _mm_loadu_si128((const __m128i *)(hm1 + j)));
             const __m128i cl0 = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(lu + j)), cml);
             const __m128i cl1 = _mm_min_epu8(cml, _mm_loadu_si128((const __m128i *)(ld + j)));
             const __m128i ch0 = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(hu + j)), cmh);
@@ -3298,6 +3312,212 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
     memset(out0 + hw2, 0, 32);
     if (has_two) memset(out1 + hw2, 0, 32);
 }
+
+#ifdef NAPA_SSSE3_DISPATCH
+__attribute__((target("ssse3")))
+static inline __m128i ssse3_min3_h(__m128i prev, __m128i cur, __m128i next) {
+    return _mm_min_epu8(_mm_min_epu8(_mm_alignr_epi8(cur, prev, 15), cur), _mm_alignr_epi8(next, cur, 1));
+}
+__attribute__((target("ssse3")))
+static inline __m128i ssse3_max3_h(__m128i prev, __m128i cur, __m128i next) {
+    return _mm_max_epu8(_mm_max_epu8(_mm_alignr_epi8(cur, prev, 15), cur), _mm_alignr_epi8(next, cur, 1));
+}
+__attribute__((target("ssse3")))
+static NAPA_NOINLINE unsigned tile_row_threshold_plain_ssse3(const uint8_t *NAPA_RESTRICT lo_u,
+                                                             const uint8_t *NAPA_RESTRICT lo_m,
+                                                             const uint8_t *NAPA_RESTRICT lo_d,
+                                                             const uint8_t *NAPA_RESTRICT hi_u,
+                                                             const uint8_t *NAPA_RESTRICT hi_m,
+                                                             const uint8_t *NAPA_RESTRICT hi_d,
+                                                             const uint8_t *NAPA_RESTRICT fl,
+                                                             uint8_t *NAPA_RESTRICT tt, int tw,
+                                                             uint8_t contrast_min, uint8_t rfloor) {
+    int tx = 0;
+    uint8_t any = 0, high_floor = 0;
+    if (tw >= 16) {
+        const __m128i vcmin = _mm_set1_epi8((char)contrast_min), vrf = _mm_set1_epi8((char)rfloor);
+        const __m128i zero = _mm_setzero_si128();
+        __m128i vany = zero, vhf = zero, cur_l, cur_h;
+        sse2_column_extrema(lo_u, lo_m, lo_d, hi_u, hi_m, hi_d, 0, &cur_l, &cur_h);
+        __m128i prev_l = _mm_slli_si128(cur_l, 15), prev_h = _mm_slli_si128(cur_h, 15);
+        for (; tx + 16 <= tw; tx += 16) {
+            __m128i nxt_l, nxt_h;
+            if (tx + 32 <= tw) sse2_column_extrema(lo_u, lo_m, lo_d, hi_u, hi_m, hi_d, tx + 16, &nxt_l, &nxt_h);
+            else {
+                const int c1 = tx + 16 < tw ? tx + 16 : tw - 1;
+                uint8_t rl = lo_m[c1], rh = hi_m[c1];
+                if (lo_u[c1] < rl) rl = lo_u[c1];
+                if (lo_d[c1] < rl) rl = lo_d[c1];
+                if (hi_u[c1] > rh) rh = hi_u[c1];
+                if (hi_d[c1] > rh) rh = hi_d[c1];
+                nxt_l = sse2_after(rl);
+                nxt_h = sse2_after(rh);
+            }
+            const __m128i fv = _mm_loadu_si128((const __m128i *)(fl + tx));
+            const __m128i t = sse2_tile_threshold(ssse3_min3_h(prev_l, cur_l, nxt_l), ssse3_max3_h(prev_h, cur_h, nxt_h),
+                                                  _mm_max_epu8(fv, vcmin));
+            _mm_storeu_si128((__m128i *)(tt + tx), t);
+            vany = _mm_or_si128(vany, t);
+            vhf = _mm_or_si128(vhf, _mm_subs_epu8(fv, vrf));
+            prev_l = cur_l, cur_l = nxt_l;
+            prev_h = cur_h, cur_h = nxt_h;
+        }
+        if (tx < tw) {
+            const int j = tw - 16, p = j - 1;
+            uint8_t pl = lo_m[p], ph = hi_m[p];
+            if (lo_u[p] < pl) pl = lo_u[p];
+            if (lo_d[p] < pl) pl = lo_d[p];
+            if (hi_u[p] > ph) ph = hi_u[p];
+            if (hi_d[p] > ph) ph = hi_d[p];
+            __m128i cl, ch;
+            sse2_column_extrema(lo_u, lo_m, lo_d, hi_u, hi_m, hi_d, j, &cl, &ch);
+            const __m128i fv = _mm_loadu_si128((const __m128i *)(fl + j));
+            const __m128i t = sse2_tile_threshold(ssse3_min3_h(sse2_before(pl), cl, _mm_srli_si128(cl, 15)),
+                                                  ssse3_max3_h(sse2_before(ph), ch, _mm_srli_si128(ch, 15)),
+                                                  _mm_max_epu8(fv, vcmin));
+            _mm_storeu_si128((__m128i *)(tt + j), t);
+            vany = _mm_or_si128(vany, t);
+            vhf = _mm_or_si128(vhf, _mm_subs_epu8(fv, vrf));
+            tx = tw;
+        }
+        any = _mm_movemask_epi8(_mm_cmpeq_epi8(vany, zero)) != 0xffff;
+        high_floor = _mm_movemask_epi8(_mm_cmpeq_epi8(vhf, zero)) != 0xffff;
+    }
+    for (; tx < tw; tx++) {
+        const int x0 = tx > 0 ? tx - 1 : 0, x2 = tx + 1 < tw ? tx + 1 : tw - 1;
+        uint8_t l = lo_m[tx], h = hi_m[tx];
+        if (lo_u[tx] < l) l = lo_u[tx];
+        if (lo_d[tx] < l) l = lo_d[tx];
+        if (lo_u[x0] < l) l = lo_u[x0];
+        if (lo_m[x0] < l) l = lo_m[x0];
+        if (lo_d[x0] < l) l = lo_d[x0];
+        if (lo_u[x2] < l) l = lo_u[x2];
+        if (lo_m[x2] < l) l = lo_m[x2];
+        if (lo_d[x2] < l) l = lo_d[x2];
+        if (hi_u[tx] > h) h = hi_u[tx];
+        if (hi_d[tx] > h) h = hi_d[tx];
+        if (hi_u[x0] > h) h = hi_u[x0];
+        if (hi_m[x0] > h) h = hi_m[x0];
+        if (hi_d[x0] > h) h = hi_d[x0];
+        if (hi_u[x2] > h) h = hi_u[x2];
+        if (hi_m[x2] > h) h = hi_m[x2];
+        if (hi_d[x2] > h) h = hi_d[x2];
+        uint8_t t = (uint8_t)(h - l) >= fl[tx] && (uint8_t)(h - l) >= contrast_min ? (uint8_t)((l + h + 1) >> 1) : 0;
+        tt[tx] = t;
+        any |= t;
+        high_floor |= fl[tx] > rfloor;
+    }
+    return (unsigned)(any != 0) | ((unsigned)(high_floor != 0) << 1);
+}
+__attribute__((target("ssse3")))
+static NAPA_NOINLINE void half_rows_threshold_ssse3(const uint8_t *NAPA_RESTRICT lu, const uint8_t *NAPA_RESTRICT lm0,
+                                                    const uint8_t *NAPA_RESTRICT lm1, const uint8_t *NAPA_RESTRICT ld,
+                                                    const uint8_t *NAPA_RESTRICT hu, const uint8_t *NAPA_RESTRICT hm0,
+                                                    const uint8_t *NAPA_RESTRICT hm1, const uint8_t *NAPA_RESTRICT hd,
+                                                    const uint8_t *NAPA_RESTRICT tt, const uint8_t *NAPA_RESTRICT fl,
+                                                    uint8_t *NAPA_RESTRICT out0, uint8_t *NAPA_RESTRICT out1,
+                                                    int hw2, int has_two, uint8_t contrast_min, int limit_half_cap) {
+    int tx = 0;
+    if (has_two && hw2 >= 16) {
+        const __m128i vcmin = _mm_set1_epi8((char)contrast_min), zero = _mm_setzero_si128();
+        __m128i ml = _mm_min_epu8(_mm_loadu_si128((const __m128i *)lm0), _mm_loadu_si128((const __m128i *)lm1));
+        __m128i mh = _mm_max_epu8(_mm_loadu_si128((const __m128i *)hm0), _mm_loadu_si128((const __m128i *)hm1));
+        __m128i cur_l0 = _mm_min_epu8(_mm_loadu_si128((const __m128i *)lu), ml);
+        __m128i cur_l1 = _mm_min_epu8(ml, _mm_loadu_si128((const __m128i *)ld));
+        __m128i cur_h0 = _mm_max_epu8(_mm_loadu_si128((const __m128i *)hu), mh);
+        __m128i cur_h1 = _mm_max_epu8(mh, _mm_loadu_si128((const __m128i *)hd));
+        __m128i prev_l0 = _mm_slli_si128(cur_l0, 15), prev_l1 = _mm_slli_si128(cur_l1, 15);
+        __m128i prev_h0 = _mm_slli_si128(cur_h0, 15), prev_h1 = _mm_slli_si128(cur_h1, 15);
+        for (; tx + 16 <= hw2; tx += 16) {
+            __m128i nxt_l0, nxt_l1, nxt_h0, nxt_h1;
+            if (tx + 32 <= hw2) {
+                __m128i nml = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(lm0 + tx + 16)), _mm_loadu_si128((const __m128i *)(lm1 + tx + 16)));
+                __m128i nmh = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(hm0 + tx + 16)), _mm_loadu_si128((const __m128i *)(hm1 + tx + 16)));
+                nxt_l0 = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(lu + tx + 16)), nml);
+                nxt_l1 = _mm_min_epu8(nml, _mm_loadu_si128((const __m128i *)(ld + tx + 16)));
+                nxt_h0 = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(hu + tx + 16)), nmh);
+                nxt_h1 = _mm_max_epu8(nmh, _mm_loadu_si128((const __m128i *)(hd + tx + 16)));
+            } else {
+                const int c1 = tx + 16 < hw2 ? tx + 16 : hw2 - 1;
+                const uint8_t nml = lm0[c1] < lm1[c1] ? lm0[c1] : lm1[c1];
+                const uint8_t nmh = hm0[c1] > hm1[c1] ? hm0[c1] : hm1[c1];
+                nxt_l0 = sse2_after(lu[c1] < nml ? lu[c1] : nml);
+                nxt_l1 = sse2_after(nml < ld[c1] ? nml : ld[c1]);
+                nxt_h0 = sse2_after(hu[c1] > nmh ? hu[c1] : nmh);
+                nxt_h1 = sse2_after(nmh > hd[c1] ? nmh : hd[c1]);
+            }
+            uint64_t tt64;
+            memcpy(&tt64, tt + (tx >> 1), sizeof tt64);
+            if (!tt64) {
+                _mm_storeu_si128((__m128i *)(out0 + tx), zero);
+                _mm_storeu_si128((__m128i *)(out1 + tx), zero);
+            } else {
+                const __m128i l0 = ssse3_min3_h(prev_l0, cur_l0, nxt_l0), h0 = ssse3_max3_h(prev_h0, cur_h0, nxt_h0);
+                const __m128i l1 = ssse3_min3_h(prev_l1, cur_l1, nxt_l1), h1 = ssse3_max3_h(prev_h1, cur_h1, nxt_h1);
+                const __m128i tt8 = _mm_loadl_epi64((const __m128i *)(tt + (tx >> 1)));
+                const __m128i fl8 = _mm_loadl_epi64((const __m128i *)(fl + (tx >> 1)));
+                const __m128i htile = _mm_unpacklo_epi8(tt8, tt8);
+                const __m128i floor = _mm_max_epu8(_mm_unpacklo_epi8(fl8, fl8), vcmin);
+                _mm_storeu_si128((__m128i *)(out0 + tx), sse2_half_threshold(l0, h0, floor, &htile, limit_half_cap));
+                _mm_storeu_si128((__m128i *)(out1 + tx), sse2_half_threshold(l1, h1, floor, &htile, limit_half_cap));
+            }
+            prev_l0 = cur_l0, cur_l0 = nxt_l0;
+            prev_h0 = cur_h0, cur_h0 = nxt_h0;
+            prev_l1 = cur_l1, cur_l1 = nxt_l1;
+            prev_h1 = cur_h1, cur_h1 = nxt_h1;
+        }
+        if ((hw2 & ~1) > tx) {
+            const int j = (hw2 & ~1) - 16, p = j - 1, r = j + 16 < hw2 ? j + 16 : hw2 - 1;
+            const uint8_t pml = lm0[p] < lm1[p] ? lm0[p] : lm1[p], pmh = hm0[p] > hm1[p] ? hm0[p] : hm1[p];
+            const uint8_t rml = lm0[r] < lm1[r] ? lm0[r] : lm1[r], rmh = hm0[r] > hm1[r] ? hm0[r] : hm1[r];
+            __m128i cml = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(lm0 + j)), _mm_loadu_si128((const __m128i *)(lm1 + j)));
+            __m128i cmh = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(hm0 + j)), _mm_loadu_si128((const __m128i *)(hm1 + j)));
+            const __m128i cl0 = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(lu + j)), cml);
+            const __m128i cl1 = _mm_min_epu8(cml, _mm_loadu_si128((const __m128i *)(ld + j)));
+            const __m128i ch0 = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(hu + j)), cmh);
+            const __m128i ch1 = _mm_max_epu8(cmh, _mm_loadu_si128((const __m128i *)(hd + j)));
+            const __m128i l0 = ssse3_min3_h(sse2_before(lu[p] < pml ? lu[p] : pml), cl0, sse2_after(lu[r] < rml ? lu[r] : rml));
+            const __m128i h0 = ssse3_max3_h(sse2_before(hu[p] > pmh ? hu[p] : pmh), ch0, sse2_after(hu[r] > rmh ? hu[r] : rmh));
+            const __m128i l1 = ssse3_min3_h(sse2_before(pml < ld[p] ? pml : ld[p]), cl1, sse2_after(rml < ld[r] ? rml : ld[r]));
+            const __m128i h1 = ssse3_max3_h(sse2_before(pmh > hd[p] ? pmh : hd[p]), ch1, sse2_after(rmh > hd[r] ? rmh : hd[r]));
+            const __m128i tt8 = _mm_loadl_epi64((const __m128i *)(tt + (j >> 1)));
+            const __m128i fl8 = _mm_loadl_epi64((const __m128i *)(fl + (j >> 1)));
+            const __m128i htile = _mm_unpacklo_epi8(tt8, tt8);
+            const __m128i floor = _mm_max_epu8(_mm_unpacklo_epi8(fl8, fl8), vcmin);
+            _mm_storeu_si128((__m128i *)(out0 + j), sse2_half_threshold(l0, h0, floor, &htile, limit_half_cap));
+            _mm_storeu_si128((__m128i *)(out1 + j), sse2_half_threshold(l1, h1, floor, &htile, limit_half_cap));
+            tx = hw2 & ~1;
+        }
+    }
+    for (; tx < hw2; tx++) {
+        const int x0 = tx > 0 ? tx - 1 : 0, x2 = tx + 1 < hw2 ? tx + 1 : hw2 - 1;
+        uint8_t ml0 = lm0[x0] < lm1[x0] ? lm0[x0] : lm1[x0], mh0 = hm0[x0] > hm1[x0] ? hm0[x0] : hm1[x0];
+        uint8_t ml1 = lm0[tx] < lm1[tx] ? lm0[tx] : lm1[tx], mh1 = hm0[tx] > hm1[tx] ? hm0[tx] : hm1[tx];
+        uint8_t ml2 = lm0[x2] < lm1[x2] ? lm0[x2] : lm1[x2], mh2 = hm0[x2] > hm1[x2] ? hm0[x2] : hm1[x2];
+        uint8_t l0 = lu[tx] < ml1 ? lu[tx] : ml1, h0 = hu[tx] > mh1 ? hu[tx] : mh1;
+        uint8_t a = lu[x0] < ml0 ? lu[x0] : ml0, b = lu[x2] < ml2 ? lu[x2] : ml2;
+        if (a < l0) l0 = a;
+        if (b < l0) l0 = b;
+        a = hu[x0] > mh0 ? hu[x0] : mh0, b = hu[x2] > mh2 ? hu[x2] : mh2;
+        if (a > h0) h0 = a;
+        if (b > h0) h0 = b;
+        const uint8_t fv = fl[tx >> 1], tv = tt[tx >> 1];
+        out0[tx] = half_threshold(l0, h0, tv, fv, contrast_min, limit_half_cap);
+        if (has_two) {
+            uint8_t l1 = ml1 < ld[tx] ? ml1 : ld[tx], h1 = mh1 > hd[tx] ? mh1 : hd[tx];
+            a = ml0 < ld[x0] ? ml0 : ld[x0], b = ml2 < ld[x2] ? ml2 : ld[x2];
+            if (a < l1) l1 = a;
+            if (b < l1) l1 = b;
+            a = mh0 > hd[x0] ? mh0 : hd[x0], b = mh2 > hd[x2] ? mh2 : hd[x2];
+            if (a > h1) h1 = a;
+            if (b > h1) h1 = b;
+            out1[tx] = half_threshold(l1, h1, tv, fv, contrast_min, limit_half_cap);
+        }
+    }
+    memset(out0 + hw2, 0, 32);
+    if (has_two) memset(out1 + hw2, 0, 32);
+}
+#endif
 
 /* ---- Row-pair labelling: ordinary detection (no split, no shadow).
  * Labelling runs of each row pair's union follows PR23's row-pair scan,
@@ -4679,8 +4899,16 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
         }
         uint8_t any = 0, high_floor = 0;
         if (!shadow) {
+#ifdef NAPA_SSSE3_DISPATCH
+            const unsigned flags_t = ctx->ssse3
+                ? tile_row_threshold_plain_ssse3(lo_up, lo_mid, lo_dn, hi_up, hi_mid, hi_dn,
+                                                 tile_floors, tt, tw, contrast_min, rfloor)
+                : tile_row_threshold_plain(lo_up, lo_mid, lo_dn, hi_up, hi_mid, hi_dn,
+                                           tile_floors, tt, tw, contrast_min, rfloor);
+#else
             const unsigned flags_t = tile_row_threshold_plain(lo_up, lo_mid, lo_dn, hi_up, hi_mid, hi_dn,
                                                               tile_floors, tt, tw, contrast_min, rfloor);
+#endif
             any = (uint8_t)(flags_t & 1u);
             high_floor = (uint8_t)((flags_t >> 1) & 1u);
         } else {
@@ -4724,6 +4952,13 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
             const int m0 = r0 & 7;
             const int m1 = (has_two ? r0 + 1 : r0) & 7;
             const int d = (r0 + 2 < hh2 ? r0 + 2 : has_two ? r0 + 1 : r0) & 7;
+#ifdef NAPA_SSSE3_DISPATCH
+            if (ctx->ssse3)
+                half_rows_threshold_ssse3(hmin + u * hs, hmin + m0 * hs, hmin + m1 * hs, hmin + d * hs,
+                                          hmax + u * hs, hmax + m0 * hs, hmax + m1 * hs, hmax + d * hs,
+                                          tt, half_floors, hthr, hthr + hs, hw2, has_two, contrast_min, ctx->limit_half_cap);
+            else
+#endif
             half_rows_threshold(hmin + u * hs, hmin + m0 * hs, hmin + m1 * hs, hmin + d * hs,
                                 hmax + u * hs, hmax + m0 * hs, hmax + m1 * hs, hmax + d * hs,
                                 tt, half_floors, hthr, hthr + hs, hw2, has_two, contrast_min, ctx->limit_half_cap);
@@ -5124,8 +5359,13 @@ static NAPA_PROFILE_INLINE void profile_fixed(const uint8_t *img, int stride, in
         __m128i fx = _mm_srli_epi32(_mm_slli_epi32(px, 16), 20), fy = _mm_srli_epi32(_mm_slli_epi32(py, 16), 20);
         __m128i wx = _mm_or_si128(_mm_sub_epi32(one, fx), _mm_slli_epi32(fx, 16));
         __m128i wy = _mm_or_si128(_mm_sub_epi32(one, fy), _mm_slli_epi32(fy, 16));
+#if defined(__x86_64__) || defined(_M_X64)
+        __m128i top = _mm_madd_epi16(_mm_unpacklo_epi8(_mm_cvtsi64_si128((int64_t)u), zero), wx);
+        __m128i bot = _mm_madd_epi16(_mm_unpacklo_epi8(_mm_cvtsi64_si128((int64_t)d), zero), wx);
+#else
         __m128i top = _mm_madd_epi16(_mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)&u), zero), wx);
         __m128i bot = _mm_madd_epi16(_mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)&d), zero), wx);
+#endif
         __m128i lo = _mm_or_si128(_mm_and_si128(top, low15), _mm_slli_epi32(_mm_and_si128(bot, low15), 16));
         __m128i hi = _mm_or_si128(_mm_srli_epi32(top, 15), _mm_slli_epi32(_mm_srli_epi32(bot, 15), 16));
         __m128i v = _mm_add_epi32(_mm_slli_epi32(_mm_madd_epi16(hi, wy), 15), _mm_madd_epi16(lo, wy));
@@ -5176,6 +5416,51 @@ static NAPA_PROFILE_INLINE void profile_fixed(const uint8_t *img, int stride, in
 
 #if defined(NAPA_SSE2) || (defined(NAPA_LINUX_AARCH64) && defined(__GNUC__) && !defined(__clang__))
 /* Keep both lengths specialized without spilling the surrounding fit state. */
+#if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER) && defined(__x86_64__)
+__attribute__((target("sse4.1")))
+static NAPA_FORCE_INLINE void profile_fixed_sse41_impl(const uint8_t *img, int stride, int32_t fxp, int32_t fyp,
+                                                       int32_t ixp, int32_t iyp, int K, uint32_t *prof) {
+    const __m128i zero = _mm_setzero_si128(), one = _mm_set1_epi32(4096);
+    const uint8_t *ptrs[16];
+    int32_t cx = fxp, cy = fyp;
+    for (int j = 0; j < K; j++, cx += ixp, cy += iyp)
+        ptrs[j] = img + (size_t)(cy >> 16) * stride + (cx >> 16);
+    __m128i px = _mm_add_epi32(_mm_set1_epi32(fxp), _mm_setr_epi32(0, ixp, 2 * ixp, 3 * ixp));
+    __m128i py = _mm_add_epi32(_mm_set1_epi32(fyp), _mm_setr_epi32(0, iyp, 2 * iyp, 3 * iyp));
+    const __m128i px4 = _mm_set1_epi32(4 * ixp), py4 = _mm_set1_epi32(4 * iyp);
+    for (int g = 0; g < K; g += 4, px = _mm_add_epi32(px, px4), py = _mm_add_epi32(py, py4)) {
+        uint16_t a0 = 0, a1 = 0, a2 = 0, a3 = 0, b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+        if (g + 4 <= K) {
+            memcpy(&a0, ptrs[g], 2), memcpy(&b0, ptrs[g] + stride, 2);
+            memcpy(&a1, ptrs[g + 1], 2), memcpy(&b1, ptrs[g + 1] + stride, 2);
+            memcpy(&a2, ptrs[g + 2], 2), memcpy(&b2, ptrs[g + 2] + stride, 2);
+            memcpy(&a3, ptrs[g + 3], 2), memcpy(&b3, ptrs[g + 3] + stride, 2);
+        } else {
+            memcpy(&a0, ptrs[g], 2), memcpy(&b0, ptrs[g] + stride, 2);
+            if (g + 1 < K) memcpy(&a1, ptrs[g + 1], 2), memcpy(&b1, ptrs[g + 1] + stride, 2);
+            if (g + 2 < K) memcpy(&a2, ptrs[g + 2], 2), memcpy(&b2, ptrs[g + 2] + stride, 2);
+        }
+        uint64_t u = ((uint64_t)a0 | ((uint64_t)a1 << 16)) | (((uint64_t)a2 | ((uint64_t)a3 << 16)) << 32);
+        uint64_t d = ((uint64_t)b0 | ((uint64_t)b1 << 16)) | (((uint64_t)b2 | ((uint64_t)b3 << 16)) << 32);
+        __m128i fx = _mm_srli_epi32(_mm_slli_epi32(px, 16), 20), fy = _mm_srli_epi32(_mm_slli_epi32(py, 16), 20);
+        __m128i wx = _mm_or_si128(_mm_sub_epi32(one, fx), _mm_slli_epi32(fx, 16));
+        __m128i top = _mm_madd_epi16(_mm_unpacklo_epi8(_mm_cvtsi64_si128((int64_t)u), zero), wx);
+        __m128i bot = _mm_madd_epi16(_mm_unpacklo_epi8(_mm_cvtsi64_si128((int64_t)d), zero), wx);
+        /* Modulo-2^32 sum equals top*(4096-fy) + bot*fy, which lies in [0, 255*2^24] < 2^32. */
+        __m128i v = _mm_add_epi32(_mm_slli_epi32(top, 12), _mm_mullo_epi32(_mm_sub_epi32(bot, top), fy));
+        _mm_storeu_si128((__m128i *)(prof + g), v);
+    }
+}
+__attribute__((target("sse4.1")))
+static NAPA_NOINLINE void profile_fixed_sse41(const uint8_t *img, int stride, int32_t x, int32_t y,
+                                              int32_t dx, int32_t dy, int count, uint32_t *prof) {
+    if (count == INITIAL_PROFILE_POINTS)
+        profile_fixed_sse41_impl(img, stride, x, y, dx, dy, INITIAL_PROFILE_POINTS, prof);
+    else if (count == REFINEMENT_PROFILE_POINTS)
+        profile_fixed_sse41_impl(img, stride, x, y, dx, dy, REFINEMENT_PROFILE_POINTS, prof);
+    else profile_fixed(img, stride, x, y, dx, dy, count, prof);
+}
+#endif
 static NAPA_NOINLINE void profile_fixed_at_edge(const uint8_t *img, int stride, int32_t x, int32_t y,
                                                 int32_t dx, int32_t dy, int count, uint32_t *prof) {
     if (count == INITIAL_PROFILE_POINTS)
@@ -5251,8 +5536,16 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
             my += wt[i] * py[i];
         }
         if (sw <= 0) return 0;
+#ifdef NAPA_SSE2
+        {
+            __m128d mm = _mm_div_pd(_mm_set_pd(my, mx), _mm_set1_pd(sw));
+            mx = _mm_cvtsd_f64(mm);
+            my = _mm_cvtsd_f64(_mm_unpackhi_pd(mm, mm));
+        }
+#else
         mx /= sw;
         my /= sw;
+#endif
         double sxx = 0, syy = 0, sxy = 0;
         for (int i = 0; i < good; i++) {
             double qx = px[i] - mx, qy = py[i] - my;
@@ -5278,6 +5571,30 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
         (*dx) = ct;
         (*dy) = st;
         if (pass == 0) {
+#ifdef NAPA_SSE2
+            const double lim = 1.0 + 0.1 * reach, ndy = -(*dy), ddx = *dx;
+            uint8_t keep[NAPA_SIDE_SAMPLES];
+            int kept = 0;
+            for (int i = 0; i < good; i++) {
+                double dist = fabs((px[i] - mx) * ndy + (py[i] - my) * ddx);
+                uint8_t ok = (uint8_t)(dist <= lim);
+                if (i < NAPA_SIDE_SAMPLES) keep[i] = ok;
+                kept += ok;
+            }
+            /* Keep the original fit and samples unless enough inliers support a refit. */
+            if (kept == good || kept < 3 || 2 * kept < good) break;
+            kept = 0;
+            for (int i = 0; i < good; i++) {
+                int ok = i < NAPA_SIDE_SAMPLES ? keep[i] : fabs((px[i] - mx) * ndy + (py[i] - my) * ddx) <= lim;
+                if (ok) {
+                    px[kept] = px[i];
+                    py[kept] = py[i];
+                    wt[kept] = wt[i];
+                    kept++;
+                }
+            }
+            good = kept;
+#else
             int kept = 0;
             for (int i = 0; i < good; i++) {
                 double dist = fabs((px[i] - mx) * (-(*dy)) + (py[i] - my) * (*dx));
@@ -5296,6 +5613,7 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
                 }
             }
             good = kept;
+#endif
         }
     }
     return 1;
@@ -6111,10 +6429,56 @@ static int observed_profile_edge(const image_view *im, const uint32_t *prof, int
  * gradient-lobe centroid still supplies the subpixel location. */
 static int initial_plateau_peak(const uint32_t *prof, int K, double min_drop) {
 #ifdef NAPA_SSE2
+    if (K == 11) {
+        /* 5 symmetric pairs (1,10), (2,9), (3,8), (4,7), (5,6) share denoms {10,18,24,28,30}.
+         * Since drops are exact integers < 2^40, the larger drop strictly wins within each pair
+         * (smaller index on tie), cutting divisions from 5 unconditional divpd to at most 3. */
+        double b[11];
+        int64_t sum = 0;
+        for (int j = 0; j < 11; j++) b[j] = (double)sum, sum += prof[j];
+        const __m128d zero = _mm_setzero_pd(), total = _mm_set1_pd((double)sum), k11 = _mm_set1_pd(11.0);
+        const __m128d least = _mm_set1_pd(min_drop);
+        const __m128d d_lo0 = _mm_sub_pd(_mm_mul_pd(_mm_loadu_pd(b + 1), k11), _mm_mul_pd(total, _mm_set_pd(2.0, 1.0)));
+        const __m128d d_hi0 = _mm_sub_pd(_mm_mul_pd(_mm_set_pd(b[9], b[10]), k11), _mm_mul_pd(total, _mm_set_pd(9.0, 10.0)));
+        const __m128d d_lo1 = _mm_sub_pd(_mm_mul_pd(_mm_loadu_pd(b + 3), k11), _mm_mul_pd(total, _mm_set_pd(4.0, 3.0)));
+        const __m128d d_hi1 = _mm_sub_pd(_mm_mul_pd(_mm_set_pd(b[7], b[8]), k11), _mm_mul_pd(total, _mm_set_pd(7.0, 8.0)));
+        const __m128d d_lo2 = _mm_sub_pd(_mm_mul_pd(_mm_set_sd(b[5]), k11), _mm_mul_pd(total, _mm_set_sd(5.0)));
+        const __m128d d_hi2 = _mm_sub_pd(_mm_mul_pd(_mm_set_sd(b[6]), k11), _mm_mul_pd(total, _mm_set_sd(6.0)));
+        const __m128d p0 = _mm_set_pd(18.0, 10.0), p1 = _mm_set_pd(28.0, 24.0), p2 = _mm_set_pd(1.0, 30.0);
+        const __m128d dm0 = _mm_max_pd(d_lo0, d_hi0), dm1 = _mm_max_pd(d_lo1, d_hi1), dm2 = _mm_max_pd(d_lo2, d_hi2);
+        const __m128d k0 = _mm_andnot_pd(_mm_cmplt_pd(dm0, _mm_mul_pd(least, p0)), _mm_cmpgt_pd(dm0, zero));
+        const __m128d k1 = _mm_andnot_pd(_mm_cmplt_pd(dm1, _mm_mul_pd(least, p1)), _mm_cmpgt_pd(dm1, zero));
+        const __m128d k2 = _mm_andnot_pd(_mm_cmplt_pd(dm2, _mm_mul_pd(least, p2)), _mm_cmpgt_pd(dm2, zero));
+        const int m0 = _mm_movemask_pd(k0), m1 = _mm_movemask_pd(k1), m2 = _mm_movemask_pd(k2) & 1;
+        if (!(m0 | m1 | m2)) return -1;
+        const __m128d s0 = m0 ? _mm_and_pd(k0, _mm_div_pd(_mm_mul_pd(dm0, dm0), p0)) : zero;
+        const __m128d s1 = m1 ? _mm_and_pd(k1, _mm_div_pd(_mm_mul_pd(dm1, dm1), p1)) : zero;
+        const __m128d s2 = m2 ? _mm_and_pd(k2, _mm_div_sd(_mm_mul_sd(dm2, dm2), p2)) : zero;
+        __m128d best = _mm_max_pd(_mm_max_pd(s0, s1), s2);
+        best = _mm_max_pd(best, _mm_unpackhi_pd(best, best));
+        best = _mm_unpacklo_pd(best, best);
+        unsigned ties = 0;
+        const int w0 = _mm_movemask_pd(_mm_cmpeq_pd(s0, best));
+        const int w1 = _mm_movemask_pd(_mm_cmpeq_pd(s1, best));
+        const int w2 = _mm_movemask_pd(_mm_cmpeq_pd(s2, best)) & 1;
+        if (w0) {
+            const int hi = _mm_movemask_pd(_mm_cmpgt_pd(d_hi0, d_lo0));
+            if (w0 & 1) ties |= 1u << ((hi & 1) ? 10 : 1);
+            if (w0 & 2) ties |= 1u << ((hi & 2) ? 9 : 2);
+        }
+        if (w1) {
+            const int hi = _mm_movemask_pd(_mm_cmpgt_pd(d_hi1, d_lo1));
+            if (w1 & 1) ties |= 1u << ((hi & 1) ? 8 : 3);
+            if (w1 & 2) ties |= 1u << ((hi & 2) ? 7 : 4);
+        }
+        if (w2) ties |= 1u << (_mm_comigt_sd(d_hi2, d_lo2) ? 6 : 5);
+        const int split = napa_ctz64(ties);
+        int peak = split - 1;
+        if (peak < 1) peak = 1;
+        if (split > 1 && peak < 9 && (int64_t)prof[peak] - prof[peak + 2] > (int64_t)prof[peak - 1] - prof[peak + 1]) peak++;
+        return peak;
+    }
     if (K < 16) {
-        /* Two splits at a time with the same rounded products and quotients.
-         * The sums stay below 2^36 and their multiples by K below 2^40, so the
-         * integer drop is exact in a double. Pad lane K has drop zero. */
         double before[17];
         int64_t sum = 0;
         for (int j = 0; j < K; j++) before[j] = (double)sum, sum += prof[j];
@@ -6128,12 +6492,11 @@ static int initial_plateau_peak(const uint32_t *prof, int K, double min_drop) {
             const __m128d drop = _mm_sub_pd(_mm_mul_pd(_mm_loadu_pd(before + j), size),
                                             _mm_mul_pd(total, _mm_set_pd(j + 1, j)));
             const __m128d kept = _mm_andnot_pd(_mm_cmplt_pd(drop, _mm_mul_pd(least, product)), _mm_cmpgt_pd(drop, zero));
-            scores[p] = _mm_and_pd(kept, _mm_div_pd(_mm_mul_pd(drop, drop), product));
+            scores[p] = _mm_movemask_pd(kept) ? _mm_and_pd(kept, _mm_div_pd(_mm_mul_pd(drop, drop), product)) : zero;
             best = _mm_max_pd(best, scores[p]);
         }
         best = _mm_max_pd(best, _mm_unpackhi_pd(best, best));
         if (!(_mm_cvtsd_f64(best) > 0)) return -1;
-        /* Kept scores are positive: the first maximum is the scalar loop's split. */
         best = _mm_unpacklo_pd(best, best);
         unsigned first = 0;
         for (int j = 1, p = 0; j < K; j += 2, p++) first |= (unsigned)_mm_movemask_pd(_mm_cmpeq_pd(scores[p], best)) << j;
@@ -6201,6 +6564,25 @@ static NAPA_NOINLINE void space_visible_profiles(const image_view *im, vec2 a, v
 /* Fit each side to the outer border edge searched from r_out outside to r_in inside the given quad. Sides taken
  * from the frame edge instead are added to *frame_sides (bit k: side k, from in[k] to in[k + 1]); with frame_sides
  * NULL, a side with no edge fails the fit. outermost: 0 refinement, 1 initial fit, 2 coarse initial fit. */
+#if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER) && defined(__x86_64__)
+__attribute__((target("sse4.1")))
+static NAPA_NOINLINE uint32_t profile_grad_sse41(const uint32_t *prof, uint32_t *g, int K) {
+    __m128i max_g = _mm_setzero_si128();
+    for (int j = 1;; j += 4) {
+        if (j > K - 5) j = K - 5;
+        const __m128i before = _mm_loadu_si128((const __m128i *)(prof + j - 1));
+        const __m128i after = _mm_loadu_si128((const __m128i *)(prof + j + 1));
+        const __m128i gradient = _mm_sub_epi32(_mm_max_epu32(before, after), after);
+        _mm_storeu_si128((__m128i *)(g + j), gradient);
+        max_g = _mm_max_epu32(max_g, gradient);
+        if (j == K - 5) break;
+    }
+    max_g = _mm_max_epu32(max_g, _mm_shuffle_epi32(max_g, _MM_SHUFFLE(1, 0, 3, 2)));
+    max_g = _mm_max_epu32(max_g, _mm_shuffle_epi32(max_g, _MM_SHUFFLE(2, 3, 0, 1)));
+    return (uint32_t)_mm_cvtsi128_si32(max_g);
+}
+#endif
+
 static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in, int min_edge,
                      int outermost, int max_points, double *edge_width, edge_levels *levels, double cells,
                      vec2 alternate[4], vec2 curved[4], vec2 est_lens[4], int *est_ok, double *width_ratio,
@@ -6253,6 +6635,9 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
     const family_layout *partial_family = track_lens && levels != NULL &&
         (levels->model_pending || levels->has_model) ? levels->model_family : NULL;
     int partial_levels_ready = 0;
+#if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER) && defined(__x86_64__)
+    const int use_sse41 = __builtin_cpu_supports("sse4.1") != 0;
+#endif
     double side_width[4] = {0, 0, 0, 0};
     int side_widths[4] = {0, 0, 0, 0};
     for (int k = 0; k < 4; k++) {
@@ -6365,6 +6750,10 @@ retake:
                 }
             }
             if (inside) {
+#if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER) && defined(__x86_64__)
+                if (use_sse41) profile_fixed_sse41(img, stride, fxp, fyp, pixp, piyp, K, prof);
+                else
+#endif
                 profile_fixed_at_edge(img, stride, fxp, fyp, pixp, piyp, K, prof);
                 if (im->invert)
                     for (int j = 0; j < K; j++) prof[j] = (255u << 24) - prof[j];
@@ -6400,6 +6789,11 @@ retake:
                 vst1q_u32(g + K - 5, tail_g);
                 best = vmaxvq_u32(vmaxq_u32(max_g, tail_g));
 #elif defined(NAPA_SSE2)
+#if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER) && defined(__x86_64__)
+                if (use_sse41) best = profile_grad_sse41(prof, g, K);
+                else
+#endif
+                {
                 /* The NEON block's twin. Flip the sign bits for unsigned
                  * comparisons; a lane's difference is kept only when positive. */
                 const __m128i sign = _mm_set1_epi32(INT32_MIN);
@@ -6420,6 +6814,7 @@ retake:
                 other = _mm_shuffle_epi32(max_g, _MM_SHUFFLE(2, 3, 0, 1));
                 max_g = sse2_select(_mm_cmpgt_epi32(other, max_g), other, max_g);
                 best = (uint32_t)_mm_cvtsi128_si32(max_g) ^ UINT32_C(0x80000000);
+                }
 #else
                 for (int j = 1; j < K - 1; j++) {
                     g[j] = prof[j - 1] > prof[j + 1] ? prof[j - 1] - prof[j + 1] : 0;
@@ -11580,9 +11975,10 @@ static uint64_t contour_dark_row(const uint8_t *row, const uint8_t *tiles, int s
         pairs = vpadd_u8(pairs, pairs);
         mask = vget_lane_u16(vreinterpret_u16_u8(vpadd_u8(pairs, pairs)), 0);
 #elif defined(NAPA_SSE2)
-        int thresholds;
+        uint32_t thresholds;
         memcpy(&thresholds, tiles + x / 4, 4);
-        __m128i t = _mm_cvtsi32_si128(thresholds);
+        if (!thresholds) continue;
+        __m128i t = _mm_cvtsi32_si128((int)thresholds);
         t = _mm_unpacklo_epi8(t, t);
         t = _mm_unpacklo_epi8(t, t);
         __m128i pixels = _mm_loadu_si128((const __m128i *)(row + x));
@@ -11632,8 +12028,14 @@ static int contour_may_change(const contour_level *det, const component *c, int 
             for (; x < end && x + 16 <= lw; x += 16) {
                 uint64_t ink = contour_dark_row(row + x, wide + x / 4, 16);
                 if (!ink) continue;
+#ifdef NAPA_SSE2
+                uint32_t cap32;
+                memcpy(&cap32, (const uint8_t *)bits + (x >> 3), sizeof cap32);
+                uint64_t capped = cap32 >> (x & 7);
+#else
                 uint64_t capped = bits[x / 64] >> (x & 63);
                 if ((x & 63) > 48) capped |= bits[x / 64 + 1] << (64 - (x & 63));
+#endif
                 uint64_t mask = UINT64_C(0xffff);
                 if (x < x0) mask <<= x0 - x;
                 if (end - x < 16) mask &= (UINT64_C(1) << (end - x)) - 1;
@@ -11695,6 +12097,11 @@ static inline uint64_t reverse_contour_bits(uint64_t x) {
     uint64_t reversed;
     __asm__("rbit %0, %1" : "=r"(reversed) : "r"(x));
     return reversed;
+#elif defined(NAPA_SSE2) && (defined(__GNUC__) || defined(__clang__))
+    x = __builtin_bswap64(x);
+    x = ((x >> 1) & UINT64_C(0x5555555555555555)) | ((x & UINT64_C(0x5555555555555555)) << 1);
+    x = ((x >> 2) & UINT64_C(0x3333333333333333)) | ((x & UINT64_C(0x3333333333333333)) << 2);
+    return ((x >> 4) & UINT64_C(0x0f0f0f0f0f0f0f0f)) | ((x & UINT64_C(0x0f0f0f0f0f0f0f0f)) << 4);
 #else
     x = ((x >> 1) & UINT64_C(0x5555555555555555)) | ((x & UINT64_C(0x5555555555555555)) << 1);
     x = ((x >> 2) & UINT64_C(0x3333333333333333)) | ((x & UINT64_C(0x3333333333333333)) << 2);
