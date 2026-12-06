@@ -37,7 +37,7 @@ def test_compact_integer_raster(turns: int, side: int, sharpening: float) -> Non
 
 @pytest.mark.parametrize(
     ("name", "tag_id"),
-    [("raster-180", 180), ("raster-477", 477)],
+    [("raster-180", 180), ("raster-477", 477), ("integrated-511", 511), ("integrated-286", 286)],
 )
 def test_compact_reads_without_sharpening(name: str, tag_id: int) -> None:
     # Dense-board tags of about 9-11 pixels that min 8 reads with sharpening off.
@@ -225,11 +225,11 @@ def test_filtered_raster_preserves_integer_cell_phases() -> None:
     assert [(hit.tag_id, hit.hamming) for hit in hits] == [(482, 0)]
 
 
-@pytest.mark.parametrize(("tag", "hamming"), [(340, 0), (22, 2)])
+@pytest.mark.parametrize(("tag", "hamming", "sharpening"), [(340, 0, 0.25), (22, 2, 0.25), (340, 0, 0), (22, 0, 0)])
 @pytest.mark.parametrize("turns", range(4))
-def test_integrated_board_cells(tag: int, hamming: int, turns: int) -> None:
+def test_integrated_board_cells(tag: int, hamming: int, sharpening: float, turns: int) -> None:
     frame = cv2.imread(str(FIXTURES / f"compact-board-{tag}.png"), cv2.IMREAD_GRAYSCALE)
-    hits = NapaDetector(min_tag_px=8).detect(np.ascontiguousarray(np.rot90(frame, turns)))
+    hits = NapaDetector(min_tag_px=8, sharpening=sharpening).detect(np.ascontiguousarray(np.rot90(frame, turns)))
     assert [hit.hamming for hit in hits if hit.tag_id == tag] == [hamming]
 
 

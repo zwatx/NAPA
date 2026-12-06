@@ -8480,7 +8480,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     if (tiny && !oblique && L->nbits == 36 && !det->grid_probe && !det->recovery_support)
         raster = read_compact_raster(im, sample_quad, grid, thr, raster_bounds, params->min_contrast);
     const int allow_integrated = raster != COMPACT_GRID_RASTER && native_compact && L->nbits == 36 &&
-        params->sharpening_x100 > 0 && !det->grid_probe && !det->recovery_support &&
+        !det->grid_probe && !det->recovery_support &&
         !im->lens && !det->has_camera_gamma;
     if (raster == COMPACT_GRID_UNVERIFIED_RASTER) {
         /* Between whole pixel pitches, integer cell centres hold only if a
