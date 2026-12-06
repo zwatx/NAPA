@@ -161,6 +161,18 @@ def test_default_first_fit_preserves_small_tag_on_dense_print() -> None:
     assert [(hit.tag_id, hit.hamming) for hit in hits] == [(540, 0)]
 
 
+@pytest.mark.parametrize(
+    ("tag_id", "minimum", "center"),
+    [(148, 22, (12, 12)), (220, 22, (16, 16)), (344, 32, (16, 16))],
+)
+def test_coarse_first_fit_preserves_border_on_dense_print(tag_id, minimum, center) -> None:
+    # Nearby prints can place more than one border crossing in a wide profile.
+    frame = cv2.imread(str(FIXTURES / f"coarse-dense-{tag_id}.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(min_tag_px=minimum, max_hamming=3).detect(frame)
+    near = [hit for hit in hits if np.linalg.norm(hit.corners.mean(axis=0) - center) < 3]
+    assert [(hit.tag_id, hit.hamming) for hit in near] == [(tag_id, 0)]
+
+
 @pytest.mark.parametrize("tag_id", [270, 278, 353, 359, 435])
 def test_compact_read_can_correct_two_clearly_damaged_cells(tag_id) -> None:
     frame = cv2.imread(str(FIXTURES / f"compact-damaged-{tag_id}.png"), cv2.IMREAD_GRAYSCALE)

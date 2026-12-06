@@ -4434,6 +4434,43 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
     return 1;
 }
 
+/* Wide profiles can cross a nearby cell. Require a majority within half a
+ * native pixel of a line through two samples before discarding a crossing. */
+static int fit_profile_majority(const double px[], const double py[], const double wt[], int n, double reach,
+                                double *lx, double *ly, double *dx, double *dy) {
+    int mask = 0, count = n / 2;
+    double score = 0;
+    for (int a = 0; a < n - 2; a++) for (int b = a + 2; b < n; b++) {
+        double ux = px[b] - px[a], uy = py[b] - py[a];
+        double d2 = ux * ux + uy * uy;
+        if (d2 < 4) continue;
+        int inside = 0, support = 0;
+        double weight = 0;
+        for (int k = 0; k < n; k++) {
+            double off = (px[k] - px[a]) * uy - (py[k] - py[a]) * ux;
+            if (off * off > 0.25 * d2) continue;
+            inside |= 1 << k;
+            support++;
+            weight += wt[k];
+        }
+        if (support > count || (support == count && weight > score)) {
+            mask = inside;
+            count = support;
+            score = weight;
+        }
+    }
+    if (count < 3 || 2 * count <= n || count == n) return 0;
+    double x[INITIAL_SIDE_POINTS], y[INITIAL_SIDE_POINTS], weights[INITIAL_SIDE_POINTS];
+    int kept = 0;
+    for (int k = 0; k < n; k++) if ((mask >> k) & 1) {
+        x[kept] = px[k];
+        y[kept] = py[k];
+        weights[kept] = wt[k] * wt[k];
+        kept++;
+    }
+    return fit_side_line(x, y, weights, kept, reach, lx, ly, dx, dy);
+}
+
 /* Final edge samples can follow a lens-curved border rather than a straight line.
  * Fit normal displacement in pixels against tangent position / side length - 0.5.
  * Keep TLS unless the same raw samples strongly support a quadratic model. */
@@ -5740,9 +5777,17 @@ retake:
             }
         }
         if (coarse) {
-            for (int i = 0; i < good; i++) wt0[i] *= wt0[i];
-            if (!fit_side_line(px0, py0, wt0, good, reach, &slx[k], &sly[k], &sdx[k], &sdy[k])) {
-                slx[k] = lx[k], sly[k] = ly[k], sdx[k] = dx[k], sdy[k] = dy[k];
+            int separated = 0;
+            if (r_out + r_in > 0.5 * len && r_out > 3 && good >= 5) {
+                for (int i = 0; i < good; i++)
+                    separated |= fabs((px0[i] - lx[k]) * dy[k] - (py0[i] - ly[k]) * dx[k]) > 0.5;
+            }
+            if (!separated ||
+                !fit_profile_majority(px0, py0, wt0, good, reach, &slx[k], &sly[k], &sdx[k], &sdy[k])) {
+                for (int i = 0; i < good; i++) wt0[i] *= wt0[i];
+                if (!fit_side_line(px0, py0, wt0, good, reach, &slx[k], &sly[k], &sdx[k], &sdy[k])) {
+                    slx[k] = lx[k], sly[k] = ly[k], sdx[k] = dx[k], sdy[k] = dy[k];
+                }
             }
         }
         if (centred != NULL && !side_crossed) clx[k] = lx[k], cly[k] = ly[k], cdx[k] = dx[k], cdy[k] = dy[k];
@@ -6739,6 +6784,8 @@ static int prefer_coarse_grid(const image_view *im, const vec2 first[4], const v
         if (!v && count[v] == 28) return 0;
     }
     if (count[1] <= count[0] || count[1] * contrast[1] < count[0] * contrast[0]) return 0;
+    /* A fully closed, higher-contrast rim already corroborates the side fit. */
+    if (count[1] == 28 && contrast[1] >= contrast[0]) return 1;
     int weak[2] = {0, 0};
     for (int v = 0; v < 2; v++) {
         for (int r = 1; r <= 6; r++) for (int c = 1; c <= 6; c++) {
