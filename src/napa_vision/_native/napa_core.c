@@ -7643,16 +7643,29 @@ static int measure_compact_step(const image_view *im, int vertical, double expec
     if (count < 3 || count > COMPACT_SAMPLES || first < 0 || last >= (vertical ? im->h : im->w) ||
         center < 2 || center >= extent - 2) return 0;
 
-    double strips[7][COMPACT_SAMPLES], low[7], middle[7], spread[7];
-    for (int k = 0; k < 7; k++) {
+    /* Six strips parallel to the edge, from three pixels outside the expected
+     * transition to two inside. Only the outer four need their median and
+     * range; the inner two contribute their darkest sample. */
+    int strips[6][COMPACT_SAMPLES];
+    double low[6], middle[4], spread[4];
+    const int mask = im->invert ? 255 : 0;
+    for (int k = 0; k < 6; k++) {
         int at = center + (k - 3) * inward;
         if (at < 0) at = 0;
         if (at >= extent) at = extent - 1;
+        const uint8_t *p = im->p + (vertical ? (size_t)first * im->stride + at : (size_t)at * im->stride + first);
+        const ptrdiff_t stride = vertical ? im->stride : 1;
+        int minimum = 255;
+        for (int i = 0; i < count; i++) {
+            const int value = p[i * stride] ^ mask;
+            strips[k][i] = value;
+            if (value < minimum) minimum = value;
+        }
+        low[k] = (minimum - ink) / span;
+        if (k >= 4) continue;
         int sorted[COMPACT_SAMPLES];
         for (int i = 0; i < count; i++) {
-            const int x = vertical ? at : first + i, y = vertical ? first + i : at;
-            const int value = im->p[(size_t)y * im->stride + x] ^ (im->invert ? 255 : 0);
-            strips[k][i] = (value - ink) / span;
+            const int value = strips[k][i];
             int j = i;
             while (j > 0 && sorted[j - 1] > value) {
                 sorted[j] = sorted[j - 1];
@@ -7660,7 +7673,6 @@ static int measure_compact_step(const image_view *im, int vertical, double expec
             }
             sorted[j] = value;
         }
-        low[k] = (sorted[0] - ink) / span;
         middle[k] = (.5 * (sorted[(count - 1) / 2] + sorted[count / 2]) - ink) / span;
         spread[k] = (sorted[count - 1] - sorted[0]) / span;
     }
@@ -7701,16 +7713,17 @@ static int measure_compact_step(const image_view *im, int vertical, double expec
 
     /* On a straight rim, the adjacent payload can brighten the same locations
      * in the edge profile. Measure the remaining variation along the edge. */
-    double sx = 0, sy = 0, sxx = 0, sxy = 0;
+    double sx = 0, sy = 0, sxx = 0, sxy = 0, inner[COMPACT_SAMPLES], edge[COMPACT_SAMPLES];
     for (int i = 0; i < count; i++) {
-        const double x = strips[peak + 1][i], y = strips[peak][i];
+        const double x = inner[i] = (strips[peak + 1][i] - ink) / span;
+        const double y = edge[i] = (strips[peak][i] - ink) / span;
         sx += x; sy += y; sxx += x * x; sxy += x * y;
     }
     const double denominator = count * sxx - sx * sx;
     const double slope = denominator > 1e-6 ? fmin(.5, fmax(0, (count * sxy - sx * sy) / denominator)) : 0;
     double minimum = 2, maximum = -2;
     for (int i = 0; i < count; i++) {
-        const double value = strips[peak][i] - slope * strips[peak + 1][i];
+        const double value = edge[i] - slope * inner[i];
         minimum = fmin(minimum, value); maximum = fmax(maximum, value);
     }
     step->variation = maximum - minimum;
@@ -7718,11 +7731,12 @@ static int measure_compact_step(const image_view *im, int vertical, double expec
 }
 
 /* Each native pixel integrates a known fraction of the adjacent cell intervals.
- * The six rows of the inverse convert one sensor profile to cell measurements.
- * The squared row norm measures the amplification of independent sensor noise. */
+ * Least squares over one sensor profile recovers the six payload cells of that
+ * axis: `inverse` is the inverse of the normal matrix of those weights. Its
+ * diagonal is the variance gain of independent sensor noise in each cell. */
 typedef struct {
     int first, count;
-    double weight[COMPACT_SAMPLES][8], cell[6][COMPACT_SAMPLES], quiet[COMPACT_SAMPLES], noise[6];
+    double weight[COMPACT_SAMPLES][6], quiet[COMPACT_SAMPLES], inverse[6][6];
 } compact_aperture;
 
 static int measure_compact_aperture(compact_step a, compact_step b, compact_aperture *axis) {
@@ -7730,42 +7744,42 @@ static int measure_compact_aperture(compact_step a, compact_step b, compact_aper
     axis->count = (int)floor(b.position - .5) - axis->first + 1;
     const double pitch = (b.position - a.position) / 8, blur = .5 * (a.blur + b.blur);
     if (pitch < .9 || axis->count < 6 || axis->count > COMPACT_SAMPLES) return 0;
-    double (*weights)[8] = axis->weight;
-    memset(weights, 0, sizeof axis->weight);
-    for (int i = 0; i < axis->count; i++) {
-        const int at = axis->first + i;
-        double covered = 0;
+    /* Area of each of the eight cell intervals inside the pixels from one
+     * before the first profile sample to one after the last. */
+    double overlap[COMPACT_SAMPLES + 2][8];
+    for (int i = 0; i < axis->count + 2; i++) {
+        const int at = axis->first + i - 1;
         for (int j = 0; j < 8; j++) {
             const double lo = a.position + j * pitch, hi = lo + pitch;
-            for (int offset = -1; offset <= 1; offset++) {
-                const double overlap = fmin(at + offset + .5, hi) - fmax(at + offset - .5, lo);
-                weights[i][j] += (offset ? blur : 1 - 2 * blur) * fmax(0, overlap);
-            }
-            covered += weights[i][j];
+            overlap[i][j] = fmax(0, fmin(at + .5, hi) - fmax(at - .5, lo));
+        }
+    }
+    for (int i = 0; i < axis->count; i++) {
+        double covered = 0;
+        for (int j = 0; j < 8; j++) {
+            const double weight = blur * overlap[i][j] + (1 - 2 * blur) * overlap[i + 1][j] + blur * overlap[i + 2][j];
+            if (j > 0 && j < 7) axis->weight[i][j - 1] = weight;
+            covered += weight;
         }
         axis->quiet[i] = 1 - covered;
     }
-    double normal[6][6 + COMPACT_SAMPLES] = {{0}};
-    for (int j = 0; j < 6; j++)
-        for (int i = 0; i < axis->count; i++) {
-            for (int k = 0; k < 6; k++) normal[j][k] += weights[i][j + 1] * weights[i][k + 1];
-            normal[j][6 + i] = weights[i][j + 1];
-        }
+    double normal[6][12] = {{0}};
+    for (int j = 0; j < 6; j++) {
+        for (int i = 0; i < axis->count; i++)
+            for (int k = 0; k < 6; k++) normal[j][k] += axis->weight[i][j] * axis->weight[i][k];
+        normal[j][6 + j] = 1;
+    }
     for (int j = 0; j < 6; j++) {
         const double pivot = normal[j][j];
         if (pivot < .03) return 0;
-        for (int k = j; k < 6 + axis->count; k++) normal[j][k] /= pivot;
+        for (int k = j; k < 12; k++) normal[j][k] /= pivot;
         for (int i = 0; i < 6; i++) {
             if (i == j) continue;
             const double factor = normal[i][j];
-            for (int k = j; k < 6 + axis->count; k++) normal[i][k] -= factor * normal[j][k];
+            for (int k = j; k < 12; k++) normal[i][k] -= factor * normal[j][k];
         }
     }
-    for (int j = 0; j < 6; j++) {
-        memcpy(axis->cell[j], normal[j] + 6, sizeof(double) * axis->count);
-        axis->noise[j] = 0;
-        for (int i = 0; i < axis->count; i++) axis->noise[j] += axis->cell[j][i] * axis->cell[j][i];
-    }
+    for (int j = 0; j < 6; j++) memcpy(axis->inverse[j], normal[j] + 6, sizeof axis->inverse[j]);
     return 1;
 }
 
@@ -7874,13 +7888,22 @@ static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 
         !measure_compact_aperture(rim[2], rim[3], &row_aperture))
         return 0;
     const compact_aperture *cols = &col_aperture, *rows = &row_aperture;
-    double column_levels[COMPACT_SAMPLES][6] = {{0}};
-    for (int j = 0; j < rows->count; j++)
+    /* Solve the column cells of each sensor row, then accumulate the row
+     * weights of those six levels for the solve along the other axis. */
+    double weighted[6][6] = {{0}};
+    for (int j = 0; j < rows->count; j++) {
+        const uint8_t *line = im->p + (size_t)(j + rows->first) * im->stride + cols->first;
+        double projected[6] = {0};
         for (int i = 0; i < cols->count; i++) {
-            const int value = im->p[(size_t)(j + rows->first) * im->stride + i + cols->first] ^ mask;
-            const double level = value - ink - cols->quiet[i] * span;
-            for (int k = 0; k < 6; k++) column_levels[j][k] += cols->cell[k][i] * level;
+            const double level = (line[i] ^ mask) - ink - cols->quiet[i] * span;
+            for (int k = 0; k < 6; k++) projected[k] += cols->weight[i][k] * level;
         }
+        for (int k = 0; k < 6; k++) {
+            double solved = -rows->quiet[j] * span;
+            for (int n = 0; n < 6; n++) solved += cols->inverse[k][n] * projected[n];
+            for (int n = 0; n < 6; n++) weighted[n][k] += rows->weight[j][n] * solved;
+        }
+    }
     const int vertical = fabs(q[1].y - q[0].y) > fabs(q[1].x - q[0].x);
     const int reverse_x = (vertical ? q[3].x : q[1].x) < q[0].x;
     const int reverse_y = (vertical ? q[1].y : q[3].y) < q[0].y;
@@ -7891,14 +7914,16 @@ static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 
             if (reverse_x) ix = 7 - ix;
             if (reverse_y) iy = 7 - iy;
             double level = 0;
-            for (int j = 0; j < rows->count; j++)
-                level += rows->cell[iy - 1][j] * (column_levels[j][ix - 1] - rows->quiet[j] * span);
+            for (int n = 0; n < 6; n++) level += rows->inverse[iy - 1][n] * weighted[n][ix - 1];
             /* Bound the high-frequency correction by the inverse filter's
              * noise gain, using the local interpolant as the reference. */
-            const vec2 p = {rim[0].position + (ix + .5) * pitch_x, rim[2].position + (iy + .5) * pitch_y};
-            const double local = sample_tiny_cell(im, p, sharpening) - ink;
-            const double gain = 1 / sqrt(fmax(1, cols->noise[ix - 1] * rows->noise[iy - 1]));
-            measured[8 * r + c] = threshold + local + (level - local) * gain - .5 * span;
+            const double noise = cols->inverse[ix - 1][ix - 1] * rows->inverse[iy - 1][iy - 1];
+            if (noise > 1) {
+                const vec2 p = {rim[0].position + (ix + .5) * pitch_x, rim[2].position + (iy + .5) * pitch_y};
+                const double local = sample_tiny_cell(im, p, sharpening) - ink;
+                level = local + (level - local) / sqrt(noise);
+            }
+            measured[8 * r + c] = threshold + level - .5 * span;
             const double fraction = (measured[8 * r + c] - threshold) / span + .5;
             deviation += fabs(fraction - (fraction > .5));
         }
