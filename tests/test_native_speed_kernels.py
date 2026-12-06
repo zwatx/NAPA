@@ -73,6 +73,7 @@ def _shape_growth_input(tmp_path: Path, small: bool = False) -> Path:
         "native_pool.c",
         "native_extrema_cache.c",
         "native_nearest_code.c",
+        "native_early_read.c",
     ],
 )
 def test_native_speed_kernels(tmp_path: Path, scalar: bool, source_name: str) -> None:
@@ -137,6 +138,8 @@ def _run_native_kernels(tmp_path: Path, scalar: bool, source_name: str, small_st
         assert "14 recovery cases at 1 and 4 threads match fresh thresholds, 24 saved levels reused" in result.stdout
     elif source_name == "native_nearest_code.c":
         assert "737973 reads match the nearest rotated code at max_bits 0-5" in result.stdout
+    elif source_name == "native_early_read.c":
+        assert "early reads at max_hamming 0 screen within each family's soft range plus 2" in result.stdout
     elif source_name == "native_borrowed_gray.c":
         receipt = json.loads(result.stdout)
         assert receipt["status"] == "PASS"
