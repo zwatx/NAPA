@@ -475,6 +475,15 @@ def test_internally_exact_candidate_retains_rough_read(limit) -> None:
     assert (8, 0) in [(hit.tag_id, hit.hamming) for hit in hits]
 
 
+@pytest.mark.parametrize("limit", [0, 1])
+def test_closed_border_rough_read_at_strict_limits(limit) -> None:
+    # A 13-pixel board tag at the frame edge (generated board 9401561) whose first fit is 1.3 px short: its closed
+    # border earns the family's rough allowance, and the refined read is exact.
+    frame = cv2.imread(str(FIXTURES / "closed-rough-449.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(min_tag_px=22, max_hamming=limit, max_detections=4096).detect(frame)
+    assert (449, 0) in [(hit.tag_id, hit.hamming) for hit in hits]
+
+
 @pytest.mark.parametrize(
     ("fixture", "pad", "limit", "tag_id", "bits"),
     [("basler-rough-14.png", 32, 1, 14, 1), ("locus-split-4.png", 0, 0, 4, 0)],

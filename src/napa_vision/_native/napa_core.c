@@ -8646,11 +8646,12 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         soft = max_hamming;
     }
     /* Preliminary words stand in for noisy geometry. The final read
-     * enforces the caller's bit budget after refinement. */
+     * enforces the caller's bit budget after refinement, at any tag size:
+     * a closed border earns the family's recommended allowance here. */
     const double *border_grid = unsharpened;
-    const int compact_rough = slack && params->min_tag_px < 16 && W == 8 && G == 8 && allowance == SAMPLE_CALLER_LIMIT &&
+    const int closed_rough = slack && W == 8 && G == 8 && allowance == SAMPLE_CALLER_LIMIT &&
         (dark == 4 * (W - 1) || (dark >= 3 * W && !border_has_gap(L, border_grid, 0.5 * (black + white))));
-    const int rough_limit = compact_rough ? L->recommended_hamming : soft;
+    const int rough_limit = closed_rough ? L->recommended_hamming : soft;
     const int limit = (slack ? (rough_limit > soft ? rough_limit : soft) : max_hamming) + slack;
     const int repair = allowance == SAMPLE_PROVISIONAL_REPAIR && !guarded && L->recommended_hamming > max_hamming;
     int hard_distance = 64, integrated = 0;
