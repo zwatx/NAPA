@@ -213,11 +213,27 @@ def test_filtered_raster_preserves_integer_cell_phases() -> None:
     assert [(hit.tag_id, hit.hamming) for hit in hits] == [(482, 0)]
 
 
+@pytest.mark.parametrize(("tag", "hamming"), [(340, 0), (22, 2)])
+@pytest.mark.parametrize("turns", range(4))
+def test_integrated_board_cells(tag: int, hamming: int, turns: int) -> None:
+    frame = cv2.imread(str(FIXTURES / f"compact-board-{tag}.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(min_tag_px=8).detect(np.ascontiguousarray(np.rot90(frame, turns)))
+    assert [hit.hamming for hit in hits if hit.tag_id == tag] == [hamming]
+
+
 def test_native_raster_preserves_three_disconnected_errors() -> None:
     # The print differs from ID 455 in three disconnected cells. Erasing
     # one disagreement would turn it into an admissible two-bit correction.
     frame = cv2.imread(str(FIXTURES / "compact-three-error-raster.png"), cv2.IMREAD_GRAYSCALE)
     assert NapaDetector(min_tag_px=8, max_hamming=3).detect(frame) == []
+
+
+@pytest.mark.parametrize("max_hamming", [2, 3])
+def test_integrated_read_rejects_uncorroborated_clear_errors(max_hamming: int) -> None:
+    # A blurred random payload seven bits from its nearest code must not pass as
+    # an integrated two-bit match when its disagreements are strong and uncorroborated.
+    frame = cv2.imread(str(FIXTURES / "compact-integrated-random-308.png"), cv2.IMREAD_GRAYSCALE)
+    assert NapaDetector(min_tag_px=8, max_hamming=max_hamming).detect(frame) == []
 
 
 def test_provisional_sample_check_requires_connected_three_bit_budget() -> None:
