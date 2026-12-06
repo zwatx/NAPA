@@ -49,8 +49,8 @@ int main(int argc, char **argv) {
     /* fit_side_line_impl direction against atan2 of the covariance */
     double worst_angle = 0;
     for (int trial = 0; trial < 100000; trial++) {
-        double px[12], py[12], wt[12], ang = uni() * M_PI, lx, ly, dx, dy;
-        if (trial % 4 == 0) ang = M_PI / 2; /* vertical */
+        double px[12], py[12], wt[12], ang = uni() * 3.14159265358979323846, lx, ly, dx, dy;
+        if (trial % 4 == 0) ang = 3.14159265358979323846 / 2; /* vertical */
         if (trial % 4 == 1) ang = 0;
         for (int i = 0; i < 12; i++) {
             const double t = uni() * 40 - 20, e = (uni() - 0.5) * 0.2;
@@ -75,7 +75,7 @@ int main(int argc, char **argv) {
     FILE *dump = argc > 1 ? fopen(argv[1], "w") : NULL;
     for (int trial = 0; trial < 20000; trial++) {
         const int K = 11 + 4 * (int)(uni() * 2);
-        const double step = 0.2 + uni() * 3, ang = uni() * 2 * M_PI, nx = cos(ang), ny = sin(ang);
+        const double step = 0.2 + uni() * 3, ang = uni() * 2 * 3.14159265358979323846, nx = cos(ang), ny = sin(ang);
         const double x0 = 50 + uni() * 100, y0 = 40 + uni() * 70;
         int32_t fxp = (int32_t)(x0 * 65536.0), fyp = (int32_t)(y0 * 65536.0);
         double ixd = nx * step * 65536.0, iyd = ny * step * 65536.0;

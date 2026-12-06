@@ -2,7 +2,7 @@
 
 Repros are in `work/native-review/repro-C/`. Each was built with
 `gcc -O1 -g -fsanitize=address,undefined -std=c99` under `systemd-run ... MemoryMax=1500M`. OpenCV is cv2 5.0.0 from the
-main checkout's venv. No source file was edited. The proposed fix in Blocking 1 was tried on a copy at `repro-C/patched/`.
+main checkout's venv. No source file was edited. A first version of the fix in Blocking 1 was tried on a patched copy, not included here.
 
 ## Blocking
 
@@ -37,8 +37,8 @@ main checkout's venv. No source file was edited. The proposed fix in Blocking 1 
   | Straight, cut on the left | 1 | 0 | 0 |
   | Control: same place, not cut | 1 | 1 | 1 |
 
-  With the fix (`repro-C/patched/`, `cut_lens_patched`), all frames give 1 detection with every lens. The uncut control's
-  results are unchanged.
+  With that first version of the fix, all frames give 1 detection with every lens. It turned out to cost whole tags near
+  the edge their lens accuracy; see REVIEW.md blocking 2 for the fix to use.
 
 ## Should-fix
 

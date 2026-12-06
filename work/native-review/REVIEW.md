@@ -26,7 +26,7 @@ those and keeps only what was checked.
 
 ## Blocking
 
-### 1. `max_hamming = 0` still returns corrected tags for tag16h5, tag25h9 and tag36h10
+### 1. `max_hamming = 0` still returns corrected tags for tag16h5, tag25h9, tag36h10 and tagCircle21h7
 
 - **Where:** `napa_core.c:4755` and `napa_core.c:4766`.
 - **Current text:**
@@ -37,8 +37,8 @@ those and keeps only what was checked.
   ```
 - **Problem:** `napa_core.h:24` defines `max_hamming` as "corrected payload bits (0-3), capped by the family". For
   families with `soft_hamming > 0`, the soft-decision path ignores that value. With `max_hamming = 0` and one payload
-  cell drawn at grey 120 between black 20 and white 235, `napa_detect` returns `[id 3 hamming 1]` for tag16h5, tag25h9
-  and tag36h10. tag36h11 and the others return nothing.
+  cell drawn at grey 120 between black 20 and white 235, `napa_detect` returns `[id 3 hamming 1]` for tag16h5, tag25h9,
+  tag36h10 and tagCircle21h7. tag36h11 and the other four return nothing.
 - **Inconsistency:** the blur-alternative path at `6691` does enforce `q.d.hamming <= policy->params->max_hamming`. So
   whether the same tag is accepted depends on which fit decoded it.
 - **Why it matters:** "max error bits 0" is the standard false-positive guard for tag16h5. PhotonVision shows
@@ -49,7 +49,7 @@ those and keeps only what was checked.
   int soft = max_hamming > 0 && L->soft_hamming > max_hamming ? L->soft_hamming : max_hamming;
   ```
   Then use the same acceptance rule at 6691 (see should-fix 4).
-  - **Recall cost:** this costs recall for families whose `recommended_hamming` is 0 (tag16h5, tag25h9). If that matters,
+  - **Recall cost:** this costs recall for families whose `recommended_hamming` is 0 (tag16h5, tag25h9, tagCircle21h7). If that matters,
     make `recommended_hamming` 1 for them instead of hiding the correction under 0.
   - **If the current behaviour is kept:** document it on `napa_params.max_hamming` and expose `soft_hamming` in
     `napa_family_layout`.
@@ -78,19 +78,17 @@ those and keeps only what was checked.
 - **Why it matters:** PhotonVision passes every calibrated camera's intrinsics through `napa_set_lens`. Doing
   the right thing, calibrating, silently turns off a NAPA feature that has its own tests:
   `test_measures_tags_whose_border_runs_off_the_frame` and the tilted-corner test. Neither test sets a lens.
-- **Fix:** decide before sampling, with no retry, that a quad which could have a frame side stays in pixels:
+- **Fix:** fit a quad in pixels when the first fit, which always runs in pixels, already took a side from the frame
+  edge. No retry is needed, because `*frame_sides` is set before refinement:
   ```c
-  /* The frame boundary isn't a straight line in the lens plane, so a quad it may cut is fitted in pixels. */
-  int frame_cut = 0;
-  for (int k = 0; k < 4 && frame_sides != NULL && im->lens != NULL; k++) {
-      double fl[4];
-      frame_cut |= frame_side(im, in[k], in[(k + 1) & 3], r_out, &fl[0], &fl[1], &fl[2], &fl[3]);
-  }
-  const int use_lens = im->lens != NULL && !outermost && !frame_cut && lens_frame_init(im->lens, in, &lens_view, plane,
+  const int frame_cut = frame_sides != NULL && *frame_sides != 0;
+  const int use_lens = im->lens != NULL && !outermost && capture == NULL && !frame_cut && lens_frame_init(im->lens, in, &lens_view, plane,
   ```
-  Add a lens case to both frame-cut tests.
-- **Verified:** I re-ran the repro on this tree. With `repro-C/lens_frame_cut.patch` applied (`cut_lens_patched.c` builds against a patched copy in
-  `repro-C/patched/`), all three frames give 1 detection with every lens, and the uncut control is unchanged.
+  Don't decide it by calling `frame_side` on each side before sampling. That also catches whole tags within a few
+  pixels of the edge, where the lens matters most, and costs them about 0.2 px of corner accuracy. Add a lens case to
+  both frame-cut tests, with frames rendered through the lens.
+- **Verified:** I re-ran the repro on this tree. A first version of this fix (the `frame_side` pre-check) gave 1
+  detection on all three frames with every lens; the fix above was checked with lens-rendered frames instead.
 
 ### 3. Comments that read as model-written, including a dangling commit hash
 
@@ -187,9 +185,10 @@ One comment per pattern, worst first:
 - **Fix:** blend across both edges with the file's own `fade()` (4322), or drop the dead zone. Check on the Pi frame sets.
 - **Verified:** the jump was found by evaluating both fitted polynomials. Jitter on real frames is unmeasured.
 
-### 4. Seven re-decode sites decide "may this replace the decode?" with five different predicates
+### 4. Eight re-decode sites decide "may this replace the decode?" with five different predicates
 
-- **Where:** `napa_core.c:6348`, `6392`, `6411`, `6462`, `6480`, `6555`, `6566` and `6690`.
+- **Where:** `napa_core.c:6348`, `6392`, `6411`, `6462`, `6480`, `6555`, `6566` and `6568`. The recovery decode at
+  `6690` runs only after the ordinary decode failed, so it checks against `fit->early.id` and the policy limits instead.
 - **Current text:**
   - `6348` checks only `(!policy->require_exact || d2.hamming == 0) && d2.id == q->d.id`.
   - `6411` also checks the hamming caps, the shadow rule and the piece rule.
@@ -199,7 +198,7 @@ One comment per pattern, worst first:
   - The code path was traced by reading; no frame was built that triggers it.
 - **Why it matters:** copy-pasted multi-clause predicates have already drifted apart (see blocking 1). Losing a
   decoded tag to a cosmetic refit is an accuracy bug.
-- **Fix:** one helper used at every site:
+- **Fix:** one helper used at the eight replacement sites (not at 6690, where `q.d` holds no accepted decode):
   ```c
   /* d may replace now: same tag, no more corrected bits, allowed on this path. */
   static int may_replace(const napa_detector *det, const decode_policy *p, const napa_detection *now, const napa_detection *d) {
@@ -262,7 +261,7 @@ One comment per pattern, worst first:
 
 ### 9. Copy-pasted numeric kernels
 
-- **Corner intersection of adjacent sides:** written out 6 times, at `2717-2725`, `2876-2880`, `3688-3701`, `3707-3717`,
+- **Corner intersection of adjacent sides:** written out 7 times, at `2717-2725`, `2876-2880`, `3688-3701`, `3707-3717`,
   `4426-4432`, `4923-4929` and `5853-5859`.
   - Each copy has an unexplained `fabs(cross) < 0.2` and `4.0 * reach + 2.0`.
   - NaN handling differs: `mv > X` at 3701 lets NaN through, while `!(mv <= X)` at 3717 rejects it.
@@ -467,8 +466,8 @@ No blockers. Two repros were clean. `repro-A/fam.c` creates and destroys every f
   its own.
 - **Fix:**
   - Remove `memo` from `napa_lens` and carry a `lens_memo *` in `image_view`.
-  - Give each memo job its own memo.
-  - Drop `view.lens == NULL` from the condition.
+  - Drop `view.lens == NULL` from the condition. `memo_candidates` only runs initial fits, which never use the lens, so
+    the jobs don't touch the memo today; give each job its own memo only if the pre-pass later fits through the lens.
 
   Results stay identical, because the memo is only a cache keyed on corners.
 - **Verified:** I checked the gate in the code. The Pi time cost is not measured.

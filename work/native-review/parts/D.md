@@ -29,7 +29,8 @@ Scope: errors_connected through params_valid. Repros are in `work/native-review/
   Better fix: an explicit way to turn the soft path off. Without it, exact-only decoding cannot be expressed.
 - Verification: VERIFIED. `repro-D/soft_hamming.c` draws a tag with two payload cells just across the threshold and
   `{min_tag_px 16, max_hamming 0, min_contrast 20, min_border_cells 22, sharpening 0}`. napa_detect returns `id=7
-  hamming=2` for tag16h5, tag25h9 and tag36h10, and nothing for tag36h11. The 6691 inconsistency was checked by reading
+  hamming=2` for tag16h5, tag25h9 and tag36h10, and nothing for tag36h11. `repro-E/soft_hamming.c`
+  covers all nine families; tagCircle21h7 does the same there. The 6691 inconsistency was checked by reading
   the code (6691 is in part E's range).
 
 ### B2. Comments that read as model-written
