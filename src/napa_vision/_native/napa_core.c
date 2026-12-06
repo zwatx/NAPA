@@ -9095,12 +9095,29 @@ static NAPA_NOINLINE double compact_threshold(const family_layout *family, uint6
             for (int c = 0; c < 4; c++) normal[r][c] += row[r] * row[c];
     }
     double center = 0.5 * (black + white);
-    if (solve_3x3(normal, coeff) && coeff[1] > min_contrast && coeff[2] >= 0 && coeff[2] < coeff[1]) {
-        center = coeff[0] + 0.5 * coeff[1];
-        for (int k = 0; k < 36; k++) {
-            const int i = family->cell[k];
-            grid[i] = samples[i] - coeff[2] * neighbours[k];
-        }
+    /* A physical 2D separable blur has non-negative dark radiance (allowing two
+     * grey levels of quantization) and cardinal neighbour spill at most half
+     * the centre cell gain (3-tap kernel b <= 1/4). Require the model's mean
+     * squared residual to stay below half the squared bit-decision margin
+     * (0.5 * coeff[1])^2; a quad pulled onto an inner border fails this fit and
+     * keeps the unbiased rim midpoint instead of fitting a split to the prior. */
+    if (!(solve_3x3(normal, coeff) && coeff[0] >= -2 && coeff[1] > min_contrast &&
+          coeff[2] >= 0 && 2 * coeff[2] <= coeff[1]))
+        return center;
+    double sse = 0;
+    int n_fit = 0;
+    for (int k = 0; k < 36; k++) {
+        if (uncertain >> (35 - k) & 1) continue;
+        const int i = family->cell[k];
+        const double residual = samples[i] - (coeff[0] + coeff[1] * light[i] + coeff[2] * neighbours[k]);
+        sse += residual * residual;
+        n_fit++;
+    }
+    if (!(n_fit > 0 && 8 * sse <= n_fit * coeff[1] * coeff[1])) return center;
+    center = coeff[0] + 0.5 * coeff[1];
+    for (int k = 0; k < 36; k++) {
+        const int i = family->cell[k];
+        grid[i] = samples[i] - coeff[2] * neighbours[k];
     }
 
     /* Only move the threshold into a measured gap if it better separates the
@@ -10061,6 +10078,9 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
      * pass (no probe or recovery) over a tag the lens leaves straight; with
      * a camera gamma only the linearized copy qualifies. */
     const int linear_light = !det->has_camera_gamma || im->p == det->linear_frame;
+    /* Compact cell reconstruction models linear optical mixing; gamma-encoded
+     * views (preliminary rough decode and raw fallback) keep ordinary sampling. */
+    if (!linear_light) tiny = oblique = 0;
     const int bent = tiny && lens_bends(im, q);
     const int native_pixels = L->nbits == 36 && !det->grid_probe && !det->recovery_support && !bent && linear_light;
     const int native_compact = tiny && !oblique;
@@ -14382,9 +14402,9 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
         decoded_ = 0;
     const int pending = decoded_ && repair && att->q.d.hamming > policy->decode_params->max_hamming;
     if (pending) decoded_ = 0;
-    /* The ordinary fit may fail decoding because its edge levels were mixed by blur. Try the independent-light
-     * alternate before falling back to centre-of-mass sides. */
-    if (!decoded_ && !att->fit.frame_sides && att->q.lv.has_model) {
+    /* The ordinary fit may fail decoding (or leave a 1-bit error on an undersized tag) because its edge levels were
+     * mixed by blur. Try the independent-light alternate before falling back to centre-of-mass sides. */
+    if ((!decoded_ || (undersized && att->q.d.hamming > 0)) && !att->fit.frame_sides && att->q.lv.has_model) {
         vec2 alt_q[4];
         memcpy(alt_q, att->q.alternative, sizeof alt_q);
         int alternative_ok = rview->invert || fit_independent_alternate(rview, att->fit.fine, alt_q,
@@ -14404,7 +14424,8 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
                 decode_sampled_quad(det, rview, alt_q, policy->decode_params, 0, &alt_d, alt_side, &alt_lv,
                                     &alt_code, prior, &fit_in->lv, support, SAMPLE_CALLER_LIMIT,
                                     &fit_in->lv.compact) &&
-                alt_d.id == att->fit.early.id && redecode_within_limits(det, policy, alt_d.hamming)) {
+                alt_d.id == att->fit.early.id && redecode_within_limits(det, policy, alt_d.hamming) &&
+                (!decoded_ || alt_d.hamming < att->q.d.hamming)) {
                 att->q.d = alt_d;
                 memcpy(att->q.side_level, alt_side, sizeof alt_side);
                 att->q.final_lv = alt_lv;

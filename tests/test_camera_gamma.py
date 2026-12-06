@@ -130,3 +130,37 @@ def test_gamma_encoded_compact_corners() -> None:
     hits = NapaDetector(min_tag_px=8, max_hamming=3, camera_gamma=2.2).detect(frame)
     assert [hit.tag_id for hit in hits] == [283]
     assert _worst_corner_error(np.asarray(hits[0].corners, float).reshape(4, 2), expected) < 0.25
+
+
+def test_gamma_encoded_preliminary_keeps_linear_light_only() -> None:
+    # A ten-pixel gamma-2.2-encoded tag. Applying linear-optics compact unmixing directly to the gamma-encoded
+    # preliminary view lowered the decision threshold and lost the rough decode.
+    frame = cv2.imread(str(Path(__file__).with_name("fixtures") / "gamma-encoded-276.png"), cv2.IMREAD_GRAYSCALE)
+    hits = [
+        hit for hit in NapaDetector(min_tag_px=8, max_hamming=3, camera_gamma=2.2).detect(frame) if hit.tag_id == 276
+    ]
+    assert len(hits) == 1
+
+
+def test_gamma_warped_compact_calibration_rejects_poor_fit() -> None:
+    # A nine-pixel gamma-2.2-encoded tag whose linearized side fit latched onto an inner border edge. Rejecting the
+    # unphysical calibration regression lets refinement fall back to accurate corners instead of keeping a 1.86 px warp.
+    frame = cv2.imread(str(Path(__file__).with_name("fixtures") / "gamma-warped-191.png"), cv2.IMREAD_GRAYSCALE)
+    expected = np.array([[16.5, 16.1667], [25.5, 16.1667], [25.5, 25.1667], [16.5, 25.1667]])
+    hits = [
+        hit for hit in NapaDetector(min_tag_px=8, max_hamming=3, camera_gamma=2.2).detect(frame) if hit.tag_id == 191
+    ]
+    assert len(hits) == 1
+    assert _worst_corner_error(np.asarray(hits[0].corners, float).reshape(4, 2), expected) < 0.5
+
+
+def test_gamma_undersized_tries_independent_alternate() -> None:
+    # An undersized ten-pixel gamma-2.2-encoded tag at min_tag_px=22. Allowing the independent-light alternate on a
+    # one-bit linearized read reaches an exact decode in linear light instead of falling back to the raw encoded frame.
+    frame = cv2.imread(str(Path(__file__).with_name("fixtures") / "gamma-undersized-453.png"), cv2.IMREAD_GRAYSCALE)
+    expected = np.array([[16.5, 16.8333], [26.5, 16.8333], [26.5, 26.8333], [16.5, 26.8333]])
+    hits = [
+        hit for hit in NapaDetector(min_tag_px=22, max_hamming=3, camera_gamma=2.2).detect(frame) if hit.tag_id == 453
+    ]
+    assert [(hit.tag_id, hit.hamming) for hit in hits] == [(453, 0)]
+    assert _worst_corner_error(np.asarray(hits[0].corners, float).reshape(4, 2), expected) < 0.25
