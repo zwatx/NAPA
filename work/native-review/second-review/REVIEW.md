@@ -165,7 +165,7 @@ Apply the same `q + (size_t)stride` / `pa + (size_t)stride` pattern at lines 241
 
 ### 6. `napa_core.c` (multiple lines quoted below) — Comments read as LLM-generated diff defense
 
-`napa_core.c` contains a cluster of unmistakable agent-patch comments that narrate prompt constraints, PR history, and defensive guarantees instead of explaining the code:
+`napa_core.c` contains a cluster of comments that describe the change instead of the code: they narrate constraints, PR history, and defensive guarantees:
 
 - `napa_core.c:5509-5512`:
   ```c
@@ -174,7 +174,6 @@ Apply the same `q + (size_t)stride` / `pa + (size_t)stride` pattern at lines 241
    * from the same component; never read a tag ID or introduce a second fit.
    * Keep the old seed unless the completed quad has the established winding. */
   ```
-  ("never read a tag ID or introduce a second fit" reads directly like an agent repeating its prompt rules.)
 - `napa_core.c:3784-3787`:
   ```c
   /* The shared-white model denoises geometry after a tag already decodes.
@@ -200,7 +199,7 @@ Apply the same `q + (size_t)stride` / `pa + (size_t)stride` pattern at lines 241
 
 **Why it matters:** comments that narrate patches instead of explaining the code cost every reader time and read as generated.
 
-**Fix:** Delete diff-defense, prompt-echo, and PR-history comments across the file; rewrite only the ones documenting genuine invariants in plain, terse "how it works now" prose (e.g., `/* Keep the completed corner only if the quad stays convex and clockwise. */`).
+**Fix:** Delete diff-defense, rule-restating, and PR-history comments across the file; rewrite only the ones documenting genuine invariants in plain, terse "how it works now" prose (e.g., `/* Keep the completed corner only if the quad stays convex and clockwise. */`).
 
 **Status:** VERIFIED (quoted verbatim from `napa_core.c`).
 
@@ -565,4 +564,4 @@ Split the 8,491-line `napa_core.c` into 5–6 readable internal translation unit
 - `fit_sides_impl` (18 parameters, 394 lines) and `process_level_candidates` (395 lines) need clear sub-phase names and a small parameter struct instead of 18 positional arguments.
 
 **What reads most LLM-written:**
-The patch-defense comments in `napa_core.c` — especially lines `5509-5512` ("never read a tag ID or introduce a second fit"), `3784-3787` ("it does not rerun proposals or add a frame pass"), `1809-1810` ("PR23's row-pair scan, 7735f7a2... (same project/license)"), `1528`, `2462-2463`, `6283`, `7185-7186`, `7301-7302`, `7319-7321`, `7458`, `7495`, and `7536-7537`. They read like an agent justifying incremental patches to an automated diff reviewer, Do a full comment-deletion pass before submitting anything upstream.
+The patch-defense comments in `napa_core.c` — especially lines `5509-5512` ("never read a tag ID or introduce a second fit"), `3784-3787` ("it does not rerun proposals or add a frame pass"), `1809-1810` ("PR23's row-pair scan, 7735f7a2... (same project/license)"), `1528`, `2462-2463`, `6283`, `7185-7186`, `7301-7302`, `7319-7321`, `7458`, `7495`, and `7536-7537`. They justify incremental patches instead of explaining the code. Do a full comment-deletion pass before submitting anything upstream.

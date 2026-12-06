@@ -1,6 +1,6 @@
 """Review repro (part C): NAPA's lens model (lens_dump) against OpenCV's projectPoints / undistortPoints."""
+
 import subprocess
-import sys
 from pathlib import Path
 
 import cv2
@@ -62,11 +62,15 @@ for name, model, d, alpha in cases:
         back, _ = cv2.projectPoints(np.column_stack([norm, np.ones(len(norm))]), np.zeros(3), np.zeros(3), K, d)
     else:
         cvn = cv2.fisheye.undistortPoints(pix[rok].reshape(-1, 1, 2), K, d, criteria=crit).reshape(-1, 2)
-        back, _ = cv2.fisheye.projectPoints(np.column_stack([norm, np.ones(len(norm))]).reshape(-1, 1, 3), np.zeros(3), np.zeros(3), K, d, alpha=alpha)
+        back, _ = cv2.fisheye.projectPoints(
+            np.column_stack([norm, np.ones(len(norm))]).reshape(-1, 1, 3), np.zeros(3), np.zeros(3), K, d, alpha=alpha
+        )
     rerr = np.abs(back.reshape(-1, 2) - pix[rok]).max()
     nerr = np.abs(cvn - norm).max()
-    print(f"{name:18s} proj ok {ok.sum()}/{len(ok)} max|napa-cv| {perr:.2e} px | jac ok {jok.sum()} relerr {jerr:.2e} | "
-          f"ray ok {rok.sum()}/{len(rok)} reproj(cv) {rerr:.2e} px, |napa-cv undistort| {nerr:.2e}")
+    print(
+        f"{name:18s} proj ok {ok.sum()}/{len(ok)} max|napa-cv| {perr:.2e} px | jac ok {jok.sum()} relerr {jerr:.2e} | "
+        f"ray ok {rok.sum()}/{len(rok)} reproj(cv) {rerr:.2e} px, |napa-cv undistort| {nerr:.2e}"
+    )
 
 # Does OpenCV's standard model use K[0][1]?
 K = np.array([[fx, 30.0, cx], [0, fy, cy], [0, 0, 1.0]])

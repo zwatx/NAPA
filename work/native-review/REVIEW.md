@@ -2,7 +2,9 @@
 
 Scope: `src/napa_vision/_native/napa_core.c` (8491 lines), `napa_core.h`, `families.h`, `families/*.h`, the napa-java
 JNI wrapper (`napa-java/src/main/native/napa_jni.cpp`) and the Python ctypes glue (`src/napa_vision/napa_detector.py`)
-at their boundary. Line numbers are from `origin/master` (a9311ea), which has the same native source as v0.6.1.
+at their boundary. Line numbers are from `origin/master` (a9311ea), which has the same native source as v0.6.1; they
+don't apply to any later branch. The repro programs build from the repository root, for example
+`gcc -O1 -g -fsanitize=address,undefined -std=c99 -pthread -Isrc/napa_vision/_native <file>.c -lm`.
 
 Correctness comes first, then anything that reads as model-written.
 
@@ -54,6 +56,8 @@ those and keeps only what was checked.
   - **If the current behaviour is kept:** document it on `napa_params.max_hamming` and expose `soft_hamming` in
     `napa_family_layout`.
 - **Verified:** `repro-E/soft_hamming.c` and `repro-D/soft_hamming.c`. I re-ran the first myself.
+- **Fixed differently:** #46 makes `max_hamming` cap every corrected bit and raises these families' defaults to
+  their soft limit, so default results keep the soft correction and 0 means exact codes.
 
 ### 2. A calibrated lens drops tags whose border runs off the frame
 
@@ -96,7 +100,7 @@ One comment per pattern, worst first:
 
 - **`napa_core.c:1809-1810`:** "follows PR23's row-pair scan, 7735f7a2e41b40584cd48a7f07c0bd947c4993c2 (same
   project/license), extended to keep corner contacts exact."
-  - The commit is not an ancestor of HEAD; it exists only on an unpushed local branch.
+  - The commit is not an ancestor of HEAD; it is not in this repository's history.
   - "(same project/license)" is aimed at a reviewer, not a reader.
   - **Fix:** delete both lines.
 - **`napa_core.c:2149`:** "Boyer-Moore-style skip: a flat neighbourhood cannot hold a tag edge".
