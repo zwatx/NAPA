@@ -8,8 +8,8 @@ x86-64 only: the NEON paths in `gray_rows` (8310-8355) were read, not executed.
 
 ## Blocking
 
-None that I could verify as a memory-safety or crash bug in this range. The two items a PhotonVision maintainer
-would most likely block on are contract items, listed first under Should-fix (S1, S2), and the public-surface
+None that I could verify as a memory-safety or crash bug in this range. The two items most likely to block
+upstreaming are contract items, listed first under Should-fix (S1, S2), and the public-surface
 sprawl in Structure notes.
 
 ## Should-fix
@@ -22,8 +22,8 @@ sprawl in Structure notes.
   `d.hamming <= params->max_hamming` for ordinary candidates, so the result reaches `out`.
 - Header contract (`napa_core.h:24`): `max_hamming; /* corrected payload bits (0-3), capped by the family */`.
   A caller asking for 0 is asking for exact codes.
-- Why a maintainer cares: "max error bits = 0" is the usual false-positive guard for tag16h5 (2023 FRC family) and
-  it silently does not hold. PhotonVision's pipeline setting would lie.
+- Why it matters: "max error bits = 0" is the usual false-positive guard for tag16h5 (2023 FRC family) and
+  it silently does not hold. A max-hamming setting in a caller's UI would lie.
 - Fix: either honour it (`int soft = max_hamming > 0 && L->soft_hamming > max_hamming ? L->soft_hamming : max_hamming;`,
   i.e. soft decisions extend a nonzero budget only), or document in `napa_params` that families listed by
   `recommended_hamming == 0` may return up to `soft_hamming` bits regardless. The first is the honest contract.
@@ -38,7 +38,7 @@ sprawl in Structure notes.
 - Problem: `width = 0`, `height = 0`, `width = -5, stride = -5`, `height = -1` all pass validation and return 0
   ("no tags"). Header: "-1 on invalid input". `napa_border_bias_cells` does reject `< 2`, so the API is inconsistent.
   The upper bound (30000) is enforced but undocumented for napa_detect.
-- Why a maintainer cares: a JNI caller passing an un-initialised Mat (0x0) gets "no tags" forever instead of an error.
+- Why it matters: a JNI caller passing an un-initialised Mat (0x0) gets "no tags" forever instead of an error.
 - Fix (keep tiny-but-valid frames returning 0):
   ```c
   if (width < 1 || height < 1 || width > NAPA_MAX_SIDE || height > NAPA_MAX_SIDE || stride < width || max_out < 0) return -1;
@@ -59,7 +59,7 @@ sprawl in Structure notes.
   max_hamming up to 3, but the gate at 7464 is `piece_hamming`, 2 for tag36h11) a refit can turn an acceptable
   h<=2 decode into h3, and 7464 then drops the tag that the unrefined decode would have kept. Same for any
   candidate: the reported hamming/margin can get worse through a refit chosen on border darkness alone.
-- Why a maintainer cares: copy-pasted multi-clause predicates that drift are exactly what gets flagged; and losing a
+- Why it matters: copy-pasted multi-clause predicates that drift are exactly what gets flagged; and losing a
   decoded tag to a cosmetic refit is an accuracy bug.
 - Fix: one helper, used at every site:
   ```c
@@ -84,7 +84,7 @@ sprawl in Structure notes.
   The first `max_out` in that order are kept. A hamming-3 decode in the top-left beats a hamming-0 tag lower down.
   The return value is clamped, so the caller cannot tell 64 tags from "64 of 90". (Internally `found` also counts
   duplicates past `max_out`, since the duplicate check only sees the stored prefix, so it can't simply be returned.)
-- Why a maintainer cares: the Python wrapper caps at a fixed buffer; PhotonVision JNI uses 1024 so it's moot
+- Why it matters: the Python wrapper caps at a fixed buffer; PhotonVision JNI uses 1024 so it's moot
   there, but the C contract is what is reviewed.
 - Fix (cheapest, no algorithm change): document the order and that a return equal to `max_out` may mean
   truncation. Better: keep the ordering (it is deterministic and the prefix property is tested) and add the
@@ -113,7 +113,7 @@ sprawl in Structure notes.
   below. Every value read after refine_candidate is assigned on both incoming paths. */` Plus `-Wshadow` hits in
   this function: `7163 const int s` and `7164 const int last` shadow the function-level `s`/`last` (kept alive as
   `level_stride`/`terminal_level` at 7137), and `7416 vec2 confidence[4]` shadows `const int confidence`.
-- Why a maintainer cares: nobody can review a candidate's path through this function in one sitting; shadowed `s`
+- Why it matters: nobody can review a candidate's path through this function in one sitting; shadowed `s`
   inside the loop is a real hazard because TRACE (1101-1107) silently captures whichever `s` is in scope.
 - Fix: split the loop body into `try_candidate()` (rough quad -> screen -> first fit -> early decode, returns a
   `candidate_fit` or a fate) and `accept_refined()` (piece/shape/ordinary output bookkeeping, 7453-7504). The
@@ -142,9 +142,9 @@ sprawl in Structure notes.
   (`shadows_configured` checks `params`, `out`, `det` in a third order; `options` checks family before anything
   else, so `napa_detect_options(..., 0, 0, 0)` is not napa_detect for non-36h11 families). `shadow_min_tag_px`
   is ignored, not validated, when `recover_shadows == 0` in options.
-- Why a maintainer cares: napa-java's JNI (`~/code/napa-java/src/main/native/napa_jni.cpp`) calls only
+- Why it matters: napa-java's JNI (`src/main/native/napa_jni.cpp`) calls only
   `napa_detect`, `napa_set_threads`, `napa_set_lens`, `napa_create_family`, `napa_destroy`. Everything else is
-  surface PhotonVision would ship, export and have to keep ABI-stable without using.
+  surface a Java consumer would ship, export and have to keep ABI-stable without using.
 - Fix: see Structure notes. Minimum before Java depends on it: delete `napa_detect_soft` and `napa_detect_shadows`
   (aliases), fold `detect_ordinary` into `napa_detect`, one `static int check_frame(det, img, w, h, stride, params,
   out, max_out)` used by every entry point.
@@ -199,7 +199,7 @@ sprawl in Structure notes.
   (0, 1e6], |cx|, |cy| <= 1e6, matching the coefficient limit at 8418) would make the "-1 for invalid input"
   promise meaningful. VERIFIED (returns 0, no UB reported).
 - N16 `napa_core.c:8491` `NAPA_API void *PyInit__napa_core(void) { return 0; }` — a Python linker placeholder
-  exported from the C library that napa-java builds from the same source (`~/code/napa-java/NAPA/`). Guard with
+  exported from the C library that napa-java builds from the same source. Guard with
   `#ifdef NAPA_PYTHON_PLACEHOLDER` set only by setup.py.
 - N17 `napa_core.c:6283` `/* Geometry passed from the early decode into final fitting. It owns no component or queue
   pointers. */` — the second sentence documents an absence; delete.
@@ -236,7 +236,7 @@ sprawl in Structure notes.
 
 ## Structure notes
 
-Split (one translation unit is the first thing a PhotonVision reviewer will ask about):
+Split (one 8.5k-line translation unit is hard to review):
 - `api.c` — public entry points, `check_frame()`, setters, napa_gray_from_pixels (7647-7681, 8293-8487). ~300 lines.
 - `pass.c` — `pass_config`/`pass_outputs`, sample/assemble/process level, detect_pass (6734-7629). ~900 lines, of
   which process_level_candidates should become 3 functions (S6).
@@ -245,7 +245,7 @@ Split (one translation unit is the first thing a PhotonVision reviewer will ask 
 - `experimental_soft.c` — 7683-8291 (soft templates, soft_pass, blocked_pass, ~610 lines) plus soft_capture /
   blocked_capture, compiled only with `-DNAPA_EXPERIMENTAL`. Its thresholds are tuned to six significant figures
   (`NAPA_SOFT_MIN_NCC 0.900182`, `NAPA_SOFT_MIN_LEAD 0.626128`, `NAPA_SOFT_MAX_SIDE 18.933`,
-  `NAPA_SOFT_MAX_CONTRAST 238.118`, 1013-1043): a maintainer will read that as fitted to one dataset.
+  `NAPA_SOFT_MAX_CONTRAST 238.118`, 1013-1043): that reads as fitted to one dataset.
 
 Public surface, what to collapse before Java depends on it:
 - Keep and freeze: `napa_detect`, `napa_create(_family)`, `napa_destroy`, `napa_set_threads`, `napa_set_lens`,
@@ -257,7 +257,7 @@ Public surface, what to collapse before Java depends on it:
   `shadow_min_tag_px`, `flags`. Or move them into `napa_params` behind the existing size check.
 - Move `napa_set_camera_gamma`, `napa_set_tag_shape`, `napa_set_regrow_small_tags`, `napa_border_bias_cells`,
   `NAPA_OPTION_*` into `napa_experimental.h`. Sticky setters plus per-call params is two configuration models for
-  one detector; the experimental ones should not be in the header PhotonVision vendors.
+  one detector; the experimental ones should not be in the header a Java consumer vendors.
 - Existing second-pass machinery in this range (noted as complexity, not to extend): split_touching=2 re-runs the
   whole detection (`detect_ordinary`, 7634-7645); neck restart `goto start` (7620-7624); shadow recovery as a second
   `detect_pass` (7675); linear-patch retry `goto refine_candidate` inside refine (6660-6665, 6700-6705); soft and

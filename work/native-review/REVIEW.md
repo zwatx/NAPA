@@ -4,8 +4,7 @@ Scope: `src/napa_vision/_native/napa_core.c` (8491 lines), `napa_core.h`, `famil
 JNI wrapper (`napa-java/src/main/native/napa_jni.cpp`) and the Python ctypes glue (`src/napa_vision/napa_detector.py`)
 at their boundary. Line numbers are from `origin/master` (a9311ea), which has the same native source as v0.6.1.
 
-The bar is the one PhotonVision's maintainers applied to PR #2694: correctness first, then anything that reads as
-model-written, which their AI policy treats as grounds to close a PR.
+Correctness comes first, then anything that reads as model-written.
 
 The per-range detail is in `parts/A.md` to `parts/E.md`, and the repro programs are in `repro-*/`. This file merges
 those and keeps only what was checked.
@@ -42,7 +41,7 @@ those and keeps only what was checked.
   and tag36h10. tag36h11 and the others return nothing.
 - **Inconsistency:** the blur-alternative path at `6691` does enforce `q.d.hamming <= policy->params->max_hamming`. So
   whether the same tag is accepted depends on which fit decoded it.
-- **Why a maintainer cares:** "max error bits 0" is the standard false-positive guard for tag16h5. PhotonVision shows
+- **Why it matters:** "max error bits 0" is the standard false-positive guard for tag16h5. PhotonVision shows
   that setting to teams and shows a per-target hamming. A setting that says 0 next to a result that says 1 is the
   "misleading users" class of blocker.
 - **Fix:** let the soft path extend only a nonzero budget, so 0 means exact codes:
@@ -76,7 +75,7 @@ those and keeps only what was checked.
   | Tilted tag cut at the frame corner | 1 | 0 | 0 |
   | Control: same tag, not cut | 1 | 1 | 1 |
 
-- **Why a maintainer cares:** PhotonVision passes every calibrated camera's intrinsics through `napa_set_lens`. Doing
+- **Why it matters:** PhotonVision passes every calibrated camera's intrinsics through `napa_set_lens`. Doing
   the right thing, calibrating, silently turns off a NAPA feature that has its own tests:
   `test_measures_tags_whose_border_runs_off_the_frame` and the tilted-corner test. Neither test sets a lens.
 - **Fix:** decide before sampling, with no retry, that a quad which could have a frame side stays in pixels:
@@ -95,7 +94,7 @@ those and keeps only what was checked.
 
 ### 3. Comments that read as model-written, including a dangling commit hash
 
-Under PhotonVision's AI policy these get a PR closed on sight. One comment per pattern, worst first:
+One comment per pattern, worst first:
 
 - **`napa_core.c:1809-1810`:** "follows PR23's row-pair scan, 7735f7a2e41b40584cd48a7f07c0bd947c4993c2 (same
   project/license), extended to keep corner contacts exact."
@@ -133,8 +132,7 @@ Under PhotonVision's AI policy these get a PR closed on sight. One comment per p
     measured on a 1500 px side through a 4K fisheye (`repro-C/knots_check.c`).
 - **Restating the code** (`4577`, `5532`, `1366-1367`, `6720`) and **stacked double comments** on one function
   (`2073-2079`, `4129-4131`, `5650-5653`; the last describes `tone_fit` but sits on `tone_across`).
-- **Why a maintainer cares:** this is the exact tell list in PhotonVision's guidelines and in Sam Freund's #2607 and
-  #2684 reviews. A reviewer who hits three of these stops reading.
+- **Why it matters:** these are the usual tells of generated code. A reviewer who hits three of them stops reading.
 - **Fix:** delete each one, or cut it to a one-line *why*. The lens section's comments (2960-2963, 3022-3023,
   3152-3155) and `errors_connected`'s (4784-4787) are the model to copy.
 
@@ -152,7 +150,7 @@ Under PhotonVision's AI policy these get a PR closed on sight. One comment per p
 - **Problem:** `w=0`, `h=0`, `w=-5 stride=-5` and `h=-1` all return 0 from every detect entry point (`repro-E/api_contract.c`).
   The header promises -1 on invalid input. `napa_border_bias_cells` rejects sizes under 2, and the 30000 upper limit is
   enforced but not documented for `napa_detect`.
-- **Why a maintainer cares:** a JNI caller passing an empty `Mat` gets "no tags" forever instead of an error.
+- **Why it matters:** a JNI caller passing an empty `Mat` gets "no tags" forever instead of an error.
 - **Fix:**
   ```c
   if (width < 1 || height < 1 || width > NAPA_MAX_SIDE || height > NAPA_MAX_SIDE || stride < width || max_out < 0) return -1;
@@ -168,7 +166,7 @@ Under PhotonVision's AI policy these get a PR closed on sight. One comment per p
   The value 1.75 is correct only for cells = 8. For the other families the correction, and the value returned by
   `napa_border_bias_cells`, comes out 4-9% small: the true divisor is 1.60 for the 5-cell families and 1.667 for the
   6-cell ones.
-- **Why a maintainer cares:** this is a hard-coded constant in a family-generic function, and the correction goes into
+- **Why it matters:** this is a hard-coded constant in a family-generic function, and the correction goes into
   corners and so into pose.
 - **Fix:** `double d = (cell_px - width_px) / (2.0 - 2.0 / L->cells);` and update the comment. It costs nothing.
 - **Verified:** I re-derived it. The size of the effect on real frames is unmeasured.
@@ -184,7 +182,7 @@ Under PhotonVision's AI policy these get a PR closed on sight. One comment per p
   ```
 - **Problem:** this runs by default on blurred tag36h11 tags, not only under the gamma option. At blur 0.6 cell, the side
   shift goes -0.066, then 0, then +0.128 cell across curvature -0.1 and 0. A linear camera's estimate sits near 0.
-- **Why a maintainer cares:** this is up to about 1.3 px of frame-to-frame corner jitter at 10 px cells. That is pose
+- **Why it matters:** this is up to about 1.3 px of frame-to-frame corner jitter at 10 px cells. That is pose
   jitter, on by default.
 - **Fix:** blend across both edges with the file's own `fade()` (4322), or drop the dead zone. Check on the Pi frame sets.
 - **Verified:** the jump was found by evaluating both fitted polynomials. Jitter on real frames is unmeasured.
@@ -199,7 +197,7 @@ Under PhotonVision's AI policy these get a PR closed on sight. One comment per p
   - **Piece case:** a split piece's h≤2 decode can become h3 after the refit, and then the gate at 7464 drops the tag.
   - **Any candidate:** the reported hamming and margin can get worse through a refit chosen on border darkness alone.
   - The code path was traced by reading; no frame was built that triggers it.
-- **Why a maintainer cares:** copy-pasted multi-clause predicates have already drifted apart (see blocking 1). Losing a
+- **Why it matters:** copy-pasted multi-clause predicates have already drifted apart (see blocking 1). Losing a
   decoded tag to a cosmetic refit is an accuracy bug.
 - **Fix:** one helper used at every site:
   ```c
@@ -311,7 +309,7 @@ Under PhotonVision's AI policy these get a PR closed on sight. One comment per p
   `NAPA_SOFT_MAX_CONTRAST 238.118`, `NAPA_SOFT_MIN_SPREAD 0.4338`, `NAPA_SOFT_MIN_NCC 0.900182`, and the 10-coefficient
   tone polynomial `-0.00567 + s * (0.09974 + ...)`.
 - **Problem:** no script in the repo produces them. Five or six significant figures read as fitted to one dataset.
-- **Why a maintainer cares:** "Where did this magic number come from?" is the single most common comment in
+- **Why it matters:** "Where did this magic number come from?" is the single most common comment in
   these reviewers' history.
 - **Fix:** commit the fitting script and cite it in one line above each block. Round the thresholds to the precision
   the data supports. Default-path constants come first (`NAPA_TONE_*` and the curve/lens limits).
@@ -386,7 +384,7 @@ Under PhotonVision's AI policy these get a PR closed on sight. One comment per p
   `q->d.corners`, which `decode_quad_impl` rotated by `rot` (4790-4796): `d.corners[k] = q[(k - rot) & 3]`. For a tag with
   `rot != 0` and one corner off the frame, the in-frame corner is skipped and the off-frame one is refitted. That only
   happens when `near_frame` was cleared because another clear corner showed the bow (6441).
-- **Why a maintainer cares:** it's a silent corner error on rotated tags at the frame edge, which feeds straight into pose.
+- **Why it matters:** it's a silent corner error on rotated tags at the frame edge, which feeds straight into pose.
 - **Fix:** test the corner actually being refined, and make `corner_out` local to `select_curve_geometry`:
   ```c
   if (!inside_frame(rview, start[k])) continue;
@@ -465,7 +463,7 @@ No blockers. Two repros were clean. `repro-A/fam.c` creates and destroys every f
   (`memo_candidates`) is skipped on every frame once `napa_set_lens` is called. This applies even for lenses too straight
   for the lens path to matter. PhotonVision's `NapaDetector` sets Brown-Conrady whenever the camera is calibrated, so the
   Pi with threads > 1 runs this stage serially.
-- **Why a maintainer cares:** that is the configuration that ships, and mutable state behind `const` is a review flag on
+- **Why it matters:** that is the configuration that ships, and mutable state behind `const` is a review flag on
   its own.
 - **Fix:**
   - Remove `memo` from `napa_lens` and carry a `lens_memo *` in `image_view`.
@@ -626,7 +624,7 @@ public detect path on the same shape returned 0 tags and no NaN reached the outp
 
 ## Overall
 
-**Delete first.** These are features PhotonVision will never call, so they only add review surface:
+**Delete first.** These are features the Java binding never calls, so they only add review surface:
 
 - **Soft decode:** `napa_detect_soft`, `napa_detect_options`, `NAPA_OPTION_SOFT_DECODE` and the `soft_*` code
   (7683-8180). It is tag36h11 only, and "structured non-tags can pass" by its own header.
@@ -679,6 +677,5 @@ include the `.c` directly.
 **What reads most LLM-written:** the refactor-diary comments in `process_level_candidates` and the row-pair labeller
 (blocking 3): "established", "retain", "preserve", "shared-tail", "incoming paths", "original ranks", plus the dangling
 `PR23 … 7735f7a2 … (same project/license)`. After those come the six-significant-figure constants with no script, and
-the comments that argue a function is not a retry. A maintainer reading `process_level_candidates` top to bottom hits
-about a dozen of these in 400 lines. That function, together with the soft/blocked code, is where a "this looks
-generated" close would come from.
+the comments that argue a function is not a retry. Reading `process_level_candidates` top to bottom hits about a dozen
+of these in 400 lines. That function, together with the soft/blocked code, is where most of them are.

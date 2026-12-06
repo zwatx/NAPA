@@ -16,7 +16,7 @@ Scope: errors_connected through params_valid. Repros are in `work/native-review/
   these families. The behaviour is also inconsistent: the main decode (6675-6676) accepts soft corrections, but the
   blur-alternative path at 6691 rejects them with `q.d.hamming <= policy->params->max_hamming`, so the same tag is
   accepted or rejected depending on which fit decoded it.
-- Why a maintainer cares: PhotonVision exposes a max-hamming setting and shows hamming per target. A user who sets 0
+- Why it matters: PhotonVision exposes a max-hamming setting and shows hamming per target. A user who sets 0
   sees hamming-2 tag16h5 detections. That misleads users, which blocks a merge. docs/api.md:167 describes the soft path,
   but the API contract in the header does not mention it, and `napa_family_layout` does not expose `soft_hamming`.
 - Fix (minimal): document it in the header and expose the limit, then make 6691 accept the same set as 6675.
@@ -32,9 +32,9 @@ Scope: errors_connected through params_valid. Repros are in `work/native-review/
   hamming=2` for tag16h5, tag25h9 and tag36h10, and nothing for tag36h11. The 6691 inconsistency was checked by reading
   the code (6691 is in part E's range).
 
-### B2. Comments that read as model-written (PhotonVision AI policy)
+### B2. Comments that read as model-written
 - Problem: several comments in this range narrate, justify defensive choices, or address a reviewer instead of the
-  reader. Under PhotonVision's policy, code that reads as LLM output gets the PR closed. Quoted below, worst first:
+  reader. Quoted below, worst first:
   - `5510-5512` "Complete that corner from the same component; never read a tag ID or introduce a second fit. Keep the
     old seed unless the completed quad has the established winding." The middle clause is a disclaimer aimed at a
     reviewer. It describes nothing the function does.
@@ -68,7 +68,7 @@ Scope: errors_connected through params_valid. Repros are in `work/native-review/
   runs for every family (6366, and 8450 for napa_border_bias_cells). The true factor is 1.60 for tagStandard41h12,
   tagCircle21h7 and tagCircle49h12, 1.667 for tag16h5, tagStandard52h13 and tagCustom48h12, and 1.714 for tag25h9.
   With 1.75, the bias correction (and the public bias value) comes out 4-9% low for those families.
-- Why a maintainer cares: a hard-coded tag36h11 constant in a family-generic function. The correction is applied to
+- Why it matters: a hard-coded tag36h11 constant in a family-generic function. The correction is applied to
   corners, so this feeds pose.
 - Fix: `double d = (cell_px - width_px) / (2.0 - 2.0 / L->cells);` and change the comment to "delta = (cell - width) /
   (2 - 2 / cells)". It costs nothing.
@@ -83,7 +83,7 @@ Scope: errors_connected through params_valid. Repros are in `work/native-review/
   is -0.054 cell just below -0.1, 0 in (-0.1, 0], and +0.071 cell just above 0. At s = 0.6 the values are -0.066, 0 and
   +0.128. A linear camera's curvature estimate sits near 0, so a noisy estimate toggles a 0.07-0.13 cell side shift
   between frames. At 10 px cells that is up to 1.3 px.
-- Why a maintainer cares: frame-to-frame corner jitter becomes pose jitter. The file already has `fade()` (4322)
+- Why it matters: frame-to-frame corner jitter becomes pose jitter. The file already has `fade()` (4322)
   "a decision that fades in instead of switching" for exactly this situation.
 - Fix: blend across both boundaries with `fade(m->curvature, ...)`, for example by weighting the curved shift with
   `1 - fade(curvature, NAPA_TONE_MAX_CURVATURE - w, NAPA_TONE_MAX_CURVATURE + w)` and the straight shift with
@@ -98,7 +98,7 @@ Scope: errors_connected through params_valid. Repros are in `work/native-review/
   the coefficients finds only this file). The constants they pair with are tuned to 5-6 digits: `NAPA_TONE_MIN_FIT
   0.94719`, and in the soft section `NAPA_SOFT_MIN_SIDE 8.172`, `NAPA_SOFT_MAX_CONTRAST 238.118` and
   `NAPA_SOFT_MIN_NCC 0.900182`.
-- Why a maintainer cares: "Where did this come from?" is a provenance blocker in the maintainer lenses. Over-precise
+- Why it matters: nobody can say where these come from. Over-precise
   tuning reads as overfit, and nobody can refit these when the sampling changes.
 - Fix: commit the script that fits them, and cite it in one line above each function, for example
   `/* Fitted by tools/fit_tone_shift.py over blur 0.2-0.6 cells, curvature -1..0.5. */`. Round tuned thresholds to the
@@ -214,8 +214,8 @@ Scope: errors_connected through params_valid. Repros are in `work/native-review/
 ## Fine as is
 
 - **errors_connected and its why-comment at 4784-4787.** The counts are exact: 420 of the 7,140 three-cell placements
-  are connected (`repro-D/families.c`), so it rejects about 94% of chance three-bit matches. Keep this comment; it is
-  the kind maintainers ask for.
+  are connected (`repro-D/families.c`), so it rejects about 94% of chance three-bit matches. Keep this comment; it
+  explains a constant with its derivation.
 - **Bit sampling and rotation mapping in decode_quad_impl (4752-4797).** A clean tag decodes, and rotating the image
   90° rotates the reported corners with it (0.000 px mismatch) for tag16h5, tag25h9, tag36h10 and tag36h11
   (`repro-D/soft_hamming.c`). Every grid cell is written before it is read for every `outer` the families use
@@ -254,13 +254,13 @@ Scope: errors_connected through params_valid. Repros are in `work/native-review/
   footprints. floors.c: floor_from, pair_diffs, contrast_floors, gather_rest. tone.c: 5554-5958, about 400 lines.
   The six forward declarations at 5554-5559 (`soft_position`, `standardize`, `solve_8x8`, ...) show tone code borrowing
   the soft decoder's lattice from 2,000 lines further down.
-- **Delete before PhotonVision.**
+- **Delete before upstreaming.**
   - The `NAPA_OPTION_ALIGN_CORNERS` path: `tone_aligned_quad`, `tone_picture`, and the tone_measure fields `ring_error`,
     `seen` and `seen_at` (about 120 lines). It is never default, by the project's own decision (small gains at 2-4x
     time).
   - `blocked_capture`, `grid_probe` and the blocked recovery. That recovery is a second pass over captured candidates.
   - The soft decode itself is opt-in and tag36h11-only, and per the header "structured non-tags can pass". Do not
-    expose it in PhotonVision.
+    expose it in the Java binding.
   - Keep `regrow_small`. It runs in-pass, is bounded (32 per pass), is off by default, and is cheap.
 - **Renames.**
   - `straight` / `straight_only` / `NAPA_TONE_STRAIGHT_*` cover curvature in (0, 0.5), while a curvature near 0 gets

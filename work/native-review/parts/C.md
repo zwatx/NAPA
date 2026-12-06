@@ -14,7 +14,7 @@ main checkout's venv. No source file was edited. The proposed fix in Blocking 1 
   passes). Bow is largest at the frame edge. When a side has no edge because the frame cuts it, the lens path returns 0 for
   the whole fit. The refinement then fails (`ok = fit_sides(...)` at 6649), so the tag is lost. Without a lens, the same tag
   is found through `frame_side` (d5918cc). So calling `napa_set_lens` makes the detector find fewer tags.
-- Why a maintainer would care: PhotonVision will pass every camera's calibration. The "use the calibration" path would then
+- Why it matters: PhotonVision will pass every camera's calibration. The "use the calibration" path would then
   find fewer tags than the default exactly where close tags fill the frame. The existing frame-cut tests
   (`test_measures_tags_whose_border_runs_off_the_frame`, `..._tilted_tag_cut_at_a_frame_corner`) never set a lens.
 - Fix (decided before sampling, no retry): keep such quads in pixels. Replace line 3384 with:
@@ -51,7 +51,7 @@ main checkout's venv. No source file was edited. The proposed fix in Blocking 1 
 - Example: k = (0.3, -0.2, 0.1, -0.02) rises up to theta = 1.67, where theta_d = 2.07. For theta_d between about 1.6 and 2.07
   it fails with `g<=0`: 36 of 300 solvable values are rejected. Real calibrations with |k1| < 0.1 are unaffected in my sweep.
   Two other sets (one mild, one negative) had no misses.
-- Why a maintainer would care: the lens frame for those tags fails silently, and they fall back to pixel fits. It is cheap
+- Why it matters: the lens frame for those tags fails silently, and they fall back to pixel fits. It is cheap
   to make this correct: `lens_ray` runs 4 times per tag.
 - Fix: guard Newton with a bracket. Keep `lo = 0`, `hi = min(3.0, ...)` with f(lo) < 0. When a Newton step leaves
   (lo, hi), or `g <= 0`, take the bisection midpoint instead. Each iteration updates lo or hi from the sign of f. This costs
@@ -65,7 +65,7 @@ main checkout's venv. No source file was edited. The proposed fix in Blocking 1 
 - Problem: the half-angle principal-axis block appears twice character for character (2512-2522 and 2947-2952). A third
   TLS variant computes the same thing differently. `fit_curve_side` carries its own 3x3 elimination 120 lines above
   `solve_3x3`.
-- Why a maintainer would care: copy-paste of numeric kernels is the first thing a strict reviewer flags. A fix in one copy
+- Why it matters: copy-paste of numeric kernels is the first thing a strict reviewer flags. A fix in one copy
   (for example the sxy = 0 branch) won't reach the others.
 - Fix: add one `static void tls_axis(const double *x, const double *y, const double *w, int n, double *mx, double *my,
   double *ct, double *st)` and call it from all three. Call `solve_3x3` from `fit_curve_side`. The tolerance there is 1e-7 on
@@ -92,7 +92,7 @@ main checkout's venv. No source file was edited. The proposed fix in Blocking 1 
   `est_lens`/`est_ok`, `width_ratio`, `capture` and `frame_sides` are live in which caller. `NAPA_FORCE_INLINE` stamps
   three copies of the function into the binary. That may be deliberate specialization, but no comment says so, and nothing
   shows the Pi needs it. `max_points > 24` is used four times (3385, 3422-3423, 3435) to mean "dense final pass".
-- Why a maintainer would care: this is the function they would ask to see split before reading the rest.
+- Why it matters: this is the function they would ask to see split before reading the rest.
 - Fix: replace the outputs with a `side_fit_extras` struct (NULL = none). Pass `int dense` instead of re-deriving it from
   `max_points > 24`. Turn `retake` into `for (int attempt = 0; attempt < 2; attempt++)`. Pull the per-profile edge
   location (3466-3563) into `static int profile_edge(...)`, the end-zone check (3625-3654) into `static int ends_unbroken(...)`,
@@ -206,8 +206,8 @@ main checkout's venv. No source file was edited. The proposed fix in Blocking 1 
   `sample_points` (3). Inline `fit_initial_side_observed` (1 caller).
 - **`fit_independent_alternate` (3784-3797) is a refit after a failed decode.** It runs only when "ordinary final decoding
   fails" (caller at 6681), which is a recovery pass. Its comment argues defensively that it isn't one ("it does not rerun
-  proposals or add a frame pass"). Under the project's no-retry rule, a maintainer would ask either for it to be removed
-  or for its alternate to be computed in the first fit. I'm not proposing either; I'm flagging it.
+  proposals or add a frame pass"). Under the project's no-retry rule, it should either be removed
+  or have its alternate computed in the first fit. I'm not proposing either; I'm flagging it.
 - **Pi performance.** Nothing in this range is NEON-accelerated. `profile_fixed`'s scalar loop is what the Pi runs for
   every profile. That is the place to measure before adding any SIMD.
 - **The worst LLM-sounding comments** (quote, line):

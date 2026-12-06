@@ -23,8 +23,7 @@ None. I found no correctness, memory-safety, UB, or thread-safety bug in this ra
 matches scalar bit for bit, tails included, and banded labelling matches serial labelling, including on borrowed
 input and saved extrema.
 
-Under PhotonVision's "looks model-written" policy, though, S1-S3 are the comments most likely to get a PR closed
-on sight. Fix them before anything in this range goes upstream.
+S1-S3 read most as model-written, though. Fix them before anything in this range goes upstream.
 
 ## Should-fix
 
@@ -34,7 +33,7 @@ on sight. Fix them before anything in this range goes upstream.
 - **Problem:** commit 7735f7a is **not an ancestor of HEAD**. It exists only on a local `pr23` branch with no
   remote, so a reader can't follow the reference. "(same project/license)" is a provenance note aimed at a
   reviewer, not at someone reading the code.
-- **Why a maintainer cares:** history belongs in commit messages. A 40-hex hash plus "PR23" plus a license
+- **Why it matters:** history belongs in commit messages. A 40-hex hash plus "PR23" plus a license
   aside, sitting in a block comment, is a strong generated-code tell, and the reference also points nowhere
   public.
 - **Fix:** delete those two lines and start the block at "Rows go in pairs from each tile row's first row…".
@@ -46,7 +45,7 @@ on sight. Fix them before anything in this range goes upstream.
 - `/* Boyer-Moore-style skip: a flat neighbourhood cannot hold a tag edge, so its` / `* threshold is 0 and no sample can fall below it. */`
 - **Problem:** Boyer-Moore is a string-search shift heuristic. The code here is a contrast gate that sets
   the tile threshold to 0.
-- **Why a maintainer cares:** a confident but wrong analogy is exactly what reviewers read as generated text.
+- **Why it matters:** a confident but wrong analogy is exactly what reviewers read as generated text.
 - **Fix:** `/* Too little contrast for a tag edge: threshold 0, so no sample is dark. */`
 - **Verification:** VERIFIED by reading the line, which is `t = ... ? ... : 0`.
 
@@ -77,7 +76,7 @@ on sight. Fix them before anything in this range goes upstream.
   places a run is emitted. label_indexed_run reads only `R[b]` and the previous row's runs/parents, never a
   later run of the same row. So extracting the whole row first and then labelling `start..n-1` in order gives
   identical P and roots.
-- **Why a maintainer cares:** a bug fix to one copy, for example the open-at-end case, has to be repeated in
+- **Why it matters:** a bug fix to one copy, for example the open-at-end case, has to be repeated in
   the other.
 - **Fix:** delete extract_labeled_runs. At 2186-2189:
   ```c

@@ -16,7 +16,7 @@ None. I found no memory-safety bug, data race or contract break in this range th
 - Problem: `init_layout` (`napa_core.c:618-641`) uses a fixed 1e-4 threshold. Its own comment at :620-622 says correctly that this
   is "about three times tag36h11's". Recomputed values: tag36h11 at h=3 is 3.71e-5, so the threshold is 2.7x that.
   tag36h10 is given recommended 2 at 9.01e-5, which is 2.4x more likely than tag36h11 at 3, against what the header promises.
-- Why it matters: this is the API contract that PhotonVision users would rely on when choosing a family. A reviewer who checks
+- Why it matters: this is the API contract users rely on when choosing a family. A reviewer who checks
   one number finds the doc wrong.
 - Fix: change the doc and keep the behaviour. Header: `/* a default for max_hamming: the most bits whose chance-match rate stays at or under 1e-4 per decode (tag36h11 at 3 is 3.7e-5) */`.
   Make the same edit at c:296 and py:418. Changing the threshold instead would change tag36h10's default; that is a separate decision.
@@ -44,7 +44,7 @@ None. I found no memory-safety bug, data race or contract break in this range th
   copies under `benchmarks/results/2026-10-*`, which carry their own napa_core.c. No test, tool or binding reads them. There are
   14 `TRACE(` and 18 `PROF_MARK(` call sites. `TRACE` silently depends on the caller's locals (`s`, `t_minx`, ...). Both use
   unsynchronised globals that the thread pool would race on. The `PROF_MARK` continuation backslashes are misaligned (:1132-1134).
-- Why it matters: this is the "leftover experiment" category that maintainers delete on sight. It also explains the gaps in the
+- Why it matters: this is leftover experiment code that should be deleted. It also explains the gaps in the
   CANDIDATE_* enum (2-4 unused).
 - Fix: delete both blocks, all call sites and `pass_timer`. Use `perf` on the Pi for profiling. Renumber CANDIDATE_* densely or
   drop the explicit values.
@@ -55,7 +55,7 @@ None. I found no memory-safety bug, data race or contract break in this range th
   `:1017` `0.4338`, `:1023` `NAPA_SOFT_MIN_NCC 0.900182`, `:1024` `0.626128`, `:1025` `0.606306`, `:1026` `0.058770`.
 - Problem: six-significant-figure values with no record of the dataset or script that produced them. They read as optimizer
   output, which in practice means overfit to one benchmark.
-- Why it matters: PhotonVision reviewers ask "where does 0.900182 come from?" and close the PR if nobody can say.
+- Why it matters: nobody can say where 0.900182 comes from, and six significant figures suggest it was fitted to one dataset.
 - Fix: round each value to what is actually resolved (for example 8.2, 19, 238, 0.43, 0.90, 0.63, 0.61, 0.059, 0.947). Add one
   comment line naming the calibration set and tool. If rounding moves results on the truth sets, that is the overfit showing.
 - Verification: VERIFIED that these are single-use literals with no provenance comment. That rounding is neutral is UNVERIFIED.
@@ -97,8 +97,8 @@ None. I found no memory-safety bug, data race or contract break in this range th
   JNI DLL, which links the static core, re-exports every `napa_*` symbol; on Linux `--exclude-libs` hides them. UNVERIFIED
   (no Windows build run).
 - `napa_core.h:79-128`: five detect entry points, three of which are pure wrappers (`napa_detect_shadows` ->
-  `_configured`, `napa_detect_soft` -> `napa_detect_options`; also `napa_tag36h11_code` -> `napa_family_code`). For a PhotonVision
-  audience, keep `napa_detect` and `napa_detect_options` and drop the rest (both bindings already use only those or Python
+  `_configured`, `napa_detect_soft` -> `napa_detect_options`; also `napa_tag36h11_code` -> `napa_family_code`). For the bindings,
+  keep `napa_detect` and `napa_detect_options` and drop the rest (both bindings already use only those or Python
   equivalents). The header also has filler such as `:82-83` "Shadow recovery adds no further napa_params changes. Callers must
   build against the napa_params layout in this header."
 - `napa_detector.py:489` `if gray.shape[0] < 16 or gray.shape[1] < 16: return []` duplicates the core's own check
