@@ -7855,11 +7855,12 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     const double *center = L->cell_center + o + 1;
     double H[9];
     vec2 sample_quad[4];
-    int oblique = 0, independent = 0;
+    int oblique = 0, independent = 0, measured_oblique = 0;
     int tiny = params->min_tag_px < 16 && W == 8 && G == 8 && tiny_sampling_quad(q, sample_quad, &oblique, slack, 1);
     if (oblique) {
         vec2 measured[4];
-        if (measured_tiny_rim(im, q, measured, 0)) memcpy(sample_quad, measured, sizeof sample_quad);
+        measured_oblique = measured_tiny_rim(im, q, measured, 0);
+        if (measured_oblique) memcpy(sample_quad, measured, sizeof sample_quad);
     } else if (tiny) {
         /* A side crossing sensor rows and columns supplies independent ink
          * coverage measurements. When all four do, centre the sampling grid
@@ -7891,8 +7892,6 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     double ring[68];
     int dark = read_border(L, im, H, params->min_contrast, grid, border, &black, &white, tiny ? ring : NULL);
     if (dark < 0) return 0;
-    /* Keep provisional calibration only if the refined border also closes. */
-    if (support == SAMPLE_PROVISIONAL_SEED && dark != 4 * (W - 1)) weak = 1;
     if (tiny) {
         /* Pixel sharpening amplifies noise along both image axes. Reserve
          * that read for separated ink and paper levels after accounting for
@@ -7908,9 +7907,18 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
             if (!partial || visible_rim_contrast(im, H, border, ring, amplification * amplification) < params->min_contrast) {
                 tiny = oblique = 0;
                 square_to_quad(q, H);
+                if (weak && measured_oblique && white - black - dispersion >= params->min_contrast &&
+                    memcmp(sample_quad, q, sizeof sample_quad) != 0) {
+                    /* With separable ink and paper levels, an unsupported seed
+                     * can measure both on the fitted grid used for its payload. */
+                    dark = read_border(L, im, H, params->min_contrast, grid, border, &black, &white, NULL);
+                    if (dark < 0) return 0;
+                }
             }
         }
     }
+    /* Keep provisional calibration only if the refined border also closes. */
+    if (support == SAMPLE_PROVISIONAL_SEED && dark != 4 * (W - 1)) weak = 1;
     /* Resolved tilted cells retain the fitted perspective. Close to a
      * sensor axis the phase-adjusted grid still stabilizes sampling. */
     if (tiny && ((independent && unresolved_area) || (!oblique && !unresolved_area && !independent)))

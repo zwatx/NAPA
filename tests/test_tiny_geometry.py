@@ -121,6 +121,12 @@ def test_acute_rim_crossings_on_a_small_field_tag() -> None:
     assert min(errors) < 4.3
 
 
+def test_slender_tag_uses_border_levels_from_its_payload_grid() -> None:
+    frame = cv2.imread(str(FIXTURES / "slender-rim-193.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(min_tag_px=8, max_hamming=2).detect(frame)
+    assert [(hit.tag_id, hit.hamming) for hit in hits] == [(193, 2)]
+
+
 def test_resolved_invalid_payload_cannot_calibrate_its_own_decode() -> None:
     # The original 6x6 payload differs from the nearest family code in five cells.
     frame = cv2.imread(str(FIXTURES / "invalid-compact.png"), cv2.IMREAD_GRAYSCALE)
