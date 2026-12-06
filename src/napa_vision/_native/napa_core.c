@@ -7740,25 +7740,27 @@ static int measure_compact_step(const image_view *im, int vertical, int center, 
      * samples. For a blur [a, 1-2a, a] and paper coverage p, the outside,
      * center and inside intensities are 1-a(1-p), a+(1-2a)p and ap.
      * When another dark border clips the quiet strip, the last two samples
-     * give p+a and pa independently of that exterior. */
+     * give p+a and pa independently of that exterior. Three taps hold a
+     * blur whose two standard deviations fit their 1.5 pixel half-width:
+     * its variance 2a is at most 9/16. Outside and inside then differ by
+     * 1-a > 2/3 across the transition: require half of that step. */
     int peak = -1;
     double best = 2;
     for (int k = 2; k <= 4; k++) {
         const double outside = middle[k - 1], edge = low[k], inside = low[k + 1];
-        if (fmax(outside - inside, low[k - 1] - edge) < .2) continue;
-        const int clipped = outside < .92 && low[k - 2] < outside;
+        if (fmax(outside - inside, low[k - 1] - edge) < 1.0 / 3) continue;
+        const int clipped = low[k - 2] < outside;
         double blur = 1 - outside + inside;
         if (clipped) {
             const double sum = edge + 2 * inside;
             blur = sum - .5 * (sum + sqrt(fmax(0, sum * sum - 4 * inside)));
         }
-        blur = fmin(.3, fmax(0, blur));
+        blur = fmin(9.0 / 32, fmax(0, blur));
         const double coverage = fmin(1, fmax(0, (edge - blur) / (1 - 2 * blur)));
         const double d0 = outside - (1 - blur * (1 - coverage));
         const double d1 = edge - (blur + (1 - 2 * blur) * coverage), d2 = inside - blur * coverage;
-        const double phase = (coverage - .5) * (coverage - .5);
-        const double error = (clipped && d0 < 0 ? fmin(d0 * d0, .001) : d0 * d0) +
-                             d1 * d1 + d2 * d2 + .004 * phase * phase;
+        /* A clipped exterior can only darken the outside sample. */
+        const double error = (clipped && d0 < 0 ? 0 : d0 * d0) + d1 * d1 + d2 * d2;
         if (error < best) {
             peak = k;
             best = error;
@@ -7766,12 +7768,15 @@ static int measure_compact_step(const image_view *im, int vertical, int center, 
             step->position = center + inward * (k - 3 + coverage - .5);
         }
     }
+    /* Along a straight rim the outside strip is constant up to two grey
+     * levels of quantization and the payload it sees through two blur taps. */
     if (peak < 0 || spread[peak - 1] > 2 / span + step->blur * step->blur) return 0;
     step->coverage = (step->position - center) * inward - peak + 3.5;
     step->exterior = middle[peak - 2];
 
     /* On a straight rim, the adjacent payload can brighten the same locations
-     * in the edge profile. Measure the remaining variation along the edge. */
+     * in the edge profile, by no more than it brightens the inner strip.
+     * Measure the remaining variation along the edge. */
     double sx = 0, sy = 0, sxx = 0, sxy = 0, inner[COMPACT_SAMPLES], edge[COMPACT_SAMPLES];
     const double per_span = 1 / span;
     for (int i = 0; i < count; i++) {
@@ -7780,7 +7785,7 @@ static int measure_compact_step(const image_view *im, int vertical, int center, 
         sx += x; sy += y; sxx += x * x; sxy += x * y;
     }
     const double denominator = count * sxx - sx * sx;
-    const double slope = denominator > 1e-6 ? fmin(.5, fmax(0, (count * sxy - sx * sy) / denominator)) : 0;
+    const double slope = denominator > 1e-6 ? fmin(1, fmax(0, (count * sxy - sx * sy) / denominator)) : 0;
     double minimum = 2, maximum = -2;
     for (int i = 0; i < count; i++) {
         const double value = edge[i] - slope * inner[i];
@@ -7804,7 +7809,7 @@ static int measure_compact_aperture(compact_step a, compact_step b, compact_aper
     axis->first = (int)ceil(a.position + .5);
     axis->count = (int)floor(b.position - .5) - axis->first + 1;
     const double pitch = (b.position - a.position) / 8, blur = .5 * (a.blur + b.blur);
-    if (pitch < .9 || axis->count < 6 || axis->count > COMPACT_SAMPLES) return 0;
+    if (axis->count < 6 || axis->count > COMPACT_SAMPLES) return 0; /* six cells need six samples */
     /* Area of each of the eight cell intervals inside the pixels from one
      * before the first profile sample to one after the last. */
     double overlap[COMPACT_SAMPLES + 2][8];
@@ -7834,7 +7839,7 @@ static int measure_compact_aperture(compact_step a, compact_step b, compact_aper
             for (int n = 0; n < axis->count; n++) sum += axis->weight[n][i] * axis->weight[n][j];
             for (int k = 0; k < j; k++) sum -= lower[i][k] * lower[j][k];
             if (i > j) lower[i][j] = sum / lower[j][j];
-            else if (sum < .03) return 0;
+            else if (sum < 1e-9) return 0; /* no sample holds this cell */
             else lower[j][j] = sqrt(sum);
         }
     for (int j = 0; j < 6; j++)
@@ -7854,7 +7859,8 @@ static int measure_compact_aperture(compact_step a, compact_step b, compact_aper
 
 /* A rigid translation of an integer raster gives every native pixel the same
  * four mixing weights. Keep the digital sampling policy when those weights
- * account for the measured ink and paper to within two quantization levels. */
+ * account for the measured ink and paper to within two grey levels: half a
+ * level of rounding in the sample and in the ink level, and one in the span. */
 static int translated_binary_raster(const image_view *im, const compact_step rim[4], int ink, double span) {
     double fx = rim[0].position + .5 - floor(rim[0].position + .5);
     double fy = rim[2].position + .5 - floor(rim[2].position + .5);
@@ -7883,15 +7889,17 @@ static int translated_binary_raster(const image_view *im, const compact_step rim
     return 1;
 }
 
-/* Select the native pixels of a compact rim. Every side must lie within 2.5
- * pixels of a sensor row or column and two pixels inside the frame. */
+/* Select the native pixels of a compact rim. The step of each side is sought
+ * in the three pixels around its rounded midpoint, with two more strips
+ * outside: both ends of a side must lie within a pixel of the midpoint, and
+ * the midpoint two pixels inside the frame. */
 static int select_compact_frame(const image_view *im, const vec2 q[4], int contrast, int sharpening,
                                 compact_frame *frame) {
     double x[2] = {im->w, 0}, y[2] = {im->h, 0};
     for (int i = 0; i < 4; i++) {
         const vec2 a = q[i], b = q[(i + 1) & 3];
         const double dx = fabs(a.x - b.x), dy = fabs(a.y - b.y);
-        if (fmin(dx, dy) >= 2.5) return 0;
+        if (fmin(dx, dy) >= 2) return 0;
         double *edges = dx < dy ? x : y;
         const double at = dx < dy ? .5 * (a.x + b.x) : .5 * (a.y + b.y);
         edges[0] = fmin(edges[0], at); edges[1] = fmax(edges[1], at);
@@ -7944,7 +7952,10 @@ static int measure_compact_rim(const image_view *im, const compact_frame *frame,
     double exterior = 0;
     for (int k = 0; k < 4; k++) {
         /* At the edge bin only the inward blur tap can reach beyond the black
-         * border. An oblique contour also varies along the unexposed samples. */
+         * border, by the part of the next pixel that the border cell leaves
+         * to the payload. Two grey levels of quantization and a second blur
+         * tap, or one tap of a clipped exterior, account for the rest. An
+         * oblique contour also varies along the unexposed samples. */
         const double pitch = k < 2 ? pitch_x : pitch_y;
         const double leakage = blur * fmin(1, fmax(0, 2 - rim[k].coverage - pitch));
         const double noise = 2 / span + blur * fmax(blur, 1 - rim[k].exterior);
@@ -8052,7 +8063,10 @@ static NAPA_NOINLINE void measure_compact_cells(const image_view *im, compact_ce
             const double fraction = above * per_span + .5;
             deviation += fabs(fraction - (fraction > .5));
         }
-    /* A narrow quiet strip may attenuate the local estimate of paper. */
+    /* A two-level print leaves each cell at ink or at paper. Allow the
+     * caller's contrast floor, its bound on a level's noise, at each of the
+     * two levels. A narrow quiet strip may also attenuate the estimate of
+     * paper. */
     if (deviation / 36 > 2 * frame->contrast / span + fmax(0, 1 - exterior)) return;
     m->cells = 2;
     vec2 corner[4];
