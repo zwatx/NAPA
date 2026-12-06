@@ -1274,9 +1274,9 @@ static void block_sums(const uint8_t *row, uint16_t *sum, int count, int kernel)
     }
 }
 
-/* The averaging rake: level[y][x] = mean of the s x s image block centred on (x * s, y * s), clipped
- * to the image. Each sample stands for its whole block, so sensor noise drops by a factor of s. Needs
- * s <= 16 (16-bit sums) and two scratch rows of w samples: acc (column sums) and hs (horizontal box sums). */
+/* The averaging rake: level[y][x] = mean of the kernel x kernel image block centred on (x * s, y * s), clipped
+ * to the image. kernel is s, or 3 at stride 2 when the base stride is 1. Sensor noise drops by a factor of kernel. Needs
+ * kernel <= 16 (16-bit sums) and two scratch rows of w samples: acc (column sums) and hs (horizontal box sums). */
 static void box_rake(uint8_t *level, int lw, int lh, const uint8_t *img, int w, int h, int stride, int s, int kernel,
                      uint16_t *acc, uint16_t *hs) {
     int half = (kernel - 1) / 2;
@@ -1362,8 +1362,7 @@ static void box_rake(uint8_t *level, int lw, int lh, const uint8_t *img, int w, 
 }
 
 /* Bit x of bits[x / 64] is set where row[x] < thr[x], for x < lw; thr is zero (no sample is dark)
- * from lw up to the next multiple of 64, and both rows are readable that far. One compare and
- * movemask turn 16 samples into 16 bits. */
+ * from lw up to the next multiple of 64, and both rows are readable that far. */
 static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *bits) {
     int words = (lw + 63) / 64;
     for (int w = 0; w < words; w++) {
@@ -1744,7 +1743,7 @@ static NAPA_FORCE_INLINE int edges_before(const uint64_t *mask, const int32_t *p
 
 /* Join run b (row y) to the runs of row y - 1 it touches. The previous row's edge mask alternates run
  * starts and ends + 1, so edge counts before b.x0 and b.x1 + 2 give the 8-connected range of runs above.
- * Outside shadow labelling, corner contacts at either end are dropped. b takes its first neighbour's
+ * Outside shadow labelling, a corner contact at either end is dropped if separate_corner_contact says so. b takes its first neighbour's
  * parent, so roots stay at the earliest run. */
 static NAPA_FORCE_INLINE void label_indexed_run(const label_context *ctx, int lw, int lh, int factor,
                                   int b, int prev_start, const uint64_t *mask, const int32_t *prefix, int shadow, int hw) {
@@ -2451,8 +2450,8 @@ enum {
     FINE_WHOLE_CONFIDENCE_REJECTED
 };
 
-/* Work held back until the finest level's ordinary candidates are done: a whole outline to fit, or an
- * early detection read with confidence, which is only reported once every outline is done. */
+/* Work held back until every level's ordinary candidates are done, then run with the last level's: a whole outline
+ * to fit, or an early detection read with confidence, which is only reported once every outline is done. */
 struct fine_whole {
     union {
         component shape;
@@ -2558,7 +2557,7 @@ static NAPA_FORCE_INLINE int fit_initial_side_observed(double px[], double py[],
 
 /* Final edge samples can follow a lens-curved border rather than a straight line.
  * Fit normal displacement in pixels against tangent position / side length - 0.5.
- * Keep TLS unless the same raw samples strongly support a quadratic model. */
+ * The straight (total least squares) line stands unless the samples clearly favour a quadratic. */
 typedef struct {
     vec2 a;
     double ex, ey, nx, ny, len, c[3];
@@ -3322,7 +3321,7 @@ static int observed_profile_edge(const image_view *im, const int64_t *prof, int 
 
 /* The split of an initial profile into a white then a black plateau that most reduces the squared residual,
  * n_left * n_right / K * (white - black)^2. A sharp step's central difference equals its plateau amplitude,
- * so the caller gates the fitted amplitude like a gradient; the subpixel position comes from the gradient
+ * so min_drop is the caller's gradient limit; the subpixel position comes from the gradient
  * lobe's centroid, not from here. */
 static int initial_plateau_peak(const int64_t *prof, const int64_t *g, int K, double min_drop) {
     int64_t total = 0, left = 0;
@@ -3771,8 +3770,8 @@ static int fit_sides_alternate(const image_view *im, const vec2 in[4], vec2 out[
     return fit_sides_impl(im, in, out, r_out, r_in, min_edge, outermost, max_points, edge_width, levels, cells, alternate, curved, est_lens, est_ok, width_ratio, NULL, frame_sides);
 }
 
-/* The sides fitted again with each side's own light levels instead of the shared white model, for a tag whose
- * final decode failed: uneven light can move a side that the shared model assumes is lit like the others. */
+/* The sides fitted again against the midpoint of separately fitted black and white light planes, instead of one
+ * whose slope follows the white ring. Tried when the final decode fails. */
 static NAPA_NOINLINE int fit_independent_alternate(const image_view *im, const vec2 in[4], vec2 alternate[4],
                          double reach, int min_edge, double cells, const edge_levels *levels) {
     edge_levels independent = *levels;
@@ -3821,7 +3820,7 @@ static inline vec2 project(const double H[9], double u, double v) {
     return p;
 }
 
-/* Samples H at n points, two at a time, in sample_bilinear's operation order so the SIMD and scalar paths
+/* Samples the image at H's projection of n points, two at a time, in sample_bilinear's operation order so the SIMD and scalar paths
  * give identical values. */
 static void sample_points_impl(const image_view *im, const double H[9], double *u, double *v, int n,
                                double *out, vec2 *rawcoords) {
@@ -4474,9 +4473,9 @@ static int border_plausible(const family_layout *L, const image_view *im, const 
 }
 
 
-/* A plane through the light levels of one colour's samples, by four reweighted least-squares passes. Samples
- * mixed with the other colour pull toward it, so dark white-ring samples and bright black-border samples are
- * down-weighted. */
+/* A plane through the light levels of one colour's samples: a least-squares fit, then three reweighted passes.
+ * Samples mixed with the other colour pull toward it, so after the first pass dark white-ring samples and bright
+ * black-border samples are down-weighted. */
 static int light_plane(double points[][3], int n, int white, double out[3]) {
     out[0] = out[1] = out[2] = 0;
     for (int pass = 0; pass < 4; pass++) {
@@ -4557,9 +4556,9 @@ static void edge_light_model(const family_layout *L, const double H[9], const ve
             if (!(black >= 0 && white <= 255 && white > black)) return;
         }
         for (int k = 0; k < 3; k++) levels->midpoint[k] = 0.5 * (b[k] + w[k]);
-        /* Thin border samples mix with payload under blur. For normal print,
-         * use the white quiet ring's spatial drift, retaining both fitted levels.
-         * Image inversion does not preserve this multiplicative-light model. */
+        /* Thin border samples mix with payload under blur. For normal print the midpoint keeps its centre level
+         * but takes its slope from the white ring; fit_independent_alternate uses the plain one. Inverting the
+         * image breaks this multiplicative-light model. */
         if (!L->f->reversed) {
             memcpy(levels->independent_midpoint, levels->midpoint, sizeof levels->midpoint);
             double scale = levels->midpoint[0] / w[0];
@@ -5105,8 +5104,8 @@ static int box_is_sparse(int count, int width, int height) {
     return (double)count / ((double)width * height) < 0.2;
 }
 
-/* Large outlines on the finest grids can merge into the background at coarser levels, so they are fitted
- * from the fine outline after the level's other candidates. */
+/* Large outlines on the finest grids can merge into the background at coarser levels, so they are held back and
+ * fitted from the fine outline with the last level's candidates. */
 static int dense_whole_needs_deferral(int base, int s, int last, int width, int height) {
     return base == 1 && s <= 2 && !last && width > 72 && height > 72;
 }
@@ -5651,7 +5650,7 @@ static void tone_across(const float cells[10][10], const float (*blur)[10], int 
 }
 
 /* The tag's picture against its code, blurred separately along each axis and passed through a quadratic tone curve.
- * Returns the residual, and the tone terms through c. y must be standardized over the sampled columns, which makes
+ * Returns the residual, and the tone terms through c. y must be standardized over the samples, which makes
  * the residual count - (c[1] * v[0] + c[2] * v[1]). */
 static double tone_fit(const float y[NAPA_SOFT_AREA], const float across[10][30], const float (*down)[10], int step, double c[3]) {
     double m[5] = {0, 0, 0, 0, 0}, v[2] = {0, 0}, a[3][4];
@@ -6660,8 +6659,8 @@ refine_candidate:
     vec2 second = q.finer[1];
     int decoded_ = decode_quad_impl(det, rview, q.finer, policy->decode_params, 0, &q.d, q.side_level, &q.final_lv, policy->confidence, &code);
     if (decoded_ && policy->require_exact && q.d.hamming != 0) decoded_ = 0;
-    /* The ordinary fit may fail decoding because its edge levels were mixed by blur.
-     * Reuse the already-fitted alternate, with the same strict decode and path limits. */
+    /* The ordinary fit can fail to decode when blur mixes its edge levels. Try the sides fitted against independent
+     * light levels instead (an inverted view keeps the alternate it has), under the same decode limits. */
     if (!decoded_ && !fit->frame_sides && q.lv.has_model) {
         int alternative_ok = view->invert || fit_independent_alternate(rview, fit->fine, q.alternative,
                                     fit->reach, policy->params->min_contrast, cells, &q.lv);
@@ -7297,7 +7296,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         rough_corners(pick, s, sx, sy, offx, offy, rough);
         /* Sparse paired border samples reject noise before the expensive edge profiles.
          * Permit one weak side and leave terminal proposals unscreened: their ring can have
-         * local clutter that a later level would normally resolve. Final decode is unchanged. */
+         * local clutter that a later level would normally resolve. */
         const int screen_mode = rough_screen_mode(s, last, shadow, piece, undersized_whole, params->min_border_cells);
         if (screen_mode != QUIET_ZONE_SKIP) {
             /* A tag's quiet zone is brighter than its border all the way round; the interior
