@@ -43,6 +43,9 @@
 #include <emmintrin.h>
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
 #include <tmmintrin.h>
+#if !defined(_MSC_VER)
+#include <smmintrin.h>
+#endif
 #define NAPA_SSSE3_DISPATCH 1 /* SSSE3 isn't baseline x86-64: compiled per function, chosen at runtime */
 #ifdef _MSC_VER
 #include <intrin.h> /* clang-cl: __cpuid (see cpu_features) */
@@ -532,6 +535,9 @@ typedef struct {
     const label_scratch *scratch;
     uint64_t *level_bits;
     int popcnt; /* the CPU has POPCNT: label with threshold_index_popcnt */
+#ifdef NAPA_SSSE3_DISPATCH
+    int ssse3;
+#endif
 } label_context;
 
 /* Only serial split labelling can grow and append these deferred contacts. */
@@ -1020,7 +1026,7 @@ static void cpu_features(int *ssse3, int *popcnt) {
 #else
     __builtin_cpu_init();
     *ssse3 = __builtin_cpu_supports("ssse3") != 0;
-    *popcnt = __builtin_cpu_supports("popcnt") != 0;
+    *popcnt = (__builtin_cpu_supports("popcnt") != 0) | ((__builtin_cpu_supports("popcnt") && __builtin_cpu_supports("bmi2")) ? 2 : 0);
 #endif
 }
 #endif
@@ -1259,29 +1265,56 @@ static inline double sample_bilinear(const image_view *im, double x, double y) {
 }
 
 #ifdef NAPA_SSE2
-/* sample_bilinear at two points at once: the scalar operation order and NaN-safe clamps, so the same values. */
-static inline __m128d sample_bilinear_pair(const image_view *im, __m128d x, __m128d y) {
+/* Lanes of a where mask is set, of b elsewhere. */
+static inline __m128i sse2_select(__m128i mask, __m128i a, __m128i b) {
+    return _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b));
+}
+
+typedef struct {
+    const uint8_t *pa, *pb;
+    __m128d fx, fy;
+} sse2_bilinear_pair;
+
+/* Separate clamping and address calculation from pixel loads so batched calls
+ * overlap divisions and memory reads. Uses the scalar NaN-safe clamp order. */
+static inline sse2_bilinear_pair prepare_bilinear_pair_sse2(const image_view *im, __m128d x, __m128d y) {
     const uint8_t *img = im->p;
     const int stride = im->stride;
     const __m128d zero = _mm_setzero_pd(), xmax = _mm_set1_pd(im->w - 1.001), ymax = _mm_set1_pd(im->h - 1.001);
-    x = _mm_and_pd(_mm_cmpge_pd(x, zero), x); /* !(x >= 0): 0 */
-    y = _mm_and_pd(_mm_cmpge_pd(y, zero), y);
-    __m128d in = _mm_cmple_pd(x, xmax); /* !(x <= w - 1.001): w - 1.001 */
-    x = _mm_or_pd(_mm_and_pd(in, x), _mm_andnot_pd(in, xmax));
-    in = _mm_cmple_pd(y, ymax);
-    y = _mm_or_pd(_mm_and_pd(in, y), _mm_andnot_pd(in, ymax));
+    /* MAXPD selects its second operand for NaN, matching the scalar zero clamp. */
+    x = _mm_min_pd(_mm_max_pd(x, zero), xmax);
+    y = _mm_min_pd(_mm_max_pd(y, zero), ymax);
     __m128i xi = _mm_cvttpd_epi32(x), yi = _mm_cvttpd_epi32(y);
+#if defined(__x86_64__) || defined(_M_X64)
+    const uint64_t x64 = (uint64_t)_mm_cvtsi128_si64(xi), y64 = (uint64_t)_mm_cvtsi128_si64(yi);
+    const uint8_t *pa = img + (size_t)(uint32_t)y64 * stride + (uint32_t)x64;
+    const uint8_t *pb = img + (size_t)(uint32_t)(y64 >> 32) * stride + (uint32_t)(x64 >> 32);
+#else
     const uint8_t *pa = img + (size_t)_mm_cvtsi128_si32(yi) * stride + _mm_cvtsi128_si32(xi);
     const uint8_t *pb = img + (size_t)_mm_cvtsi128_si32(_mm_srli_si128(yi, 4)) * stride +
                         _mm_cvtsi128_si32(_mm_srli_si128(xi, 4));
-    __m128d p0 = _mm_cvtepi32_pd(_mm_setr_epi32(pa[0], pb[0], 0, 0));
-    __m128d d01 = _mm_cvtepi32_pd(_mm_setr_epi32(pa[1] - pa[0], pb[1] - pb[0], 0, 0));
-    __m128d p2 = _mm_cvtepi32_pd(_mm_setr_epi32(pa[stride], pb[stride], 0, 0));
-    __m128d d23 = _mm_cvtepi32_pd(_mm_setr_epi32((pa + stride)[1] - pa[stride], (pb + stride)[1] - pb[stride], 0, 0));
-    __m128d fx = _mm_sub_pd(x, _mm_cvtepi32_pd(xi)), fy = _mm_sub_pd(y, _mm_cvtepi32_pd(yi));
-    __m128d a = _mm_add_pd(p0, _mm_mul_pd(d01, fx)), b = _mm_add_pd(p2, _mm_mul_pd(d23, fx));
-    __m128d val = _mm_add_pd(a, _mm_mul_pd(_mm_sub_pd(b, a), fy));
-    return im->invert ? _mm_sub_pd(_mm_set1_pd(255.0), val) : val;
+#endif
+    sse2_bilinear_pair pair = {pa, pb, _mm_sub_pd(x, _mm_cvtepi32_pd(xi)), _mm_sub_pd(y, _mm_cvtepi32_pd(yi))};
+    return pair;
+}
+
+static inline __m128d read_bilinear_pair_sse2(int stride, sse2_bilinear_pair pair) {
+    uint16_t ta, tb, ba, bb;
+    memcpy(&ta, pair.pa, 2), memcpy(&tb, pair.pb, 2);
+    memcpy(&ba, pair.pa + stride, 2), memcpy(&bb, pair.pb + stride, 2);
+#if defined(__x86_64__) || defined(_M_X64)
+    const __m128i pixels = _mm_unpacklo_epi64(
+        _mm_cvtsi64_si128((int64_t)((uint64_t)ta | ((uint64_t)tb << 32))),
+        _mm_cvtsi64_si128((int64_t)((uint64_t)ba | ((uint64_t)bb << 32))));
+#else
+    const __m128i pixels = _mm_setr_epi32(ta, tb, ba, bb);
+#endif
+    const __m128i left = _mm_and_si128(pixels, _mm_set1_epi32(255));
+    const __m128i delta = _mm_sub_epi32(_mm_srli_epi32(pixels, 8), left);
+    __m128d p0 = _mm_cvtepi32_pd(left), p2 = _mm_cvtepi32_pd(_mm_srli_si128(left, 8));
+    __m128d d01 = _mm_cvtepi32_pd(delta), d23 = _mm_cvtepi32_pd(_mm_srli_si128(delta, 8));
+    __m128d a = _mm_add_pd(p0, _mm_mul_pd(d01, pair.fx)), b = _mm_add_pd(p2, _mm_mul_pd(d23, pair.fx));
+    return _mm_add_pd(a, _mm_mul_pd(_mm_sub_pd(b, a), pair.fy));
 }
 #elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
 /* Separating the clamp and address calculation lets projected samples finish their
@@ -1348,9 +1381,68 @@ static inline float64x2_t sample_bilinear_pair(const image_view *im, float64x2_t
 static void sample_at(const image_view *im, const double *x, const double *y, int n, double *out) {
     int i = 0;
 #ifdef NAPA_SSE2
-    for (; i + 2 <= n; i += 2) _mm_storeu_pd(out + i, sample_bilinear_pair(im, _mm_loadu_pd(x + i), _mm_loadu_pd(y + i)));
+    const int stride = im->stride, invert = im->invert;
+    enum { SSE2_SAT_BATCH = 16 };
+    while (n - i >= 2) {
+        sse2_bilinear_pair samples[SSE2_SAT_BATCH];
+        int pairs = (n - i) / 2;
+        if (pairs > SSE2_SAT_BATCH) pairs = SSE2_SAT_BATCH;
+        for (int j = 0; j < pairs; j++)
+            samples[j] = prepare_bilinear_pair_sse2(im, _mm_loadu_pd(x + i + 2 * j), _mm_loadu_pd(y + i + 2 * j));
+        if (!invert) {
+            for (int j = 0; j < pairs; j++)
+                _mm_storeu_pd(out + i + 2 * j, read_bilinear_pair_sse2(stride, samples[j]));
+        } else {
+            const __m128d c255 = _mm_set1_pd(255.0);
+            for (int j = 0; j < pairs; j++)
+                _mm_storeu_pd(out + i + 2 * j, _mm_sub_pd(c255, read_bilinear_pair_sse2(stride, samples[j])));
+        }
+        i += 2 * pairs;
+    }
 #elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
     for (; i + 2 <= n; i += 2) vst1q_f64(out + i, sample_bilinear_pair(im, vld1q_f64(x + i), vld1q_f64(y + i)));
+#elif defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    const uint8_t *img = im->p;
+    const int stride = im->stride, invert = im->invert;
+    const double xmax = im->w - 1.001, ymax = im->h - 1.001;
+    enum { SC_SAT_BATCH = 16 };
+    while (i < n) {
+        int m = n - i;
+        if (m > SC_SAT_BATCH) m = SC_SAT_BATCH;
+        double fxs[SC_SAT_BATCH], fys[SC_SAT_BATCH];
+        double p0[SC_SAT_BATCH], pd[SC_SAT_BATCH], q0[SC_SAT_BATCH], qd[SC_SAT_BATCH];
+        const uint8_t *ptrs[SC_SAT_BATCH];
+        for (int j = 0; j < m; j++) {
+            double cx = x[i + j], cy = y[i + j];
+            cx = cx >= 0 ? cx : 0;
+            cy = cy >= 0 ? cy : 0;
+            cx = cx <= xmax ? cx : xmax;
+            cy = cy <= ymax ? cy : ymax;
+            const int x0 = (int)cx, y0 = (int)cy;
+            fxs[j] = cx - x0;
+            fys[j] = cy - y0;
+            ptrs[j] = img + (size_t)y0 * stride + x0;
+        }
+        for (int j = 0; j < m; j++) {
+            uint16_t ta, ba;
+            memcpy(&ta, ptrs[j], 2), memcpy(&ba, ptrs[j] + stride, 2);
+            const int a0 = ta & 255, b0 = ba & 255;
+            p0[j] = (double)a0, pd[j] = (double)((ta >> 8) - a0);
+            q0[j] = (double)b0, qd[j] = (double)((ba >> 8) - b0);
+        }
+        if (!invert) {
+            for (int j = 0; j < m; j++) {
+                const double a = p0[j] + pd[j] * fxs[j], b = q0[j] + qd[j] * fxs[j];
+                out[i + j] = a + (b - a) * fys[j];
+            }
+        } else {
+            for (int j = 0; j < m; j++) {
+                const double a = p0[j] + pd[j] * fxs[j], b = q0[j] + qd[j] * fxs[j];
+                out[i + j] = 255.0 - (a + (b - a) * fys[j]);
+            }
+        }
+        i += m;
+    }
 #endif
     for (; i < n; i++) out[i] = sample_bilinear(im, x[i], y[i]);
 }
@@ -1700,7 +1792,7 @@ static void gather_row(uint8_t *dst, const uint8_t *src, int n, int s, int ssse3
 /* Full-width source rows, including the last row, have exactly width valid bytes.
  * When the last stride-two sample has a following byte, use the full vectors. */
 static inline void gather_image_row(uint8_t *dst, const uint8_t *src, int n, int s, int width, int ssse3) {
-#ifdef NAPA_LINUX_AARCH64
+#if defined(NAPA_LINUX_AARCH64) || defined(NAPA_SSE2)
     if (s == 2 && n <= width / 2) {
         gather2(dst, src, n);
         return;
@@ -1759,6 +1851,30 @@ static void block_sums(const uint8_t *row, uint16_t *sum, int count, int kernel)
                 uint16x4_t sixteens = vpadd_u16(eights, eights);
                 sum[i] = vget_lane_u16(sixteens, 0), sum[i + 1] = vget_lane_u16(sixteens, 1);
             }
+        }
+    }
+#elif defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    /* Little-endian words of eight bytes: add the byte pairs into 16-bit lanes, then fold
+     * adjacent lanes. No lane can carry: a 16-byte sum is at most 4080. */
+    const uint64_t bytes = UINT64_C(0x00ff00ff00ff00ff), halves = UINT64_C(0x0000ffff0000ffff);
+    const int per = kernel <= 8 ? 8 / kernel : 1;
+    for (; i + per <= count; i += per) {
+        uint64_t x;
+        memcpy(&x, row + kernel * i, sizeof x);
+        uint64_t pairs = (x & bytes) + ((x >> 8) & bytes);
+        if (kernel == 2) {
+            memcpy(sum + i, &pairs, sizeof pairs);
+            continue;
+        }
+        if (kernel == 16) {
+            memcpy(&x, row + kernel * i + 8, sizeof x);
+            pairs += (x & bytes) + ((x >> 8) & bytes);
+        }
+        if (kernel == 4) {
+            const uint64_t fours = (pairs & halves) + ((pairs >> 16) & halves);
+            sum[i] = (uint16_t)fours, sum[i + 1] = (uint16_t)(fours >> 32);
+        } else {
+            sum[i] = (uint16_t)((pairs * UINT64_C(0x0001000100010001)) >> 48);
         }
     }
 #endif
@@ -1899,6 +2015,18 @@ static void box_rake(uint8_t *level, int lw, int lh, const uint8_t *img, int w, 
     }
 }
 
+#if defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+/* Independent byte comparisons using scalar registers. Subtract the seven
+ * low bits with a set guard bit in each lane, then resolve differing signs. */
+static inline unsigned byte_lt_mask(uint64_t a, uint64_t b) {
+    const uint64_t high = UINT64_C(0x8080808080808080);
+    uint64_t ge_low = ((a & ~high) | high) - (b & ~high);
+    uint64_t lt = ((~a & b) | (~(a ^ b) & ~ge_low)) & high;
+    /* The high byte collects the eight comparison bits in sample order. */
+    return (unsigned)(((lt >> 7) * UINT64_C(0x0102040810204080)) >> 56);
+}
+#endif
+
 /* Bit x of bits[x / 64] is set where row[x] < thr[x], for x < lw; thr is zero (no sample is dark)
  * from lw up to the next multiple of 64, and both rows are readable that far. One compare and
  * movemask turn 16 samples into 16 bits (SSE2, which every x86-64 CPU has; NEON on ARM). */
@@ -1912,8 +2040,9 @@ static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *
             __m128i a = _mm_loadu_si128((const __m128i *)(r + 16 * k));
             __m128i b = _mm_loadu_si128((const __m128i *)(t + 16 * k));
             __m128i ge = _mm_cmpeq_epi8(_mm_max_epu8(a, b), a); /* a >= b, unsigned */
-            word |= (uint64_t)(uint16_t)~_mm_movemask_epi8(ge) << (16 * k);
+            word |= (uint64_t)_mm_movemask_epi8(ge) << (16 * k);
         }
+        word = ~word;
 #elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD) && \
       defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
         /* Fold all four comparisons together: each final byte holds eight consecutive bits.
@@ -1942,6 +2071,13 @@ static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *
             sum = vpadd_u8(sum, sum);
             sum = vpadd_u8(sum, sum); /* lane 0: bits of samples 0-7, lane 1: samples 8-15 */
             word |= (uint64_t)(vget_lane_u8(sum, 0) | (vget_lane_u8(sum, 1) << 8)) << (16 * k);
+        }
+#elif defined(NAPA_NO_SIMD) && defined(__x86_64__)
+        for (int k = 0; k < 64; k += 8) {
+            uint64_t pixels, thresholds;
+            memcpy(&pixels, r + k, sizeof pixels);
+            memcpy(&thresholds, t + k, sizeof thresholds);
+            word |= (uint64_t)byte_lt_mask(pixels, thresholds) << k;
         }
 #else
         for (int k = 0; k < 64; k++) word |= (uint64_t)(r[k] < t[k]) << k;
@@ -1995,6 +2131,10 @@ static void dark_bits_half_pair(const uint8_t *NAPA_RESTRICT r0, const uint8_t *
         const uint8_t *p0 = r0 + 64 * w, *p1 = r1 + 64 * w, *ht = hthr + 32 * w;
         __m128i h0 = _mm_loadu_si128((const __m128i *)ht);
         __m128i h1 = _mm_loadu_si128((const __m128i *)(ht + 16));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(h0, h1), _mm_setzero_si128())) == 0xffff) {
+            b0[w] = b1[w] = 0;
+            continue;
+        }
         __m128i t[4] = {_mm_unpacklo_epi8(h0, h0), _mm_unpackhi_epi8(h0, h0),
                         _mm_unpacklo_epi8(h1, h1), _mm_unpackhi_epi8(h1, h1)};
         uint64_t w0 = 0, w1 = 0;
@@ -2003,9 +2143,10 @@ static void dark_bits_half_pair(const uint8_t *NAPA_RESTRICT r0, const uint8_t *
             __m128i x1 = _mm_loadu_si128((const __m128i *)(p1 + 16 * k));
             __m128i g0 = _mm_cmpeq_epi8(_mm_max_epu8(x0, t[k]), x0);
             __m128i g1 = _mm_cmpeq_epi8(_mm_max_epu8(x1, t[k]), x1);
-            w0 |= (uint64_t)(uint16_t)~_mm_movemask_epi8(g0) << (16 * k);
-            w1 |= (uint64_t)(uint16_t)~_mm_movemask_epi8(g1) << (16 * k);
+            w0 |= (uint64_t)_mm_movemask_epi8(g0) << (16 * k);
+            w1 |= (uint64_t)_mm_movemask_epi8(g1) << (16 * k);
         }
+        w0 = ~w0, w1 = ~w1;
         if (w == full) w0 &= tail_mask, w1 &= tail_mask;
         b0[w] = w0;
         b1[w] = w1;
@@ -2015,7 +2156,24 @@ static void dark_bits_half_pair(const uint8_t *NAPA_RESTRICT r0, const uint8_t *
         const uint8_t *p0 = r0 + 64 * w, *p1 = r1 + 64 * w, *ht = hthr + 32 * w;
         uint64_t w0 = 0, w1 = 0;
         const int lim = w == full ? (lw & 63) : 64;
-        for (int k = 0; k < lim; k++) {
+        int k = 0;
+#if defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+        for (; k + 8 <= lim; k += 8) {
+            uint32_t half;
+            memcpy(&half, ht + k / 2, sizeof half);
+            if (!half) continue;
+            /* Duplicate each half-tile threshold into its two sample positions. */
+            uint64_t t = ((uint64_t)half | (uint64_t)half << 16) & UINT64_C(0x0000ffff0000ffff);
+            t = (t | t << 8) & UINT64_C(0x00ff00ff00ff00ff);
+            t |= t << 8;
+            uint64_t a, b;
+            memcpy(&a, p0 + k, sizeof a);
+            memcpy(&b, p1 + k, sizeof b);
+            w0 |= (uint64_t)byte_lt_mask(a, t) << k;
+            w1 |= (uint64_t)byte_lt_mask(b, t) << k;
+        }
+#endif
+        for (; k < lim; k++) {
             const uint8_t tv = ht[k >> 1];
             w0 |= (uint64_t)(p0[k] < tv) << k;
             w1 |= (uint64_t)(p1[k] < tv) << k;
@@ -2105,13 +2263,16 @@ static void pair_extrema(const uint8_t *a, const uint8_t *b, const uint8_t *c, c
 #ifdef NAPA_SSE2
     /* Each sample's min and max down the two rows, then across each 16-bit lane's two bytes, left in its low byte. */
     const __m128i low = _mm_set1_epi16(0x00ff);
-    for (; i + 32 <= n; i += 32) {
+    /* Overlap the first two vectors when a row ends between full blocks.
+     * Both stores agree on the overlap; the scalar tail handles partial tiles. */
+    const int remainder = n & 30;
+    for (int next = remainder ? remainder : 32; i + 32 <= n; i = next, next += 32) {
         __m128i mn0 = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(a + i)), _mm_loadu_si128((const __m128i *)(b + i)));
         __m128i mn1 = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(a + i + 16)), _mm_loadu_si128((const __m128i *)(b + i + 16)));
         __m128i mx0 = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(c + i)), _mm_loadu_si128((const __m128i *)(d + i)));
         __m128i mx1 = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(c + i + 16)), _mm_loadu_si128((const __m128i *)(d + i + 16)));
-        mn0 = _mm_and_si128(_mm_min_epu8(mn0, _mm_srli_epi16(mn0, 8)), low);
-        mn1 = _mm_and_si128(_mm_min_epu8(mn1, _mm_srli_epi16(mn1, 8)), low);
+        mn0 = _mm_min_epu8(mn0, _mm_srli_epi16(mn0, 8));
+        mn1 = _mm_min_epu8(mn1, _mm_srli_epi16(mn1, 8));
         mx0 = _mm_and_si128(_mm_max_epu8(mx0, _mm_srli_epi16(mx0, 8)), low);
         mx1 = _mm_and_si128(_mm_max_epu8(mx1, _mm_srli_epi16(mx1, 8)), low);
         _mm_storeu_si128((__m128i *)(lo + i / 2), _mm_packus_epi16(mn0, mn1));
@@ -2193,13 +2354,16 @@ static void tile_and_half_row_minmax(const uint8_t *L, int lw, int lh, int ty,
     }
 #elif defined(NAPA_SSE2)
     const __m128i low = _mm_set1_epi16(0x00ff);
-    for (; i + 32 <= lw; i += 32) {
+    /* Overlap the first two vectors when a row ends between full blocks.
+     * Both stores agree on the overlap; the scalar tail handles partial tiles. */
+    const int remainder = lw & 28;
+    for (int next = remainder ? remainder : 32; i + 32 <= lw; i = next, next += 32) {
         __m128i r0a = _mm_loadu_si128((const __m128i *)(a0 + i)), r0b = _mm_loadu_si128((const __m128i *)(a0 + i + 16));
         __m128i r1a = _mm_loadu_si128((const __m128i *)(a1 + i)), r1b = _mm_loadu_si128((const __m128i *)(a1 + i + 16));
         __m128i mn0a = _mm_min_epu8(r0a, r1a), mn0b = _mm_min_epu8(r0b, r1b);
         __m128i mx0a = _mm_max_epu8(r0a, r1a), mx0b = _mm_max_epu8(r0b, r1b);
-        mn0a = _mm_and_si128(_mm_min_epu8(mn0a, _mm_srli_epi16(mn0a, 8)), low);
-        mn0b = _mm_and_si128(_mm_min_epu8(mn0b, _mm_srli_epi16(mn0b, 8)), low);
+        mn0a = _mm_min_epu8(mn0a, _mm_srli_epi16(mn0a, 8));
+        mn0b = _mm_min_epu8(mn0b, _mm_srli_epi16(mn0b, 8));
         mx0a = _mm_and_si128(_mm_max_epu8(mx0a, _mm_srli_epi16(mx0a, 8)), low);
         mx0b = _mm_and_si128(_mm_max_epu8(mx0b, _mm_srli_epi16(mx0b, 8)), low);
         __m128i lo0 = _mm_packus_epi16(mn0a, mn0b), hi0 = _mm_packus_epi16(mx0a, mx0b);
@@ -2209,15 +2373,15 @@ static void tile_and_half_row_minmax(const uint8_t *L, int lw, int lh, int ty,
         __m128i r3a = _mm_loadu_si128((const __m128i *)(a3 + i)), r3b = _mm_loadu_si128((const __m128i *)(a3 + i + 16));
         __m128i mn1a = _mm_min_epu8(r2a, r3a), mn1b = _mm_min_epu8(r2b, r3b);
         __m128i mx1a = _mm_max_epu8(r2a, r3a), mx1b = _mm_max_epu8(r2b, r3b);
-        mn1a = _mm_and_si128(_mm_min_epu8(mn1a, _mm_srli_epi16(mn1a, 8)), low);
-        mn1b = _mm_and_si128(_mm_min_epu8(mn1b, _mm_srli_epi16(mn1b, 8)), low);
+        mn1a = _mm_min_epu8(mn1a, _mm_srli_epi16(mn1a, 8));
+        mn1b = _mm_min_epu8(mn1b, _mm_srli_epi16(mn1b, 8));
         mx1a = _mm_and_si128(_mm_max_epu8(mx1a, _mm_srli_epi16(mx1a, 8)), low);
         mx1b = _mm_and_si128(_mm_max_epu8(mx1b, _mm_srli_epi16(mx1b, 8)), low);
         __m128i lo1 = _mm_packus_epi16(mn1a, mn1b), hi1 = _mm_packus_epi16(mx1a, mx1b);
         _mm_storeu_si128((__m128i *)(hlo1 + i / 2), lo1);
         _mm_storeu_si128((__m128i *)(hhi1 + i / 2), hi1);
         __m128i lo01 = _mm_min_epu8(lo0, lo1), hi01 = _mm_max_epu8(hi0, hi1);
-        lo01 = _mm_and_si128(_mm_min_epu8(lo01, _mm_srli_epi16(lo01, 8)), low);
+        lo01 = _mm_min_epu8(lo01, _mm_srli_epi16(lo01, 8));
         hi01 = _mm_and_si128(_mm_max_epu8(hi01, _mm_srli_epi16(hi01, 8)), low);
         _mm_storel_epi64((__m128i *)(tmin + i / 4), _mm_packus_epi16(lo01, lo01));
         _mm_storel_epi64((__m128i *)(tmax + i / 4), _mm_packus_epi16(hi01, hi01));
@@ -2267,13 +2431,16 @@ static void half_row_minmax(const uint8_t *L, int lw, int lh, int r,
     int i = 0;
 #ifdef NAPA_SSE2
     const __m128i low = _mm_set1_epi16(0x00ff);
-    for (; i + 32 <= lw; i += 32) {
+    /* Overlap the first two vectors when a row ends between full blocks.
+     * Both stores agree on the overlap; the scalar tail handles partial tiles. */
+    const int remainder = lw & 30;
+    for (int next = remainder ? remainder : 32; i + 32 <= lw; i = next, next += 32) {
         __m128i a0 = _mm_loadu_si128((const __m128i *)(a + i)), b0 = _mm_loadu_si128((const __m128i *)(b + i));
         __m128i a1 = _mm_loadu_si128((const __m128i *)(a + i + 16)), b1 = _mm_loadu_si128((const __m128i *)(b + i + 16));
         __m128i mn0 = _mm_min_epu8(a0, b0), mn1 = _mm_min_epu8(a1, b1);
         __m128i mx0 = _mm_max_epu8(a0, b0), mx1 = _mm_max_epu8(a1, b1);
-        mn0 = _mm_and_si128(_mm_min_epu8(mn0, _mm_srli_epi16(mn0, 8)), low);
-        mn1 = _mm_and_si128(_mm_min_epu8(mn1, _mm_srli_epi16(mn1, 8)), low);
+        mn0 = _mm_min_epu8(mn0, _mm_srli_epi16(mn0, 8));
+        mn1 = _mm_min_epu8(mn1, _mm_srli_epi16(mn1, 8));
         mx0 = _mm_and_si128(_mm_max_epu8(mx0, _mm_srli_epi16(mx0, 8)), low);
         mx1 = _mm_and_si128(_mm_max_epu8(mx1, _mm_srli_epi16(mx1, 8)), low);
         _mm_storeu_si128((__m128i *)(lo + i / 2), _mm_packus_epi16(mn0, mn1));
@@ -2369,6 +2536,9 @@ static label_context label_context_for(napa_detector *det) {
         .level_extrema_in = det->level_extrema_in, .level_extrema_out = det->level_extrema_out,
         .runs = det->runs, .parent = det->parent, .scratch = &det->scratch, .level_bits = det->level_bits,
         .popcnt = det->popcnt
+#ifdef NAPA_SSSE3_DISPATCH
+        , .ssse3 = det->ssse3
+#endif
     };
     return ctx;
 }
@@ -2479,7 +2649,10 @@ static void tile_row_minmax(const uint8_t *L, size_t lstride, int lw, int lh, in
     const uint8_t *row[TILE];
     for (int k = 0; k < TILE; k++) row[k] = L + (size_t)(y0 + (y0 + k < y1 ? k : 0)) * lstride;
     const __m128i low = _mm_set1_epi32(0xff);
-    for (; x + 64 <= lw; x += 64) {
+    /* Overlap the first two vectors when a row ends between full blocks.
+     * Both stores agree on the overlap; the scalar tail handles partial tiles. */
+    const int remainder = lw & 60;
+    for (int next = remainder ? remainder : 64; x + 64 <= lw; x = next, next += 64) {
         __m128i lo[4], hi[4];
         for (int c = 0; c < 4; c++) {
             const int at = x + 16 * c;
@@ -3078,7 +3251,8 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
     if (has_two && hw2 >= 16) {
         const __m128i vcmin = _mm_set1_epi8((char)contrast_min), zero = _mm_setzero_si128();
         __m128i ml, mh;
-        sse2_column_extrema(lm0, lm1, lm1, hm0, hm1, hm1, 0, &ml, &mh);
+        ml = _mm_min_epu8(_mm_loadu_si128((const __m128i *)lm0), _mm_loadu_si128((const __m128i *)lm1));
+        mh = _mm_max_epu8(_mm_loadu_si128((const __m128i *)hm0), _mm_loadu_si128((const __m128i *)hm1));
         __m128i cur_l0 = _mm_min_epu8(_mm_loadu_si128((const __m128i *)lu), ml);
         __m128i cur_l1 = _mm_min_epu8(ml, _mm_loadu_si128((const __m128i *)ld));
         __m128i cur_h0 = _mm_max_epu8(_mm_loadu_si128((const __m128i *)hu), mh);
@@ -3089,7 +3263,8 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
             __m128i nxt_l0, nxt_l1, nxt_h0, nxt_h1;
             if (tx + 32 <= hw2) {
                 __m128i nml, nmh;
-                sse2_column_extrema(lm0, lm1, lm1, hm0, hm1, hm1, tx + 16, &nml, &nmh);
+                nml = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(lm0 + tx + 16)), _mm_loadu_si128((const __m128i *)(lm1 + tx + 16)));
+                nmh = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(hm0 + tx + 16)), _mm_loadu_si128((const __m128i *)(hm1 + tx + 16)));
                 nxt_l0 = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(lu + tx + 16)), nml);
                 nxt_l1 = _mm_min_epu8(nml, _mm_loadu_si128((const __m128i *)(ld + tx + 16)));
                 nxt_h0 = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(hu + tx + 16)), nmh);
@@ -3103,14 +3278,16 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
                 nxt_h0 = sse2_after(hu[c1] > nmh ? hu[c1] : nmh);
                 nxt_h1 = sse2_after(nmh > hd[c1] ? nmh : hd[c1]);
             }
-            const __m128i tt8 = _mm_loadl_epi64((const __m128i *)(tt + (tx >> 1)));
-            if (_mm_movemask_epi8(_mm_cmpeq_epi8(tt8, zero)) == 0xffff) {
+            uint64_t tt64;
+            memcpy(&tt64, tt + (tx >> 1), sizeof tt64);
+            if (!tt64) {
                 _mm_storeu_si128((__m128i *)(out0 + tx), zero);
                 _mm_storeu_si128((__m128i *)(out1 + tx), zero);
             } else {
                 const __m128i l0 = sse2_min3_h(prev_l0, cur_l0, nxt_l0), h0 = sse2_max3_h(prev_h0, cur_h0, nxt_h0);
                 const __m128i l1 = sse2_min3_h(prev_l1, cur_l1, nxt_l1), h1 = sse2_max3_h(prev_h1, cur_h1, nxt_h1);
                 const __m128i fl8 = _mm_loadl_epi64((const __m128i *)(fl + (tx >> 1)));
+                const __m128i tt8 = _mm_loadl_epi64((const __m128i *)(tt + (tx >> 1)));
                 const __m128i htile = _mm_unpacklo_epi8(tt8, tt8);
                 const __m128i floor = _mm_max_epu8(_mm_unpacklo_epi8(fl8, fl8), vcmin);
                 _mm_storeu_si128((__m128i *)(out0 + tx), sse2_half_threshold(l0, h0, floor, &htile, limit_half_cap));
@@ -3126,7 +3303,8 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
             const uint8_t pml = lm0[p] < lm1[p] ? lm0[p] : lm1[p], pmh = hm0[p] > hm1[p] ? hm0[p] : hm1[p];
             const uint8_t rml = lm0[r] < lm1[r] ? lm0[r] : lm1[r], rmh = hm0[r] > hm1[r] ? hm0[r] : hm1[r];
             __m128i cml, cmh;
-            sse2_column_extrema(lm0, lm1, lm1, hm0, hm1, hm1, j, &cml, &cmh);
+            cml = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(lm0 + j)), _mm_loadu_si128((const __m128i *)(lm1 + j)));
+            cmh = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(hm0 + j)), _mm_loadu_si128((const __m128i *)(hm1 + j)));
             const __m128i cl0 = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(lu + j)), cml);
             const __m128i cl1 = _mm_min_epu8(cml, _mm_loadu_si128((const __m128i *)(ld + j)));
             const __m128i ch0 = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(hu + j)), cmh);
@@ -3207,6 +3385,212 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
     if (has_two) memset(out1 + hw2, 0, 32);
 }
 
+#ifdef NAPA_SSSE3_DISPATCH
+__attribute__((target("ssse3")))
+static inline __m128i ssse3_min3_h(__m128i prev, __m128i cur, __m128i next) {
+    return _mm_min_epu8(_mm_min_epu8(_mm_alignr_epi8(cur, prev, 15), cur), _mm_alignr_epi8(next, cur, 1));
+}
+__attribute__((target("ssse3")))
+static inline __m128i ssse3_max3_h(__m128i prev, __m128i cur, __m128i next) {
+    return _mm_max_epu8(_mm_max_epu8(_mm_alignr_epi8(cur, prev, 15), cur), _mm_alignr_epi8(next, cur, 1));
+}
+__attribute__((target("ssse3")))
+static NAPA_NOINLINE unsigned tile_row_threshold_plain_ssse3(const uint8_t *NAPA_RESTRICT lo_u,
+                                                             const uint8_t *NAPA_RESTRICT lo_m,
+                                                             const uint8_t *NAPA_RESTRICT lo_d,
+                                                             const uint8_t *NAPA_RESTRICT hi_u,
+                                                             const uint8_t *NAPA_RESTRICT hi_m,
+                                                             const uint8_t *NAPA_RESTRICT hi_d,
+                                                             const uint8_t *NAPA_RESTRICT fl,
+                                                             uint8_t *NAPA_RESTRICT tt, int tw,
+                                                             uint8_t contrast_min, uint8_t rfloor) {
+    int tx = 0;
+    uint8_t any = 0, high_floor = 0;
+    if (tw >= 16) {
+        const __m128i vcmin = _mm_set1_epi8((char)contrast_min), vrf = _mm_set1_epi8((char)rfloor);
+        const __m128i zero = _mm_setzero_si128();
+        __m128i vany = zero, vhf = zero, cur_l, cur_h;
+        sse2_column_extrema(lo_u, lo_m, lo_d, hi_u, hi_m, hi_d, 0, &cur_l, &cur_h);
+        __m128i prev_l = _mm_slli_si128(cur_l, 15), prev_h = _mm_slli_si128(cur_h, 15);
+        for (; tx + 16 <= tw; tx += 16) {
+            __m128i nxt_l, nxt_h;
+            if (tx + 32 <= tw) sse2_column_extrema(lo_u, lo_m, lo_d, hi_u, hi_m, hi_d, tx + 16, &nxt_l, &nxt_h);
+            else {
+                const int c1 = tx + 16 < tw ? tx + 16 : tw - 1;
+                uint8_t rl = lo_m[c1], rh = hi_m[c1];
+                if (lo_u[c1] < rl) rl = lo_u[c1];
+                if (lo_d[c1] < rl) rl = lo_d[c1];
+                if (hi_u[c1] > rh) rh = hi_u[c1];
+                if (hi_d[c1] > rh) rh = hi_d[c1];
+                nxt_l = sse2_after(rl);
+                nxt_h = sse2_after(rh);
+            }
+            const __m128i fv = _mm_loadu_si128((const __m128i *)(fl + tx));
+            const __m128i t = sse2_tile_threshold(ssse3_min3_h(prev_l, cur_l, nxt_l), ssse3_max3_h(prev_h, cur_h, nxt_h),
+                                                  _mm_max_epu8(fv, vcmin));
+            _mm_storeu_si128((__m128i *)(tt + tx), t);
+            vany = _mm_or_si128(vany, t);
+            vhf = _mm_or_si128(vhf, _mm_subs_epu8(fv, vrf));
+            prev_l = cur_l, cur_l = nxt_l;
+            prev_h = cur_h, cur_h = nxt_h;
+        }
+        if (tx < tw) {
+            const int j = tw - 16, p = j - 1;
+            uint8_t pl = lo_m[p], ph = hi_m[p];
+            if (lo_u[p] < pl) pl = lo_u[p];
+            if (lo_d[p] < pl) pl = lo_d[p];
+            if (hi_u[p] > ph) ph = hi_u[p];
+            if (hi_d[p] > ph) ph = hi_d[p];
+            __m128i cl, ch;
+            sse2_column_extrema(lo_u, lo_m, lo_d, hi_u, hi_m, hi_d, j, &cl, &ch);
+            const __m128i fv = _mm_loadu_si128((const __m128i *)(fl + j));
+            const __m128i t = sse2_tile_threshold(ssse3_min3_h(sse2_before(pl), cl, _mm_srli_si128(cl, 15)),
+                                                  ssse3_max3_h(sse2_before(ph), ch, _mm_srli_si128(ch, 15)),
+                                                  _mm_max_epu8(fv, vcmin));
+            _mm_storeu_si128((__m128i *)(tt + j), t);
+            vany = _mm_or_si128(vany, t);
+            vhf = _mm_or_si128(vhf, _mm_subs_epu8(fv, vrf));
+            tx = tw;
+        }
+        any = _mm_movemask_epi8(_mm_cmpeq_epi8(vany, zero)) != 0xffff;
+        high_floor = _mm_movemask_epi8(_mm_cmpeq_epi8(vhf, zero)) != 0xffff;
+    }
+    for (; tx < tw; tx++) {
+        const int x0 = tx > 0 ? tx - 1 : 0, x2 = tx + 1 < tw ? tx + 1 : tw - 1;
+        uint8_t l = lo_m[tx], h = hi_m[tx];
+        if (lo_u[tx] < l) l = lo_u[tx];
+        if (lo_d[tx] < l) l = lo_d[tx];
+        if (lo_u[x0] < l) l = lo_u[x0];
+        if (lo_m[x0] < l) l = lo_m[x0];
+        if (lo_d[x0] < l) l = lo_d[x0];
+        if (lo_u[x2] < l) l = lo_u[x2];
+        if (lo_m[x2] < l) l = lo_m[x2];
+        if (lo_d[x2] < l) l = lo_d[x2];
+        if (hi_u[tx] > h) h = hi_u[tx];
+        if (hi_d[tx] > h) h = hi_d[tx];
+        if (hi_u[x0] > h) h = hi_u[x0];
+        if (hi_m[x0] > h) h = hi_m[x0];
+        if (hi_d[x0] > h) h = hi_d[x0];
+        if (hi_u[x2] > h) h = hi_u[x2];
+        if (hi_m[x2] > h) h = hi_m[x2];
+        if (hi_d[x2] > h) h = hi_d[x2];
+        uint8_t t = (uint8_t)(h - l) >= fl[tx] && (uint8_t)(h - l) >= contrast_min ? (uint8_t)((l + h + 1) >> 1) : 0;
+        tt[tx] = t;
+        any |= t;
+        high_floor |= fl[tx] > rfloor;
+    }
+    return (unsigned)(any != 0) | ((unsigned)(high_floor != 0) << 1);
+}
+__attribute__((target("ssse3")))
+static NAPA_NOINLINE void half_rows_threshold_ssse3(const uint8_t *NAPA_RESTRICT lu, const uint8_t *NAPA_RESTRICT lm0,
+                                                    const uint8_t *NAPA_RESTRICT lm1, const uint8_t *NAPA_RESTRICT ld,
+                                                    const uint8_t *NAPA_RESTRICT hu, const uint8_t *NAPA_RESTRICT hm0,
+                                                    const uint8_t *NAPA_RESTRICT hm1, const uint8_t *NAPA_RESTRICT hd,
+                                                    const uint8_t *NAPA_RESTRICT tt, const uint8_t *NAPA_RESTRICT fl,
+                                                    uint8_t *NAPA_RESTRICT out0, uint8_t *NAPA_RESTRICT out1,
+                                                    int hw2, int has_two, uint8_t contrast_min, int limit_half_cap) {
+    int tx = 0;
+    if (has_two && hw2 >= 16) {
+        const __m128i vcmin = _mm_set1_epi8((char)contrast_min), zero = _mm_setzero_si128();
+        __m128i ml = _mm_min_epu8(_mm_loadu_si128((const __m128i *)lm0), _mm_loadu_si128((const __m128i *)lm1));
+        __m128i mh = _mm_max_epu8(_mm_loadu_si128((const __m128i *)hm0), _mm_loadu_si128((const __m128i *)hm1));
+        __m128i cur_l0 = _mm_min_epu8(_mm_loadu_si128((const __m128i *)lu), ml);
+        __m128i cur_l1 = _mm_min_epu8(ml, _mm_loadu_si128((const __m128i *)ld));
+        __m128i cur_h0 = _mm_max_epu8(_mm_loadu_si128((const __m128i *)hu), mh);
+        __m128i cur_h1 = _mm_max_epu8(mh, _mm_loadu_si128((const __m128i *)hd));
+        __m128i prev_l0 = _mm_slli_si128(cur_l0, 15), prev_l1 = _mm_slli_si128(cur_l1, 15);
+        __m128i prev_h0 = _mm_slli_si128(cur_h0, 15), prev_h1 = _mm_slli_si128(cur_h1, 15);
+        for (; tx + 16 <= hw2; tx += 16) {
+            __m128i nxt_l0, nxt_l1, nxt_h0, nxt_h1;
+            if (tx + 32 <= hw2) {
+                __m128i nml = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(lm0 + tx + 16)), _mm_loadu_si128((const __m128i *)(lm1 + tx + 16)));
+                __m128i nmh = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(hm0 + tx + 16)), _mm_loadu_si128((const __m128i *)(hm1 + tx + 16)));
+                nxt_l0 = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(lu + tx + 16)), nml);
+                nxt_l1 = _mm_min_epu8(nml, _mm_loadu_si128((const __m128i *)(ld + tx + 16)));
+                nxt_h0 = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(hu + tx + 16)), nmh);
+                nxt_h1 = _mm_max_epu8(nmh, _mm_loadu_si128((const __m128i *)(hd + tx + 16)));
+            } else {
+                const int c1 = tx + 16 < hw2 ? tx + 16 : hw2 - 1;
+                const uint8_t nml = lm0[c1] < lm1[c1] ? lm0[c1] : lm1[c1];
+                const uint8_t nmh = hm0[c1] > hm1[c1] ? hm0[c1] : hm1[c1];
+                nxt_l0 = sse2_after(lu[c1] < nml ? lu[c1] : nml);
+                nxt_l1 = sse2_after(nml < ld[c1] ? nml : ld[c1]);
+                nxt_h0 = sse2_after(hu[c1] > nmh ? hu[c1] : nmh);
+                nxt_h1 = sse2_after(nmh > hd[c1] ? nmh : hd[c1]);
+            }
+            uint64_t tt64;
+            memcpy(&tt64, tt + (tx >> 1), sizeof tt64);
+            if (!tt64) {
+                _mm_storeu_si128((__m128i *)(out0 + tx), zero);
+                _mm_storeu_si128((__m128i *)(out1 + tx), zero);
+            } else {
+                const __m128i l0 = ssse3_min3_h(prev_l0, cur_l0, nxt_l0), h0 = ssse3_max3_h(prev_h0, cur_h0, nxt_h0);
+                const __m128i l1 = ssse3_min3_h(prev_l1, cur_l1, nxt_l1), h1 = ssse3_max3_h(prev_h1, cur_h1, nxt_h1);
+                const __m128i tt8 = _mm_loadl_epi64((const __m128i *)(tt + (tx >> 1)));
+                const __m128i fl8 = _mm_loadl_epi64((const __m128i *)(fl + (tx >> 1)));
+                const __m128i htile = _mm_unpacklo_epi8(tt8, tt8);
+                const __m128i floor = _mm_max_epu8(_mm_unpacklo_epi8(fl8, fl8), vcmin);
+                _mm_storeu_si128((__m128i *)(out0 + tx), sse2_half_threshold(l0, h0, floor, &htile, limit_half_cap));
+                _mm_storeu_si128((__m128i *)(out1 + tx), sse2_half_threshold(l1, h1, floor, &htile, limit_half_cap));
+            }
+            prev_l0 = cur_l0, cur_l0 = nxt_l0;
+            prev_h0 = cur_h0, cur_h0 = nxt_h0;
+            prev_l1 = cur_l1, cur_l1 = nxt_l1;
+            prev_h1 = cur_h1, cur_h1 = nxt_h1;
+        }
+        if ((hw2 & ~1) > tx) {
+            const int j = (hw2 & ~1) - 16, p = j - 1, r = j + 16 < hw2 ? j + 16 : hw2 - 1;
+            const uint8_t pml = lm0[p] < lm1[p] ? lm0[p] : lm1[p], pmh = hm0[p] > hm1[p] ? hm0[p] : hm1[p];
+            const uint8_t rml = lm0[r] < lm1[r] ? lm0[r] : lm1[r], rmh = hm0[r] > hm1[r] ? hm0[r] : hm1[r];
+            __m128i cml = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(lm0 + j)), _mm_loadu_si128((const __m128i *)(lm1 + j)));
+            __m128i cmh = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(hm0 + j)), _mm_loadu_si128((const __m128i *)(hm1 + j)));
+            const __m128i cl0 = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(lu + j)), cml);
+            const __m128i cl1 = _mm_min_epu8(cml, _mm_loadu_si128((const __m128i *)(ld + j)));
+            const __m128i ch0 = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(hu + j)), cmh);
+            const __m128i ch1 = _mm_max_epu8(cmh, _mm_loadu_si128((const __m128i *)(hd + j)));
+            const __m128i l0 = ssse3_min3_h(sse2_before(lu[p] < pml ? lu[p] : pml), cl0, sse2_after(lu[r] < rml ? lu[r] : rml));
+            const __m128i h0 = ssse3_max3_h(sse2_before(hu[p] > pmh ? hu[p] : pmh), ch0, sse2_after(hu[r] > rmh ? hu[r] : rmh));
+            const __m128i l1 = ssse3_min3_h(sse2_before(pml < ld[p] ? pml : ld[p]), cl1, sse2_after(rml < ld[r] ? rml : ld[r]));
+            const __m128i h1 = ssse3_max3_h(sse2_before(pmh > hd[p] ? pmh : hd[p]), ch1, sse2_after(rmh > hd[r] ? rmh : hd[r]));
+            const __m128i tt8 = _mm_loadl_epi64((const __m128i *)(tt + (j >> 1)));
+            const __m128i fl8 = _mm_loadl_epi64((const __m128i *)(fl + (j >> 1)));
+            const __m128i htile = _mm_unpacklo_epi8(tt8, tt8);
+            const __m128i floor = _mm_max_epu8(_mm_unpacklo_epi8(fl8, fl8), vcmin);
+            _mm_storeu_si128((__m128i *)(out0 + j), sse2_half_threshold(l0, h0, floor, &htile, limit_half_cap));
+            _mm_storeu_si128((__m128i *)(out1 + j), sse2_half_threshold(l1, h1, floor, &htile, limit_half_cap));
+            tx = hw2 & ~1;
+        }
+    }
+    for (; tx < hw2; tx++) {
+        const int x0 = tx > 0 ? tx - 1 : 0, x2 = tx + 1 < hw2 ? tx + 1 : hw2 - 1;
+        uint8_t ml0 = lm0[x0] < lm1[x0] ? lm0[x0] : lm1[x0], mh0 = hm0[x0] > hm1[x0] ? hm0[x0] : hm1[x0];
+        uint8_t ml1 = lm0[tx] < lm1[tx] ? lm0[tx] : lm1[tx], mh1 = hm0[tx] > hm1[tx] ? hm0[tx] : hm1[tx];
+        uint8_t ml2 = lm0[x2] < lm1[x2] ? lm0[x2] : lm1[x2], mh2 = hm0[x2] > hm1[x2] ? hm0[x2] : hm1[x2];
+        uint8_t l0 = lu[tx] < ml1 ? lu[tx] : ml1, h0 = hu[tx] > mh1 ? hu[tx] : mh1;
+        uint8_t a = lu[x0] < ml0 ? lu[x0] : ml0, b = lu[x2] < ml2 ? lu[x2] : ml2;
+        if (a < l0) l0 = a;
+        if (b < l0) l0 = b;
+        a = hu[x0] > mh0 ? hu[x0] : mh0, b = hu[x2] > mh2 ? hu[x2] : mh2;
+        if (a > h0) h0 = a;
+        if (b > h0) h0 = b;
+        const uint8_t fv = fl[tx >> 1], tv = tt[tx >> 1];
+        out0[tx] = half_threshold(l0, h0, tv, fv, contrast_min, limit_half_cap);
+        if (has_two) {
+            uint8_t l1 = ml1 < ld[tx] ? ml1 : ld[tx], h1 = mh1 > hd[tx] ? mh1 : hd[tx];
+            a = ml0 < ld[x0] ? ml0 : ld[x0], b = ml2 < ld[x2] ? ml2 : ld[x2];
+            if (a < l1) l1 = a;
+            if (b < l1) l1 = b;
+            a = mh0 > hd[x0] ? mh0 : hd[x0], b = mh2 > hd[x2] ? mh2 : hd[x2];
+            if (a > h1) h1 = a;
+            if (b > h1) h1 = b;
+            out1[tx] = half_threshold(l1, h1, tv, fv, contrast_min, limit_half_cap);
+        }
+    }
+    memset(out0 + hw2, 0, 32);
+    if (has_two) memset(out1 + hw2, 0, 32);
+}
+#endif
+
 /* ---- Row-pair labelling: ordinary detection (no split, no shadow).
  * Labelling runs of each row pair's union follows PR23's row-pair scan,
  * 7735f7a2e41b40584cd48a7f07c0bd947c4993c2 (same project/license), extended to keep corner contacts exact.
@@ -3248,6 +3632,16 @@ static NAPA_FORCE_INLINE int runs_from_edges(const uint64_t *mask, int lw, int w
 
 /* Whether bits lo..hi (lo <= hi) hold a set bit. */
 static NAPA_FORCE_INLINE int bits_any(const uint64_t *b, int lo, int hi) {
+#if defined(NAPA_SSE2) || (defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64)))
+    /* The row has a spare zero word. An unaligned little-endian load covers
+     * short intervals even when the original word boundary falls inside. */
+    int high = hi - (lo & ~7);
+    if (high < 64) {
+        uint64_t v;
+        memcpy(&v, (const uint8_t *)b + (lo >> 3), sizeof(v));
+        return ((v << (63 - high)) >> (63 - (hi - lo))) != 0;
+    }
+#endif
     int w = lo >> 6, last = hi >> 6;
     uint64_t v = b[w] & (~(uint64_t)0 << (lo & 63));
     while (w < last && !v) v = b[++w];
@@ -3405,6 +3799,9 @@ static NAPA_FORCE_INLINE int label_row_pair(const label_context *ctx, int lw, in
         /* Top-bearing runs precede bottom-only runs in raster order. The
          * carry at each union run's end already counted the top-bearing runs,
          * so both groups can go straight to their final slots. */
+#ifdef NAPA_SSSE3_DISPATCH
+        const row_link *above = prank;
+#endif
         int bottom_slot = n + top_runs;
         if (ne & 1) edge[ne++] = (uint16_t)lw;
         for (int k = 0; k < ne; k += 2) {
@@ -3413,9 +3810,19 @@ static NAPA_FORCE_INLINE int label_row_pair(const label_context *ctx, int lw, in
             const int bottom_bit = (int)((fb[end >> 6] >> (end & 63)) & 1);
             const int id = top_bit ? n++ : bottom_slot++;
             R[id] = (napa_run){(uint16_t)x0, (uint16_t)x1, (uint16_t)y, (uint16_t)(top_bit | bottom_bit << 1)};
+#ifdef NAPA_SSSE3_DISPATCH
+            /* In the POPCNT kernel, each two prior edges before x0 advance past
+             * exactly one run whose final contact window is left of x0. */
+            if (hw && top_bit && above) prank = above + (edges_before(scratch[2], tprefix, x0, hw) >> 1);
+#endif
             P[id] = top_bit && prank ? join_above(ctx, id, id, &prank, junction) : id;
             rank[k / 2] = (row_link){(uint16_t)x0, (uint16_t)x1, P[id]};
         }
+#ifdef NAPA_SSSE3_DISPATCH
+        /* Save the ranks of this pair's union for the next pair. The top-row
+         * fallback index is free between calls. */
+        if (hw) index_edges(top, has_bottom ? bot : top, words, scratch[2], tprefix, hw);
+#endif
         n = bottom_slot;
         rank[ne / 2] = (row_link){UINT16_MAX, UINT16_MAX, 0};
     } else {
@@ -3434,9 +3841,674 @@ static NAPA_FORCE_INLINE int label_row_pair(const label_context *ctx, int lw, in
             rank[b - mid] = (row_link){R[b].x0, R[b].x1, P[b]};
         }
         rank[n - mid] = (row_link){UINT16_MAX, UINT16_MAX, 0};
+#ifdef NAPA_SSSE3_DISPATCH
+        /* Only the bottom row is reachable after a single-row fallback. */
+        if (hw) {
+            memcpy(scratch[2], mask, (size_t)words * sizeof *mask);
+            memcpy(tprefix, prefix, (size_t)words * sizeof *prefix);
+        }
+#endif
     }
     return n;
 }
+
+#ifdef NAPA_SSSE3_DISPATCH
+typedef char napa_run_pack_check[(sizeof(napa_run) == 8 && offsetof(napa_run, x0) == 0 && offsetof(napa_run, x1) == 2 &&
+                                  offsetof(napa_run, y) == 4 && offsetof(napa_run, rows) == 6) ? 1 : -1];
+typedef char napa_link_pack_check[(sizeof(row_link) == 8 && offsetof(row_link, x0) == 0 && offsetof(row_link, x1) == 2 &&
+                                   offsetof(row_link, parent) == 4) ? 1 : -1];
+static const uint16_t __attribute__((aligned(64))) napa_edge_pos16_lut[256][8] = {
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{1,0,0,0,0,0,0,0},
+{0,1,0,0,0,0,0,0},
+{2,0,0,0,0,0,0,0},
+{0,2,0,0,0,0,0,0},
+{1,2,0,0,0,0,0,0},
+{0,1,2,0,0,0,0,0},
+{3,0,0,0,0,0,0,0},
+{0,3,0,0,0,0,0,0},
+{1,3,0,0,0,0,0,0},
+{0,1,3,0,0,0,0,0},
+{2,3,0,0,0,0,0,0},
+{0,2,3,0,0,0,0,0},
+{1,2,3,0,0,0,0,0},
+{0,1,2,3,0,0,0,0},
+{4,0,0,0,0,0,0,0},
+{0,4,0,0,0,0,0,0},
+{1,4,0,0,0,0,0,0},
+{0,1,4,0,0,0,0,0},
+{2,4,0,0,0,0,0,0},
+{0,2,4,0,0,0,0,0},
+{1,2,4,0,0,0,0,0},
+{0,1,2,4,0,0,0,0},
+{3,4,0,0,0,0,0,0},
+{0,3,4,0,0,0,0,0},
+{1,3,4,0,0,0,0,0},
+{0,1,3,4,0,0,0,0},
+{2,3,4,0,0,0,0,0},
+{0,2,3,4,0,0,0,0},
+{1,2,3,4,0,0,0,0},
+{0,1,2,3,4,0,0,0},
+{5,0,0,0,0,0,0,0},
+{0,5,0,0,0,0,0,0},
+{1,5,0,0,0,0,0,0},
+{0,1,5,0,0,0,0,0},
+{2,5,0,0,0,0,0,0},
+{0,2,5,0,0,0,0,0},
+{1,2,5,0,0,0,0,0},
+{0,1,2,5,0,0,0,0},
+{3,5,0,0,0,0,0,0},
+{0,3,5,0,0,0,0,0},
+{1,3,5,0,0,0,0,0},
+{0,1,3,5,0,0,0,0},
+{2,3,5,0,0,0,0,0},
+{0,2,3,5,0,0,0,0},
+{1,2,3,5,0,0,0,0},
+{0,1,2,3,5,0,0,0},
+{4,5,0,0,0,0,0,0},
+{0,4,5,0,0,0,0,0},
+{1,4,5,0,0,0,0,0},
+{0,1,4,5,0,0,0,0},
+{2,4,5,0,0,0,0,0},
+{0,2,4,5,0,0,0,0},
+{1,2,4,5,0,0,0,0},
+{0,1,2,4,5,0,0,0},
+{3,4,5,0,0,0,0,0},
+{0,3,4,5,0,0,0,0},
+{1,3,4,5,0,0,0,0},
+{0,1,3,4,5,0,0,0},
+{2,3,4,5,0,0,0,0},
+{0,2,3,4,5,0,0,0},
+{1,2,3,4,5,0,0,0},
+{0,1,2,3,4,5,0,0},
+{6,0,0,0,0,0,0,0},
+{0,6,0,0,0,0,0,0},
+{1,6,0,0,0,0,0,0},
+{0,1,6,0,0,0,0,0},
+{2,6,0,0,0,0,0,0},
+{0,2,6,0,0,0,0,0},
+{1,2,6,0,0,0,0,0},
+{0,1,2,6,0,0,0,0},
+{3,6,0,0,0,0,0,0},
+{0,3,6,0,0,0,0,0},
+{1,3,6,0,0,0,0,0},
+{0,1,3,6,0,0,0,0},
+{2,3,6,0,0,0,0,0},
+{0,2,3,6,0,0,0,0},
+{1,2,3,6,0,0,0,0},
+{0,1,2,3,6,0,0,0},
+{4,6,0,0,0,0,0,0},
+{0,4,6,0,0,0,0,0},
+{1,4,6,0,0,0,0,0},
+{0,1,4,6,0,0,0,0},
+{2,4,6,0,0,0,0,0},
+{0,2,4,6,0,0,0,0},
+{1,2,4,6,0,0,0,0},
+{0,1,2,4,6,0,0,0},
+{3,4,6,0,0,0,0,0},
+{0,3,4,6,0,0,0,0},
+{1,3,4,6,0,0,0,0},
+{0,1,3,4,6,0,0,0},
+{2,3,4,6,0,0,0,0},
+{0,2,3,4,6,0,0,0},
+{1,2,3,4,6,0,0,0},
+{0,1,2,3,4,6,0,0},
+{5,6,0,0,0,0,0,0},
+{0,5,6,0,0,0,0,0},
+{1,5,6,0,0,0,0,0},
+{0,1,5,6,0,0,0,0},
+{2,5,6,0,0,0,0,0},
+{0,2,5,6,0,0,0,0},
+{1,2,5,6,0,0,0,0},
+{0,1,2,5,6,0,0,0},
+{3,5,6,0,0,0,0,0},
+{0,3,5,6,0,0,0,0},
+{1,3,5,6,0,0,0,0},
+{0,1,3,5,6,0,0,0},
+{2,3,5,6,0,0,0,0},
+{0,2,3,5,6,0,0,0},
+{1,2,3,5,6,0,0,0},
+{0,1,2,3,5,6,0,0},
+{4,5,6,0,0,0,0,0},
+{0,4,5,6,0,0,0,0},
+{1,4,5,6,0,0,0,0},
+{0,1,4,5,6,0,0,0},
+{2,4,5,6,0,0,0,0},
+{0,2,4,5,6,0,0,0},
+{1,2,4,5,6,0,0,0},
+{0,1,2,4,5,6,0,0},
+{3,4,5,6,0,0,0,0},
+{0,3,4,5,6,0,0,0},
+{1,3,4,5,6,0,0,0},
+{0,1,3,4,5,6,0,0},
+{2,3,4,5,6,0,0,0},
+{0,2,3,4,5,6,0,0},
+{1,2,3,4,5,6,0,0},
+{0,1,2,3,4,5,6,0},
+{7,0,0,0,0,0,0,0},
+{0,7,0,0,0,0,0,0},
+{1,7,0,0,0,0,0,0},
+{0,1,7,0,0,0,0,0},
+{2,7,0,0,0,0,0,0},
+{0,2,7,0,0,0,0,0},
+{1,2,7,0,0,0,0,0},
+{0,1,2,7,0,0,0,0},
+{3,7,0,0,0,0,0,0},
+{0,3,7,0,0,0,0,0},
+{1,3,7,0,0,0,0,0},
+{0,1,3,7,0,0,0,0},
+{2,3,7,0,0,0,0,0},
+{0,2,3,7,0,0,0,0},
+{1,2,3,7,0,0,0,0},
+{0,1,2,3,7,0,0,0},
+{4,7,0,0,0,0,0,0},
+{0,4,7,0,0,0,0,0},
+{1,4,7,0,0,0,0,0},
+{0,1,4,7,0,0,0,0},
+{2,4,7,0,0,0,0,0},
+{0,2,4,7,0,0,0,0},
+{1,2,4,7,0,0,0,0},
+{0,1,2,4,7,0,0,0},
+{3,4,7,0,0,0,0,0},
+{0,3,4,7,0,0,0,0},
+{1,3,4,7,0,0,0,0},
+{0,1,3,4,7,0,0,0},
+{2,3,4,7,0,0,0,0},
+{0,2,3,4,7,0,0,0},
+{1,2,3,4,7,0,0,0},
+{0,1,2,3,4,7,0,0},
+{5,7,0,0,0,0,0,0},
+{0,5,7,0,0,0,0,0},
+{1,5,7,0,0,0,0,0},
+{0,1,5,7,0,0,0,0},
+{2,5,7,0,0,0,0,0},
+{0,2,5,7,0,0,0,0},
+{1,2,5,7,0,0,0,0},
+{0,1,2,5,7,0,0,0},
+{3,5,7,0,0,0,0,0},
+{0,3,5,7,0,0,0,0},
+{1,3,5,7,0,0,0,0},
+{0,1,3,5,7,0,0,0},
+{2,3,5,7,0,0,0,0},
+{0,2,3,5,7,0,0,0},
+{1,2,3,5,7,0,0,0},
+{0,1,2,3,5,7,0,0},
+{4,5,7,0,0,0,0,0},
+{0,4,5,7,0,0,0,0},
+{1,4,5,7,0,0,0,0},
+{0,1,4,5,7,0,0,0},
+{2,4,5,7,0,0,0,0},
+{0,2,4,5,7,0,0,0},
+{1,2,4,5,7,0,0,0},
+{0,1,2,4,5,7,0,0},
+{3,4,5,7,0,0,0,0},
+{0,3,4,5,7,0,0,0},
+{1,3,4,5,7,0,0,0},
+{0,1,3,4,5,7,0,0},
+{2,3,4,5,7,0,0,0},
+{0,2,3,4,5,7,0,0},
+{1,2,3,4,5,7,0,0},
+{0,1,2,3,4,5,7,0},
+{6,7,0,0,0,0,0,0},
+{0,6,7,0,0,0,0,0},
+{1,6,7,0,0,0,0,0},
+{0,1,6,7,0,0,0,0},
+{2,6,7,0,0,0,0,0},
+{0,2,6,7,0,0,0,0},
+{1,2,6,7,0,0,0,0},
+{0,1,2,6,7,0,0,0},
+{3,6,7,0,0,0,0,0},
+{0,3,6,7,0,0,0,0},
+{1,3,6,7,0,0,0,0},
+{0,1,3,6,7,0,0,0},
+{2,3,6,7,0,0,0,0},
+{0,2,3,6,7,0,0,0},
+{1,2,3,6,7,0,0,0},
+{0,1,2,3,6,7,0,0},
+{4,6,7,0,0,0,0,0},
+{0,4,6,7,0,0,0,0},
+{1,4,6,7,0,0,0,0},
+{0,1,4,6,7,0,0,0},
+{2,4,6,7,0,0,0,0},
+{0,2,4,6,7,0,0,0},
+{1,2,4,6,7,0,0,0},
+{0,1,2,4,6,7,0,0},
+{3,4,6,7,0,0,0,0},
+{0,3,4,6,7,0,0,0},
+{1,3,4,6,7,0,0,0},
+{0,1,3,4,6,7,0,0},
+{2,3,4,6,7,0,0,0},
+{0,2,3,4,6,7,0,0},
+{1,2,3,4,6,7,0,0},
+{0,1,2,3,4,6,7,0},
+{5,6,7,0,0,0,0,0},
+{0,5,6,7,0,0,0,0},
+{1,5,6,7,0,0,0,0},
+{0,1,5,6,7,0,0,0},
+{2,5,6,7,0,0,0,0},
+{0,2,5,6,7,0,0,0},
+{1,2,5,6,7,0,0,0},
+{0,1,2,5,6,7,0,0},
+{3,5,6,7,0,0,0,0},
+{0,3,5,6,7,0,0,0},
+{1,3,5,6,7,0,0,0},
+{0,1,3,5,6,7,0,0},
+{2,3,5,6,7,0,0,0},
+{0,2,3,5,6,7,0,0},
+{1,2,3,5,6,7,0,0},
+{0,1,2,3,5,6,7,0},
+{4,5,6,7,0,0,0,0},
+{0,4,5,6,7,0,0,0},
+{1,4,5,6,7,0,0,0},
+{0,1,4,5,6,7,0,0},
+{2,4,5,6,7,0,0,0},
+{0,2,4,5,6,7,0,0},
+{1,2,4,5,6,7,0,0},
+{0,1,2,4,5,6,7,0},
+{3,4,5,6,7,0,0,0},
+{0,3,4,5,6,7,0,0},
+{1,3,4,5,6,7,0,0},
+{0,1,3,4,5,6,7,0},
+{2,3,4,5,6,7,0,0},
+{0,2,3,4,5,6,7,0},
+{1,2,3,4,5,6,7,0},
+{0,1,2,3,4,5,6,7}
+};
+static const uint8_t napa_edge_cnt_lut[256] = {0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4,1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5,1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5,2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5,2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5,2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,4,5,5,6,5,6,6,7,5,6,6,7,6,7,7,8};
+
+__attribute__((target("popcnt"))) static NAPA_NOINLINE int label_row_pair_fallback_x86(
+    const label_context *ctx, int lw, int lh, int factor, int y, int n,
+    const uint64_t *up, const uint64_t *top, const uint64_t *bot, int words,
+    const row_link *prank, row_link *rank, uint64_t *mask, int32_t *prefix,
+    uint64_t *tmask, int32_t *tprefix, uint64_t *junction) {
+    napa_run *R = ctx->runs;
+    int32_t *P = ctx->parent;
+    const int start = n;
+    if (prank) boundary_windows(ctx, lw, lh, factor, up, top, words, y, junction);
+    index_edges(top, top, words, tmask, tprefix, 1);
+    n = runs_from_edges(tmask, lw, words, y, R, n);
+    for (int c = start; c < n; c++)
+        P[c] = prank ? join_above(ctx, c, c, &prank, junction) : c;
+    const int mid = n;
+    index_edges(bot, bot, words, mask, prefix, 1);
+    n = runs_from_edges(mask, lw, words, y + 1, R, n);
+    for (int b = mid; b < n; b++) {
+        label_indexed_run(ctx, lw, lh, factor, b, start, tmask, tprefix, 0, 1);
+        rank[b - mid] = (row_link){R[b].x0, R[b].x1, P[b]};
+    }
+    rank[n - mid] = (row_link){UINT16_MAX, UINT16_MAX, 0};
+    return n;
+}
+
+__attribute__((target("popcnt"))) static NAPA_NOINLINE int index_pair_x86_both(
+    const label_context *ctx, int lw, int lh, int factor, const uint64_t *up,
+    const uint64_t *top, const uint64_t *bot, int words, int y,
+    uint16_t *edges, uint64_t *ft, uint64_t *fb,
+    uint64_t *junction, uint64_t *mask, int32_t *prefix, int *top_runs) {
+    uint64_t carry = 0, ct = 0, cb = 0;
+    int count = 0, n_top = 0, boundary = 0;
+    const __m128i v8 = _mm_set1_epi16(8);
+    for (int w = 0; w < words; w++) {
+        const uint64_t t = top[w], b = bot[w], x = t | b;
+        if (!x) {
+            if (carry) {
+                edges[count++] = (uint16_t)(64 * w);
+                mask[w] = 1;
+            } else {
+                mask[w] = 0;
+            }
+            prefix[w] = count;
+            ft[w] = ct;
+            n_top += (int)ct;
+            fb[w] = cb;
+            carry = ct = cb = 0;
+            if (!(boundary & 2)) {
+                boundary = (int)(up[w] >> 63);
+                junction[w] = 0;
+            } else {
+                junction[w] = boundary_word(ctx, lw, lh, factor, up, top, w, y, &boundary);
+            }
+            continue;
+        }
+        const uint64_t diff = t ^ b;
+        if (diff) {
+            uint64_t diagonal = diff & (diff >> 1) & (t ^ (t >> 1));
+            if ((int64_t)diff < 0) {
+                const uint64_t t1 = top[w + 1] & 1, b1 = bot[w + 1] & 1;
+                diagonal |= ((t1 ^ b1) & ((t >> 63) ^ t1)) << 63;
+            }
+            if (diagonal) {
+                const uint64_t tp = t << 1 | (w ? top[w - 1] >> 63 : 0), t2 = t >> 2 | top[w + 1] << 62;
+                const uint64_t bp = b << 1 | (w ? bot[w - 1] >> 63 : 0), b2 = b >> 2 | bot[w + 1] << 62;
+                for (uint64_t d = diagonal & ((t & tp & b2) | (b & bp & t2)); d; d &= d - 1) {
+                    const int at = 64 * w + napa_ctz64(d);
+                    if (separate_bit_contact(ctx, lw, lh, factor, top, bot, at, y + 1, (int)(t >> (at & 63)) & 1)) return -1;
+                }
+            }
+        }
+        const uint64_t e = x ^ (x << 1 | carry);
+        carry = x >> 63;
+        mask[w] = e;
+        if (e) {
+            uint16_t *out = edges + count;
+            __m128i vbase = _mm_set1_epi16((short)(64 * w));
+            if ((uint32_t)e) {
+                uint32_t lo = (uint32_t)e;
+                for (int j = 0; j < 4; j++, lo >>= 8, vbase = _mm_add_epi16(vbase, v8)) {
+                    const unsigned byte = lo & 0xffu;
+                    _mm_storeu_si128((__m128i *)out, _mm_add_epi16(_mm_loadu_si128((const __m128i *)napa_edge_pos16_lut[byte]), vbase));
+                    out += napa_edge_cnt_lut[byte];
+                }
+            } else {
+                vbase = _mm_add_epi16(vbase, _mm_set1_epi16(32));
+            }
+            if (e >> 32) {
+                uint32_t hi = (uint32_t)(e >> 32);
+                for (int j = 0; j < 4; j++, hi >>= 8, vbase = _mm_add_epi16(vbase, v8)) {
+                    const unsigned byte = hi & 0xffu;
+                    _mm_storeu_si128((__m128i *)out, _mm_add_epi16(_mm_loadu_si128((const __m128i *)napa_edge_pos16_lut[byte]), vbase));
+                    out += napa_edge_cnt_lut[byte];
+                }
+            }
+            count = (int)(out - edges);
+        }
+        prefix[w] = count;
+        uint64_t sum = x + t, v = sum + ct;
+        ct = (uint64_t)((sum < x) | (v < sum));
+        ft[w] = v & ~x;
+        n_top += __builtin_popcountll(ft[w]);
+        sum = x + b, v = sum + cb;
+        cb = (uint64_t)((sum < x) | (v < sum));
+        fb[w] = v & ~x;
+        junction[w] = boundary_word(ctx, lw, lh, factor, up, top, w, y, &boundary);
+    }
+    mask[words] = 0;
+    prefix[words] = count;
+    ft[words] = ct, fb[words] = cb;
+    junction[words] = 0;
+    *top_runs = n_top + (int)ct;
+    return count;
+}
+
+__attribute__((target("popcnt"))) static NAPA_NOINLINE int label_row_pair_x86(
+    const label_context *ctx, int lw, int lh, int factor, int y, int has_bottom, int n,
+    const row_link *prank, row_link *rank,
+    uint64_t *mask, int32_t *prefix,
+    const uint64_t *pmask, const int32_t *pprefix,
+    uint64_t *scratch[3], int32_t *tprefix) {
+    napa_run *R = ctx->runs;
+    int32_t *P = ctx->parent;
+    const int words = (lw + 63) / 64, stride = words + 1;
+    const uint64_t *top = ctx->level_bits + (size_t)y * stride, *bot = top + stride;
+    const uint64_t *up = prank ? top - stride : NULL;
+    uint64_t *junction = ctx->scratch->row_bits, *ft = scratch[0], *fb = scratch[1];
+    uint16_t *edge = ctx->scratch->row_edges;
+    int top_runs;
+    int ne;
+    if (has_bottom && up) {
+        ne = index_pair_x86_both(ctx, lw, lh, factor, up, top, bot, words, y, edge, ft, fb, junction, mask, prefix, &top_runs);
+    } else {
+        ne = index_pair(ctx, lw, lh, factor, up, top, bot, has_bottom, words, y, edge, ft, fb, junction, &top_runs, 1);
+        if (ne >= 0) index_edges(top, has_bottom ? bot : top, words, mask, prefix, 1);
+    }
+    if (ne < 0) {
+        return label_row_pair_fallback_x86(ctx, lw, lh, factor, y, n, up, top, bot, words,
+                                           prank, rank, mask, prefix, scratch[2], tprefix, junction);
+    }
+    const row_link *above = prank;
+    int bottom_slot = n + top_runs;
+    if (ne & 1) edge[ne++] = (uint16_t)lw;
+    const uint16_t y16 = (uint16_t)y;
+    const uint64_t y_high = (uint64_t)y16 << 32;
+    const uint64_t y_top_high = y_high | (UINT64_C(1) << 48);
+    if (!prank) {
+        for (int k = 0; k < ne; k += 2) {
+            uint32_t pair_e;
+            memcpy(&pair_e, edge + k, 4);
+            const uint32_t span = pair_e - 0x00010000u;
+            const int end = (int)(pair_e >> 16);
+            const int top_bit = (int)((ft[end >> 6] >> (end & 63)) & 1);
+            const int bottom_bit = (int)((fb[end >> 6] >> (end & 63)) & 1);
+            const int id = top_bit ? n++ : bottom_slot++;
+            const uint64_t r64 = (uint64_t)span | y_high | ((uint64_t)(top_bit | (bottom_bit << 1)) << 48);
+            const uint64_t lk64 = (uint64_t)span | ((uint64_t)(uint32_t)id << 32);
+            memcpy(&R[id], &r64, 8);
+            P[id] = id;
+            memcpy(&rank[k >> 1], &lk64, 8);
+        }
+    } else {
+        for (int k = 0; k < ne; k += 2) {
+            uint32_t pair_e;
+            memcpy(&pair_e, edge + k, 4);
+            const uint32_t span = pair_e - 0x00010000u;
+            const int x0 = (int)(pair_e & 0xffffu), end = (int)(pair_e >> 16);
+            const int top_bit = (int)((ft[end >> 6] >> (end & 63)) & 1);
+            const int bottom_bit = (int)((fb[end >> 6] >> (end & 63)) & 1);
+            if (!top_bit) {
+                const int id = bottom_slot++;
+                const uint64_t r64 = (uint64_t)span | y_high | ((uint64_t)bottom_bit << 49);
+                const uint64_t lk64 = (uint64_t)span | ((uint64_t)(uint32_t)id << 32);
+                memcpy(&R[id], &r64, 8);
+                P[id] = id;
+                memcpy(&rank[k >> 1], &lk64, 8);
+                continue;
+            }
+            const int id = n++;
+            const uint64_t r64 = (uint64_t)span | y_top_high | ((uint64_t)bottom_bit << 49);
+            memcpy(&R[id], &r64, 8);
+            int parent = id;
+            if (bits_any(junction, x0, end)) {
+                const row_link *link = above + (edges_before(pmask, pprefix, x0, 1) >> 1);
+                if (link[1].x0 > end) {
+                    parent = link->parent;
+                } else {
+                    const int x1 = end - 1;
+                    const row_link *cur = link;
+                    for (; cur->x0 <= end; cur++) {
+                        if (cur->parent == parent) continue;
+                        int lo = cur->x0 > x0 ? cur->x0 : x0;
+                        int hi = (cur->x1 < x1 ? cur->x1 : x1) + 1;
+                        if (!bits_any(junction, lo, hi)) continue;
+                        if (parent == id) parent = cur->parent;
+                        else union_roots(P, parent, cur->parent);
+                    }
+                }
+            }
+            P[id] = parent;
+            const uint64_t lk64 = (uint64_t)span | ((uint64_t)(uint32_t)parent << 32);
+            memcpy(&rank[k >> 1], &lk64, 8);
+        }
+    }
+    rank[ne >> 1] = (row_link){UINT16_MAX, UINT16_MAX, 0};
+    return bottom_slot;
+}
+
+#if !defined(_MSC_VER)
+__attribute__((target("popcnt,bmi2"))) static NAPA_NOINLINE int index_pair_x86_both_bmi2(
+    const label_context *ctx, int lw, int lh, int factor, const uint64_t *up,
+    const uint64_t *top, const uint64_t *bot, int words, int y,
+    uint16_t *edges, uint64_t *ft, uint64_t *fb,
+    uint64_t *junction, uint64_t *mask, int32_t *prefix, int *top_runs) {
+    uint64_t carry = 0, ct = 0, cb = 0;
+    int count = 0, n_top = 0, boundary = 0;
+    const __m128i v8 = _mm_set1_epi16(8);
+    for (int w = 0; w < words; w++) {
+        const uint64_t t = top[w], b = bot[w], x = t | b;
+        if (!x) {
+            if (carry) {
+                edges[count++] = (uint16_t)(64 * w);
+                mask[w] = 1;
+            } else {
+                mask[w] = 0;
+            }
+            prefix[w] = count;
+            ft[w] = ct;
+            n_top += (int)ct;
+            fb[w] = cb;
+            carry = ct = cb = 0;
+            if (!(boundary & 2)) {
+                boundary = (int)(up[w] >> 63);
+                junction[w] = 0;
+            } else {
+                junction[w] = boundary_word(ctx, lw, lh, factor, up, top, w, y, &boundary);
+            }
+            continue;
+        }
+        const uint64_t diff = t ^ b;
+        if (diff) {
+            uint64_t diagonal = diff & (diff >> 1) & (t ^ (t >> 1));
+            if ((int64_t)diff < 0) {
+                const uint64_t t1 = top[w + 1] & 1, b1 = bot[w + 1] & 1;
+                diagonal |= ((t1 ^ b1) & ((t >> 63) ^ t1)) << 63;
+            }
+            if (diagonal) {
+                const uint64_t tp = t << 1 | (w ? top[w - 1] >> 63 : 0), t2 = t >> 2 | top[w + 1] << 62;
+                const uint64_t bp = b << 1 | (w ? bot[w - 1] >> 63 : 0), b2 = b >> 2 | bot[w + 1] << 62;
+                for (uint64_t d = diagonal & ((t & tp & b2) | (b & bp & t2)); d; d &= d - 1) {
+                    const int at = 64 * w + napa_ctz64(d);
+                    if (separate_bit_contact(ctx, lw, lh, factor, top, bot, at, y + 1, (int)(t >> (at & 63)) & 1)) return -1;
+                }
+            }
+        }
+        const uint64_t e = x ^ (x << 1 | carry);
+        carry = x >> 63;
+        mask[w] = e;
+        if (e) {
+            uint16_t *out = edges + count;
+            __m128i vbase = _mm_set1_epi16((short)(64 * w));
+            if ((uint32_t)e) {
+                uint32_t lo = (uint32_t)e;
+                for (int j = 0; j < 4; j++, lo >>= 8, vbase = _mm_add_epi16(vbase, v8)) {
+                    const unsigned byte = lo & 0xffu;
+                    _mm_storeu_si128((__m128i *)out, _mm_add_epi16(_mm_loadu_si128((const __m128i *)napa_edge_pos16_lut[byte]), vbase));
+                    out += napa_edge_cnt_lut[byte];
+                }
+            } else {
+                vbase = _mm_add_epi16(vbase, _mm_set1_epi16(32));
+            }
+            if (e >> 32) {
+                uint32_t hi = (uint32_t)(e >> 32);
+                for (int j = 0; j < 4; j++, hi >>= 8, vbase = _mm_add_epi16(vbase, v8)) {
+                    const unsigned byte = hi & 0xffu;
+                    _mm_storeu_si128((__m128i *)out, _mm_add_epi16(_mm_loadu_si128((const __m128i *)napa_edge_pos16_lut[byte]), vbase));
+                    out += napa_edge_cnt_lut[byte];
+                }
+            }
+            count = (int)(out - edges);
+        }
+        prefix[w] = count;
+        uint64_t sum = x + t, v = sum + ct;
+        ct = (uint64_t)((sum < x) | (v < sum));
+        ft[w] = v & ~x;
+        n_top += __builtin_popcountll(ft[w]);
+        sum = x + b, v = sum + cb;
+        cb = (uint64_t)((sum < x) | (v < sum));
+        fb[w] = v & ~x;
+        junction[w] = boundary_word(ctx, lw, lh, factor, up, top, w, y, &boundary);
+    }
+    mask[words] = 0;
+    prefix[words] = count;
+    ft[words] = ct, fb[words] = cb;
+    junction[words] = 0;
+    *top_runs = n_top + (int)ct;
+    return count;
+}
+
+__attribute__((target("popcnt,bmi2"))) static NAPA_NOINLINE int label_row_pair_x86_bmi2(
+    const label_context *ctx, int lw, int lh, int factor, int y, int has_bottom, int n,
+    const row_link *prank, row_link *rank,
+    uint64_t *mask, int32_t *prefix,
+    const uint64_t *pmask, const int32_t *pprefix,
+    uint64_t *scratch[3], int32_t *tprefix) {
+    napa_run *R = ctx->runs;
+    int32_t *P = ctx->parent;
+    const int words = (lw + 63) / 64, stride = words + 1;
+    const uint64_t *top = ctx->level_bits + (size_t)y * stride, *bot = top + stride;
+    const uint64_t *up = prank ? top - stride : NULL;
+    uint64_t *junction = ctx->scratch->row_bits, *ft = scratch[0], *fb = scratch[1];
+    uint16_t *edge = ctx->scratch->row_edges;
+    int top_runs;
+    int ne;
+    if (has_bottom && up) {
+        ne = index_pair_x86_both_bmi2(ctx, lw, lh, factor, up, top, bot, words, y, edge, ft, fb, junction, mask, prefix, &top_runs);
+    } else {
+        ne = index_pair(ctx, lw, lh, factor, up, top, bot, has_bottom, words, y, edge, ft, fb, junction, &top_runs, 1);
+        if (ne >= 0) index_edges(top, has_bottom ? bot : top, words, mask, prefix, 1);
+    }
+    if (ne < 0) {
+        return label_row_pair_fallback_x86(ctx, lw, lh, factor, y, n, up, top, bot, words,
+                                           prank, rank, mask, prefix, scratch[2], tprefix, junction);
+    }
+    const row_link *above = prank;
+    int bottom_slot = n + top_runs;
+    if (ne & 1) edge[ne++] = (uint16_t)lw;
+    const uint16_t y16 = (uint16_t)y;
+    const uint64_t y_high = (uint64_t)y16 << 32;
+    const uint64_t y_top_high = y_high | (UINT64_C(1) << 48);
+    if (!prank) {
+        for (int k = 0; k < ne; k += 2) {
+            uint32_t pair_e;
+            memcpy(&pair_e, edge + k, 4);
+            const uint32_t span = pair_e - 0x00010000u;
+            const int end = (int)(pair_e >> 16);
+            const int top_bit = (int)((ft[end >> 6] >> (end & 63)) & 1);
+            const int bottom_bit = (int)((fb[end >> 6] >> (end & 63)) & 1);
+            const int id = top_bit ? n++ : bottom_slot++;
+            const uint64_t r64 = (uint64_t)span | y_high | ((uint64_t)(top_bit | (bottom_bit << 1)) << 48);
+            const uint64_t lk64 = (uint64_t)span | ((uint64_t)(uint32_t)id << 32);
+            memcpy(&R[id], &r64, 8);
+            P[id] = id;
+            memcpy(&rank[k >> 1], &lk64, 8);
+        }
+    } else {
+        for (int k = 0; k < ne; k += 2) {
+            uint32_t pair_e;
+            memcpy(&pair_e, edge + k, 4);
+            const uint32_t span = pair_e - 0x00010000u;
+            const int x0 = (int)(pair_e & 0xffffu), end = (int)(pair_e >> 16);
+            const int top_bit = (int)((ft[end >> 6] >> (end & 63)) & 1);
+            const int bottom_bit = (int)((fb[end >> 6] >> (end & 63)) & 1);
+            if (!top_bit) {
+                const int id = bottom_slot++;
+                const uint64_t r64 = (uint64_t)span | y_high | ((uint64_t)bottom_bit << 49);
+                const uint64_t lk64 = (uint64_t)span | ((uint64_t)(uint32_t)id << 32);
+                memcpy(&R[id], &r64, 8);
+                P[id] = id;
+                memcpy(&rank[k >> 1], &lk64, 8);
+                continue;
+            }
+            const int id = n++;
+            const uint64_t r64 = (uint64_t)span | y_top_high | ((uint64_t)bottom_bit << 49);
+            memcpy(&R[id], &r64, 8);
+            int parent = id;
+            if (bits_any(junction, x0, end)) {
+                const row_link *link = above + (edges_before(pmask, pprefix, x0, 1) >> 1);
+                if (link[1].x0 > end) {
+                    parent = link->parent;
+                } else {
+                    const int x1 = end - 1;
+                    const row_link *cur = link;
+                    for (; cur->x0 <= end; cur++) {
+                        if (cur->parent == parent) continue;
+                        int lo = cur->x0 > x0 ? cur->x0 : x0;
+                        int hi = (cur->x1 < x1 ? cur->x1 : x1) + 1;
+                        if (!bits_any(junction, lo, hi)) continue;
+                        if (parent == id) parent = cur->parent;
+                        else union_roots(P, parent, cur->parent);
+                    }
+                }
+            }
+            P[id] = parent;
+            const uint64_t lk64 = (uint64_t)span | ((uint64_t)(uint32_t)parent << 32);
+            memcpy(&rank[k >> 1], &lk64, 8);
+        }
+    }
+    rank[ne >> 1] = (row_link){UINT16_MAX, UINT16_MAX, 0};
+    return bottom_slot;
+}
+#endif
+#endif
 
 /* Join the first pair of a band (threshold_banded), whose runs are c..end - 1 and whose top row y is even, to
  * the pair above it (top row y - 2), the last of the band before, whose runs end at c. That pair's touchable
@@ -3660,6 +4732,26 @@ static NAPA_FORCE_INLINE uint64x2_t quiet_pair_sums(int16x8_t sums) {
 }
 #endif
 
+#ifdef NAPA_SSE2
+/* Four adjacent 8-pixel strips, four mixed differences per strip. */
+static inline __m128i quiet_strip_four(const uint8_t *a, const uint8_t *b) {
+    const __m128i low = _mm_set1_epi16(255), one = _mm_set1_epi16(1);
+    __m128i sums[2];
+    for (int j = 0; j < 2; j++) {
+        __m128i t = _mm_loadu_si128((const __m128i *)(a + 16 * j));
+        __m128i u = _mm_loadu_si128((const __m128i *)(b + 16 * j));
+        __m128i even = _mm_sub_epi16(_mm_and_si128(t, low), _mm_and_si128(u, low));
+        __m128i odd = _mm_sub_epi16(_mm_srli_epi16(t, 8), _mm_srli_epi16(u, 8));
+        __m128i diff = _mm_sub_epi16(even, odd);
+        sums[j] = _mm_madd_epi16(_mm_max_epi16(diff, _mm_sub_epi16(_mm_setzero_si128(), diff)), one);
+    }
+    return _mm_add_epi32(_mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(sums[0]), _mm_castsi128_ps(sums[1]),
+                                                          _MM_SHUFFLE(2, 0, 2, 0))),
+                         _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(sums[0]), _mm_castsi128_ps(sums[1]),
+                                                          _MM_SHUFFLE(3, 1, 3, 1))));
+}
+#endif
+
 /* A moderately noisy patch can support the 24 px activation threshold. The
  * 12 px threshold needs a quieter patch to avoid shrinking a faint border. */
 enum { QUIET_TILE = 1, QUIET_HALF = 2 };
@@ -3700,6 +4792,29 @@ static NAPA_NOINLINE int native_quiet_row(const image_view *src, int ty, int tw,
         quiet[tx] = quiet_patch(left, (unsigned)vgetq_lane_u64(total, 0), strip_limit, patch_limit, half_budget);
         quiet[tx + 1] = quiet_patch(right, (unsigned)vgetq_lane_u64(total, 1), strip_limit, patch_limit, half_budget);
         any |= quiet[tx] | quiet[tx + 1];
+    }
+#elif defined(NAPA_SSE2)
+    const __m128i strip = _mm_set1_epi32((int)strip_limit), patch = _mm_set1_epi32((int)patch_limit);
+    const __m128i half_strip = _mm_set1_epi32((int)quiet_strip_limit(half_budget));
+    const __m128i half_patch = _mm_set1_epi32((int)(16 * half_budget));
+    for (; tx + 4 <= whole; tx += 4) {
+        const uint8_t *a = row + 8 * tx;
+        __m128i first = quiet_strip_four(a, a + src->stride);
+        __m128i loud = _mm_cmpgt_epi32(first, strip);
+        if (_mm_movemask_epi8(loud) == 0xffff) continue;
+        __m128i total = first;
+        for (int j = 2; j < 8; j += 2) {
+            const uint8_t *p = a + (size_t)j * src->stride;
+            total = _mm_add_epi32(total, quiet_strip_four(p, p + src->stride));
+        }
+        loud = _mm_or_si128(loud, _mm_cmpgt_epi32(total, patch));
+        __m128i half_loud = _mm_or_si128(_mm_cmpgt_epi32(first, half_strip), _mm_cmpgt_epi32(total, half_patch));
+        __m128i flags = _mm_andnot_si128(loud, _mm_or_si128(_mm_set1_epi32(QUIET_TILE),
+                                                _mm_andnot_si128(half_loud, _mm_set1_epi32(QUIET_HALF))));
+        flags = _mm_packs_epi32(flags, flags);
+        int result = _mm_cvtsi128_si32(_mm_packus_epi16(flags, flags));
+        memcpy(quiet + tx, &result, 4);
+        any |= result;
     }
 #endif
     for (; tx < whole; tx++) {
@@ -3856,8 +4971,16 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
         }
         uint8_t any = 0, high_floor = 0;
         if (!shadow) {
+#ifdef NAPA_SSSE3_DISPATCH
+            const unsigned flags_t = ctx->ssse3
+                ? tile_row_threshold_plain_ssse3(lo_up, lo_mid, lo_dn, hi_up, hi_mid, hi_dn,
+                                                 tile_floors, tt, tw, contrast_min, rfloor)
+                : tile_row_threshold_plain(lo_up, lo_mid, lo_dn, hi_up, hi_mid, hi_dn,
+                                           tile_floors, tt, tw, contrast_min, rfloor);
+#else
             const unsigned flags_t = tile_row_threshold_plain(lo_up, lo_mid, lo_dn, hi_up, hi_mid, hi_dn,
                                                               tile_floors, tt, tw, contrast_min, rfloor);
+#endif
             any = (uint8_t)(flags_t & 1u);
             high_floor = (uint8_t)((flags_t >> 1) & 1u);
         } else {
@@ -3901,6 +5024,13 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
             const int m0 = r0 & 7;
             const int m1 = (has_two ? r0 + 1 : r0) & 7;
             const int d = (r0 + 2 < hh2 ? r0 + 2 : has_two ? r0 + 1 : r0) & 7;
+#ifdef NAPA_SSSE3_DISPATCH
+            if (ctx->ssse3)
+                half_rows_threshold_ssse3(hmin + u * hs, hmin + m0 * hs, hmin + m1 * hs, hmin + d * hs,
+                                          hmax + u * hs, hmax + m0 * hs, hmax + m1 * hs, hmax + d * hs,
+                                          tt, half_floors, hthr, hthr + hs, hw2, has_two, contrast_min, ctx->limit_half_cap);
+            else
+#endif
             half_rows_threshold(hmin + u * hs, hmin + m0 * hs, hmin + m1 * hs, hmin + d * hs,
                                 hmax + u * hs, hmax + m0 * hs, hmax + m1 * hs, hmax + d * hs,
                                 tt, half_floors, hthr, hthr + hs, hw2, has_two, contrast_min, ctx->limit_half_cap);
@@ -3934,6 +5064,20 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                 }
                 row_link *rank = ctx->scratch->pair_rank + (size_t)side * (lw / 2 + 2);
                 const row_link *prank = prev_y == y - 1 ? ctx->scratch->pair_rank + (size_t)(side ^ 1) * (lw / 2 + 2) : NULL;
+#ifdef NAPA_SSSE3_DISPATCH
+                if (hw) {
+#if !defined(_MSC_VER)
+                    if (ctx->popcnt & 2)
+                        n = label_row_pair_x86_bmi2(ctx, lw, lh, factor, y, has_bottom, n, prank, rank,
+                                                    masks[side], prefixes[side], masks[side ^ 1], prefixes[side ^ 1],
+                                                    pair_scratch, prefixes[2]);
+                    else
+#endif
+                        n = label_row_pair_x86(ctx, lw, lh, factor, y, has_bottom, n, prank, rank,
+                                               masks[side], prefixes[side], masks[side ^ 1], prefixes[side ^ 1],
+                                               pair_scratch, prefixes[2]);
+                } else
+#endif
                 n = label_row_pair(ctx, lw, lh, factor, y, has_bottom, n, prank, rank,
                                    masks[side], prefixes[side], pair_scratch, prefixes[2], hw);
                 prev_y = y + has_bottom;
@@ -4259,7 +5403,8 @@ enum { INITIAL_PROFILE_POINTS = 11, REFINEMENT_PROFILE_POINTS = 15 };
 
 /* Bilinear profiles at 16.16 positions, returned at 40.24 precision. The caller checks image bounds and pads
  * prof to a multiple of four: the SIMD path writes all four lanes of the final group, even past K. */
-#if defined(NAPA_LINUX_AARCH64) && defined(__GNUC__) && !defined(__clang__)
+#if defined(NAPA_SSE2) || (defined(NAPA_LINUX_AARCH64) && defined(__GNUC__) && !defined(__clang__)) || \
+    (defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64)))
 #define NAPA_PROFILE_INLINE NAPA_FORCE_INLINE
 #else
 #define NAPA_PROFILE_INLINE
@@ -4287,8 +5432,13 @@ static NAPA_PROFILE_INLINE void profile_fixed(const uint8_t *img, int stride, in
         __m128i fx = _mm_srli_epi32(_mm_slli_epi32(px, 16), 20), fy = _mm_srli_epi32(_mm_slli_epi32(py, 16), 20);
         __m128i wx = _mm_or_si128(_mm_sub_epi32(one, fx), _mm_slli_epi32(fx, 16));
         __m128i wy = _mm_or_si128(_mm_sub_epi32(one, fy), _mm_slli_epi32(fy, 16));
+#if defined(__x86_64__) || defined(_M_X64)
+        __m128i top = _mm_madd_epi16(_mm_unpacklo_epi8(_mm_cvtsi64_si128((int64_t)u), zero), wx);
+        __m128i bot = _mm_madd_epi16(_mm_unpacklo_epi8(_mm_cvtsi64_si128((int64_t)d), zero), wx);
+#else
         __m128i top = _mm_madd_epi16(_mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)&u), zero), wx);
         __m128i bot = _mm_madd_epi16(_mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)&d), zero), wx);
+#endif
         __m128i lo = _mm_or_si128(_mm_and_si128(top, low15), _mm_slli_epi32(_mm_and_si128(bot, low15), 16));
         __m128i hi = _mm_or_si128(_mm_srli_epi32(top, 15), _mm_slli_epi32(_mm_srli_epi32(bot, 15), 16));
         __m128i v = _mm_add_epi32(_mm_slli_epi32(_mm_madd_epi16(hi, wy), 15), _mm_madd_epi16(lo, wy));
@@ -4325,6 +5475,34 @@ static NAPA_PROFILE_INLINE void profile_fixed(const uint8_t *img, int stride, in
         /* top*4096 + diff*fy lies in [0, 255<<24]. Its low word is the exact result. */
         vst1q_u32(prof + j, vreinterpretq_u32_s32(vmlaq_s32(vshlq_n_s32(top, 12), diff, fy)));
     }
+#elif defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    if (K <= 16) {
+        int32_t t0[16], td[16], b0[16], bd[16], fxs[16], fys[16];
+        for (int j = 0; j < K; j++, fxp += ixp, fyp += iyp) {
+            const uint8_t *q = img + (size_t)(fyp >> 16) * stride + (fxp >> 16);
+            uint16_t a, b;
+            memcpy(&a, q, 2), memcpy(&b, q + stride, 2);
+            const int32_t a0 = a & 255, b0v = b & 255;
+            t0[j] = a0, td[j] = (a >> 8) - a0;
+            b0[j] = b0v, bd[j] = (b >> 8) - b0v;
+            fxs[j] = (fxp >> 4) & 4095;
+            fys[j] = (fyp >> 4) & 4095;
+        }
+        for (int j = 0; j < K; j++) {
+            const int32_t top = (t0[j] << 12) + td[j] * fxs[j];
+            const int32_t bot = (b0[j] << 12) + bd[j] * fxs[j];
+            prof[j] = ((uint32_t)top << 12) + (uint32_t)(bot - top) * (uint32_t)fys[j];
+        }
+        return;
+    }
+    for (int j = 0; j < K; j++, fxp += ixp, fyp += iyp) {
+        int x0 = fxp >> 16, y0 = fyp >> 16;
+        int32_t fx = (fxp >> 4) & 4095, fy = (fyp >> 4) & 4095;
+        const uint8_t *q = img + (size_t)y0 * stride + x0;
+        int32_t top = (q[0] << 12) + (q[1] - q[0]) * fx;
+        int32_t bot = (q[stride] << 12) + ((q + stride)[1] - q[stride]) * fx;
+        prof[j] = ((uint32_t)top << 12) + (uint32_t)(bot - top) * (uint32_t)fy;
+    }
 #else
     for (int j = 0; j < K; j++, fxp += ixp, fyp += iyp) {
         int x0 = fxp >> 16, y0 = fyp >> 16;
@@ -4337,8 +5515,54 @@ static NAPA_PROFILE_INLINE void profile_fixed(const uint8_t *img, int stride, in
 #endif
 }
 
-#if defined(NAPA_LINUX_AARCH64) && defined(__GNUC__) && !defined(__clang__)
+#if defined(NAPA_SSE2) || (defined(NAPA_LINUX_AARCH64) && defined(__GNUC__) && !defined(__clang__)) || \
+    (defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64)))
 /* Keep both lengths specialized without spilling the surrounding fit state. */
+#if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER) && defined(__x86_64__)
+__attribute__((target("sse4.1")))
+static NAPA_FORCE_INLINE void profile_fixed_sse41_impl(const uint8_t *img, int stride, int32_t fxp, int32_t fyp,
+                                                       int32_t ixp, int32_t iyp, int K, uint32_t *prof) {
+    const __m128i zero = _mm_setzero_si128(), one = _mm_set1_epi32(4096);
+    const uint8_t *ptrs[16];
+    int32_t cx = fxp, cy = fyp;
+    for (int j = 0; j < K; j++, cx += ixp, cy += iyp)
+        ptrs[j] = img + (size_t)(cy >> 16) * stride + (cx >> 16);
+    __m128i px = _mm_add_epi32(_mm_set1_epi32(fxp), _mm_setr_epi32(0, ixp, 2 * ixp, 3 * ixp));
+    __m128i py = _mm_add_epi32(_mm_set1_epi32(fyp), _mm_setr_epi32(0, iyp, 2 * iyp, 3 * iyp));
+    const __m128i px4 = _mm_set1_epi32(4 * ixp), py4 = _mm_set1_epi32(4 * iyp);
+    for (int g = 0; g < K; g += 4, px = _mm_add_epi32(px, px4), py = _mm_add_epi32(py, py4)) {
+        uint16_t a0 = 0, a1 = 0, a2 = 0, a3 = 0, b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+        if (g + 4 <= K) {
+            memcpy(&a0, ptrs[g], 2), memcpy(&b0, ptrs[g] + stride, 2);
+            memcpy(&a1, ptrs[g + 1], 2), memcpy(&b1, ptrs[g + 1] + stride, 2);
+            memcpy(&a2, ptrs[g + 2], 2), memcpy(&b2, ptrs[g + 2] + stride, 2);
+            memcpy(&a3, ptrs[g + 3], 2), memcpy(&b3, ptrs[g + 3] + stride, 2);
+        } else {
+            memcpy(&a0, ptrs[g], 2), memcpy(&b0, ptrs[g] + stride, 2);
+            if (g + 1 < K) memcpy(&a1, ptrs[g + 1], 2), memcpy(&b1, ptrs[g + 1] + stride, 2);
+            if (g + 2 < K) memcpy(&a2, ptrs[g + 2], 2), memcpy(&b2, ptrs[g + 2] + stride, 2);
+        }
+        uint64_t u = ((uint64_t)a0 | ((uint64_t)a1 << 16)) | (((uint64_t)a2 | ((uint64_t)a3 << 16)) << 32);
+        uint64_t d = ((uint64_t)b0 | ((uint64_t)b1 << 16)) | (((uint64_t)b2 | ((uint64_t)b3 << 16)) << 32);
+        __m128i fx = _mm_srli_epi32(_mm_slli_epi32(px, 16), 20), fy = _mm_srli_epi32(_mm_slli_epi32(py, 16), 20);
+        __m128i wx = _mm_or_si128(_mm_sub_epi32(one, fx), _mm_slli_epi32(fx, 16));
+        __m128i top = _mm_madd_epi16(_mm_unpacklo_epi8(_mm_cvtsi64_si128((int64_t)u), zero), wx);
+        __m128i bot = _mm_madd_epi16(_mm_unpacklo_epi8(_mm_cvtsi64_si128((int64_t)d), zero), wx);
+        /* Modulo-2^32 sum equals top*(4096-fy) + bot*fy, which lies in [0, 255*2^24] < 2^32. */
+        __m128i v = _mm_add_epi32(_mm_slli_epi32(top, 12), _mm_mullo_epi32(_mm_sub_epi32(bot, top), fy));
+        _mm_storeu_si128((__m128i *)(prof + g), v);
+    }
+}
+__attribute__((target("sse4.1")))
+static NAPA_NOINLINE void profile_fixed_sse41(const uint8_t *img, int stride, int32_t x, int32_t y,
+                                              int32_t dx, int32_t dy, int count, uint32_t *prof) {
+    if (count == INITIAL_PROFILE_POINTS)
+        profile_fixed_sse41_impl(img, stride, x, y, dx, dy, INITIAL_PROFILE_POINTS, prof);
+    else if (count == REFINEMENT_PROFILE_POINTS)
+        profile_fixed_sse41_impl(img, stride, x, y, dx, dy, REFINEMENT_PROFILE_POINTS, prof);
+    else profile_fixed(img, stride, x, y, dx, dy, count, prof);
+}
+#endif
 static NAPA_NOINLINE void profile_fixed_at_edge(const uint8_t *img, int stride, int32_t x, int32_t y,
                                                 int32_t dx, int32_t dy, int count, uint32_t *prof) {
     if (count == INITIAL_PROFILE_POINTS)
@@ -4438,8 +5662,16 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
             my += wt[i] * py[i];
         }
         if (sw <= 0) return 0;
+#ifdef NAPA_SSE2
+        {
+            __m128d mm = _mm_div_pd(_mm_set_pd(my, mx), _mm_set1_pd(sw));
+            mx = _mm_cvtsd_f64(mm);
+            my = _mm_cvtsd_f64(_mm_unpackhi_pd(mm, mm));
+        }
+#else
         mx /= sw;
         my /= sw;
+#endif
         double sxx = 0, syy = 0, sxy = 0;
         for (int i = 0; i < good; i++) {
             double qx = px[i] - mx, qy = py[i] - my;
@@ -4465,6 +5697,30 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
         (*dx) = ct;
         (*dy) = st;
         if (pass == 0) {
+#if defined(NAPA_SSE2) || (defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64)))
+            const double lim = 1.0 + 0.1 * reach, ndy = -(*dy), ddx = *dx;
+            uint8_t keep[NAPA_SIDE_SAMPLES];
+            int kept = 0;
+            for (int i = 0; i < good; i++) {
+                double dist = fabs((px[i] - mx) * ndy + (py[i] - my) * ddx);
+                uint8_t ok = (uint8_t)(dist <= lim);
+                if (i < NAPA_SIDE_SAMPLES) keep[i] = ok;
+                kept += ok;
+            }
+            /* Keep the original fit and samples unless enough inliers support a refit. */
+            if (kept == good || kept < 3 || 2 * kept < good) break;
+            kept = 0;
+            for (int i = 0; i < good; i++) {
+                int ok = i < NAPA_SIDE_SAMPLES ? keep[i] : fabs((px[i] - mx) * ndy + (py[i] - my) * ddx) <= lim;
+                if (ok) {
+                    px[kept] = px[i];
+                    py[kept] = py[i];
+                    wt[kept] = wt[i];
+                    kept++;
+                }
+            }
+            good = kept;
+#else
             int kept = 0;
             for (int i = 0; i < good; i++) {
                 double dist = fabs((px[i] - mx) * (-(*dy)) + (py[i] - my) * (*dx));
@@ -4483,6 +5739,7 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
                 }
             }
             good = kept;
+#endif
         }
     }
     return 1;
@@ -5341,6 +6598,85 @@ static int observed_profile_edge(const image_view *im, const uint32_t *prof, int
  * gradient-strength gate applies to the fitted amplitude too. The original
  * gradient-lobe centroid still supplies the subpixel location. */
 static int initial_plateau_peak(const uint32_t *prof, int K, double min_drop) {
+#ifdef NAPA_SSE2
+    if (K == 11) {
+        /* 5 symmetric pairs (1,10), (2,9), (3,8), (4,7), (5,6) share denoms {10,18,24,28,30}.
+         * Since drops are exact integers < 2^40, the larger drop strictly wins within each pair
+         * (smaller index on tie), cutting divisions from 5 unconditional divpd to at most 3. */
+        double b[11];
+        int64_t sum = 0;
+        for (int j = 0; j < 11; j++) b[j] = (double)sum, sum += prof[j];
+        const __m128d zero = _mm_setzero_pd(), total = _mm_set1_pd((double)sum), k11 = _mm_set1_pd(11.0);
+        const __m128d least = _mm_set1_pd(min_drop);
+        const __m128d d_lo0 = _mm_sub_pd(_mm_mul_pd(_mm_loadu_pd(b + 1), k11), _mm_mul_pd(total, _mm_set_pd(2.0, 1.0)));
+        const __m128d d_hi0 = _mm_sub_pd(_mm_mul_pd(_mm_set_pd(b[9], b[10]), k11), _mm_mul_pd(total, _mm_set_pd(9.0, 10.0)));
+        const __m128d d_lo1 = _mm_sub_pd(_mm_mul_pd(_mm_loadu_pd(b + 3), k11), _mm_mul_pd(total, _mm_set_pd(4.0, 3.0)));
+        const __m128d d_hi1 = _mm_sub_pd(_mm_mul_pd(_mm_set_pd(b[7], b[8]), k11), _mm_mul_pd(total, _mm_set_pd(7.0, 8.0)));
+        const __m128d d_lo2 = _mm_sub_pd(_mm_mul_pd(_mm_set_sd(b[5]), k11), _mm_mul_pd(total, _mm_set_sd(5.0)));
+        const __m128d d_hi2 = _mm_sub_pd(_mm_mul_pd(_mm_set_sd(b[6]), k11), _mm_mul_pd(total, _mm_set_sd(6.0)));
+        const __m128d p0 = _mm_set_pd(18.0, 10.0), p1 = _mm_set_pd(28.0, 24.0), p2 = _mm_set_pd(1.0, 30.0);
+        const __m128d dm0 = _mm_max_pd(d_lo0, d_hi0), dm1 = _mm_max_pd(d_lo1, d_hi1), dm2 = _mm_max_pd(d_lo2, d_hi2);
+        const __m128d k0 = _mm_andnot_pd(_mm_cmplt_pd(dm0, _mm_mul_pd(least, p0)), _mm_cmpgt_pd(dm0, zero));
+        const __m128d k1 = _mm_andnot_pd(_mm_cmplt_pd(dm1, _mm_mul_pd(least, p1)), _mm_cmpgt_pd(dm1, zero));
+        const __m128d k2 = _mm_andnot_pd(_mm_cmplt_pd(dm2, _mm_mul_pd(least, p2)), _mm_cmpgt_pd(dm2, zero));
+        const int m0 = _mm_movemask_pd(k0), m1 = _mm_movemask_pd(k1), m2 = _mm_movemask_pd(k2) & 1;
+        if (!(m0 | m1 | m2)) return -1;
+        const __m128d s0 = m0 ? _mm_and_pd(k0, _mm_div_pd(_mm_mul_pd(dm0, dm0), p0)) : zero;
+        const __m128d s1 = m1 ? _mm_and_pd(k1, _mm_div_pd(_mm_mul_pd(dm1, dm1), p1)) : zero;
+        const __m128d s2 = m2 ? _mm_and_pd(k2, _mm_div_sd(_mm_mul_sd(dm2, dm2), p2)) : zero;
+        __m128d best = _mm_max_pd(_mm_max_pd(s0, s1), s2);
+        best = _mm_max_pd(best, _mm_unpackhi_pd(best, best));
+        best = _mm_unpacklo_pd(best, best);
+        unsigned ties = 0;
+        const int w0 = _mm_movemask_pd(_mm_cmpeq_pd(s0, best));
+        const int w1 = _mm_movemask_pd(_mm_cmpeq_pd(s1, best));
+        const int w2 = _mm_movemask_pd(_mm_cmpeq_pd(s2, best)) & 1;
+        if (w0) {
+            const int hi = _mm_movemask_pd(_mm_cmpgt_pd(d_hi0, d_lo0));
+            if (w0 & 1) ties |= 1u << ((hi & 1) ? 10 : 1);
+            if (w0 & 2) ties |= 1u << ((hi & 2) ? 9 : 2);
+        }
+        if (w1) {
+            const int hi = _mm_movemask_pd(_mm_cmpgt_pd(d_hi1, d_lo1));
+            if (w1 & 1) ties |= 1u << ((hi & 1) ? 8 : 3);
+            if (w1 & 2) ties |= 1u << ((hi & 2) ? 7 : 4);
+        }
+        if (w2) ties |= 1u << (_mm_comigt_sd(d_hi2, d_lo2) ? 6 : 5);
+        const int split = napa_ctz64(ties);
+        int peak = split - 1;
+        if (peak < 1) peak = 1;
+        if (split > 1 && peak < 9 && (int64_t)prof[peak] - prof[peak + 2] > (int64_t)prof[peak - 1] - prof[peak + 1]) peak++;
+        return peak;
+    }
+    if (K < 16) {
+        double before[17];
+        int64_t sum = 0;
+        for (int j = 0; j < K; j++) before[j] = (double)sum, sum += prof[j];
+        before[K] = (double)sum;
+        const __m128d zero = _mm_setzero_pd(), total = _mm_set1_pd((double)sum), size = _mm_set1_pd((double)K);
+        const __m128d least = _mm_set1_pd(min_drop);
+        __m128d scores[8], best = zero;
+        for (int j = 1, p = 0; j < K; j += 2, p++) {
+            const double second = j + 1 < K ? (double)((j + 1) * (K - j - 1)) : 1.0;
+            const __m128d product = _mm_set_pd(second, (double)(j * (K - j)));
+            const __m128d drop = _mm_sub_pd(_mm_mul_pd(_mm_loadu_pd(before + j), size),
+                                            _mm_mul_pd(total, _mm_set_pd(j + 1, j)));
+            const __m128d kept = _mm_andnot_pd(_mm_cmplt_pd(drop, _mm_mul_pd(least, product)), _mm_cmpgt_pd(drop, zero));
+            scores[p] = _mm_movemask_pd(kept) ? _mm_and_pd(kept, _mm_div_pd(_mm_mul_pd(drop, drop), product)) : zero;
+            best = _mm_max_pd(best, scores[p]);
+        }
+        best = _mm_max_pd(best, _mm_unpackhi_pd(best, best));
+        if (!(_mm_cvtsd_f64(best) > 0)) return -1;
+        best = _mm_unpacklo_pd(best, best);
+        unsigned first = 0;
+        for (int j = 1, p = 0; j < K; j += 2, p++) first |= (unsigned)_mm_movemask_pd(_mm_cmpeq_pd(scores[p], best)) << j;
+        const int split = napa_ctz64(first);
+        int peak = split - 1;
+        if (peak < 1) peak = 1;
+        if (split > 1 && peak < K - 2 && (int64_t)prof[peak] - prof[peak + 2] > (int64_t)prof[peak - 1] - prof[peak + 1]) peak++;
+        return peak;
+    }
+#endif
     int64_t total = 0, left = 0, right = 0;
     for (int j = 0; j < K; j++) total += prof[j];
     double best_score = 0;
@@ -5408,6 +6744,25 @@ static NAPA_NOINLINE void space_visible_profiles(const image_view *im, vec2 a, v
 /* Fit each side to the outer border edge searched from r_out outside to r_in inside the given quad. Sides taken
  * from the frame edge instead are added to *frame_sides (bit k: side k, from in[k] to in[k + 1]); with frame_sides
  * NULL, a side with no edge fails the fit. outermost: 0 refinement, 1 initial fit, 2 coarse initial fit. */
+#if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER) && defined(__x86_64__)
+__attribute__((target("sse4.1")))
+static NAPA_NOINLINE uint32_t profile_grad_sse41(const uint32_t *prof, uint32_t *g, int K) {
+    __m128i max_g = _mm_setzero_si128();
+    for (int j = 1;; j += 4) {
+        if (j > K - 5) j = K - 5;
+        const __m128i before = _mm_loadu_si128((const __m128i *)(prof + j - 1));
+        const __m128i after = _mm_loadu_si128((const __m128i *)(prof + j + 1));
+        const __m128i gradient = _mm_sub_epi32(_mm_max_epu32(before, after), after);
+        _mm_storeu_si128((__m128i *)(g + j), gradient);
+        max_g = _mm_max_epu32(max_g, gradient);
+        if (j == K - 5) break;
+    }
+    max_g = _mm_max_epu32(max_g, _mm_shuffle_epi32(max_g, _MM_SHUFFLE(1, 0, 3, 2)));
+    max_g = _mm_max_epu32(max_g, _mm_shuffle_epi32(max_g, _MM_SHUFFLE(2, 3, 0, 1)));
+    return (uint32_t)_mm_cvtsi128_si32(max_g);
+}
+#endif
+
 static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in, int min_edge,
                      int outermost, int max_points, double *edge_width, edge_levels *levels, double cells,
                      vec2 alternate[4], vec2 curved[4], vec2 est_lens[4], int *est_ok, double *width_ratio,
@@ -5460,6 +6815,9 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
     const family_layout *partial_family = track_lens && levels != NULL &&
         (levels->model_pending || levels->has_model) ? levels->model_family : NULL;
     int partial_levels_ready = 0;
+#if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER) && defined(__x86_64__)
+    const int use_sse41 = __builtin_cpu_supports("sse4.1") != 0;
+#endif
     double side_width[4] = {0, 0, 0, 0};
     int side_widths[4] = {0, 0, 0, 0};
     for (int k = 0; k < 4; k++) {
@@ -5572,6 +6930,10 @@ retake:
                 }
             }
             if (inside) {
+#if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER) && defined(__x86_64__)
+                if (use_sse41) profile_fixed_sse41(img, stride, fxp, fyp, pixp, piyp, K, prof);
+                else
+#endif
                 profile_fixed_at_edge(img, stride, fxp, fyp, pixp, piyp, K, prof);
                 if (im->invert)
                     for (int j = 0; j < K; j++) prof[j] = (255u << 24) - prof[j];
@@ -5606,6 +6968,47 @@ retake:
                 uint32x4_t tail_g = vqsubq_u32(vld1q_u32(prof + K - 6), vld1q_u32(prof + K - 4));
                 vst1q_u32(g + K - 5, tail_g);
                 best = vmaxvq_u32(vmaxq_u32(max_g, tail_g));
+#elif defined(NAPA_SSE2)
+#if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER) && defined(__x86_64__)
+                if (use_sse41) best = profile_grad_sse41(prof, g, K);
+                else
+#endif
+                {
+                /* The NEON block's twin. Flip the sign bits for unsigned
+                 * comparisons; a lane's difference is kept only when positive. */
+                const __m128i sign = _mm_set1_epi32(INT32_MIN);
+                __m128i max_g = sign;
+                for (int j = 1;; j += 4) {
+                    if (j > K - 5) j = K - 5;
+                    const __m128i before = _mm_loadu_si128((const __m128i *)(prof + j - 1));
+                    const __m128i after = _mm_loadu_si128((const __m128i *)(prof + j + 1));
+                    const __m128i gradient = _mm_and_si128(
+                        _mm_cmpgt_epi32(_mm_xor_si128(before, sign), _mm_xor_si128(after, sign)), _mm_sub_epi32(before, after));
+                    _mm_storeu_si128((__m128i *)(g + j), gradient);
+                    const __m128i flipped = _mm_xor_si128(gradient, sign);
+                    max_g = sse2_select(_mm_cmpgt_epi32(flipped, max_g), flipped, max_g);
+                    if (j == K - 5) break;
+                }
+                __m128i other = _mm_shuffle_epi32(max_g, _MM_SHUFFLE(1, 0, 3, 2));
+                max_g = sse2_select(_mm_cmpgt_epi32(other, max_g), other, max_g);
+                other = _mm_shuffle_epi32(max_g, _MM_SHUFFLE(2, 3, 0, 1));
+                max_g = sse2_select(_mm_cmpgt_epi32(other, max_g), other, max_g);
+                best = (uint32_t)_mm_cvtsi128_si32(max_g) ^ UINT32_C(0x80000000);
+                }
+#elif defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+                if (K == INITIAL_PROFILE_POINTS) {
+                    for (int j = 1; j < INITIAL_PROFILE_POINTS - 1; j++) {
+                        const uint32_t d = prof[j - 1] > prof[j + 1] ? prof[j - 1] - prof[j + 1] : 0;
+                        g[j] = d;
+                        if (d > best) best = d;
+                    }
+                } else {
+                    for (int j = 1; j < K - 1; j++) {
+                        const uint32_t d = prof[j - 1] > prof[j + 1] ? prof[j - 1] - prof[j + 1] : 0;
+                        g[j] = d;
+                        if (d > best) best = d;
+                    }
+                }
 #else
                 for (int j = 1; j < K - 1; j++) {
                     g[j] = prof[j - 1] > prof[j + 1] ? prof[j - 1] - prof[j + 1] : 0;
@@ -5627,8 +7030,26 @@ retake:
                  * capped below half a cell, so the next payload edge never contributes. */
                 jl = jr = bj;
                 uint32_t floor_weight = best / 20;
+#ifdef NAPA_SSE2
+                {
+                    /* Bit j: g[j] > floor_weight, for 1 <= j <= K - 2. The lobe is the run of
+                     * set bits either side of bj; bit 0 stays clear and stops the left walk. */
+                    const __m128i sign = _mm_set1_epi32(INT32_MIN);
+                    const __m128i floor_flipped = _mm_set1_epi32((int32_t)(floor_weight ^ UINT32_C(0x80000000)));
+                    unsigned above = 0;
+                    for (int j = 1;; j += 4) {
+                        if (j > K - 5) j = K - 5;
+                        const __m128i v = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(g + j)), sign);
+                        above |= (unsigned)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(v, floor_flipped))) << j;
+                        if (j == K - 5) break;
+                    }
+                    jr = bj + napa_ctz64(~(uint64_t)(above >> (bj + 1)));
+                    jl = 64 - napa_clz64((~above & ((1u << bj) - 1)) | 1u);
+                }
+#else
                 while (jl > 1 && g[jl - 1] > floor_weight) jl--;
                 while (jr < K - 2 && g[jr + 1] > floor_weight) jr++;
+#endif
                 int64_t sg = 0, sj = 0;
                 for (int j = jl; j <= jr; j++) {
                     sg += g[j];
@@ -6153,18 +7574,35 @@ static void sample_points_impl(const image_view *im, const double H[9], const do
     const __m128d h0 = _mm_set1_pd(H[0]), h1 = _mm_set1_pd(H[1]), h2 = _mm_set1_pd(H[2]), h3 = _mm_set1_pd(H[3]);
     const __m128d h4 = _mm_set1_pd(H[4]), h5 = _mm_set1_pd(H[5]), h6 = _mm_set1_pd(H[6]), h7 = _mm_set1_pd(H[7]);
     const __m128d h8 = _mm_set1_pd(H[8]), one = _mm_set1_pd(1.0);
-    for (; i + 2 <= n; i += 2) {
-        __m128d U = _mm_loadu_pd(u + i), V = _mm_loadu_pd(v + i);
-        __m128d iz = _mm_div_pd(one, _mm_add_pd(_mm_add_pd(_mm_mul_pd(h6, U), _mm_mul_pd(h7, V)), h8));
-        __m128d x = _mm_mul_pd(_mm_add_pd(_mm_add_pd(_mm_mul_pd(h0, U), _mm_mul_pd(h1, V)), h2), iz);
-        __m128d y = _mm_mul_pd(_mm_add_pd(_mm_add_pd(_mm_mul_pd(h3, U), _mm_mul_pd(h4, V)), h5), iz);
-        if (rawcoords) {
-            rawcoords[i].x = _mm_cvtsd_f64(x);
-            rawcoords[i].y = _mm_cvtsd_f64(y);
-            rawcoords[i + 1].x = _mm_cvtsd_f64(_mm_unpackhi_pd(x, x));
-            rawcoords[i + 1].y = _mm_cvtsd_f64(_mm_unpackhi_pd(y, y));
+    const int stride = im->stride, invert = im->invert;
+    enum { SSE2_BATCH_PAIRS = 16 };
+    while (n - i >= 2) {
+        sse2_bilinear_pair samples[SSE2_BATCH_PAIRS];
+        int pairs = (n - i) / 2;
+        if (pairs > SSE2_BATCH_PAIRS) pairs = SSE2_BATCH_PAIRS;
+        for (int j = 0; j < pairs; j++) {
+            const int k = i + 2 * j;
+            __m128d U = _mm_loadu_pd(u + k), V = _mm_loadu_pd(v + k);
+            __m128d iz = _mm_div_pd(one, _mm_add_pd(_mm_add_pd(_mm_mul_pd(h6, U), _mm_mul_pd(h7, V)), h8));
+            __m128d x = _mm_mul_pd(_mm_add_pd(_mm_add_pd(_mm_mul_pd(h0, U), _mm_mul_pd(h1, V)), h2), iz);
+            __m128d y = _mm_mul_pd(_mm_add_pd(_mm_add_pd(_mm_mul_pd(h3, U), _mm_mul_pd(h4, V)), h5), iz);
+            if (rawcoords) {
+                rawcoords[k].x = _mm_cvtsd_f64(x);
+                rawcoords[k].y = _mm_cvtsd_f64(y);
+                rawcoords[k + 1].x = _mm_cvtsd_f64(_mm_unpackhi_pd(x, x));
+                rawcoords[k + 1].y = _mm_cvtsd_f64(_mm_unpackhi_pd(y, y));
+            }
+            samples[j] = prepare_bilinear_pair_sse2(im, x, y);
         }
-        _mm_storeu_pd(out + i, sample_bilinear_pair(im, x, y));
+        if (!invert) {
+            for (int j = 0; j < pairs; j++)
+                _mm_storeu_pd(out + i + 2 * j, read_bilinear_pair_sse2(stride, samples[j]));
+        } else {
+            const __m128d c255 = _mm_set1_pd(255.0);
+            for (int j = 0; j < pairs; j++)
+                _mm_storeu_pd(out + i + 2 * j, _mm_sub_pd(c255, read_bilinear_pair_sse2(stride, samples[j])));
+        }
+        i += 2 * pairs;
     }
 #elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
     const float64x2_t h0 = vdupq_n_f64(H[0]), h1 = vdupq_n_f64(H[1]), h2 = vdupq_n_f64(H[2]), h3 = vdupq_n_f64(H[3]);
@@ -6198,6 +7636,107 @@ static void sample_points_impl(const image_view *im, const double H[9], const do
         for (int j = 0; j < pairs; j++)
             vst1q_f64(out + i + 2 * j, read_bilinear_pair(im, samples[j]));
         i += 2 * pairs;
+    }
+#elif defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    const uint8_t *img = im->p;
+    const int stride = im->stride, invert = im->invert;
+    const double xmax = im->w - 1.001, ymax = im->h - 1.001;
+    const double h0 = H[0], h1 = H[1], h2 = H[2], h3 = H[3], h4 = H[4], h5 = H[5], h6 = H[6], h7 = H[7], h8 = H[8];
+    enum { SC_BATCH = 16 };
+    while (i + SC_BATCH <= n) {
+        double xs[SC_BATCH], ys[SC_BATCH], fxs[SC_BATCH], fys[SC_BATCH];
+        double p0[SC_BATCH], pd[SC_BATCH], q0[SC_BATCH], qd[SC_BATCH];
+        const uint8_t *ptrs[SC_BATCH];
+        for (int j = 0; j < SC_BATCH; j++) {
+            const int k = i + j;
+            const double iz = 1.0 / (h6 * u[k] + h7 * v[k] + h8);
+            xs[j] = (h0 * u[k] + h1 * v[k] + h2) * iz;
+            ys[j] = (h3 * u[k] + h4 * v[k] + h5) * iz;
+        }
+        if (rawcoords) {
+            for (int j = 0; j < SC_BATCH; j++) {
+                rawcoords[i + j].x = xs[j];
+                rawcoords[i + j].y = ys[j];
+            }
+        }
+        for (int j = 0; j < SC_BATCH; j++) {
+            double x = xs[j], y = ys[j];
+            x = x >= 0 ? x : 0;
+            y = y >= 0 ? y : 0;
+            x = x <= xmax ? x : xmax;
+            y = y <= ymax ? y : ymax;
+            const int x0 = (int)x, y0 = (int)y;
+            fxs[j] = x - x0;
+            fys[j] = y - y0;
+            ptrs[j] = img + (size_t)y0 * stride + x0;
+        }
+        for (int j = 0; j < SC_BATCH; j++) {
+            uint16_t ta, ba;
+            memcpy(&ta, ptrs[j], 2), memcpy(&ba, ptrs[j] + stride, 2);
+            const int a0 = ta & 255, b0 = ba & 255;
+            p0[j] = (double)a0, pd[j] = (double)((ta >> 8) - a0);
+            q0[j] = (double)b0, qd[j] = (double)((ba >> 8) - b0);
+        }
+        if (!invert) {
+            for (int j = 0; j < SC_BATCH; j++) {
+                const double a = p0[j] + pd[j] * fxs[j], b = q0[j] + qd[j] * fxs[j];
+                out[i + j] = a + (b - a) * fys[j];
+            }
+        } else {
+            for (int j = 0; j < SC_BATCH; j++) {
+                const double a = p0[j] + pd[j] * fxs[j], b = q0[j] + qd[j] * fxs[j];
+                out[i + j] = 255.0 - (a + (b - a) * fys[j]);
+            }
+        }
+        i += SC_BATCH;
+    }
+    if (i < n) {
+        const int m = n - i;
+        double xs[SC_BATCH], ys[SC_BATCH], fxs[SC_BATCH], fys[SC_BATCH];
+        double p0[SC_BATCH], pd[SC_BATCH], q0[SC_BATCH], qd[SC_BATCH];
+        const uint8_t *ptrs[SC_BATCH];
+        for (int j = 0; j < m; j++) {
+            const int k = i + j;
+            const double iz = 1.0 / (h6 * u[k] + h7 * v[k] + h8);
+            xs[j] = (h0 * u[k] + h1 * v[k] + h2) * iz;
+            ys[j] = (h3 * u[k] + h4 * v[k] + h5) * iz;
+        }
+        if (rawcoords) {
+            for (int j = 0; j < m; j++) {
+                rawcoords[i + j].x = xs[j];
+                rawcoords[i + j].y = ys[j];
+            }
+        }
+        for (int j = 0; j < m; j++) {
+            double x = xs[j], y = ys[j];
+            x = x >= 0 ? x : 0;
+            y = y >= 0 ? y : 0;
+            x = x <= xmax ? x : xmax;
+            y = y <= ymax ? y : ymax;
+            const int x0 = (int)x, y0 = (int)y;
+            fxs[j] = x - x0;
+            fys[j] = y - y0;
+            ptrs[j] = img + (size_t)y0 * stride + x0;
+        }
+        for (int j = 0; j < m; j++) {
+            uint16_t ta, ba;
+            memcpy(&ta, ptrs[j], 2), memcpy(&ba, ptrs[j] + stride, 2);
+            const int a0 = ta & 255, b0 = ba & 255;
+            p0[j] = (double)a0, pd[j] = (double)((ta >> 8) - a0);
+            q0[j] = (double)b0, qd[j] = (double)((ba >> 8) - b0);
+        }
+        if (!invert) {
+            for (int j = 0; j < m; j++) {
+                const double a = p0[j] + pd[j] * fxs[j], b = q0[j] + qd[j] * fxs[j];
+                out[i + j] = a + (b - a) * fys[j];
+            }
+        } else {
+            for (int j = 0; j < m; j++) {
+                const double a = p0[j] + pd[j] * fxs[j], b = q0[j] + qd[j] * fxs[j];
+                out[i + j] = 255.0 - (a + (b - a) * fys[j]);
+            }
+        }
+        i += m;
     }
 #endif
     for (; i < n; i++) {
@@ -9108,18 +10647,6 @@ static int extend_cut_sides(const family_layout *L, const image_view *im, const 
 static const int16_t comp_dirs[16][2] = {{1, 0},  {2, 1},   {1, 1},   {1, 2},  {0, 1},  {-1, 2}, {-1, 1}, {-2, 1},
                                      {-1, 0}, {-2, -1}, {-1, -1}, {-1, -2}, {0, -1}, {1, -2}, {1, -1}, {2, -1}};
 
-#ifdef NAPA_SSE2
-/* Lanes 0, 2, 4, ... (even) or 1, 3, 5, ... (odd) of the halfwords of a then b: vld2q_s16's two halves. */
-static inline __m128i sse2_even_halves(__m128i a, __m128i b) {
-    return _mm_packs_epi32(_mm_srai_epi32(_mm_slli_epi32(a, 16), 16), _mm_srai_epi32(_mm_slli_epi32(b, 16), 16));
-}
-static inline __m128i sse2_odd_halves(__m128i a, __m128i b) {
-    return _mm_packs_epi32(_mm_srai_epi32(a, 16), _mm_srai_epi32(b, 16));
-}
-static inline __m128i sse2_select16(__m128i mask, __m128i a, __m128i b) {
-    return _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b));
-}
-#endif
 
 /* Each row supplies one supporting endpoint per direction. Compare two
  * rows, then compare the winner to the saved point by projecting their
@@ -9157,36 +10684,83 @@ static inline void update_extrema(component *c, int y, int lx, int rx, int ly, i
         return;
     }
 #elif defined(NAPA_SSE2)
-    /* The NEON block's twin. SSE2 has no de-interleaving load: sign-extend each 32-bit lane's low and high
-     * halfword and pack, which keeps every 16-bit pattern exactly. */
-    if (!aspect && c->maxx - c->minx < 8192 && c->maxy - c->miny < 8192) {
+    /* Keep (x,y) together: pmaddwd projects four coordinate differences
+     * directly onto their directions. comp_dirs signs are constant per group:
+     * 0..3 all dx>0, 4..7 and 8..11 all dx<=0, 12..15 only lane 0 has dx<=0. */
+    if (!aspect) {
         const __m128i zero = _mm_setzero_si128();
-        for (int k = 0; k < 16; k += 8) {
-            const __m128i d0 = _mm_loadu_si128((const __m128i *)&comp_dirs[k][0]);
-            const __m128i d1 = _mm_loadu_si128((const __m128i *)&comp_dirs[k + 4][0]);
-            const __m128i dx = sse2_even_halves(d0, d1), dy = sse2_odd_halves(d0, d1);
-            const __m128i positive = _mm_cmpgt_epi16(dx, zero);
-            __m128i xt = sse2_select16(positive, _mm_set1_epi16((short)rx), _mm_set1_epi16((short)lx));
-            __m128i yt = _mm_set1_epi16((short)y);
-            if (ly != y) {
-                const __m128i xb = sse2_select16(positive, _mm_set1_epi16((short)rx2), _mm_set1_epi16((short)lx2));
-                const __m128i gain = _mm_add_epi16(dy, _mm_mullo_epi16(dx, _mm_sub_epi16(xb, xt)));
-                const __m128i lower = _mm_cmpgt_epi16(gain, zero);
-                xt = sse2_select16(lower, xb, xt);
-                yt = sse2_select16(lower, _mm_set1_epi16((short)ly), yt);
+        const __m128i left = _mm_set1_epi32((int)((uint32_t)y << 16 | (uint16_t)lx));
+        const __m128i right = _mm_set1_epi32((int)((uint32_t)y << 16 | (uint16_t)rx));
+        const __m128i d0 = _mm_loadu_si128((const __m128i *)&comp_dirs[0][0]);
+        const __m128i d1 = _mm_loadu_si128((const __m128i *)&comp_dirs[4][0]);
+        const __m128i d2 = _mm_loadu_si128((const __m128i *)&comp_dirs[8][0]);
+        const __m128i d3 = _mm_loadu_si128((const __m128i *)&comp_dirs[12][0]);
+        __m128i p0 = right, p1 = left, p2 = left;
+        __m128i p3 = _mm_unpacklo_epi64(_mm_unpacklo_epi32(left, right), right);
+        if (ly != y) {
+            const __m128i left2 = _mm_set1_epi32((int)((uint32_t)ly << 16 | (uint16_t)lx2));
+            const __m128i right2 = _mm_set1_epi32((int)((uint32_t)ly << 16 | (uint16_t)rx2));
+            const __m128i b3 = _mm_unpacklo_epi64(_mm_unpacklo_epi32(left2, right2), right2);
+            p0 = sse2_select(_mm_cmpgt_epi32(_mm_madd_epi16(_mm_sub_epi16(right2, p0), d0), zero), right2, p0);
+            p1 = sse2_select(_mm_cmpgt_epi32(_mm_madd_epi16(_mm_sub_epi16(left2, p1), d1), zero), left2, p1);
+            p2 = sse2_select(_mm_cmpgt_epi32(_mm_madd_epi16(_mm_sub_epi16(left2, p2), d2), zero), left2, p2);
+            p3 = sse2_select(_mm_cmpgt_epi32(_mm_madd_epi16(_mm_sub_epi16(b3, p3), d3), zero), b3, p3);
+        }
+        if (c->has_extrema) {
+            const __m128i o0 = _mm_loadu_si128((const __m128i *)&c->ext[0][0]);
+            const __m128i o1 = _mm_loadu_si128((const __m128i *)&c->ext[4][0]);
+            const __m128i o2 = _mm_loadu_si128((const __m128i *)&c->ext[8][0]);
+            const __m128i o3 = _mm_loadu_si128((const __m128i *)&c->ext[12][0]);
+            p0 = sse2_select(_mm_cmpgt_epi32(_mm_madd_epi16(_mm_sub_epi16(p0, o0), d0), zero), p0, o0);
+            p1 = sse2_select(_mm_cmpgt_epi32(_mm_madd_epi16(_mm_sub_epi16(p1, o1), d1), zero), p1, o1);
+            p2 = sse2_select(_mm_cmpgt_epi32(_mm_madd_epi16(_mm_sub_epi16(p2, o2), d2), zero), p2, o2);
+            p3 = sse2_select(_mm_cmpgt_epi32(_mm_madd_epi16(_mm_sub_epi16(p3, o3), d3), zero), p3, o3);
+        }
+        _mm_storeu_si128((__m128i *)&c->ext[0][0], p0);
+        _mm_storeu_si128((__m128i *)&c->ext[4][0], p1);
+        _mm_storeu_si128((__m128i *)&c->ext[8][0], p2);
+        _mm_storeu_si128((__m128i *)&c->ext[12][0], p3);
+        c->has_extrema = 1;
+        return;
+    }
+#elif defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    if (!aspect) {
+        static const int32_t dx_lut[16] = {1, 2, 1, 1, 0, -1, -1, -2, -1, -2, -1, -1, 0, 1, 1, 2};
+        static const int32_t dy_lut[16] = {0, 1, 1, 2, 1, 2, 1, 1, 0, -1, -1, -2, -1, -2, -1, -1};
+        int32_t px[16], py[16];
+        for (int k = 0; k < 16; k++) {
+            px[k] = dx_lut[k] > 0 ? rx : lx;
+            py[k] = y;
+        }
+        if (ly != y) {
+            const int32_t dyy = ly - y;
+            for (int k = 0; k < 16; k++) {
+                const int32_t x2 = dx_lut[k] > 0 ? rx2 : lx2;
+                const int pick = dx_lut[k] * (x2 - px[k]) + dy_lut[k] * dyy > 0;
+                px[k] = pick ? x2 : px[k];
+                py[k] = pick ? ly : py[k];
             }
-            if (c->has_extrema) {
-                const __m128i o0 = _mm_loadu_si128((const __m128i *)&c->ext[k][0]);
-                const __m128i o1 = _mm_loadu_si128((const __m128i *)&c->ext[k + 4][0]);
-                const __m128i ox = sse2_even_halves(o0, o1), oy = sse2_odd_halves(o0, o1);
-                const __m128i gain = _mm_add_epi16(_mm_mullo_epi16(dx, _mm_sub_epi16(xt, ox)),
-                                                   _mm_mullo_epi16(dy, _mm_sub_epi16(yt, oy)));
-                const __m128i up = _mm_cmpgt_epi16(gain, zero);
-                xt = sse2_select16(up, xt, ox);
-                yt = sse2_select16(up, yt, oy);
+        }
+        if (c->has_extrema) {
+            int32_t ox[16], oy[16];
+            for (int k = 0; k < 16; k++) {
+                ox[k] = c->ext[k][0];
+                oy[k] = c->ext[k][1];
             }
-            _mm_storeu_si128((__m128i *)&c->ext[k][0], _mm_unpacklo_epi16(xt, yt));
-            _mm_storeu_si128((__m128i *)&c->ext[k + 4][0], _mm_unpackhi_epi16(xt, yt));
+            for (int k = 0; k < 16; k++) {
+                const int pick = dx_lut[k] * (px[k] - ox[k]) + dy_lut[k] * (py[k] - oy[k]) > 0;
+                ox[k] = pick ? px[k] : ox[k];
+                oy[k] = pick ? py[k] : oy[k];
+            }
+            for (int k = 0; k < 16; k++) {
+                c->ext[k][0] = (uint16_t)ox[k];
+                c->ext[k][1] = (uint16_t)oy[k];
+            }
+        } else {
+            for (int k = 0; k < 16; k++) {
+                c->ext[k][0] = (uint16_t)px[k];
+                c->ext[k][1] = (uint16_t)py[k];
+            }
         }
         c->has_extrema = 1;
         return;
@@ -9237,12 +10811,46 @@ static int last_bit(const uint64_t *b, int x) {
 }
 
 /* Samples x0..x1 dark in both rows a and b. */
+#ifdef NAPA_SSE2
+static NAPA_FORCE_INLINE int bits_count_both_impl(const uint64_t *a, const uint64_t *b, int x0, int x1, const int hw) {
+    int high = x1 - (x0 & ~7);
+    if (high < 64) {
+        uint64_t va, vb;
+        memcpy(&va, (const uint8_t *)a + (x0 >> 3), sizeof va);
+        memcpy(&vb, (const uint8_t *)b + (x0 >> 3), sizeof vb);
+        uint64_t v = ((va & vb) << (63 - high)) >> (63 - (x1 - x0));
+        return INDEX_POPCOUNT(hw, v);
+    }
+    int w = x0 >> 6, last = x1 >> 6, count = 0;
+    uint64_t v = a[w] & b[w] & (~(uint64_t)0 << (x0 & 63));
+    for (; w < last; w++, v = a[w] & b[w]) count += INDEX_POPCOUNT(hw, v);
+    return count + INDEX_POPCOUNT(hw, v & (~(uint64_t)0 >> (63 - (x1 & 63))));
+}
+static int bits_count_both(const uint64_t *a, const uint64_t *b, int x0, int x1) {
+    return bits_count_both_impl(a, b, x0, x1, 0);
+}
+#elif defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+static int bits_count_both(const uint64_t *a, const uint64_t *b, int x0, int x1) {
+    int high = x1 - (x0 & ~7);
+    if (high < 64) {
+        uint64_t va, vb;
+        memcpy(&va, (const uint8_t *)a + (x0 >> 3), sizeof va);
+        memcpy(&vb, (const uint8_t *)b + (x0 >> 3), sizeof vb);
+        return napa_popcount64(((va & vb) << (63 - high)) >> (63 - (x1 - x0)));
+    }
+    int w = x0 >> 6, last = x1 >> 6, count = 0;
+    uint64_t v = a[w] & b[w] & (~(uint64_t)0 << (x0 & 63));
+    for (; w < last; w++, v = a[w] & b[w]) count += napa_popcount64(v);
+    return count + napa_popcount64(v & (~(uint64_t)0 >> (63 - (x1 & 63))));
+}
+#else
 static int bits_count_both(const uint64_t *a, const uint64_t *b, int x0, int x1) {
     int w = x0 >> 6, last = x1 >> 6, count = 0;
     uint64_t v = a[w] & b[w] & (~(uint64_t)0 << (x0 & 63));
     for (; w < last; w++, v = a[w] & b[w]) count += napa_popcount64(v);
     return count + napa_popcount64(v & (~(uint64_t)0 >> (63 - (x1 & 63))));
 }
+#endif
 
 /* Both rows of a pair, y (x0t..x1t) and y + 1 (x0b..x1b), in one update: comp_flush_row on the top row, then on
  * the bottom row. Per direction the bottom row's value replaces the top row's only when strictly greater, so the
@@ -9634,6 +11242,105 @@ static int noise_spread(const uint32_t hist[64], uint32_t n) {
 }
 
 /* out[i] = min(|row[2i + 1] - row[2i]|, 63) for i < n: neighbouring-sample differences, 16 at a time. */
+#ifdef NAPA_SSSE3_DISPATCH
+__attribute__((target("popcnt"))) static NAPA_NOINLINE void comp_add_pair_runs_popcnt(
+    component *cands, const napa_run *R, const int32_t *list, int nl, const uint64_t *bits, int stride) {
+    for (int k = 0; k < nl; k++) {
+        component *c = &cands[list[2 * k + 1]];
+        const napa_run *r = &R[list[2 * k]];
+        const int pair_y = r->y & ~1;
+        if (c->count == 0 || c->work.rows.pair_y == -2) {
+            const int first_y = r->y + (r->rows == 2);
+            const int expected_y = c->count ? c->work.rows.y + 1 : c->miny;
+            if (first_y == expected_y && r->x0 == c->minx && r->x1 == c->maxx) {
+                const int width = r->x1 - r->x0 + 1;
+                const uint64_t *top = bits + (size_t)r->y * stride;
+                if (r->rows != 3 || bits_count_both_impl(top, top + stride, r->x0, r->x1, 1) == width) {
+                    c->count += r->rows == 3 ? 2 * width : width;
+                    c->work.rows.y = first_y + (r->rows == 3);
+                    c->work.rows.pair_y = -2;
+                    continue;
+                }
+            }
+        }
+        if (pair_y != c->work.rows.pair_y) {
+            comp_flush_pair(c, bits, stride);
+            c->work.rows.pair_y = pair_y, c->work.rows.top_x0 = c->work.rows.bot_x0 = -1;
+        }
+        if (r->rows == 3) {
+            const uint64_t *t = bits + (size_t)r->y * stride, *b = t + stride;
+            c->count += r->x1 - r->x0 + 1 + bits_count_both_impl(t, b, r->x0, r->x1, 1);
+            if (c->work.rows.top_x0 < 0) c->work.rows.top_x0 = first_bit(t, r->x0);
+            c->work.rows.top_x1 = -r->x1 - 1;
+            if (c->work.rows.bot_x0 < 0) c->work.rows.bot_x0 = first_bit(b, r->x0);
+            c->work.rows.bot_x1 = -r->x1 - 1;
+            continue;
+        }
+        c->count += r->x1 - r->x0 + 1;
+        if (!(r->y & 1) && r->rows == 1) {
+            if (c->work.rows.top_x0 < 0) c->work.rows.top_x0 = r->x0;
+            c->work.rows.top_x1 = r->x1;
+        } else if (c->work.rows.bot_x0 < 0) {
+            c->work.rows.bot_x0 = r->x0, c->work.rows.bot_x1 = r->x1;
+        } else {
+            if (r->x0 < c->work.rows.bot_x0) c->work.rows.bot_x0 = r->x0;
+            const int end = c->work.rows.bot_x1;
+            const int prev_x1 = end >= 0 ? end : -end - 1;
+            if (r->x1 > prev_x1) c->work.rows.bot_x1 = r->x1;
+        }
+    }
+}
+#if !defined(_MSC_VER)
+__attribute__((target("popcnt,bmi2"))) static NAPA_NOINLINE void comp_add_pair_runs_bmi2(
+    component *cands, const napa_run *R, const int32_t *list, int nl, const uint64_t *bits, int stride) {
+    for (int k = 0; k < nl; k++) {
+        component *c = &cands[list[2 * k + 1]];
+        const napa_run *r = &R[list[2 * k]];
+        const int pair_y = r->y & ~1;
+        if (c->count == 0 || c->work.rows.pair_y == -2) {
+            const int first_y = r->y + (r->rows == 2);
+            const int expected_y = c->count ? c->work.rows.y + 1 : c->miny;
+            if (first_y == expected_y && r->x0 == c->minx && r->x1 == c->maxx) {
+                const int width = r->x1 - r->x0 + 1;
+                const uint64_t *top = bits + (size_t)r->y * stride;
+                if (r->rows != 3 || bits_count_both_impl(top, top + stride, r->x0, r->x1, 1) == width) {
+                    c->count += r->rows == 3 ? 2 * width : width;
+                    c->work.rows.y = first_y + (r->rows == 3);
+                    c->work.rows.pair_y = -2;
+                    continue;
+                }
+            }
+        }
+        if (pair_y != c->work.rows.pair_y) {
+            comp_flush_pair(c, bits, stride);
+            c->work.rows.pair_y = pair_y, c->work.rows.top_x0 = c->work.rows.bot_x0 = -1;
+        }
+        if (r->rows == 3) {
+            const uint64_t *t = bits + (size_t)r->y * stride, *b = t + stride;
+            c->count += r->x1 - r->x0 + 1 + bits_count_both_impl(t, b, r->x0, r->x1, 1);
+            if (c->work.rows.top_x0 < 0) c->work.rows.top_x0 = first_bit(t, r->x0);
+            c->work.rows.top_x1 = -r->x1 - 1;
+            if (c->work.rows.bot_x0 < 0) c->work.rows.bot_x0 = first_bit(b, r->x0);
+            c->work.rows.bot_x1 = -r->x1 - 1;
+            continue;
+        }
+        c->count += r->x1 - r->x0 + 1;
+        if (!(r->y & 1) && r->rows == 1) {
+            if (c->work.rows.top_x0 < 0) c->work.rows.top_x0 = r->x0;
+            c->work.rows.top_x1 = r->x1;
+        } else if (c->work.rows.bot_x0 < 0) {
+            c->work.rows.bot_x0 = r->x0, c->work.rows.bot_x1 = r->x1;
+        } else {
+            if (r->x0 < c->work.rows.bot_x0) c->work.rows.bot_x0 = r->x0;
+            const int end = c->work.rows.bot_x1;
+            const int prev_x1 = end >= 0 ? end : -end - 1;
+            if (r->x1 > prev_x1) c->work.rows.bot_x1 = r->x1;
+        }
+    }
+}
+#endif
+#endif
+
 static void pair_diffs(const uint8_t *row, int n, uint8_t *out) {
     int i = 0;
 #ifdef NAPA_SSE2
@@ -9680,6 +11387,50 @@ static void floor_row_regions(void *arg, int ry, int worker) {
     for (int rx = 0; rx < cols; rx++) {
         /* Four interleaved histograms: a flat region repeats the same few differences, and
          * consecutive increments of one counter would wait on each other. */
+#if defined(NAPA_SSE2) && NAPA_REGION == 64
+        /* NAPA_REGION is 64: at most 8 sampled rows x 8 pairs per lane = 64 <= 255. */
+        uint8_t h4[4][64];
+        uint32_t hist[64];
+        memset(h4, 0, sizeof h4);
+        int x0 = rx * NAPA_REGION, x1 = x0 + NAPA_REGION < lw ? x0 + NAPA_REGION : lw;
+        int y1 = (ry + 1) * NAPA_REGION < lh ? (ry + 1) * NAPA_REGION : lh;
+        int pairs = (x1 - x0) / 2;
+        uint32_t n = 0;
+        for (int y = ry * NAPA_REGION; y < y1; y += 8) {
+            uint8_t d[NAPA_REGION / 2];
+            pair_diffs(job->L + (size_t)y * lw + x0, pairs, d);
+            int k = 0;
+            for (; k + 4 <= pairs; k += 4) {
+                h4[0][d[k]]++;
+                h4[1][d[k + 1]]++;
+                h4[2][d[k + 2]]++;
+                h4[3][d[k + 3]]++;
+            }
+            for (; k < pairs; k++) h4[k & 3][d[k]]++;
+            n += (uint32_t)pairs;
+        }
+        const __m128i zero = _mm_setzero_si128();
+        for (int k = 0; k < 64; k += 16) {
+            __m128i a = _mm_loadu_si128((const __m128i *)(h4[0] + k));
+            __m128i b = _mm_loadu_si128((const __m128i *)(h4[1] + k));
+            __m128i c = _mm_loadu_si128((const __m128i *)(h4[2] + k));
+            __m128i d = _mm_loadu_si128((const __m128i *)(h4[3] + k));
+            __m128i slo = _mm_add_epi16(_mm_add_epi16(_mm_unpacklo_epi8(a, zero), _mm_unpacklo_epi8(b, zero)),
+                                        _mm_add_epi16(_mm_unpacklo_epi8(c, zero), _mm_unpacklo_epi8(d, zero)));
+            __m128i shi = _mm_add_epi16(_mm_add_epi16(_mm_unpackhi_epi8(a, zero), _mm_unpackhi_epi8(b, zero)),
+                                        _mm_add_epi16(_mm_unpackhi_epi8(c, zero), _mm_unpackhi_epi8(d, zero)));
+            __m128i v0 = _mm_unpacklo_epi16(slo, zero), v1 = _mm_unpackhi_epi16(slo, zero);
+            __m128i v2 = _mm_unpacklo_epi16(shi, zero), v3 = _mm_unpackhi_epi16(shi, zero);
+            _mm_storeu_si128((__m128i *)(hist + k), v0);
+            _mm_storeu_si128((__m128i *)(hist + k + 4), v1);
+            _mm_storeu_si128((__m128i *)(hist + k + 8), v2);
+            _mm_storeu_si128((__m128i *)(hist + k + 12), v3);
+            _mm_storeu_si128((__m128i *)(all + k), _mm_add_epi32(_mm_loadu_si128((const __m128i *)(all + k)), v0));
+            _mm_storeu_si128((__m128i *)(all + k + 4), _mm_add_epi32(_mm_loadu_si128((const __m128i *)(all + k + 4)), v1));
+            _mm_storeu_si128((__m128i *)(all + k + 8), _mm_add_epi32(_mm_loadu_si128((const __m128i *)(all + k + 8)), v2));
+            _mm_storeu_si128((__m128i *)(all + k + 12), _mm_add_epi32(_mm_loadu_si128((const __m128i *)(all + k + 12)), v3));
+        }
+#else
         uint32_t h4[4][64], hist[64], n = 0;
         memset(h4, 0, sizeof h4);
         int x0 = rx * NAPA_REGION, x1 = x0 + NAPA_REGION < lw ? x0 + NAPA_REGION : lw;
@@ -9701,6 +11452,7 @@ static void floor_row_regions(void *arg, int ry, int worker) {
             hist[k] = h4[0][k] + h4[1][k] + h4[2][k] + h4[3][k];
             n += hist[k], all[k] += hist[k];
         }
+#endif
         job->det->floors[ry * cols + rx] = (uint8_t)(n >= 16 ? floor_from(hist, n, job->min_contrast, job->sigmas, job->cap) : 0);
     }
 }
@@ -10608,10 +12360,16 @@ static int regrow_small(napa_detector *det, const image_view *view, const vec2 r
     return 1;
 }
 
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER)
+#define NAPA_ROUGH_SSSE3 1
+#endif
+#if defined(NAPA_ROUGH_SSSE3) || (defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD))
 /* Initial maximum-area quad for boxes up to 128 samples on each axis.
  * Coordinate differences fit signed bytes and each cross product difference
  * fits a signed halfword. Keep the first maximum in the scalar search order. */
+#ifdef NAPA_ROUGH_SSSE3
+__attribute__((target("ssse3")))
+#endif
 static void small_quad_indices(const component *comp, int idx[4]) {
     /* The 70 ordered choices of four of eight extremes, padded with the last choice. */
     static const uint8_t quads[9][4][8] = {
@@ -10625,6 +12383,52 @@ static void small_quad_indices(const component *comp, int idx[4]) {
         {{2, 2, 2, 2, 2, 2, 2, 2}, {3, 3, 3, 3, 3, 4, 4, 4}, {4, 4, 5, 5, 6, 5, 5, 6}, {6, 7, 6, 7, 7, 6, 7, 7}},
         {{2, 3, 3, 3, 3, 4, 4, 4}, {5, 4, 4, 4, 5, 5, 5, 5}, {6, 5, 5, 6, 6, 6, 6, 6}, {7, 6, 7, 7, 7, 7, 7, 7}},
     };
+#ifdef NAPA_ROUGH_SSSE3
+    const uint16_t (*e)[2] = comp->ext;
+    const __m128i select = _mm_setr_epi8(0, 2, 8, 10, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+    __m128i p0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)e), select);
+    __m128i p1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(e + 4)), select);
+    __m128i p2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(e + 8)), select);
+    __m128i p3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(e + 12)), select);
+    __m128i xy = _mm_unpacklo_epi64(_mm_unpacklo_epi32(p0, p1), _mm_unpacklo_epi32(p2, p3));
+    static const uint8_t shuf[9][4][16] = {
+        {{0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1}, {3,2,3,2,3,2,3,2,3,2,3,2,3,2,3,2}, {4,5,4,5,4,5,4,5,4,5,6,7,6,7,6,7}, {7,6,9,8,11,10,13,12,15,14,9,8,11,10,13,12}},
+        {{0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1}, {3,2,3,2,3,2,3,2,3,2,3,2,3,2,5,4}, {6,7,8,9,8,9,8,9,10,11,10,11,12,13,6,7}, {15,14,11,10,13,12,15,14,13,12,15,14,15,14,9,8}},
+        {{0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1}, {5,4,5,4,5,4,5,4,5,4,5,4,5,4,5,4}, {6,7,6,7,6,7,8,9,8,9,8,9,10,11,10,11}, {11,10,13,12,15,14,11,10,13,12,15,14,13,12,15,14}},
+        {{0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1}, {5,4,7,6,7,6,7,6,7,6,7,6,7,6,9,8}, {12,13,8,9,8,9,8,9,10,11,10,11,12,13,10,11}, {15,14,11,10,13,12,15,14,13,12,15,14,15,14,13,12}},
+        {{0,1,0,1,0,1,2,3,2,3,2,3,2,3,2,3}, {9,8,9,8,11,10,5,4,5,4,5,4,5,4,5,4}, {10,11,12,13,12,13,6,7,6,7,6,7,6,7,8,9}, {15,14,15,14,15,14,9,8,11,10,13,12,15,14,11,10}},
+        {{2,3,2,3,2,3,2,3,2,3,2,3,2,3,2,3}, {5,4,5,4,5,4,5,4,5,4,7,6,7,6,7,6}, {8,9,8,9,10,11,10,11,12,13,8,9,8,9,8,9}, {13,12,15,14,13,12,15,14,15,14,11,10,13,12,15,14}},
+        {{2,3,2,3,2,3,2,3,2,3,2,3,2,3,4,5}, {7,6,7,6,7,6,9,8,9,8,9,8,11,10,7,6}, {10,11,10,11,12,13,10,11,10,11,12,13,12,13,8,9}, {13,12,15,14,15,14,13,12,15,14,15,14,15,14,11,10}},
+        {{4,5,4,5,4,5,4,5,4,5,4,5,4,5,4,5}, {7,6,7,6,7,6,7,6,7,6,9,8,9,8,9,8}, {8,9,8,9,10,11,10,11,12,13,10,11,10,11,12,13}, {13,12,15,14,13,12,15,14,15,14,13,12,15,14,15,14}},
+        {{4,5,6,7,6,7,6,7,6,7,8,9,8,9,8,9}, {11,10,9,8,9,8,9,8,11,10,11,10,11,10,11,10}, {12,13,10,11,10,11,12,13,12,13,12,13,12,13,12,13}, {15,14,13,12,15,14,15,14,15,14,15,14,15,14,15,14}}
+    };
+    const __m128i sign = _mm_set1_epi16(-255); /* signed byte multipliers +1, -1 */
+    __m128i best = _mm_set1_epi16(-1), at = _mm_setzero_si128();
+    __m128i lanes = _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7);
+    for (int group = 0; group < 9; group++) {
+        __m128i v[4];
+        for (int j = 0; j < 4; j++)
+            v[j] = _mm_shuffle_epi8(xy, _mm_loadu_si128((const __m128i *)shuf[group][j]));
+        /* (ac.x, -ac.y) dot (bd.y, bd.x). PMADDUBSW accepts unsigned
+         * magnitudes times signed bytes. Twice the box area fits int16_t. */
+        __m128i ac = _mm_sign_epi8(_mm_sub_epi8(v[2], v[0]), sign);
+        __m128i bd = _mm_sub_epi8(v[3], v[1]);
+        __m128i area = _mm_maddubs_epi16(_mm_abs_epi8(ac), _mm_sign_epi8(bd, ac));
+        at = sse2_select(_mm_cmpgt_epi16(area, best), lanes, at);
+        best = _mm_max_epi16(best, area);
+        lanes = _mm_add_epi16(lanes, _mm_set1_epi16(8));
+    }
+    __m128i peak = _mm_max_epi16(best, _mm_shuffle_epi32(best, _MM_SHUFFLE(1, 0, 3, 2)));
+    peak = _mm_max_epi16(peak, _mm_shuffle_epi32(peak, _MM_SHUFFLE(2, 3, 0, 1)));
+    peak = _mm_max_epi16(peak, _mm_shufflelo_epi16(peak, _MM_SHUFFLE(2, 3, 0, 1)));
+    __m128i tied = _mm_cmpeq_epi16(best, _mm_set1_epi16((short)_mm_extract_epi16(peak, 0)));
+    at = sse2_select(tied, at, _mm_set1_epi16(127));
+    at = _mm_min_epi16(at, _mm_srli_si128(at, 8));
+    at = _mm_min_epi16(at, _mm_srli_si128(at, 4));
+    at = _mm_min_epi16(at, _mm_srli_si128(at, 2));
+    int first = _mm_extract_epi16(at, 0);
+    for (int j = 0; j < 4; j++) idx[j] = 2 * quads[first / 8][j][first % 8];
+#else
     uint16x8x4_t even = vld4q_u16(&comp->ext[0][0]);
     uint8x8_t x = vmovn_u16(even.val[0]), y = vmovn_u16(even.val[1]);
     const uint8x16_t xy = vcombine_u8(x, y);
@@ -10647,6 +12451,7 @@ static void small_quad_indices(const component *comp, int idx[4]) {
     uint8x8_t tied = vmovn_u16(vceqq_s16(best, vdupq_n_s16(vmaxvq_s16(best))));
     unsigned at = vminv_u8(vorr_u8(vmvn_u8(tied), best_index));
     for (int j = 0; j < 4; j++) idx[j] = 2 * quads[at / 8][j][at % 8];
+#endif
 }
 #endif
 
@@ -10677,6 +12482,9 @@ static NAPA_NOINLINE void rough_pick(const component *comp, int undersized_whole
     int idx[4] = {0, 4, 8, 12};
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
     if (x1 - x0 <= 127 && y1 - y0 <= 127) small_quad_indices(comp, idx);
+    else
+#elif defined(NAPA_ROUGH_SSSE3)
+    if (x1 - x0 <= 127 && y1 - y0 <= 127 && __builtin_cpu_supports("ssse3")) small_quad_indices(comp, idx);
     else
 #endif
     {
@@ -10709,6 +12517,34 @@ static NAPA_NOINLINE void rough_pick(const component *comp, int undersized_whole
     ROUGH_AREA(4, 10, 12, 14); ROUGH_AREA(6, 8, 10, 12); ROUGH_AREA(6, 8, 10, 14); ROUGH_AREA(6, 8, 12, 14);
     ROUGH_AREA(6, 10, 12, 14); ROUGH_AREA(8, 10, 12, 14);
 #undef ROUGH_AREA
+#elif defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    (void)best2;
+    int32_t ex[8], ey[8];
+    for (int p = 0; p < 8; p++) ex[p] = E[2 * p][0], ey[p] = E[2 * p][1];
+    /* Coordinates fit below NAPA_MAX_SIDE (30000), so |2 * area| <= 2 * 30000^2 < INT32_MAX. */
+    int32_t best32 = -1;
+    int best_pack = 0;
+    for (int i = 0; i < 5; i++) {
+        const int32_t xi = ex[i], yi = ey[i];
+        for (int j = i + 1; j < 6; j++) {
+            const int32_t xj = ex[j], yj = ey[j];
+            const int ij = (i << 12) | (j << 8);
+            for (int k = j + 1; k < 7; k++) {
+                const int32_t dx_ik = ex[k] - xi, dy_ik = ey[k] - yi;
+                const int ijk = ij | (k << 4);
+                for (int l = k + 1; l < 8; l++) {
+                    const int32_t a2 = dx_ik * (ey[l] - yj) - dy_ik * (ex[l] - xj);
+                    if (a2 > best32) best32 = a2, best_pack = ijk | l;
+                }
+            }
+        }
+    }
+    if (best32 >= 0) {
+        idx[0] = ((best_pack >> 12) & 7) * 2;
+        idx[1] = ((best_pack >> 8) & 7) * 2;
+        idx[2] = ((best_pack >> 4) & 7) * 2;
+        idx[3] = (best_pack & 7) * 2;
+    }
 #else
     for (int i = 0; i < 10; i += 2) {
         for (int j = i + 2; j < 12; j += 2) {
@@ -11212,9 +13048,10 @@ static uint64_t contour_dark_row(const uint8_t *row, const uint8_t *tiles, int s
         pairs = vpadd_u8(pairs, pairs);
         mask = vget_lane_u16(vreinterpret_u16_u8(vpadd_u8(pairs, pairs)), 0);
 #elif defined(NAPA_SSE2)
-        int thresholds;
+        uint32_t thresholds;
         memcpy(&thresholds, tiles + x / 4, 4);
-        __m128i t = _mm_cvtsi32_si128(thresholds);
+        if (!thresholds) continue;
+        __m128i t = _mm_cvtsi32_si128((int)thresholds);
         t = _mm_unpacklo_epi8(t, t);
         t = _mm_unpacklo_epi8(t, t);
         __m128i pixels = _mm_loadu_si128((const __m128i *)(row + x));
@@ -11264,8 +13101,14 @@ static int contour_may_change(const contour_level *det, const component *c, int 
             for (; x < end && x + 16 <= lw; x += 16) {
                 uint64_t ink = contour_dark_row(row + x, wide + x / 4, 16);
                 if (!ink) continue;
+#ifdef NAPA_SSE2
+                uint32_t cap32;
+                memcpy(&cap32, (const uint8_t *)bits + (x >> 3), sizeof cap32);
+                uint64_t capped = cap32 >> (x & 7);
+#else
                 uint64_t capped = bits[x / 64] >> (x & 63);
                 if ((x & 63) > 48) capped |= bits[x / 64 + 1] << (64 - (x & 63));
+#endif
                 uint64_t mask = UINT64_C(0xffff);
                 if (x < x0) mask <<= x0 - x;
                 if (end - x < 16) mask &= (UINT64_C(1) << (end - x)) - 1;
@@ -11327,6 +13170,11 @@ static inline uint64_t reverse_contour_bits(uint64_t x) {
     uint64_t reversed;
     __asm__("rbit %0, %1" : "=r"(reversed) : "r"(x));
     return reversed;
+#elif (defined(NAPA_SSE2) || (defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64)))) && (defined(__GNUC__) || defined(__clang__))
+    x = __builtin_bswap64(x);
+    x = ((x >> 1) & UINT64_C(0x5555555555555555)) | ((x & UINT64_C(0x5555555555555555)) << 1);
+    x = ((x >> 2) & UINT64_C(0x3333333333333333)) | ((x & UINT64_C(0x3333333333333333)) << 2);
+    return ((x >> 4) & UINT64_C(0x0f0f0f0f0f0f0f0f)) | ((x & UINT64_C(0x0f0f0f0f0f0f0f0f)) << 4);
 #else
     x = ((x >> 1) & UINT64_C(0x5555555555555555)) | ((x & UINT64_C(0x5555555555555555)) << 1);
     x = ((x >> 2) & UINT64_C(0x3333333333333333)) | ((x & UINT64_C(0x3333333333333333)) << 2);
@@ -13849,6 +15697,60 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         /* Row-pair runs: the same, with each run's rows giving its first and last row. A blob's
          * first run holds its top row; later runs can end above earlier ones. Splitting alone
          * reads blob counts. */
+#ifdef NAPA_SSE2
+        /* Store minx negated-biased (x ^ 0x7fff) and maxx/miny/maxy sign-biased (x ^ 0x8000) so
+         * signed pmaxsw updates minx, maxx and maxy in one instruction while leaving miny intact. */
+        typedef char napa_box_layout_check[(offsetof(blob_box, maxx) == offsetof(blob_box, minx) + 2 &&
+                                            offsetof(blob_box, miny) == offsetof(blob_box, minx) + 4 &&
+                                            offsetof(blob_box, maxy) == offsetof(blob_box, minx) + 6) ? 1 : -1];
+        (void)sizeof(napa_box_layout_check);
+        const __m128i bias = _mm_setr_epi16(0x7fff, -32768, -32768, -32768, 0, 0, 0, 0);
+        const __m128i mask01 = _mm_setr_epi16(-1, -1, 0, 0, 0, 0, 0, 0);
+        const __m128i mask3 = _mm_setr_epi16(0, 0, 0, -1, 0, 0, 0, 0);
+        for (int i = 0; i < level->nruns; i++) {
+            const int32_t pi = P[i];
+            int32_t r;
+            if (pi == i) {
+                const uint16_t y = R[i].y, rows = R[i].rows;
+                const uint16_t miny = (uint16_t)(y + !(rows & 1)), maxy = (uint16_t)(y + (rows >> 1));
+                r = nroots++;
+                B[r].count = 0;
+                __m128i v = _mm_xor_si128(_mm_setr_epi16((short)R[i].x0, (short)R[i].x1, (short)miny, (short)maxy, 0, 0, 0, 0), bias);
+                _mm_storel_epi64((__m128i *)&B[r].minx, v);
+            } else {
+                r = -P[pi] - 1;
+                __m128i rv = _mm_loadl_epi64((const __m128i *)&R[i]);
+                __m128i maxy_v = _mm_add_epi16(_mm_slli_si128(rv, 2), _mm_srli_epi16(rv, 1));
+                __m128i v = _mm_xor_si128(_mm_or_si128(_mm_and_si128(rv, mask01), _mm_and_si128(maxy_v, mask3)), bias);
+                __m128i cur = _mm_loadl_epi64((const __m128i *)&B[r].minx);
+                _mm_storel_epi64((__m128i *)&B[r].minx, _mm_max_epi16(cur, v));
+            }
+            P[i] = -r - 1;
+        }
+        for (int r = 0; r < nroots; r++) {
+            __m128i v = _mm_xor_si128(_mm_loadl_epi64((const __m128i *)&B[r].minx), bias);
+            _mm_storel_epi64((__m128i *)&B[r].minx, v);
+        }
+#elif defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+        for (int i = 0; i < level->nruns; i++) {
+            const int32_t pi = P[i];
+            const uint16_t x0 = R[i].x0, x1 = R[i].x1, y = R[i].y, rows = R[i].rows;
+            const uint16_t maxy = (uint16_t)(y + (rows >> 1));
+            int32_t r;
+            if (pi == i) {
+                r = nroots++;
+                B[r].count = 0;
+                B[r].minx = x0, B[r].maxx = x1;
+                B[r].miny = (uint16_t)(y + !(rows & 1)), B[r].maxy = maxy;
+            } else {
+                r = -P[pi] - 1;
+                B[r].minx = x0 < B[r].minx ? x0 : B[r].minx;
+                B[r].maxx = x1 > B[r].maxx ? x1 : B[r].maxx;
+                B[r].maxy = maxy > B[r].maxy ? maxy : B[r].maxy;
+            }
+            P[i] = -r - 1;
+        }
+#else
         for (int i = 0; i < level->nruns; i++) {
             const uint16_t miny = (uint16_t)(R[i].y + !(R[i].rows & 1)), maxy = (uint16_t)(R[i].y + (R[i].rows >> 1));
             int32_t r;
@@ -13865,6 +15767,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
             }
             P[i] = -r - 1;
         }
+#endif
     } else for (int i = 0; i < level->nruns; i++) {
         int32_t r;
         if (P[i] == i) {
@@ -14011,6 +15914,15 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
             list[2 * nl] = i, list[2 * nl + 1] = c;
             nl += c >= 0;
         }
+#ifdef NAPA_SSSE3_DISPATCH
+        if (det->popcnt) {
+#if !defined(_MSC_VER)
+            if (det->popcnt & 2) comp_add_pair_runs_bmi2(det->cands, R, list, nl, bits, stride);
+            else
+#endif
+                comp_add_pair_runs_popcnt(det->cands, R, list, nl, bits, stride);
+        } else
+#endif
         for (int k = 0; k < nl; k++) comp_add_pair_run(&det->cands[list[2 * k + 1]], &R[list[2 * k]], bits, stride);
         for (int ci = 0; ci < level->ncand; ci++) comp_flush_pair(&det->cands[ci], bits, stride);
     } else if (!paired && level->npieces == 0) {
