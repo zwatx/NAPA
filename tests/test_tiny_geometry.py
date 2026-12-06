@@ -197,6 +197,13 @@ def test_blurred_random_payload_does_not_decode() -> None:
     assert NapaDetector(min_tag_px=8).detect(frame) == []
 
 
+def test_compact_calibration_does_not_erase_a_stable_wrong_cell() -> None:
+    # Three cells differ from the nearest code. Two reads of the
+    # extra wrong cell prevent calibration from turning this into an H2 match.
+    frame = cv2.imread(str(FIXTURES / "blurred-random-three-bit.png"), cv2.IMREAD_GRAYSCALE)
+    assert NapaDetector(min_tag_px=8, max_hamming=3).detect(frame) == []
+
+
 def test_small_tag_with_four_changed_cells_does_not_decode() -> None:
     frame = cv2.imread(str(FIXTURES / "blurred-four-cell-errors.png"), cv2.IMREAD_GRAYSCALE)
     assert NapaDetector(min_tag_px=16, max_hamming=3).detect(frame) == []

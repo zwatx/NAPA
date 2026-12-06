@@ -8117,6 +8117,10 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
             (wrong & (~early_samples->stable_cells | (early_samples->sampled_word ^ code))))
             return 0;
         const uint64_t unsharpened_word = sampled_word(L, unsharpened, 0.5 * (black + white));
+        /* Calibration must preserve other errors measured on both grids. */
+        const uint64_t stable_errors = early_samples->stable_cells &
+            ~(early_samples->sampled_word ^ unsharpened_word) & (unsharpened_word ^ L->codes[bi]);
+        if (stable_errors & ~wrong) return 0;
         const uint64_t unsupported = wrong & (unsharpened_word ^ code);
         /* One of two corrections can cross the threshold on the refined
          * grid if the whole word was stable before refinement. */
