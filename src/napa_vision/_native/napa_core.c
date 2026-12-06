@@ -1234,20 +1234,21 @@ static inline __m128d sample_bilinear_pair(const image_view *im, __m128d x, __m1
     const uint8_t *img = im->p;
     const int stride = im->stride;
     const __m128d zero = _mm_setzero_pd(), xmax = _mm_set1_pd(im->w - 1.001), ymax = _mm_set1_pd(im->h - 1.001);
-    x = _mm_and_pd(_mm_cmpge_pd(x, zero), x); /* !(x >= 0): 0 */
-    y = _mm_and_pd(_mm_cmpge_pd(y, zero), y);
-    __m128d in = _mm_cmple_pd(x, xmax); /* !(x <= w - 1.001): w - 1.001 */
-    x = _mm_or_pd(_mm_and_pd(in, x), _mm_andnot_pd(in, xmax));
-    in = _mm_cmple_pd(y, ymax);
-    y = _mm_or_pd(_mm_and_pd(in, y), _mm_andnot_pd(in, ymax));
+    /* MAXPD selects its second operand for NaN, matching the scalar zero clamp. */
+    x = _mm_min_pd(_mm_max_pd(x, zero), xmax);
+    y = _mm_min_pd(_mm_max_pd(y, zero), ymax);
     __m128i xi = _mm_cvttpd_epi32(x), yi = _mm_cvttpd_epi32(y);
     const uint8_t *pa = img + (size_t)_mm_cvtsi128_si32(yi) * stride + _mm_cvtsi128_si32(xi);
     const uint8_t *pb = img + (size_t)_mm_cvtsi128_si32(_mm_srli_si128(yi, 4)) * stride +
                         _mm_cvtsi128_si32(_mm_srli_si128(xi, 4));
-    __m128d p0 = _mm_cvtepi32_pd(_mm_setr_epi32(pa[0], pb[0], 0, 0));
-    __m128d d01 = _mm_cvtepi32_pd(_mm_setr_epi32(pa[1] - pa[0], pb[1] - pb[0], 0, 0));
-    __m128d p2 = _mm_cvtepi32_pd(_mm_setr_epi32(pa[stride], pb[stride], 0, 0));
-    __m128d d23 = _mm_cvtepi32_pd(_mm_setr_epi32((pa + stride)[1] - pa[stride], (pb + stride)[1] - pb[stride], 0, 0));
+    uint16_t ta, tb, ba, bb;
+    memcpy(&ta, pa, 2), memcpy(&tb, pb, 2);
+    memcpy(&ba, pa + stride, 2), memcpy(&bb, pb + stride, 2);
+    const __m128i pixels = _mm_setr_epi32(ta, tb, ba, bb);
+    const __m128i left = _mm_and_si128(pixels, _mm_set1_epi32(255));
+    const __m128i delta = _mm_sub_epi32(_mm_srli_epi32(pixels, 8), left);
+    __m128d p0 = _mm_cvtepi32_pd(left), p2 = _mm_cvtepi32_pd(_mm_srli_si128(left, 8));
+    __m128d d01 = _mm_cvtepi32_pd(delta), d23 = _mm_cvtepi32_pd(_mm_srli_si128(delta, 8));
     __m128d fx = _mm_sub_pd(x, _mm_cvtepi32_pd(xi)), fy = _mm_sub_pd(y, _mm_cvtepi32_pd(yi));
     __m128d a = _mm_add_pd(p0, _mm_mul_pd(d01, fx)), b = _mm_add_pd(p2, _mm_mul_pd(d23, fx));
     __m128d val = _mm_add_pd(a, _mm_mul_pd(_mm_sub_pd(b, a), fy));
@@ -1670,7 +1671,7 @@ static void gather_row(uint8_t *dst, const uint8_t *src, int n, int s, int ssse3
 /* Full-width source rows, including the last row, have exactly width valid bytes.
  * When the last stride-two sample has a following byte, use the full vectors. */
 static inline void gather_image_row(uint8_t *dst, const uint8_t *src, int n, int s, int width, int ssse3) {
-#ifdef NAPA_LINUX_AARCH64
+#if defined(NAPA_LINUX_AARCH64) || defined(NAPA_SSE2)
     if (s == 2 && n <= width / 2) {
         gather2(dst, src, n);
         return;
@@ -1869,6 +1870,18 @@ static void box_rake(uint8_t *level, int lw, int lh, const uint8_t *img, int w, 
     }
 }
 
+#if defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+/* Independent byte comparisons using scalar registers. Subtract the seven
+ * low bits with a set guard bit in each lane, then resolve differing signs. */
+static inline unsigned byte_lt_mask(uint64_t a, uint64_t b) {
+    const uint64_t high = UINT64_C(0x8080808080808080);
+    uint64_t ge_low = ((a & ~high) | high) - (b & ~high);
+    uint64_t lt = ((~a & b) | (~(a ^ b) & ~ge_low)) & high;
+    /* The high byte collects the eight comparison bits in sample order. */
+    return (unsigned)(((lt >> 7) * UINT64_C(0x0102040810204080)) >> 56);
+}
+#endif
+
 /* Bit x of bits[x / 64] is set where row[x] < thr[x], for x < lw; thr is zero (no sample is dark)
  * from lw up to the next multiple of 64, and both rows are readable that far. One compare and
  * movemask turn 16 samples into 16 bits (SSE2, which every x86-64 CPU has; NEON on ARM). */
@@ -1882,8 +1895,9 @@ static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *
             __m128i a = _mm_loadu_si128((const __m128i *)(r + 16 * k));
             __m128i b = _mm_loadu_si128((const __m128i *)(t + 16 * k));
             __m128i ge = _mm_cmpeq_epi8(_mm_max_epu8(a, b), a); /* a >= b, unsigned */
-            word |= (uint64_t)(uint16_t)~_mm_movemask_epi8(ge) << (16 * k);
+            word |= (uint64_t)_mm_movemask_epi8(ge) << (16 * k);
         }
+        word = ~word;
 #elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD) && \
       defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
         /* Fold all four comparisons together: each final byte holds eight consecutive bits.
@@ -1912,6 +1926,13 @@ static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *
             sum = vpadd_u8(sum, sum);
             sum = vpadd_u8(sum, sum); /* lane 0: bits of samples 0-7, lane 1: samples 8-15 */
             word |= (uint64_t)(vget_lane_u8(sum, 0) | (vget_lane_u8(sum, 1) << 8)) << (16 * k);
+        }
+#elif defined(NAPA_NO_SIMD) && defined(__x86_64__)
+        for (int k = 0; k < 64; k += 8) {
+            uint64_t pixels, thresholds;
+            memcpy(&pixels, r + k, sizeof pixels);
+            memcpy(&thresholds, t + k, sizeof thresholds);
+            word |= (uint64_t)byte_lt_mask(pixels, thresholds) << k;
         }
 #else
         for (int k = 0; k < 64; k++) word |= (uint64_t)(r[k] < t[k]) << k;
@@ -1965,6 +1986,10 @@ static void dark_bits_half_pair(const uint8_t *NAPA_RESTRICT r0, const uint8_t *
         const uint8_t *p0 = r0 + 64 * w, *p1 = r1 + 64 * w, *ht = hthr + 32 * w;
         __m128i h0 = _mm_loadu_si128((const __m128i *)ht);
         __m128i h1 = _mm_loadu_si128((const __m128i *)(ht + 16));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(h0, h1), _mm_setzero_si128())) == 0xffff) {
+            b0[w] = b1[w] = 0;
+            continue;
+        }
         __m128i t[4] = {_mm_unpacklo_epi8(h0, h0), _mm_unpackhi_epi8(h0, h0),
                         _mm_unpacklo_epi8(h1, h1), _mm_unpackhi_epi8(h1, h1)};
         uint64_t w0 = 0, w1 = 0;
@@ -1973,9 +1998,10 @@ static void dark_bits_half_pair(const uint8_t *NAPA_RESTRICT r0, const uint8_t *
             __m128i x1 = _mm_loadu_si128((const __m128i *)(p1 + 16 * k));
             __m128i g0 = _mm_cmpeq_epi8(_mm_max_epu8(x0, t[k]), x0);
             __m128i g1 = _mm_cmpeq_epi8(_mm_max_epu8(x1, t[k]), x1);
-            w0 |= (uint64_t)(uint16_t)~_mm_movemask_epi8(g0) << (16 * k);
-            w1 |= (uint64_t)(uint16_t)~_mm_movemask_epi8(g1) << (16 * k);
+            w0 |= (uint64_t)_mm_movemask_epi8(g0) << (16 * k);
+            w1 |= (uint64_t)_mm_movemask_epi8(g1) << (16 * k);
         }
+        w0 = ~w0, w1 = ~w1;
         if (w == full) w0 &= tail_mask, w1 &= tail_mask;
         b0[w] = w0;
         b1[w] = w1;
@@ -1985,7 +2011,24 @@ static void dark_bits_half_pair(const uint8_t *NAPA_RESTRICT r0, const uint8_t *
         const uint8_t *p0 = r0 + 64 * w, *p1 = r1 + 64 * w, *ht = hthr + 32 * w;
         uint64_t w0 = 0, w1 = 0;
         const int lim = w == full ? (lw & 63) : 64;
-        for (int k = 0; k < lim; k++) {
+        int k = 0;
+#if defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+        for (; k + 8 <= lim; k += 8) {
+            uint32_t half;
+            memcpy(&half, ht + k / 2, sizeof half);
+            if (!half) continue;
+            /* Duplicate each half-tile threshold into its two sample positions. */
+            uint64_t t = ((uint64_t)half | (uint64_t)half << 16) & UINT64_C(0x0000ffff0000ffff);
+            t = (t | t << 8) & UINT64_C(0x00ff00ff00ff00ff);
+            t |= t << 8;
+            uint64_t a, b;
+            memcpy(&a, p0 + k, sizeof a);
+            memcpy(&b, p1 + k, sizeof b);
+            w0 |= (uint64_t)byte_lt_mask(a, t) << k;
+            w1 |= (uint64_t)byte_lt_mask(b, t) << k;
+        }
+#endif
+        for (; k < lim; k++) {
             const uint8_t tv = ht[k >> 1];
             w0 |= (uint64_t)(p0[k] < tv) << k;
             w1 |= (uint64_t)(p1[k] < tv) << k;
@@ -2075,13 +2118,16 @@ static void pair_extrema(const uint8_t *a, const uint8_t *b, const uint8_t *c, c
 #ifdef NAPA_SSE2
     /* Each sample's min and max down the two rows, then across each 16-bit lane's two bytes, left in its low byte. */
     const __m128i low = _mm_set1_epi16(0x00ff);
-    for (; i + 32 <= n; i += 32) {
+    /* Overlap the first two vectors when a row ends between full blocks.
+     * Both stores agree on the overlap; the scalar tail handles partial tiles. */
+    const int remainder = n & 30;
+    for (int next = remainder ? remainder : 32; i + 32 <= n; i = next, next += 32) {
         __m128i mn0 = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(a + i)), _mm_loadu_si128((const __m128i *)(b + i)));
         __m128i mn1 = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(a + i + 16)), _mm_loadu_si128((const __m128i *)(b + i + 16)));
         __m128i mx0 = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(c + i)), _mm_loadu_si128((const __m128i *)(d + i)));
         __m128i mx1 = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(c + i + 16)), _mm_loadu_si128((const __m128i *)(d + i + 16)));
-        mn0 = _mm_and_si128(_mm_min_epu8(mn0, _mm_srli_epi16(mn0, 8)), low);
-        mn1 = _mm_and_si128(_mm_min_epu8(mn1, _mm_srli_epi16(mn1, 8)), low);
+        mn0 = _mm_min_epu8(mn0, _mm_srli_epi16(mn0, 8));
+        mn1 = _mm_min_epu8(mn1, _mm_srli_epi16(mn1, 8));
         mx0 = _mm_and_si128(_mm_max_epu8(mx0, _mm_srli_epi16(mx0, 8)), low);
         mx1 = _mm_and_si128(_mm_max_epu8(mx1, _mm_srli_epi16(mx1, 8)), low);
         _mm_storeu_si128((__m128i *)(lo + i / 2), _mm_packus_epi16(mn0, mn1));
@@ -2163,13 +2209,16 @@ static void tile_and_half_row_minmax(const uint8_t *L, int lw, int lh, int ty,
     }
 #elif defined(NAPA_SSE2)
     const __m128i low = _mm_set1_epi16(0x00ff);
-    for (; i + 32 <= lw; i += 32) {
+    /* Overlap the first two vectors when a row ends between full blocks.
+     * Both stores agree on the overlap; the scalar tail handles partial tiles. */
+    const int remainder = lw & 28;
+    for (int next = remainder ? remainder : 32; i + 32 <= lw; i = next, next += 32) {
         __m128i r0a = _mm_loadu_si128((const __m128i *)(a0 + i)), r0b = _mm_loadu_si128((const __m128i *)(a0 + i + 16));
         __m128i r1a = _mm_loadu_si128((const __m128i *)(a1 + i)), r1b = _mm_loadu_si128((const __m128i *)(a1 + i + 16));
         __m128i mn0a = _mm_min_epu8(r0a, r1a), mn0b = _mm_min_epu8(r0b, r1b);
         __m128i mx0a = _mm_max_epu8(r0a, r1a), mx0b = _mm_max_epu8(r0b, r1b);
-        mn0a = _mm_and_si128(_mm_min_epu8(mn0a, _mm_srli_epi16(mn0a, 8)), low);
-        mn0b = _mm_and_si128(_mm_min_epu8(mn0b, _mm_srli_epi16(mn0b, 8)), low);
+        mn0a = _mm_min_epu8(mn0a, _mm_srli_epi16(mn0a, 8));
+        mn0b = _mm_min_epu8(mn0b, _mm_srli_epi16(mn0b, 8));
         mx0a = _mm_and_si128(_mm_max_epu8(mx0a, _mm_srli_epi16(mx0a, 8)), low);
         mx0b = _mm_and_si128(_mm_max_epu8(mx0b, _mm_srli_epi16(mx0b, 8)), low);
         __m128i lo0 = _mm_packus_epi16(mn0a, mn0b), hi0 = _mm_packus_epi16(mx0a, mx0b);
@@ -2179,15 +2228,15 @@ static void tile_and_half_row_minmax(const uint8_t *L, int lw, int lh, int ty,
         __m128i r3a = _mm_loadu_si128((const __m128i *)(a3 + i)), r3b = _mm_loadu_si128((const __m128i *)(a3 + i + 16));
         __m128i mn1a = _mm_min_epu8(r2a, r3a), mn1b = _mm_min_epu8(r2b, r3b);
         __m128i mx1a = _mm_max_epu8(r2a, r3a), mx1b = _mm_max_epu8(r2b, r3b);
-        mn1a = _mm_and_si128(_mm_min_epu8(mn1a, _mm_srli_epi16(mn1a, 8)), low);
-        mn1b = _mm_and_si128(_mm_min_epu8(mn1b, _mm_srli_epi16(mn1b, 8)), low);
+        mn1a = _mm_min_epu8(mn1a, _mm_srli_epi16(mn1a, 8));
+        mn1b = _mm_min_epu8(mn1b, _mm_srli_epi16(mn1b, 8));
         mx1a = _mm_and_si128(_mm_max_epu8(mx1a, _mm_srli_epi16(mx1a, 8)), low);
         mx1b = _mm_and_si128(_mm_max_epu8(mx1b, _mm_srli_epi16(mx1b, 8)), low);
         __m128i lo1 = _mm_packus_epi16(mn1a, mn1b), hi1 = _mm_packus_epi16(mx1a, mx1b);
         _mm_storeu_si128((__m128i *)(hlo1 + i / 2), lo1);
         _mm_storeu_si128((__m128i *)(hhi1 + i / 2), hi1);
         __m128i lo01 = _mm_min_epu8(lo0, lo1), hi01 = _mm_max_epu8(hi0, hi1);
-        lo01 = _mm_and_si128(_mm_min_epu8(lo01, _mm_srli_epi16(lo01, 8)), low);
+        lo01 = _mm_min_epu8(lo01, _mm_srli_epi16(lo01, 8));
         hi01 = _mm_and_si128(_mm_max_epu8(hi01, _mm_srli_epi16(hi01, 8)), low);
         _mm_storel_epi64((__m128i *)(tmin + i / 4), _mm_packus_epi16(lo01, lo01));
         _mm_storel_epi64((__m128i *)(tmax + i / 4), _mm_packus_epi16(hi01, hi01));
@@ -2237,13 +2286,16 @@ static void half_row_minmax(const uint8_t *L, int lw, int lh, int r,
     int i = 0;
 #ifdef NAPA_SSE2
     const __m128i low = _mm_set1_epi16(0x00ff);
-    for (; i + 32 <= lw; i += 32) {
+    /* Overlap the first two vectors when a row ends between full blocks.
+     * Both stores agree on the overlap; the scalar tail handles partial tiles. */
+    const int remainder = lw & 30;
+    for (int next = remainder ? remainder : 32; i + 32 <= lw; i = next, next += 32) {
         __m128i a0 = _mm_loadu_si128((const __m128i *)(a + i)), b0 = _mm_loadu_si128((const __m128i *)(b + i));
         __m128i a1 = _mm_loadu_si128((const __m128i *)(a + i + 16)), b1 = _mm_loadu_si128((const __m128i *)(b + i + 16));
         __m128i mn0 = _mm_min_epu8(a0, b0), mn1 = _mm_min_epu8(a1, b1);
         __m128i mx0 = _mm_max_epu8(a0, b0), mx1 = _mm_max_epu8(a1, b1);
-        mn0 = _mm_and_si128(_mm_min_epu8(mn0, _mm_srli_epi16(mn0, 8)), low);
-        mn1 = _mm_and_si128(_mm_min_epu8(mn1, _mm_srli_epi16(mn1, 8)), low);
+        mn0 = _mm_min_epu8(mn0, _mm_srli_epi16(mn0, 8));
+        mn1 = _mm_min_epu8(mn1, _mm_srli_epi16(mn1, 8));
         mx0 = _mm_and_si128(_mm_max_epu8(mx0, _mm_srli_epi16(mx0, 8)), low);
         mx1 = _mm_and_si128(_mm_max_epu8(mx1, _mm_srli_epi16(mx1, 8)), low);
         _mm_storeu_si128((__m128i *)(lo + i / 2), _mm_packus_epi16(mn0, mn1));
@@ -2449,7 +2501,10 @@ static void tile_row_minmax(const uint8_t *L, size_t lstride, int lw, int lh, in
     const uint8_t *row[TILE];
     for (int k = 0; k < TILE; k++) row[k] = L + (size_t)(y0 + (y0 + k < y1 ? k : 0)) * lstride;
     const __m128i low = _mm_set1_epi32(0xff);
-    for (; x + 64 <= lw; x += 64) {
+    /* Overlap the first two vectors when a row ends between full blocks.
+     * Both stores agree on the overlap; the scalar tail handles partial tiles. */
+    const int remainder = lw & 60;
+    for (int next = remainder ? remainder : 64; x + 64 <= lw; x = next, next += 64) {
         __m128i lo[4], hi[4];
         for (int c = 0; c < 4; c++) {
             const int at = x + 16 * c;
@@ -3218,6 +3273,16 @@ static NAPA_FORCE_INLINE int runs_from_edges(const uint64_t *mask, int lw, int w
 
 /* Whether bits lo..hi (lo <= hi) hold a set bit. */
 static NAPA_FORCE_INLINE int bits_any(const uint64_t *b, int lo, int hi) {
+#ifdef NAPA_SSE2
+    /* The row has a spare zero word. An unaligned little-endian load covers
+     * short intervals even when the original word boundary falls inside. */
+    int high = hi - (lo & ~7);
+    if (high < 64) {
+        uint64_t v;
+        memcpy(&v, (const uint8_t *)b + (lo >> 3), sizeof(v));
+        return (v & (~UINT64_C(0) << (lo & 7)) & (~UINT64_C(0) >> (63 - high))) != 0;
+    }
+#endif
     int w = lo >> 6, last = hi >> 6;
     uint64_t v = b[w] & (~(uint64_t)0 << (lo & 63));
     while (w < last && !v) v = b[++w];
@@ -3375,6 +3440,9 @@ static NAPA_FORCE_INLINE int label_row_pair(const label_context *ctx, int lw, in
         /* Top-bearing runs precede bottom-only runs in raster order. The
          * carry at each union run's end already counted the top-bearing runs,
          * so both groups can go straight to their final slots. */
+#ifdef NAPA_SSSE3_DISPATCH
+        const row_link *above = prank;
+#endif
         int bottom_slot = n + top_runs;
         if (ne & 1) edge[ne++] = (uint16_t)lw;
         for (int k = 0; k < ne; k += 2) {
@@ -3383,9 +3451,19 @@ static NAPA_FORCE_INLINE int label_row_pair(const label_context *ctx, int lw, in
             const int bottom_bit = (int)((fb[end >> 6] >> (end & 63)) & 1);
             const int id = top_bit ? n++ : bottom_slot++;
             R[id] = (napa_run){(uint16_t)x0, (uint16_t)x1, (uint16_t)y, (uint16_t)(top_bit | bottom_bit << 1)};
+#ifdef NAPA_SSSE3_DISPATCH
+            /* In the POPCNT kernel, each two prior edges before x0 advance past
+             * exactly one run whose final contact window is left of x0. */
+            if (hw && top_bit && above) prank = above + (edges_before(scratch[2], tprefix, x0, hw) >> 1);
+#endif
             P[id] = top_bit && prank ? join_above(ctx, id, id, &prank, junction) : id;
             rank[k / 2] = (row_link){(uint16_t)x0, (uint16_t)x1, P[id]};
         }
+#ifdef NAPA_SSSE3_DISPATCH
+        /* Save the ranks of this pair's union for the next pair. The top-row
+         * fallback index is free between calls. */
+        if (hw) index_edges(top, has_bottom ? bot : top, words, scratch[2], tprefix, hw);
+#endif
         n = bottom_slot;
         rank[ne / 2] = (row_link){UINT16_MAX, UINT16_MAX, 0};
     } else {
@@ -3404,6 +3482,13 @@ static NAPA_FORCE_INLINE int label_row_pair(const label_context *ctx, int lw, in
             rank[b - mid] = (row_link){R[b].x0, R[b].x1, P[b]};
         }
         rank[n - mid] = (row_link){UINT16_MAX, UINT16_MAX, 0};
+#ifdef NAPA_SSSE3_DISPATCH
+        /* Only the bottom row is reachable after a single-row fallback. */
+        if (hw) {
+            memcpy(scratch[2], mask, (size_t)words * sizeof *mask);
+            memcpy(tprefix, prefix, (size_t)words * sizeof *prefix);
+        }
+#endif
     }
     return n;
 }
@@ -3630,6 +3715,26 @@ static NAPA_FORCE_INLINE uint64x2_t quiet_pair_sums(int16x8_t sums) {
 }
 #endif
 
+#ifdef NAPA_SSE2
+/* Four adjacent 8-pixel strips, four mixed differences per strip. */
+static inline __m128i quiet_strip_four(const uint8_t *a, const uint8_t *b) {
+    const __m128i low = _mm_set1_epi16(255), one = _mm_set1_epi16(1);
+    __m128i sums[2];
+    for (int j = 0; j < 2; j++) {
+        __m128i t = _mm_loadu_si128((const __m128i *)(a + 16 * j));
+        __m128i u = _mm_loadu_si128((const __m128i *)(b + 16 * j));
+        __m128i even = _mm_sub_epi16(_mm_and_si128(t, low), _mm_and_si128(u, low));
+        __m128i odd = _mm_sub_epi16(_mm_srli_epi16(t, 8), _mm_srli_epi16(u, 8));
+        __m128i diff = _mm_sub_epi16(even, odd);
+        sums[j] = _mm_madd_epi16(_mm_max_epi16(diff, _mm_sub_epi16(_mm_setzero_si128(), diff)), one);
+    }
+    return _mm_add_epi32(_mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(sums[0]), _mm_castsi128_ps(sums[1]),
+                                                          _MM_SHUFFLE(2, 0, 2, 0))),
+                         _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(sums[0]), _mm_castsi128_ps(sums[1]),
+                                                          _MM_SHUFFLE(3, 1, 3, 1))));
+}
+#endif
+
 /* A moderately noisy patch can support the 24 px activation threshold. The
  * 12 px threshold needs a quieter patch to avoid shrinking a faint border. */
 enum { QUIET_TILE = 1, QUIET_HALF = 2 };
@@ -3670,6 +3775,29 @@ static NAPA_NOINLINE int native_quiet_row(const image_view *src, int ty, int tw,
         quiet[tx] = quiet_patch(left, (unsigned)vgetq_lane_u64(total, 0), strip_limit, patch_limit, half_budget);
         quiet[tx + 1] = quiet_patch(right, (unsigned)vgetq_lane_u64(total, 1), strip_limit, patch_limit, half_budget);
         any |= quiet[tx] | quiet[tx + 1];
+    }
+#elif defined(NAPA_SSE2)
+    const __m128i strip = _mm_set1_epi32((int)strip_limit), patch = _mm_set1_epi32((int)patch_limit);
+    const __m128i half_strip = _mm_set1_epi32((int)quiet_strip_limit(half_budget));
+    const __m128i half_patch = _mm_set1_epi32((int)(16 * half_budget));
+    for (; tx + 4 <= whole; tx += 4) {
+        const uint8_t *a = row + 8 * tx;
+        __m128i first = quiet_strip_four(a, a + src->stride);
+        __m128i loud = _mm_cmpgt_epi32(first, strip);
+        if (_mm_movemask_epi8(loud) == 0xffff) continue;
+        __m128i total = first;
+        for (int j = 2; j < 8; j += 2) {
+            const uint8_t *p = a + (size_t)j * src->stride;
+            total = _mm_add_epi32(total, quiet_strip_four(p, p + src->stride));
+        }
+        loud = _mm_or_si128(loud, _mm_cmpgt_epi32(total, patch));
+        __m128i half_loud = _mm_or_si128(_mm_cmpgt_epi32(first, half_strip), _mm_cmpgt_epi32(total, half_patch));
+        __m128i flags = _mm_andnot_si128(loud, _mm_or_si128(_mm_set1_epi32(QUIET_TILE),
+                                                _mm_andnot_si128(half_loud, _mm_set1_epi32(QUIET_HALF))));
+        flags = _mm_packs_epi32(flags, flags);
+        int result = _mm_cvtsi128_si32(_mm_packus_epi16(flags, flags));
+        memcpy(quiet + tx, &result, 4);
+        any |= result;
     }
 #endif
     for (; tx < whole; tx++) {
@@ -4229,7 +4357,7 @@ enum { INITIAL_PROFILE_POINTS = 11, REFINEMENT_PROFILE_POINTS = 15 };
 
 /* Bilinear profiles at 16.16 positions, returned at 40.24 precision. The caller checks image bounds and pads
  * prof to a multiple of four: the SIMD path writes all four lanes of the final group, even past K. */
-#if defined(NAPA_LINUX_AARCH64) && defined(__GNUC__) && !defined(__clang__)
+#if defined(NAPA_SSE2) || (defined(NAPA_LINUX_AARCH64) && defined(__GNUC__) && !defined(__clang__))
 #define NAPA_PROFILE_INLINE NAPA_FORCE_INLINE
 #else
 #define NAPA_PROFILE_INLINE
@@ -4307,7 +4435,7 @@ static NAPA_PROFILE_INLINE void profile_fixed(const uint8_t *img, int stride, in
 #endif
 }
 
-#if defined(NAPA_LINUX_AARCH64) && defined(__GNUC__) && !defined(__clang__)
+#if defined(NAPA_SSE2) || (defined(NAPA_LINUX_AARCH64) && defined(__GNUC__) && !defined(__clang__))
 /* Keep both lengths specialized without spilling the surrounding fit state. */
 static NAPA_NOINLINE void profile_fixed_at_edge(const uint8_t *img, int stride, int32_t x, int32_t y,
                                                 int32_t dx, int32_t dy, int count, uint32_t *prof) {
@@ -8405,14 +8533,7 @@ static const int16_t comp_dirs[16][2] = {{1, 0},  {2, 1},   {1, 1},   {1, 2},  {
                                      {-1, 0}, {-2, -1}, {-1, -1}, {-1, -2}, {0, -1}, {1, -2}, {1, -1}, {2, -1}};
 
 #ifdef NAPA_SSE2
-/* Lanes 0, 2, 4, ... (even) or 1, 3, 5, ... (odd) of the halfwords of a then b: vld2q_s16's two halves. */
-static inline __m128i sse2_even_halves(__m128i a, __m128i b) {
-    return _mm_packs_epi32(_mm_srai_epi32(_mm_slli_epi32(a, 16), 16), _mm_srai_epi32(_mm_slli_epi32(b, 16), 16));
-}
-static inline __m128i sse2_odd_halves(__m128i a, __m128i b) {
-    return _mm_packs_epi32(_mm_srai_epi32(a, 16), _mm_srai_epi32(b, 16));
-}
-static inline __m128i sse2_select16(__m128i mask, __m128i a, __m128i b) {
+static inline __m128i sse2_select(__m128i mask, __m128i a, __m128i b) {
     return _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b));
 }
 #endif
@@ -8453,36 +8574,30 @@ static inline void update_extrema(component *c, int y, int lx, int rx, int ly, i
         return;
     }
 #elif defined(NAPA_SSE2)
-    /* The NEON block's twin. SSE2 has no de-interleaving load: sign-extend each 32-bit lane's low and high
-     * halfword and pack, which keeps every 16-bit pattern exactly. */
-    if (!aspect && c->maxx - c->minx < 8192 && c->maxy - c->miny < 8192) {
+    /* Keep (x,y) together: pmaddwd projects four coordinate differences
+     * directly onto their directions. Subtract before projecting, so large
+     * absolute coordinates are safe (level coordinates are below NAPA_MAX_SIDE). */
+    if (!aspect) {
         const __m128i zero = _mm_setzero_si128();
-        for (int k = 0; k < 16; k += 8) {
-            const __m128i d0 = _mm_loadu_si128((const __m128i *)&comp_dirs[k][0]);
-            const __m128i d1 = _mm_loadu_si128((const __m128i *)&comp_dirs[k + 4][0]);
-            const __m128i dx = sse2_even_halves(d0, d1), dy = sse2_odd_halves(d0, d1);
-            const __m128i positive = _mm_cmpgt_epi16(dx, zero);
-            __m128i xt = sse2_select16(positive, _mm_set1_epi16((short)rx), _mm_set1_epi16((short)lx));
-            __m128i yt = _mm_set1_epi16((short)y);
+        const __m128i left = _mm_set1_epi32((int)((uint32_t)y << 16 | (uint16_t)lx));
+        const __m128i right = _mm_set1_epi32((int)((uint32_t)y << 16 | (uint16_t)rx));
+        const __m128i left2 = _mm_set1_epi32((int)((uint32_t)ly << 16 | (uint16_t)lx2));
+        const __m128i right2 = _mm_set1_epi32((int)((uint32_t)ly << 16 | (uint16_t)rx2));
+        for (int k = 0; k < 16; k += 4) {
+            const __m128i dir = _mm_loadu_si128((const __m128i *)&comp_dirs[k][0]);
+            const __m128i positive = _mm_cmpgt_epi32(_mm_slli_epi32(dir, 16), zero);
+            __m128i pt = sse2_select(positive, right, left);
             if (ly != y) {
-                const __m128i xb = sse2_select16(positive, _mm_set1_epi16((short)rx2), _mm_set1_epi16((short)lx2));
-                const __m128i gain = _mm_add_epi16(dy, _mm_mullo_epi16(dx, _mm_sub_epi16(xb, xt)));
-                const __m128i lower = _mm_cmpgt_epi16(gain, zero);
-                xt = sse2_select16(lower, xb, xt);
-                yt = sse2_select16(lower, _mm_set1_epi16((short)ly), yt);
+                const __m128i bot = sse2_select(positive, right2, left2);
+                const __m128i gain = _mm_madd_epi16(_mm_sub_epi16(bot, pt), dir);
+                pt = sse2_select(_mm_cmpgt_epi32(gain, zero), bot, pt);
             }
             if (c->has_extrema) {
-                const __m128i o0 = _mm_loadu_si128((const __m128i *)&c->ext[k][0]);
-                const __m128i o1 = _mm_loadu_si128((const __m128i *)&c->ext[k + 4][0]);
-                const __m128i ox = sse2_even_halves(o0, o1), oy = sse2_odd_halves(o0, o1);
-                const __m128i gain = _mm_add_epi16(_mm_mullo_epi16(dx, _mm_sub_epi16(xt, ox)),
-                                                   _mm_mullo_epi16(dy, _mm_sub_epi16(yt, oy)));
-                const __m128i up = _mm_cmpgt_epi16(gain, zero);
-                xt = sse2_select16(up, xt, ox);
-                yt = sse2_select16(up, yt, oy);
+                const __m128i old = _mm_loadu_si128((const __m128i *)&c->ext[k][0]);
+                const __m128i gain = _mm_madd_epi16(_mm_sub_epi16(pt, old), dir);
+                pt = sse2_select(_mm_cmpgt_epi32(gain, zero), pt, old);
             }
-            _mm_storeu_si128((__m128i *)&c->ext[k][0], _mm_unpacklo_epi16(xt, yt));
-            _mm_storeu_si128((__m128i *)&c->ext[k + 4][0], _mm_unpackhi_epi16(xt, yt));
+            _mm_storeu_si128((__m128i *)&c->ext[k][0], pt);
         }
         c->has_extrema = 1;
         return;
@@ -9904,10 +10019,16 @@ static int regrow_small(napa_detector *det, const image_view *view, const vec2 r
     return 1;
 }
 
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER)
+#define NAPA_ROUGH_SSSE3 1
+#endif
+#if defined(NAPA_ROUGH_SSSE3) || (defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD))
 /* Initial maximum-area quad for boxes up to 128 samples on each axis.
  * Coordinate differences fit signed bytes and each cross product difference
  * fits a signed halfword. Keep the first maximum in the scalar search order. */
+#ifdef NAPA_ROUGH_SSSE3
+__attribute__((target("ssse3")))
+#endif
 static void small_quad_indices(const component *comp, int idx[4]) {
     /* The 70 ordered choices of four of eight extremes, padded with the last choice. */
     static const uint8_t quads[9][4][8] = {
@@ -9921,6 +10042,46 @@ static void small_quad_indices(const component *comp, int idx[4]) {
         {{2, 2, 2, 2, 2, 2, 2, 2}, {3, 3, 3, 3, 3, 4, 4, 4}, {4, 4, 5, 5, 6, 5, 5, 6}, {6, 7, 6, 7, 7, 6, 7, 7}},
         {{2, 3, 3, 3, 3, 4, 4, 4}, {5, 4, 4, 4, 5, 5, 5, 5}, {6, 5, 5, 6, 6, 6, 6, 6}, {7, 6, 7, 7, 7, 7, 7, 7}},
     };
+#ifdef NAPA_ROUGH_SSSE3
+    const uint16_t (*e)[2] = comp->ext;
+    const __m128i select = _mm_setr_epi8(0, 2, 8, 10, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+    __m128i p0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)e), select);
+    __m128i p1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(e + 4)), select);
+    __m128i p2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(e + 8)), select);
+    __m128i p3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(e + 12)), select);
+    __m128i xy = _mm_unpacklo_epi64(_mm_unpacklo_epi32(p0, p1), _mm_unpacklo_epi32(p2, p3));
+    const __m128i xy_order = _mm_set1_epi16(0x0100), yx_order = _mm_set1_epi16(0x0001);
+    const __m128i sign = _mm_set1_epi16(-255); /* signed byte multipliers +1, -1 */
+    __m128i best = _mm_set1_epi16(-1), at = _mm_setzero_si128();
+    __m128i lanes = _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7);
+    for (int group = 0; group < 9; group++) {
+        __m128i v[4];
+        for (int j = 0; j < 4; j++) {
+            __m128i t = _mm_loadl_epi64((const __m128i *)quads[group][j]);
+            t = _mm_add_epi8(t, t);
+            __m128i order = j & 1 ? yx_order : xy_order;
+            v[j] = _mm_shuffle_epi8(xy, _mm_or_si128(_mm_unpacklo_epi8(t, t), order));
+        }
+        /* (ac.x, -ac.y) dot (bd.y, bd.x). PMADDUBSW accepts unsigned
+         * magnitudes times signed bytes. Twice the box area fits int16_t. */
+        __m128i ac = _mm_sign_epi8(_mm_sub_epi8(v[2], v[0]), sign);
+        __m128i bd = _mm_sub_epi8(v[3], v[1]);
+        __m128i area = _mm_maddubs_epi16(_mm_abs_epi8(ac), _mm_sign_epi8(bd, ac));
+        at = sse2_select(_mm_cmpgt_epi16(area, best), lanes, at);
+        best = _mm_max_epi16(best, area);
+        lanes = _mm_add_epi16(lanes, _mm_set1_epi16(8));
+    }
+    __m128i peak = _mm_max_epi16(best, _mm_shuffle_epi32(best, _MM_SHUFFLE(1, 0, 3, 2)));
+    peak = _mm_max_epi16(peak, _mm_shuffle_epi32(peak, _MM_SHUFFLE(2, 3, 0, 1)));
+    peak = _mm_max_epi16(peak, _mm_shufflelo_epi16(peak, _MM_SHUFFLE(2, 3, 0, 1)));
+    __m128i tied = _mm_cmpeq_epi16(best, _mm_set1_epi16((short)_mm_extract_epi16(peak, 0)));
+    at = sse2_select(tied, at, _mm_set1_epi16(127));
+    at = _mm_min_epi16(at, _mm_srli_si128(at, 8));
+    at = _mm_min_epi16(at, _mm_srli_si128(at, 4));
+    at = _mm_min_epi16(at, _mm_srli_si128(at, 2));
+    int first = _mm_extract_epi16(at, 0);
+    for (int j = 0; j < 4; j++) idx[j] = 2 * quads[first / 8][j][first % 8];
+#else
     uint16x8x4_t even = vld4q_u16(&comp->ext[0][0]);
     uint8x8_t x = vmovn_u16(even.val[0]), y = vmovn_u16(even.val[1]);
     const uint8x16_t xy = vcombine_u8(x, y);
@@ -9943,6 +10104,7 @@ static void small_quad_indices(const component *comp, int idx[4]) {
     uint8x8_t tied = vmovn_u16(vceqq_s16(best, vdupq_n_s16(vmaxvq_s16(best))));
     unsigned at = vminv_u8(vorr_u8(vmvn_u8(tied), best_index));
     for (int j = 0; j < 4; j++) idx[j] = 2 * quads[at / 8][j][at % 8];
+#endif
 }
 #endif
 
@@ -9973,6 +10135,9 @@ static NAPA_NOINLINE void rough_pick(const component *comp, int undersized_whole
     int idx[4] = {0, 4, 8, 12};
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
     if (x1 - x0 <= 127 && y1 - y0 <= 127) small_quad_indices(comp, idx);
+    else
+#elif defined(NAPA_ROUGH_SSSE3)
+    if (x1 - x0 <= 127 && y1 - y0 <= 127 && __builtin_cpu_supports("ssse3")) small_quad_indices(comp, idx);
     else
 #endif
     {
