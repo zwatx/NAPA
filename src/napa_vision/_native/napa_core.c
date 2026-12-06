@@ -8489,10 +8489,9 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
             ? COMPACT_GRID_FILTERED_RASTER : 0;
     }
     const int calibrated = !raster && !weak && unresolved && !oblique && L->nbits == 36 && prior != NULL &&
-                           params->sharpening_x100 > 0 && det->recovery_support == NULL;
+                           det->recovery_support == NULL;
     const int provisional = unresolved && !oblique && !raster && !slack && prior && early_samples &&
-                            early_samples->provisional_errors && L->nbits == 36 &&
-                            params->sharpening_x100 > 0 && !det->recovery_support;
+                            early_samples->provisional_errors && L->nbits == 36 && !det->recovery_support;
     if (unresolved && !calibrated && !raster) {
         double gain = params->sharpening_x100 / 100.0;
         for (int r = 1; r < 7; r++)
@@ -8555,15 +8554,13 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
                                  *prior, early_samples, params->max_hamming);
     double binary_threshold = -1;
     if (unresolved && !calibrated && !raster && !supported_direct) {
-        int confirm = weak && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
-                      det->recovery_support == NULL;
+        int confirm = weak && !oblique && L->nbits == 36 && det->recovery_support == NULL;
         unmix_tiny_payload(im, H, grid, !oblique, black, white, L, prior, confirm ? &binary_threshold : NULL);
     }
     /* Sharpen the cell samples, as upstream AprilTag does, to undo blur between neighbouring cells. */
     double unsharpened[256];
     const int guarded = det->recovery_support != NULL;
-    if (params->sharpening_x100 > 0 || guarded)
-        memcpy(unsharpened, grid, sizeof(double) * (size_t)(G * G));
+    memcpy(unsharpened, grid, sizeof(double) * (size_t)(G * G));
     if (!raster && params->sharpening_x100 > 0 && binary_threshold < 0) {
         double k = params->sharpening_x100 / 100.0;
 #ifdef NAPA_LINUX_AARCH64
@@ -8627,7 +8624,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         thr = binary_threshold;
     else if (unresolved && !raster && !confirmed_direct)
         thr = payload_midpoint(L, grid, thr, !oblique);
-    int aligned = !raster && slack && unresolved && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
+    int aligned = !raster && slack && unresolved && !oblique && L->nbits == 36 &&
                   aligned_payload(im, sample_quad, q, grid, thr, black, white, params->min_contrast);
     uint64_t code = sampled_word(L, grid, thr);
     int max_hamming = params->max_hamming < L->max_hamming ? params->max_hamming : L->max_hamming;
@@ -8648,7 +8645,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     }
     /* Preliminary words stand in for noisy geometry. The final read
      * enforces the caller's bit budget after refinement. */
-    const double *border_grid = params->sharpening_x100 > 0 ? unsharpened : grid;
+    const double *border_grid = unsharpened;
     const int compact_rough = slack && params->min_tag_px < 16 && W == 8 && G == 8 && allowance == SAMPLE_CALLER_LIMIT &&
         (dark == 4 * (W - 1) || (dark >= 3 * W && !border_has_gap(L, border_grid, 0.5 * (black + white))));
     const int rough_limit = compact_rough ? L->recommended_hamming : soft;
@@ -8748,7 +8745,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         /* The sign of a clearly damaged cell must agree on both complete
          * rims. Blur can change other cells when the grid moves. */
         const uint64_t wrong = code ^ L->codes[bi];
-        if (raster || early_samples == NULL || prior == NULL || dark != 4 * (W - 1) || params->sharpening_x100 <= 0 ||
+        if (raster || early_samples == NULL || prior == NULL || dark != 4 * (W - 1) ||
             napa_popcount64(*prior ^ L->codes[bi]) > L->recommended_hamming ||
             (wrong & (~early_samples->stable_cells | (early_samples->sampled_word ^ code))))
             return 0;
@@ -8795,7 +8792,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         levels->integrated_word = integrated_word;
         levels->integrated_accepted = raster == COMPACT_GRID_INTEGRATED && best <= max_hamming &&
             (best < 3 || errors_connected(L, code ^ L->codes[bi]));
-        if (best > 0 && L->nbits == 36 && params->min_tag_px < 16 && params->sharpening_x100 > 0) {
+        if (best > 0 && L->nbits == 36 && params->min_tag_px < 16) {
             if (best > max_hamming) levels->provisional_errors = code ^ L->codes[bi];
             for (int k = 0; k < 36; k++) {
                 int j = L->cell[k];
@@ -8809,7 +8806,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
             (L->nbits == 36 && best <= L->recommended_hamming &&
              corrections_uncertain(L, grid, thr, code ^ L->codes[bi], 2));
         if (L->nbits == 36 && best > 1 && best <= L->recommended_hamming && !raster &&
-            dark == 4 * (W - 1) && params->sharpening_x100 > 0) {
+            dark == 4 * (W - 1)) {
             levels->sampled_word = sampled_word(L, unsharpened, 0.5 * (black + white));
             levels->stable_cells = ~(levels->sampled_word ^ code);
         }

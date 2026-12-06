@@ -37,7 +37,14 @@ def test_compact_integer_raster(turns: int, side: int, sharpening: float) -> Non
 
 @pytest.mark.parametrize(
     ("name", "tag_id"),
-    [("raster-180", 180), ("raster-477", 477), ("integrated-511", 511), ("integrated-286", 286)],
+    [
+        ("raster-180", 180),
+        ("raster-477", 477),
+        ("integrated-511", 511),
+        ("integrated-286", 286),
+        ("calibrated-469", 469),
+        ("calibrated-289", 289),
+    ],
 )
 def test_compact_reads_without_sharpening(name: str, tag_id: int) -> None:
     # Dense-board tags of about 9-11 pixels that min 8 reads with sharpening off.
