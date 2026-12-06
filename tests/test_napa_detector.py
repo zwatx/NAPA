@@ -565,6 +565,23 @@ def test_split_touching_auto_changes_nothing_without_touching_tags() -> None:
             ]
 
 
+@pytest.mark.parametrize("threads", [1, 4])
+def test_split_touching_auto_board_runs_match_fresh_detectors(threads: int) -> None:
+    # After a frame that needed the split pass, a detector replays its ordinary pass's first fits in the split pass.
+    frames = [
+        _aprilgrid(list(range(100, 136)), columns=6, tag_px=tag_px, angle_deg=angle)[0]
+        for tag_px, angle in ((90, 25.0), (90, 25.0), (48, 0.0), (36, 8.0), (90, 25.0))
+    ]
+    frames.insert(2, _scene(3, 40, angle_deg=10.0)[0])
+    kwargs = dict(min_tag_px=16, max_detections=128, split_touching="auto", threads=threads)
+    running = NapaDetector(**kwargs)
+    for frame in frames:
+        fresh = NapaDetector(**kwargs).detect(frame)
+        assert [(o.tag_id, o.hamming, o.decision_margin, o.corners.tolist()) for o in running.detect(frame)] == [
+            (o.tag_id, o.hamming, o.decision_margin, o.corners.tolist()) for o in fresh
+        ]
+
+
 def test_split_touching_auto_gives_the_same_tags_at_any_thread_count() -> None:
     image, _ = _aprilgrid(list(range(100, 136)), columns=6, tag_px=90, angle_deg=25.0)
     one = NapaDetector(min_tag_px=16, max_detections=128, split_touching="auto").detect(image)

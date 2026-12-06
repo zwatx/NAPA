@@ -578,6 +578,34 @@ typedef struct {
     uint8_t first[30], end[30];
 } tone_kernel;
 
+/* split_touching 2 detects a frame again, splitting necks, when its ordinary pass found touching tags. That pass fits
+ * many of the same rough quads again. The ordinary pass records its initial fits (fit_initial_memo) and the split pass
+ * replays them bit for bit: the key holds every input of fit_initial_from_level, compared bit for bit. Such frames
+ * come in runs (a board in view), and recording costs every fit, so a frame records only after one that split. */
+enum { FIRST_FIT_OFF, FIRST_FIT_RECORD, FIRST_FIT_REPLAY };
+enum { FIRST_FIT_MEMO_CAP = 16384 };
+typedef struct {
+    const uint8_t *p;
+    int whole[8];     /* view w, h, stride, invert; s, min_contrast, allow_clipped, coarse */
+    double value[10]; /* scale, cells, then the rough corners */
+} first_fit_key;
+typedef struct {
+    first_fit_key key;
+    vec2 fine[4];
+    double width;
+    int fit, frame_sides, written; /* written: bit k, fine[k]; bit 4, the width (the fit can stop before either) */
+} first_fit_entry;
+typedef struct {
+    int mode;               /* FIRST_FIT_* */
+    int split_before;       /* the previous frame needed the split pass */
+    const uint8_t *frame;   /* only fits of this frame's view are kept */
+    napa_pool *pool;        /* with threads, each fit claims its entry atomically (or under the pool's lock) */
+    first_fit_entry *entries; /* FIRST_FIT_MEMO_CAP, made when recording first starts */
+    size_t n;               /* entries claimed, which can pass the cap; those past it aren't kept */
+    uint32_t *slots;        /* replay: entry index + 1, by key hash, open addressing */
+    size_t slot_capacity, slot_mask;
+} first_fit_memo;
+
 struct napa_detector {
     family_layout fam;
     int threads;      /* napa_set_threads: 1 (the default) runs on the calling thread only */
@@ -717,6 +745,7 @@ struct napa_detector {
     size_t out_center_capacity, piece_center_capacity;
     uint8_t *fates; /* before necks are split: each level's candidates' and pieces' fates, for redoing it */
     size_t fate_capacity;
+    first_fit_memo first_fits; /* split_touching 2: the ordinary pass's initial fits, replayed by the split pass */
 };
 
 /* The fewest samples a level (or frame) must have before its labelling, noise floors, row gathering or colour
@@ -1103,6 +1132,7 @@ void napa_destroy(napa_detector *det) {
     free(det->out_centers);
     free(det->piece_centers);
     free(det->fates);
+    free(det->first_fits.entries), free(det->first_fits.slots);
     free(det->level_bits);
     scratch_free(&det->scratch);
     free(det->contour_tiles);
@@ -11932,6 +11962,104 @@ static int fit_initial_from_level(const image_view *view, const vec2 rough[4], v
                              min_contrast, width, cells, frame_sides, coarse || compact_coarse, allow_clipped);
 }
 
+static uint64_t first_fit_hash(const first_fit_key *k) {
+    uint64_t h = (uint64_t)(uint32_t)k->whole[4] << 32 | (uint32_t)k->whole[7];
+    for (int i = 0; i < 10; i++) {
+        uint64_t bits;
+        memcpy(&bits, &k->value[i], sizeof bits);
+        h = (h ^ bits) * UINT64_C(0x9e3779b97f4a7c15);
+        h ^= h >> 29;
+    }
+    return h;
+}
+
+static int first_fit_same(const first_fit_key *a, const first_fit_key *b) {
+    return a->p == b->p && memcmp(a->whole, b->whole, sizeof a->whole) == 0 &&
+           memcmp(a->value, b->value, sizeof a->value) == 0;
+}
+
+/* The outputs exactly as the fit left them: it writes no output it later reads, and stops early without some. */
+static int first_fit_replay(const first_fit_entry *e, vec2 fine[4], double *width, int *frame_sides) {
+    for (int k = 0; k < 4; k++)
+        if ((e->written >> k) & 1) memcpy(&fine[k], &e->fine[k], sizeof fine[k]);
+    if (e->written & 16) memcpy(width, &e->width, sizeof *width);
+    *frame_sides |= e->frame_sides;
+    return e->fit;
+}
+
+/* The next entry for a fit to record into. Past the cap the split pass fits again. */
+static size_t first_fit_claim(first_fit_memo *memo) {
+    if (memo->pool == NULL) return memo->n++;
+#ifdef NAPA_ATOMIC_POOL
+    return __atomic_fetch_add(&memo->n, 1, __ATOMIC_RELAXED);
+#else
+    napa_mutex_lock(&memo->pool->lock);
+    const size_t at = memo->n++;
+    napa_mutex_unlock(&memo->pool->lock);
+    return at;
+#endif
+}
+
+/* Index the ordinary pass's fits for the split pass (serially, between the passes). Returns 0 to replay none. */
+static int first_fit_index(first_fit_memo *memo) {
+    if (memo->n > FIRST_FIT_MEMO_CAP) memo->n = FIRST_FIT_MEMO_CAP;
+    if (memo->n == 0) return 0;
+    size_t need = 64;
+    while (need < 2 * memo->n) need *= 2;
+    if (need > memo->slot_capacity) {
+        uint32_t *slots = (uint32_t *)realloc(memo->slots, need * sizeof *slots);
+        if (slots == NULL) return 0;
+        memo->slots = slots, memo->slot_capacity = need;
+    }
+    memset(memo->slots, 0, need * sizeof *memo->slots);
+    memo->slot_mask = need - 1;
+    for (size_t i = 0; i < memo->n; i++) {
+        size_t at = first_fit_hash(&memo->entries[i].key) & memo->slot_mask;
+        while (memo->slots[at]) at = (at + 1) & memo->slot_mask;
+        memo->slots[at] = (uint32_t)(i + 1);
+    }
+    return 1;
+}
+
+/* fit_initial_from_level, recorded by the ordinary pass and replayed by the split pass (first_fit_memo). Outputs the
+ * fit leaves untouched are recognised by a quiet NaN payload that arithmetic on finite inputs never produces. */
+static int fit_initial_memo(first_fit_memo *memo, const image_view *view, const vec2 rough[4], vec2 fine[4], int s,
+                            double scale, int min_contrast, double *width, double cells, int *frame_sides,
+                            int allow_clipped, int coarse) {
+    if (memo == NULL || view->p != memo->frame || view->lens != NULL)
+        return fit_initial_from_level(view, rough, fine, s, scale, min_contrast, width, cells, frame_sides,
+                                      allow_clipped, coarse);
+    first_fit_entry spare;
+    first_fit_entry *e = &spare;
+    if (memo->mode == FIRST_FIT_RECORD) {
+        const size_t at = first_fit_claim(memo);
+        if (at < FIRST_FIT_MEMO_CAP) e = &memo->entries[at];
+    }
+    e->key.p = view->p;
+    e->key.whole[0] = view->w, e->key.whole[1] = view->h, e->key.whole[2] = view->stride, e->key.whole[3] = view->invert;
+    e->key.whole[4] = s, e->key.whole[5] = min_contrast, e->key.whole[6] = allow_clipped, e->key.whole[7] = coarse;
+    e->key.value[0] = scale, e->key.value[1] = cells;
+    for (int k = 0; k < 4; k++) e->key.value[2 + 2 * k] = rough[k].x, e->key.value[3 + 2 * k] = rough[k].y;
+    if (memo->mode == FIRST_FIT_REPLAY) {
+        for (size_t at = first_fit_hash(&e->key) & memo->slot_mask; memo->slots[at]; at = (at + 1) & memo->slot_mask) {
+            const first_fit_entry *r = &memo->entries[memo->slots[at] - 1];
+            if (first_fit_same(&r->key, &e->key)) return first_fit_replay(r, fine, width, frame_sides);
+        }
+        return fit_initial_from_level(view, rough, fine, s, scale, min_contrast, width, cells, frame_sides,
+                                      allow_clipped, coarse);
+    }
+    const uint64_t unset = UINT64_C(0x7ff8a5c0de5eed11);
+    for (int k = 0; k < 4; k++) memcpy(&e->fine[k].x, &unset, sizeof unset), memcpy(&e->fine[k].y, &unset, sizeof unset);
+    memcpy(&e->width, &unset, sizeof unset);
+    e->frame_sides = 0;
+    e->fit = fit_initial_from_level(view, rough, e->fine, s, scale, min_contrast, &e->width, cells, &e->frame_sides,
+                                    allow_clipped, coarse);
+    e->written = memcmp(&e->width, &unset, sizeof unset) ? 16 : 0;
+    for (int k = 0; k < 4; k++)
+        e->written |= (memcmp(&e->fine[k].x, &unset, sizeof unset) || memcmp(&e->fine[k].y, &unset, sizeof unset)) << k;
+    return first_fit_replay(e, fine, width, frame_sides);
+}
+
 /* Sample across each side from the centre of the ink rim to the centre of
  * the quiet zone. The least-supported side limits the entire contour. */
 static double contour_rim_support(const image_view *im, const double H[9], int min_contrast) {
@@ -12464,6 +12592,7 @@ typedef struct memo_job {
     int known_count, coverage_start;
     contour_level contour;
     int fit_only; /* one candidate per index, but no decoding ahead (the terminal level assembled early) */
+    first_fit_memo *fits; /* the pass's (pass_config) */
 } memo_job;
 
 struct next_level_job;
@@ -12603,10 +12732,10 @@ static void memo_first_fit(const memo_job *j, cand_memo *m, const vec2 rough[4],
     }
     m->frame_sides = 0;
     m->edge_w = 0;
-    m->fit = (signed char)fit_initial_from_level(j->view, rough, m->fine, j->s, j->smax,
-                                                j->params->min_contrast, &m->edge_w, j->cells, &m->frame_sides,
-                                                j->params->min_tag_px < 16 && j->cells == 8,
-                                                j->base >= 3 && j->cells == 8 && !piece && !j->shadow);
+    m->fit = (signed char)fit_initial_memo(j->fits, j->view, rough, m->fine, j->s, j->smax,
+                                           j->params->min_contrast, &m->edge_w, j->cells, &m->frame_sides,
+                                           j->params->min_tag_px < 16 && j->cells == 8,
+                                           j->base >= 3 && j->cells == 8 && !piece && !j->shadow);
 }
 
 static void finish_candidate_extrema(component *c, const napa_run *runs, const int32_t *next_run, int head,
@@ -14125,6 +14254,7 @@ typedef struct pass_config {
     const uint8_t *pimg;
     int pw, ph, pstride, base, lo, hi, split, watch, shadow, shaped;
     double sx, sy, offx, offy, smax;
+    first_fit_memo *fits; /* NULL unless detect_ordinary records or replays initial fits */
 } pass_config;
 
 /* Counts and restart state persist while each level's scratch is reused. */
@@ -14378,7 +14508,7 @@ static int box_covered(const napa_detector *det, const pass_config *config, cons
  * out rough quads, screens and first fits; callers turn on the rest. */
 static memo_job memo_job_for(napa_detector *det, const pass_config *config, const candidate_level *level, int n) {
     memo_job j = {0};
-    j.det = det, j.view = &config->view, j.params = config->params, j.config = config;
+    j.det = det, j.view = &config->view, j.params = config->params, j.config = config, j.fits = config->fits;
     j.s = level->s, j.base = config->base, j.lo = config->lo, j.last = level->last;
     j.shadow = config->shadow, j.shaped = config->shaped;
     j.sx = config->sx, j.sy = config->sy, j.offx = config->offx, j.offy = config->offy, j.smax = config->smax;
@@ -15018,7 +15148,7 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
             fit.edge_w = mm->edge_w;
         }
     } else {
-        first_fit = fit_initial_from_level(&view, rough, fit.fine, s, smax,
+        first_fit = fit_initial_memo(config->fits, &view, rough, fit.fine, s, smax,
             params->min_contrast, &fit.edge_w, cells, &fit.frame_sides, params->min_tag_px < 16 && cells == 8,
             base >= 3 && cells == 8 && !piece && !shadow);
     }
@@ -15034,7 +15164,7 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
             rough_corners(supported_pick, s, sx, sy, offx, offy, supported);
             if (quiet_zone_passes(&view, supported, 0.5 * s * smax, cells, params->min_contrast, 1, 0)) {
                 fit.edge_w = 0, fit.frame_sides = 0;
-                first_fit = fit_initial_from_level(&view, supported, fit.fine, s, smax,
+                first_fit = fit_initial_memo(config->fits, &view, supported, fit.fine, s, smax,
                     params->min_contrast, &fit.edge_w, cells, &fit.frame_sides, params->min_tag_px < 16 && cells == 8,
                     base >= 3 && cells == 8);
                 if (first_fit) memcpy(rough, supported, sizeof supported);
@@ -15652,7 +15782,8 @@ static int detect_pass(napa_detector *det, const uint8_t *img, int width, int he
     const int lo = (7 * W + 4) / 8, hi = NAPA_HI * W / 8;
 
     const pass_config config = {view, params, pimg, pw, ph, pstride, base, lo, hi,
-                                split, watch, shadow, shaped, sx, sy, offx, offy, smax};
+                                split, watch, shadow, shaped, sx, sy, offx, offy, smax,
+                                det->first_fits.mode != FIRST_FIT_OFF ? &det->first_fits : NULL};
     if (det->runs_swapped) run_set_swap(det); /* the finest level always gets the same set, so the spare stays small */
     if (det->cands_swapped) cand_set_swap(det);
     det->dmemo_ready = 0;
@@ -15722,14 +15853,25 @@ start:;
  * corner checks on the tags they decode. */
 static int detect_ordinary(napa_detector *det, const uint8_t *img, int width, int height, int stride,
                            const napa_params *params, napa_detection *out, int max_out) {
+    first_fit_memo *fits = &det->first_fits;
+    fits->mode = fits->split_before && params->split_touching == 2 && det->fam.piece_hamming >= 0 ?
+        FIRST_FIT_RECORD : FIRST_FIT_OFF;
+    if (fits->mode && fits->entries == NULL)
+        fits->entries = (first_fit_entry *)malloc(FIRST_FIT_MEMO_CAP * sizeof *fits->entries);
+    if (fits->entries == NULL) fits->mode = FIRST_FIT_OFF;
+    fits->frame = img, fits->pool = det->pool, fits->n = 0;
     int n = detect_pass(det, img, width, height, stride, params, out, max_out, 0, 0);
+    fits->split_before = 0;
     if (n >= 0 && params->split_touching == 2 && det->touching_seen) {
         napa_params split = *params;
         split.split_touching = 1;
         det->split_from_necks = 1;
+        fits->mode = fits->mode == FIRST_FIT_RECORD && first_fit_index(fits) ? FIRST_FIT_REPLAY : FIRST_FIT_OFF;
+        fits->split_before = 1;
         n = detect_pass(det, img, width, height, stride, &split, out, max_out, 0, 0);
         det->split_from_necks = 0;
     }
+    fits->mode = FIRST_FIT_OFF;
     if (det->recovery_capture && n >= 0) det->recovery_support_count = n;
     return n;
 }
