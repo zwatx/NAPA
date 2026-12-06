@@ -572,6 +572,34 @@ typedef struct {
     uint8_t first[30], end[30];
 } tone_kernel;
 
+/* split_touching 2 detects a frame again, splitting necks, when its ordinary pass found touching tags. That pass fits
+ * many of the same rough quads again. The ordinary pass records its initial fits (fit_initial_memo) and the split pass
+ * replays them bit for bit: the key holds every input of fit_initial_from_level, compared bit for bit. Such frames
+ * come in runs (a board in view), and recording costs every fit, so a frame records only after one that split. */
+enum { FIRST_FIT_OFF, FIRST_FIT_RECORD, FIRST_FIT_REPLAY };
+enum { FIRST_FIT_MEMO_CAP = 16384 };
+typedef struct {
+    const uint8_t *p;
+    int whole[8];     /* view w, h, stride, invert; s, min_contrast, allow_clipped, coarse */
+    double value[10]; /* scale, cells, then the rough corners */
+} first_fit_key;
+typedef struct {
+    first_fit_key key;
+    vec2 fine[4];
+    double width;
+    int fit, frame_sides, written; /* written: bit k, fine[k]; bit 4, the width (the fit can stop before either) */
+} first_fit_entry;
+typedef struct {
+    int mode;               /* FIRST_FIT_* */
+    int split_before;       /* the previous frame needed the split pass */
+    const uint8_t *frame;   /* only fits of this frame's view are kept */
+    napa_pool *pool;        /* with threads, each fit claims its entry atomically (or under the pool's lock) */
+    first_fit_entry *entries; /* FIRST_FIT_MEMO_CAP, made when recording first starts */
+    size_t n;               /* entries claimed, which can pass the cap; those past it aren't kept */
+    uint32_t *slots;        /* replay: entry index + 1, by key hash, open addressing */
+    size_t slot_capacity, slot_mask;
+} first_fit_memo;
+
 struct napa_detector {
     family_layout fam;
     int threads;      /* napa_set_threads: 1 (the default) runs on the calling thread only */
@@ -711,6 +739,7 @@ struct napa_detector {
     size_t out_center_capacity, piece_center_capacity;
     uint8_t *fates; /* before necks are split: each level's candidates' and pieces' fates, for redoing it */
     size_t fate_capacity;
+    first_fit_memo first_fits; /* split_touching 2: the ordinary pass's initial fits, replayed by the split pass */
 };
 
 /* The fewest samples a level (or frame) must have before its labelling, noise floors, row gathering or colour
@@ -1097,6 +1126,7 @@ void napa_destroy(napa_detector *det) {
     free(det->out_centers);
     free(det->piece_centers);
     free(det->fates);
+    free(det->first_fits.entries), free(det->first_fits.slots);
     free(det->level_bits);
     scratch_free(&det->scratch);
     free(det->contour_tiles);
@@ -4375,6 +4405,7 @@ typedef struct {
     double midpoint[3], independent_midpoint[3], cx, cy, scale;
     int has_model, model_pending;
     int compact_grid; /* preliminary compact read: shared pixel mixture or integer raster */
+    int final_raster; /* the integer raster passed final validation on the native lattice */
     int supported_word; /* the early read independently supports the measured code */
     uint64_t sampled_word; /* preliminary payload before sharpening */
     uint64_t stable_cells; /* preliminary cell signs preserved by sharpening */
@@ -4453,6 +4484,50 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
             }
             good = kept;
         }
+    }
+    return 1;
+}
+
+/* When the window ends between the first and second cells, the falling edge
+ * beyond a white payload cell is only partially observed. Profiles on that
+ * edge and on the confirmed rim can put the TLS line between them with neither
+ * edge represented: on a compact side (six profiles) with equal support, or
+ * with the rim in the majority when the payload profiles tilt the line enough
+ * for its outlier pass to reject a rim profile and keep a payload one. */
+static NAPA_NOINLINE int fit_unresolved_side(double px[], double py[], double wt[], int good, double reach,
+                                             vec2 a, vec2 b, double nx, double ny, double cell,
+                                             double *lx, double *ly, double *dx, double *dy) {
+    double x[NAPA_SIDE_SAMPLES], y[NAPA_SIDE_SAMPLES], w[NAPA_SIDE_SAMPLES];
+    double ix[NAPA_SIDE_SAMPLES], iy[NAPA_SIDE_SAMPLES];
+    int kept = 0, inward = 0;
+    for (int i = 0; i < good; i++) {
+        const double offset = (px[i] - a.x) * nx + (py[i] - a.y) * ny;
+        if (fabs(offset) <= 0.5) {
+            x[kept] = px[i], y[kept] = py[i], w[kept++] = wt[i];
+        } else if (offset < cell) {
+            kept = 0;
+            break;
+        } else {
+            ix[inward] = px[i], iy[inward++] = py[i];
+        }
+    }
+    if (!fit_side_line(px, py, wt, good, reach, lx, ly, dx, dy)) return 0;
+    const double alignment = *dx * ny - *dy * nx;
+    const double da = ((*lx - a.x) * -(*dy) + (*ly - a.y) * *dx) * alignment;
+    const double db = ((*lx - b.x) * -(*dy) + (*ly - b.y) * *dx) * alignment;
+    if (good == INITIAL_SIDE_POINTS && 2 * kept == good) {
+        /* Only move a line that misses the seed inward along its entire
+         * length. A line crossing the seed can describe a genuine tilt. */
+        if (da > 0.5 && db > 0.5) return fit_side_line(x, y, w, kept, reach, lx, ly, dx, dy);
+    } else if (2 * kept > good && kept < good && (fabs(da) > 0.5 || fabs(db) > 0.5)) {
+        /* A line that leaves the seed is a real correction unless it treats a
+         * rim profile as an outlier while still passing through a payload one
+         * (fit_side_line's outlier distance). */
+        const double limit = 1.0 + 0.1 * reach;
+        int rim_out = 0, payload_in = 0;
+        for (int i = 0; i < kept; i++) rim_out |= fabs((x[i] - *lx) * -(*dy) + (y[i] - *ly) * *dx) > limit;
+        for (int i = 0; i < inward; i++) payload_in |= fabs((ix[i] - *lx) * -(*dy) + (iy[i] - *ly) * *dx) <= limit;
+        if (rim_out && payload_in) return fit_side_line(x, y, w, kept, reach, lx, ly, dx, dy);
     }
     return 1;
 }
@@ -5266,17 +5341,27 @@ static int observed_profile_edge(const image_view *im, const uint32_t *prof, int
  * gradient-strength gate applies to the fitted amplitude too. The original
  * gradient-lobe centroid still supplies the subpixel location. */
 static int initial_plateau_peak(const uint32_t *prof, int K, double min_drop) {
-    int64_t total = 0, left = 0;
+    int64_t total = 0, left = 0, right = 0;
     for (int j = 0; j < K; j++) total += prof[j];
     double best_score = 0;
     int split = -1;
-    for (int j = 1; j < K; j++) {
+    /* Splits j and K-j have the same divisor. Only the larger positive drop
+     * can win, with the earlier split winning ties. At eleven 8.24 samples
+     * these integer drops are below 2^40, so distinct positive drops still
+     * have distinct squared scores when divided by the same product. */
+    for (int j = 1; j <= K / 2; j++) {
         left += prof[j - 1];
-        double product = j * (K - j);
-        double drop = (double)(left * K - total * j);
+        right += prof[K - j];
+        const int64_t a = left * K - total * j, b = total * j - right * K;
+        const int at = a >= b ? j : K - j;
+        const double drop = (double)(a >= b ? a : b);
+        const double product = j * (K - j);
         if (drop <= 0 || drop < min_drop * product) continue;
-        double score = drop * drop / product;
-        if (score > best_score) best_score = score, split = j;
+        const double score = drop * drop / product;
+        if (score > best_score || (score == best_score && at < split)) {
+            best_score = score;
+            split = at;
+        }
     }
     if (split < 0) return -1;
     int peak = split - 1;
@@ -5746,7 +5831,10 @@ retake:
                 if (wt[i] > whi) whi = wt[i];
             }
         }
-        if (!fit_side_line(px, py, wt, good, reach, &lx[k], &ly[k], &dx[k], &dy[k]))
+        if (!outermost && !use_lens && reach > cell_len && reach < 2 * cell_len &&
+            levels && levels->all_border_dark && levels->supported_word) {
+            if (!fit_unresolved_side(px, py, wt, good, reach, a, b, nx, ny, cell_len, &lx[k], &ly[k], &dx[k], &dy[k])) return 0;
+        } else if (!fit_side_line(px, py, wt, good, reach, &lx[k], &ly[k], &dx[k], &dy[k]))
             return 0;
         /* Fit the same profiles with stronger weights when edge strengths differ substantially or
          * the profile windows overlap on a coarse level. In the latter case the stronger line
@@ -6161,6 +6249,15 @@ static void quad_map_init(const image_view *im, const vec2 q[4], quad_map *m) {
     if (departure < NAPA_LENS_BIAS_STRAIGHT_PX) return;
     m->lens = 1;
     memcpy(m->H, Hp, sizeof Hp);
+}
+
+/* Whether the lens moves this tag off its plain homography by enough to matter, by quad_map_init's test. A tag it
+ * leaves straight reads on the native pixel lattice as it would without a lens. */
+static int lens_bends(const image_view *im, const vec2 q[4]) {
+    if (im->lens == NULL) return 0;
+    quad_map m;
+    quad_map_init(im, q, &m);
+    return m.lens;
 }
 
 static inline vec2 quad_point(const quad_map *m, double u, double v) {
@@ -8402,7 +8499,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     const int W = L->width, o = L->outer, G = L->grid;
     int weak = support == SAMPLE_WEAK || support == SAMPLE_WEAK_RESOLVED;
     if (levels != NULL) {
-        levels->compact_grid = 0, levels->supported_word = 0;
+        levels->compact_grid = 0, levels->final_raster = 0, levels->supported_word = 0;
         levels->sampled_word = 0;
         levels->stable_cells = 0;
         levels->uncertain_cells = levels->provisional_errors = 0;
@@ -8418,10 +8515,13 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     vec2 sample_quad[4];
     int oblique = 0, independent = 0, measured_oblique = 0;
     int tiny = params->min_tag_px < 16 && W == 8 && G == 8 && tiny_sampling_quad(q, sample_quad, &oblique, slack, 1);
-    /* Reads of native sensor pixels belong to the sharpened first pass over
-     * straight, linear light: no lens model, camera gamma, probe or recovery. */
-    const int native_pixels = L->nbits == 36 && params->sharpening_x100 > 0 && !det->grid_probe &&
-                              !det->recovery_support && !im->lens && !det->has_camera_gamma;
+    /* The compact tools read native sensor pixels through the plain
+     * homography and model blur in linear light. They belong to the first
+     * pass (no probe or recovery) over a tag the lens leaves straight; with
+     * a camera gamma only the linearized copy qualifies. */
+    const int linear_light = !det->has_camera_gamma || im->p == det->linear_frame;
+    const int bent = tiny && lens_bends(im, q);
+    const int native_pixels = L->nbits == 36 && !det->grid_probe && !det->recovery_support && !bent && linear_light;
     const int native_compact = tiny && !oblique;
     if (oblique) {
         vec2 measured[4];
@@ -8474,8 +8574,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
                 tiny = oblique = 0;
                 square_to_quad(q, H);
                 if (((weak && measured_oblique && white - black - dispersion >= params->min_contrast) ||
-                     (native_compact && native_pixels && !independent && unresolved_area)) &&
-                    memcmp(sample_quad, q, sizeof sample_quad) != 0) {
+                     (native_compact && !independent && unresolved_area)) && memcmp(sample_quad, q, sizeof sample_quad) != 0) {
                     /* The fitted payload and its border threshold must use the same grid. */
                     dark = read_border(L, im, H, params->min_contrast, grid, border, &black, &white, NULL);
                     if (dark < 0) return 0;
@@ -8488,7 +8587,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     /* Resolved cells keep the fitted grid that read their border. A quad
      * whose sides could each lie half a pixel outside an unresolved rim at
      * both ends keeps the phase-adjusted grid close to a sensor axis, as
-     * does any read through a lens model, camera gamma or without sharpening. */
+     * does any read through a bending lens or of gamma-encoded light. */
     const double resolved_side = sqrt(2.0 * W * W) + 1;
     const int resolved = native_pixels && signed_area(q) >= resolved_side * resolved_side;
     if (tiny && ((independent && unresolved_area) || (!oblique && !unresolved_area && !independent && !resolved)))
@@ -8507,11 +8606,8 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     const int unresolved = tiny && (oblique || unresolved_area);
     vec2 raster_bounds[4];
     int raster = 0;
-    if (tiny && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
-        !det->grid_probe && !det->recovery_support)
+    if (tiny && !oblique && L->nbits == 36 && !det->grid_probe && !det->recovery_support)
         raster = read_compact_raster(im, sample_quad, grid, thr, raster_bounds, params->min_contrast);
-    /* Only a flat two-level raster is read through a lens model or camera gamma. */
-    if (raster != COMPACT_GRID_RASTER && !native_pixels) raster = 0;
     const int measured_rim = raster != COMPACT_GRID_RASTER && native_compact && native_pixels;
     /* One rim measurement decides the payload samples before any dictionary
      * lookup. Between whole pixel pitches, integer cell centres hold only if
@@ -8528,9 +8624,9 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         raster = optical == COMPACT_GRID_FILTERED_RASTER ? COMPACT_GRID_FILTERED_RASTER : 0;
     if (optical == COMPACT_GRID_INTEGRATED) raster = COMPACT_GRID_INTEGRATED;
     const int calibrated = !raster && !weak && unresolved && !oblique && L->nbits == 36 && prior != NULL &&
-                           params->sharpening_x100 > 0 && det->recovery_support == NULL;
+                           det->recovery_support == NULL;
     const int provisional = unresolved && !oblique && !raster && !slack && prior && early_samples &&
-                            early_samples->provisional_errors && native_pixels;
+                            early_samples->provisional_errors && L->nbits == 36 && !det->recovery_support;
     if (unresolved && !calibrated && !raster) {
         double gain = params->sharpening_x100 / 100.0;
         for (int r = 1; r < 7; r++)
@@ -8593,15 +8689,13 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
                                  *prior, early_samples, params->max_hamming);
     double binary_threshold = -1;
     if (unresolved && !calibrated && !raster && !supported_direct) {
-        int confirm = weak && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
-                      det->recovery_support == NULL;
+        int confirm = weak && !oblique && L->nbits == 36 && det->recovery_support == NULL;
         unmix_tiny_payload(im, H, grid, !oblique, black, white, L, prior, confirm ? &binary_threshold : NULL);
     }
     /* Sharpen the cell samples, as upstream AprilTag does, to undo blur between neighbouring cells. */
     double unsharpened[256];
     const int guarded = det->recovery_support != NULL;
-    if (params->sharpening_x100 > 0 || guarded)
-        memcpy(unsharpened, grid, sizeof(double) * (size_t)(G * G));
+    memcpy(unsharpened, grid, sizeof(double) * (size_t)(G * G));
     if (!raster && params->sharpening_x100 > 0 && binary_threshold < 0) {
         double k = params->sharpening_x100 / 100.0;
 #ifdef NAPA_LINUX_AARCH64
@@ -8641,7 +8735,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
          * independent level where its preliminary label was uncertain. */
         double direct[36], weight[36];
         uint64_t uncertain = 0;
-        uint64_t inspect = early_samples && !im->lens ? early_samples->uncertain_cells : 0;
+        uint64_t inspect = early_samples && !bent ? early_samples->uncertain_cells : 0;
         while (inspect) {
             const int bit = napa_ctz64(inspect);
             inspect &= inspect - 1;
@@ -8665,9 +8759,8 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         thr = binary_threshold;
     else if (unresolved && !raster && !confirmed_direct)
         thr = payload_midpoint(L, grid, thr, !oblique);
-    int aligned = !raster && slack && unresolved && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
+    int aligned = !raster && slack && unresolved && !oblique && L->nbits == 36 &&
                   aligned_payload(im, sample_quad, q, grid, thr, black, white, params->min_contrast);
-    if (levels != NULL) levels->compact_grid = raster ? raster : aligned ? COMPACT_GRID_SHARED : 0;
     uint64_t code = sampled_word(L, grid, thr);
     int max_hamming = params->max_hamming < L->max_hamming ? params->max_hamming : L->max_hamming;
     int soft = L->soft_hamming > max_hamming ? L->soft_hamming : max_hamming;
@@ -8679,22 +8772,27 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     /* The raster proves a complete dark border and a unique word. Apply
      * final correction rules now. An internally exact undersized proposal
      * may carry a one-bit read to the caller's small-tag policy check. */
-    const int final_raster = raster == COMPACT_GRID_RASTER && !im->lens && !det->has_camera_gamma;
+    const int final_raster = raster == COMPACT_GRID_RASTER && !bent && !det->has_camera_gamma;
     if (final_raster) {
         if (slack && allowance == SAMPLE_INTERNAL_ROUGH && max_hamming == 0) max_hamming = 1;
         slack = 0;
         soft = max_hamming;
     }
     /* Preliminary words stand in for noisy geometry. The final read
-     * enforces the caller's bit budget after refinement. */
-    const double *border_grid = params->sharpening_x100 > 0 ? unsharpened : grid;
-    const int compact_rough = slack && params->min_tag_px < 16 && W == 8 && G == 8 && allowance == SAMPLE_CALLER_LIMIT &&
+     * enforces the caller's bit budget after refinement, at any tag size:
+     * a closed border earns the family's recommended allowance here. */
+    const double *border_grid = unsharpened;
+    const int closed_rough = slack && W == 8 && G == 8 && allowance == SAMPLE_CALLER_LIMIT &&
         (dark == 4 * (W - 1) || (dark >= 3 * W && !border_has_gap(L, border_grid, 0.5 * (black + white))));
-    const int rough_limit = compact_rough ? L->recommended_hamming : soft;
+    const int rough_limit = closed_rough ? L->recommended_hamming : soft;
     const int limit = (slack ? (rough_limit > soft ? rough_limit : soft) : max_hamming) + slack;
     const int repair = allowance == SAMPLE_PROVISIONAL_REPAIR && !guarded && L->recommended_hamming > max_hamming;
     int hard_distance = 64;
     int hard = nearest_code(det, code, repair ? L->recommended_hamming + slack : limit, &hard_distance);
+    if (levels != NULL) {
+        levels->compact_grid = raster ? raster : aligned ? COMPACT_GRID_SHARED : 0;
+        levels->final_raster = final_raster;
+    }
     int best = hard_distance;
     int bi = best <= limit ? hard : -1;
     if (bi < 0 && !raster && slack == 0 && params->sharpening_x100 > 0 && L->piece_hamming >= 0) {
@@ -8776,7 +8874,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         /* The sign of a clearly damaged cell must agree on both complete
          * rims. Blur can change other cells when the grid moves. */
         const uint64_t wrong = code ^ L->codes[bi];
-        if (raster || early_samples == NULL || prior == NULL || dark != 4 * (W - 1) || params->sharpening_x100 <= 0 ||
+        if (raster || early_samples == NULL || prior == NULL || dark != 4 * (W - 1) ||
             napa_popcount64(*prior ^ L->codes[bi]) > L->recommended_hamming ||
             (wrong & (~early_samples->stable_cells | (early_samples->sampled_word ^ code))))
             return 0;
@@ -8819,7 +8917,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     double wm = white_n ? white_sum / white_n : 0, bm = black_n ? black_sum / black_n : 0;
     out->decision_margin = (float)(wm < bm ? wm : bm);
     if (levels != NULL && slack) {
-        if (best > 0 && L->nbits == 36 && params->min_tag_px < 16 && params->sharpening_x100 > 0) {
+        if (best > 0 && L->nbits == 36 && params->min_tag_px < 16) {
             if (best > max_hamming) levels->provisional_errors = code ^ L->codes[bi];
             for (int k = 0; k < 36; k++) {
                 int j = L->cell[k];
@@ -8833,7 +8931,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
             (L->nbits == 36 && best <= L->recommended_hamming &&
              corrections_uncertain(L, grid, thr, code ^ L->codes[bi], 2));
         if (L->nbits == 36 && best > 1 && best <= L->recommended_hamming && !raster &&
-            dark == 4 * (W - 1) && params->sharpening_x100 > 0) {
+            dark == 4 * (W - 1)) {
             levels->sampled_word = sampled_word(L, unsharpened, 0.5 * (black + white));
             levels->stable_cells = ~(levels->sampled_word ^ code);
         }
@@ -10961,6 +11059,104 @@ static int fit_initial_from_level(const image_view *view, const vec2 rough[4], v
                              min_contrast, width, cells, frame_sides, coarse || compact_coarse, allow_clipped);
 }
 
+static uint64_t first_fit_hash(const first_fit_key *k) {
+    uint64_t h = (uint64_t)(uint32_t)k->whole[4] << 32 | (uint32_t)k->whole[7];
+    for (int i = 0; i < 10; i++) {
+        uint64_t bits;
+        memcpy(&bits, &k->value[i], sizeof bits);
+        h = (h ^ bits) * UINT64_C(0x9e3779b97f4a7c15);
+        h ^= h >> 29;
+    }
+    return h;
+}
+
+static int first_fit_same(const first_fit_key *a, const first_fit_key *b) {
+    return a->p == b->p && memcmp(a->whole, b->whole, sizeof a->whole) == 0 &&
+           memcmp(a->value, b->value, sizeof a->value) == 0;
+}
+
+/* The outputs exactly as the fit left them: it writes no output it later reads, and stops early without some. */
+static int first_fit_replay(const first_fit_entry *e, vec2 fine[4], double *width, int *frame_sides) {
+    for (int k = 0; k < 4; k++)
+        if ((e->written >> k) & 1) memcpy(&fine[k], &e->fine[k], sizeof fine[k]);
+    if (e->written & 16) memcpy(width, &e->width, sizeof *width);
+    *frame_sides |= e->frame_sides;
+    return e->fit;
+}
+
+/* The next entry for a fit to record into. Past the cap the split pass fits again. */
+static size_t first_fit_claim(first_fit_memo *memo) {
+    if (memo->pool == NULL) return memo->n++;
+#ifdef NAPA_ATOMIC_POOL
+    return __atomic_fetch_add(&memo->n, 1, __ATOMIC_RELAXED);
+#else
+    napa_mutex_lock(&memo->pool->lock);
+    const size_t at = memo->n++;
+    napa_mutex_unlock(&memo->pool->lock);
+    return at;
+#endif
+}
+
+/* Index the ordinary pass's fits for the split pass (serially, between the passes). Returns 0 to replay none. */
+static int first_fit_index(first_fit_memo *memo) {
+    if (memo->n > FIRST_FIT_MEMO_CAP) memo->n = FIRST_FIT_MEMO_CAP;
+    if (memo->n == 0) return 0;
+    size_t need = 64;
+    while (need < 2 * memo->n) need *= 2;
+    if (need > memo->slot_capacity) {
+        uint32_t *slots = (uint32_t *)realloc(memo->slots, need * sizeof *slots);
+        if (slots == NULL) return 0;
+        memo->slots = slots, memo->slot_capacity = need;
+    }
+    memset(memo->slots, 0, need * sizeof *memo->slots);
+    memo->slot_mask = need - 1;
+    for (size_t i = 0; i < memo->n; i++) {
+        size_t at = first_fit_hash(&memo->entries[i].key) & memo->slot_mask;
+        while (memo->slots[at]) at = (at + 1) & memo->slot_mask;
+        memo->slots[at] = (uint32_t)(i + 1);
+    }
+    return 1;
+}
+
+/* fit_initial_from_level, recorded by the ordinary pass and replayed by the split pass (first_fit_memo). Outputs the
+ * fit leaves untouched are recognised by a quiet NaN payload that arithmetic on finite inputs never produces. */
+static int fit_initial_memo(first_fit_memo *memo, const image_view *view, const vec2 rough[4], vec2 fine[4], int s,
+                            double scale, int min_contrast, double *width, double cells, int *frame_sides,
+                            int allow_clipped, int coarse) {
+    if (memo == NULL || view->p != memo->frame || view->lens != NULL)
+        return fit_initial_from_level(view, rough, fine, s, scale, min_contrast, width, cells, frame_sides,
+                                      allow_clipped, coarse);
+    first_fit_entry spare;
+    first_fit_entry *e = &spare;
+    if (memo->mode == FIRST_FIT_RECORD) {
+        const size_t at = first_fit_claim(memo);
+        if (at < FIRST_FIT_MEMO_CAP) e = &memo->entries[at];
+    }
+    e->key.p = view->p;
+    e->key.whole[0] = view->w, e->key.whole[1] = view->h, e->key.whole[2] = view->stride, e->key.whole[3] = view->invert;
+    e->key.whole[4] = s, e->key.whole[5] = min_contrast, e->key.whole[6] = allow_clipped, e->key.whole[7] = coarse;
+    e->key.value[0] = scale, e->key.value[1] = cells;
+    for (int k = 0; k < 4; k++) e->key.value[2 + 2 * k] = rough[k].x, e->key.value[3 + 2 * k] = rough[k].y;
+    if (memo->mode == FIRST_FIT_REPLAY) {
+        for (size_t at = first_fit_hash(&e->key) & memo->slot_mask; memo->slots[at]; at = (at + 1) & memo->slot_mask) {
+            const first_fit_entry *r = &memo->entries[memo->slots[at] - 1];
+            if (first_fit_same(&r->key, &e->key)) return first_fit_replay(r, fine, width, frame_sides);
+        }
+        return fit_initial_from_level(view, rough, fine, s, scale, min_contrast, width, cells, frame_sides,
+                                      allow_clipped, coarse);
+    }
+    const uint64_t unset = UINT64_C(0x7ff8a5c0de5eed11);
+    for (int k = 0; k < 4; k++) memcpy(&e->fine[k].x, &unset, sizeof unset), memcpy(&e->fine[k].y, &unset, sizeof unset);
+    memcpy(&e->width, &unset, sizeof unset);
+    e->frame_sides = 0;
+    e->fit = fit_initial_from_level(view, rough, e->fine, s, scale, min_contrast, &e->width, cells, &e->frame_sides,
+                                    allow_clipped, coarse);
+    e->written = memcmp(&e->width, &unset, sizeof unset) ? 16 : 0;
+    for (int k = 0; k < 4; k++)
+        e->written |= (memcmp(&e->fine[k].x, &unset, sizeof unset) || memcmp(&e->fine[k].y, &unset, sizeof unset)) << k;
+    return first_fit_replay(e, fine, width, frame_sides);
+}
+
 /* Sample across each side from the centre of the ink rim to the centre of
  * the quiet zone. The least-supported side limits the entire contour. */
 static double contour_rim_support(const image_view *im, const double H[9], int min_contrast) {
@@ -11490,6 +11686,7 @@ typedef struct memo_job {
     int known_count, coverage_start;
     contour_level contour;
     int fit_only; /* one candidate per index, but no decoding ahead (the terminal level assembled early) */
+    first_fit_memo *fits; /* the pass's (pass_config) */
 } memo_job;
 
 struct next_level_job;
@@ -11629,10 +11826,10 @@ static void memo_first_fit(const memo_job *j, cand_memo *m, const vec2 rough[4],
     }
     m->frame_sides = 0;
     m->edge_w = 0;
-    m->fit = (signed char)fit_initial_from_level(j->view, rough, m->fine, j->s, j->smax,
-                                                j->params->min_contrast, &m->edge_w, j->cells, &m->frame_sides,
-                                                j->params->min_tag_px < 16 && j->cells == 8,
-                                                j->base >= 3 && j->cells == 8 && !piece && !j->shadow);
+    m->fit = (signed char)fit_initial_memo(j->fits, j->view, rough, m->fine, j->s, j->smax,
+                                           j->params->min_contrast, &m->edge_w, j->cells, &m->frame_sides,
+                                           j->params->min_tag_px < 16 && j->cells == 8,
+                                           j->base >= 3 && j->cells == 8 && !piece && !j->shadow);
 }
 
 static void finish_candidate_extrema(component *c, const napa_run *runs, const int32_t *next_run, int head,
@@ -12323,7 +12520,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
     if (fit_in->early.hamming >= det->fam.max_hamming) prior = NULL;
     const int repair = policy->bit_limit < 0 && !policy->shadow && !policy->piece &&
         !fit_in->lv.all_border_dark && weak && att->q.cell >= 2 &&
-        (policy->params->min_tag_px >= 16 || (!rview->lens && !det->has_camera_gamma)) &&
+        (policy->params->min_tag_px >= 16 || (!det->has_camera_gamma && !lens_bends(rview, att->q.finer))) &&
         policy->decode_params->max_hamming < det->fam.recommended_hamming;
     int decoded_ = decode_sampled_quad(det, rview, att->q.finer, policy->decode_params, 0, &att->q.d,
                                        att->q.side_level, &att->q.final_lv, &att->code, prior,
@@ -12952,13 +13149,53 @@ static rim_use clipped_rim_use(const image_view *view, const family_layout *fami
     return RIM_PAYLOAD;
 }
 
+/* Each corner shares a side with independent subpixel crossings when an
+ * opposite pair traverses sensor rows or columns. For a single tilted side
+ * whose closure error stays within one pixel, require the weakest rim contrast
+ * to improve by a full contrast threshold per sample on a corrected word. */
+static int native_compact_corners(const image_view *view, const vec2 prior[4], int corrected,
+                                  int min_contrast, vec2 measured[4]) {
+    /* Fewer than two native pixel areas per cell leaves the rim's phase
+     * unresolved. If three corners predict the fourth within half a pixel,
+     * the ordinary side fits already agree at native sampling precision. */
+    const double warp_x = prior[0].x - prior[1].x + prior[2].x - prior[3].x;
+    const double warp_y = prior[0].y - prior[1].y + prior[2].y - prior[3].y;
+    const double warp2 = warp_x * warp_x + warp_y * warp_y;
+    if (signed_area(prior) >= 2 * CLIP_GRID * CLIP_GRID || warp2 <= 0.25) return 0;
+    int tilted = 0;
+    for (int k = 0; k < 4; k++) {
+        const vec2 a = prior[k], b = prior[(k + 1) & 3];
+        if (fmin(fabs(a.x - b.x), fabs(a.y - b.y)) >= 1) tilted |= 1 << k;
+    }
+    const int opposing = (tilted & 5) == 5 || (tilted & 10) == 10;
+    if ((!opposing && (!tilted || !corrected)) || !measured_tiny_rim(view, prior, measured, 1)) return 0;
+    if (!opposing && warp2 <= 1) {
+        double h[9];
+        square_to_quad(prior, h);
+        const double before = contour_rim_support(view, h, min_contrast);
+        square_to_quad(measured, h);
+        if (contour_rim_support(view, h, min_contrast) <= before + 8 * min_contrast) return 0;
+    }
+    /* Each reported vertex already locates the native pixels containing its
+     * fitted sides. Apply at most half a pixel of subpixel correction. */
+    for (int k = 0; k < 4; k++) {
+        const double dx = measured[k].x - prior[k].x, dy = measured[k].y - prior[k].y;
+        const double shift = vec_length(dx, dy);
+        if (shift > 0.5) {
+            measured[k].x = prior[k].x + 0.5 * dx / shift;
+            measured[k].y = prior[k].y + 0.5 * dy / shift;
+        }
+    }
+    return 1;
+}
+
 static refinement_result refine_decoded_candidate(napa_detector *det, const image_view *view, const decode_policy *policy,
                                     candidate_fit *fit, napa_detection *result, image_view *result_view, pass_timer *timer) {
     const int W = det->fam.width, width = view->w, height = view->h, stride = view->stride;
     const uint8_t *img = view->p;
     vec2 measured_rim[4];
     const rim_use rim = W == CLIP_GRID && det->fam.grid == CLIP_GRID && policy->params->min_tag_px < 16 &&
-        !view->lens && !det->has_camera_gamma && policy->bit_limit < 0 &&
+        !det->has_camera_gamma && policy->bit_limit < 0 && !lens_bends(view, fit->fine) &&
         measure_clipped_rim(view, &det->fam, fit, measured_rim)
         ? clipped_rim_use(view, &det->fam, fit, policy->decode_params, measured_rim) : RIM_UNSUPPORTED;
     if (rim == RIM_PAYLOAD) {
@@ -12975,7 +13212,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     }
     /* Confirm the word on the initial reading grid. Its canonical order identifies
      * which two measured ink borders meet at each reported vertex. */
-    if (!view->lens && !det->has_camera_gamma && !fit->frame_sides &&
+    if (!det->has_camera_gamma && !fit->frame_sides &&
         fit->lv.black > 4 && fit->lv.white < 250 &&
         fabs(fit->early.corners[0] - fit->early.corners[4]) +
         fabs(fit->early.corners[1] - fit->early.corners[5]) >= NAPA_FINAL_POINTS) {
@@ -12984,7 +13221,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
             q[k] = (vec2){fit->early.corners[2 * k], fit->early.corners[2 * k + 1]};
         vec2 reading[4];
         memcpy(reading, q, sizeof reading);
-        if (raster_quad(view, q, det->fam.cells, &fit->lv) &&
+        if (raster_quad(view, q, det->fam.cells, &fit->lv) && !lens_bends(view, q) &&
             decode_quad(det, view, reading, policy->decode_params, 0, result, NULL, NULL, NULL) &&
             result->id == fit->early.id && result->hamming == 0 &&
             result->corners[0] == reading[0].x && result->corners[1] == reading[0].y) {
@@ -13113,15 +13350,26 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
         int oblique = 0;
         int outside = 0;
         for (int k = 0; k < 4; k++) outside += !sample_is_observed(rview, prior[k].x, prior[k].y);
-        /* The small-tag mode already measures compact rims on its refined
-         * grid. Preserve that measurement for its full-resolution proposals. */
-        int raster = policy->params->min_tag_px >= 16 && q.cell < NAPA_SMALL_CELL_PX && !outside &&
+        /* When the border is narrower than two pixels, an axis-aligned rim's
+         * outer pixel row still gives uniform coverage. In small-tag mode use
+         * it when the ordinary fit fails half-pixel parallelogram closure. */
+        const double warp_x = prior[0].x - prior[1].x + prior[2].x - prior[3].x;
+        const double warp_y = prior[0].y - prior[1].y + prior[2].y - prior[3].y;
+        /* Rim measurements assume linear light: with a camera gamma that is
+         * the linearized view only. */
+        const int linear_light = !det->has_camera_gamma || rview == &lin_view;
+        const int bent = policy->params->min_tag_px < 16 && lens_bends(rview, prior);
+        const int raster_eligible = policy->params->min_tag_px >= 16 ||
+            (!bent && linear_light && warp_x * warp_x + warp_y * warp_y > 0.25);
+        int raster = raster_eligible && q.cell < NAPA_SMALL_CELL_PX && !outside &&
                      compact_raster_quad(rview, prior, measured, q.final_lv.black, q.final_lv.white);
         const int compact = policy->params->min_tag_px < 16 && tiny_sampling_quad(prior, sample, &oblique, 0, 0);
         /* Wider cells already have resolved crossings on the linearized
          * image. A clipped corner alone does not call for the compact fit. */
         const int clipped_compact = outside == 1 && (rview != &lin_view || compact);
-        if (raster || (policy->params->min_tag_px < 16 && ((compact && oblique) || clipped_compact) &&
+        const int native = !raster && compact && !oblique && !outside && !bent && linear_light &&
+            native_compact_corners(rview, prior, q.d.hamming > 0, policy->params->min_contrast, measured);
+        if (raster || native || (policy->params->min_tag_px < 16 && ((compact && oblique) || clipped_compact) &&
             measured_tiny_rim(rview, prior, measured, 1))) {
             for (int k = 0; k < 4; k++) {
                 result->corners[2*k] = measured[k].x;
@@ -13153,6 +13401,7 @@ typedef struct pass_config {
     const uint8_t *pimg;
     int pw, ph, pstride, base, lo, hi, split, watch, shadow, shaped;
     double sx, sy, offx, offy, smax;
+    first_fit_memo *fits; /* NULL unless detect_ordinary records or replays initial fits */
 } pass_config;
 
 /* Counts and restart state persist while each level's scratch is reused. */
@@ -13406,7 +13655,7 @@ static int box_covered(const napa_detector *det, const pass_config *config, cons
  * out rough quads, screens and first fits; callers turn on the rest. */
 static memo_job memo_job_for(napa_detector *det, const pass_config *config, const candidate_level *level, int n) {
     memo_job j = {0};
-    j.det = det, j.view = &config->view, j.params = config->params, j.config = config;
+    j.det = det, j.view = &config->view, j.params = config->params, j.config = config, j.fits = config->fits;
     j.s = level->s, j.base = config->base, j.lo = config->lo, j.last = level->last;
     j.shadow = config->shadow, j.shaped = config->shaped;
     j.sx = config->sx, j.sy = config->sy, j.offx = config->offx, j.offy = config->offy, j.smax = config->smax;
@@ -13832,16 +14081,15 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
     const int internal = ordinary < det->fam.recommended_hamming &&
         (policy->bit_limit >= 0 || params->max_hamming >= det->fam.recommended_hamming);
     const int lookahead = !internal && !policy->piece && !policy->shadow && policy->bit_limit < 0 &&
-        ordinary < det->fam.recommended_hamming &&
-        (params->min_tag_px >= 16 || (!view->lens && !det->has_camera_gamma)) &&
-        fabs(signed_area(probe)) >= 4.0 * W * W;
+        ordinary < det->fam.recommended_hamming && fabs(signed_area(probe)) >= 4.0 * W * W &&
+        (params->min_tag_px >= 16 || (!det->has_camera_gamma && !lens_bends(view, probe)));
     const sampled_allowance rough_allowance = internal ? SAMPLE_INTERNAL_ROUGH : SAMPLE_CALLER_LIMIT;
     candidate_fit reserve;
     /* Preserve the ordinary geometry selection before considering a provisional rough fit. */
     int reserved = decode_sampled_quad(det, view, probe, decode_params, 2, &fit->early, NULL,
                                        &fit->lv, &fit->early_code, NULL, NULL, SAMPLE_NORMAL,
                                        lookahead ? SAMPLE_PROVISIONAL_REPAIR : rough_allowance, NULL);
-    if (!view->lens && !det->has_camera_gamma && fit->lv.compact_grid == COMPACT_GRID_RASTER) return reserved;
+    if (fit->lv.final_raster) return reserved;
     if (reserved) {
         if (!lookahead || fit->early.hamming <= ordinary + 2) return 1;
         reserve = *fit;
@@ -13864,7 +14112,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
                 fit->edge_w = grown_width, fit->reach = 2.0, fit->frame_sides = 0;
                 return 1;
             }
-            if (!view->lens && !det->has_camera_gamma && fit->lv.compact_grid == COMPACT_GRID_RASTER) return 0;
+            if (fit->lv.final_raster) return 0;
         }
     }
     double perim = 0;
@@ -13942,15 +14190,19 @@ static int decode_and_refine(napa_detector *det, const image_view *view, const d
     if (!out->decoded) return 0;
     /* These four borders and all payload transitions were located on the
      * native lattice. The word and corners already passed final validation. */
-    if (!view->lens && !det->has_camera_gamma && fit->lv.compact_grid == COMPACT_GRID_RASTER) {
+    if (fit->lv.final_raster) {
         out->refined = REFINE_ACCEPTED;
         out->confirmed_one_bit = small_tag_one_bit(det, policy->params, &fit->early);
         out->d = fit->early;
         return 0;
     }
     out->refined = refine_decoded_candidate(det, view, policy, fit, &out->d, &out->view, timer);
+    /* A preliminary read past the ordinary limit plus slack was admitted provisionally: only the same ID confirmed
+     * within the requested limit escapes. An ordinary rough read may still resolve to another ID after refinement. */
+    const int ordinary = policy->decode_params->max_hamming > det->fam.soft_hamming
+        ? policy->decode_params->max_hamming : det->fam.soft_hamming;
     if (out->refined == REFINE_ACCEPTED && policy->bit_limit < 0 && !policy->piece && !policy->shadow &&
-        fit->early.hamming > policy->decode_params->max_hamming && !fit->lv.all_border_dark &&
+        fit->early.hamming > ordinary + 2 && !fit->lv.all_border_dark &&
         policy->params->min_tag_px >= 16 && policy->decode_params->max_hamming < det->fam.recommended_hamming &&
         (out->d.hamming > policy->decode_params->max_hamming || out->d.id != fit->early.id))
         out->refined = REFINE_DECODE_FAILED;
@@ -14002,7 +14254,7 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
             fit.edge_w = mm->edge_w;
         }
     } else {
-        first_fit = fit_initial_from_level(&view, rough, fit.fine, s, smax,
+        first_fit = fit_initial_memo(config->fits, &view, rough, fit.fine, s, smax,
             params->min_contrast, &fit.edge_w, cells, &fit.frame_sides, params->min_tag_px < 16 && cells == 8,
             base >= 3 && cells == 8 && !piece && !shadow);
     }
@@ -14018,7 +14270,7 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
             rough_corners(supported_pick, s, sx, sy, offx, offy, supported);
             if (quiet_zone_passes(&view, supported, 0.5 * s * smax, cells, params->min_contrast, 1, 0)) {
                 fit.edge_w = 0, fit.frame_sides = 0;
-                first_fit = fit_initial_from_level(&view, supported, fit.fine, s, smax,
+                first_fit = fit_initial_memo(config->fits, &view, supported, fit.fine, s, smax,
                     params->min_contrast, &fit.edge_w, cells, &fit.frame_sides, params->min_tag_px < 16 && cells == 8,
                     base >= 3 && cells == 8);
                 if (first_fit) memcpy(rough, supported, sizeof supported);
@@ -14638,7 +14890,8 @@ static int detect_pass(napa_detector *det, const uint8_t *img, int width, int he
     const int lo = (7 * W + 4) / 8, hi = NAPA_HI * W / 8;
 
     const pass_config config = {view, params, pimg, pw, ph, pstride, base, lo, hi,
-                                split, watch, shadow, shaped, sx, sy, offx, offy, smax};
+                                split, watch, shadow, shaped, sx, sy, offx, offy, smax,
+                                det->first_fits.mode != FIRST_FIT_OFF ? &det->first_fits : NULL};
     if (det->runs_swapped) run_set_swap(det); /* the finest level always gets the same set, so the spare stays small */
     if (det->cands_swapped) cand_set_swap(det);
     det->dmemo_ready = 0;
@@ -14708,14 +14961,25 @@ start:;
  * corner checks on the tags they decode. */
 static int detect_ordinary(napa_detector *det, const uint8_t *img, int width, int height, int stride,
                            const napa_params *params, napa_detection *out, int max_out) {
+    first_fit_memo *fits = &det->first_fits;
+    fits->mode = fits->split_before && params->split_touching == 2 && det->fam.piece_hamming >= 0 ?
+        FIRST_FIT_RECORD : FIRST_FIT_OFF;
+    if (fits->mode && fits->entries == NULL)
+        fits->entries = (first_fit_entry *)malloc(FIRST_FIT_MEMO_CAP * sizeof *fits->entries);
+    if (fits->entries == NULL) fits->mode = FIRST_FIT_OFF;
+    fits->frame = img, fits->pool = det->pool, fits->n = 0;
     int n = detect_pass(det, img, width, height, stride, params, out, max_out, 0, 0);
+    fits->split_before = 0;
     if (n >= 0 && params->split_touching == 2 && det->touching_seen) {
         napa_params split = *params;
         split.split_touching = 1;
         det->split_from_necks = 1;
+        fits->mode = fits->mode == FIRST_FIT_RECORD && first_fit_index(fits) ? FIRST_FIT_REPLAY : FIRST_FIT_OFF;
+        fits->split_before = 1;
         n = detect_pass(det, img, width, height, stride, &split, out, max_out, 0, 0);
         det->split_from_necks = 0;
     }
+    fits->mode = FIRST_FIT_OFF;
     if (det->recovery_capture && n >= 0) det->recovery_support_count = n;
     return n;
 }

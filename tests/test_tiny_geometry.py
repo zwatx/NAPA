@@ -21,17 +21,36 @@ def test_rotated_compact_rim_preserves_payload() -> None:
     assert (hit.tag_id, hit.hamming) == (449, 0)
 
 
+@pytest.mark.parametrize("sharpening", [0.25, 0])
 @pytest.mark.parametrize("side", [11, 13])
 @pytest.mark.parametrize("turns", range(4))
-def test_compact_integer_raster(turns: int, side: int) -> None:
+def test_compact_integer_raster(turns: int, side: int, sharpening: float) -> None:
     dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
     marker = cv2.aruco.generateImageMarker(dictionary, 123, side)
     frame = np.pad(np.rot90(marker, turns), 8, constant_values=239)
-    (hit,) = NapaDetector(min_tag_px=8).detect(frame)
+    (hit,) = NapaDetector(min_tag_px=8, sharpening=sharpening).detect(frame)
     assert (hit.tag_id, hit.hamming) == (123, 0)
     far = 7.5 + side
     corners = np.array([[7.5, 7.5], [far, 7.5], [far, far], [7.5, far]])
     np.testing.assert_array_equal(hit.corners, np.roll(corners, turns, axis=0))
+
+
+@pytest.mark.parametrize(
+    ("name", "tag_id"),
+    [
+        ("raster-180", 180),
+        ("raster-477", 477),
+        ("integrated-511", 511),
+        ("integrated-286", 286),
+        ("calibrated-469", 469),
+        ("calibrated-289", 289),
+    ],
+)
+def test_compact_reads_without_sharpening(name: str, tag_id: int) -> None:
+    # Dense-board tags of about 9-11 pixels that min 8 reads with sharpening off.
+    frame = cv2.imread(str(FIXTURES / f"compact-gain0-{name}.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(min_tag_px=8, max_hamming=3, sharpening=0).detect(frame)
+    assert [hit.tag_id for hit in hits] == [tag_id]
 
 
 @pytest.mark.parametrize(
@@ -179,7 +198,7 @@ def test_coarse_first_fit_preserves_border_on_dense_print(tag_id, minimum, cente
     assert [(hit.tag_id, hit.hamming) for hit in near] == [(tag_id, 0)]
 
 
-@pytest.mark.parametrize(("tag_id", "hamming"), [(193, 2), (216, 1)])
+@pytest.mark.parametrize(("tag_id", "hamming"), [(193, 2), (216, 1), (366, 0)])
 @pytest.mark.parametrize("turns", range(4))
 def test_native_border_fit_resists_neighbouring_edges(tag_id, hamming, turns) -> None:
     frame = cv2.imread(str(FIXTURES / f"dense-rim-{tag_id}.png"), cv2.IMREAD_GRAYSCALE)
@@ -213,12 +232,12 @@ def test_filtered_raster_preserves_integer_cell_phases() -> None:
     assert [(hit.tag_id, hit.hamming) for hit in hits] == [(482, 0)]
 
 
-@pytest.mark.parametrize(("tag", "hamming"), [(340, 0), (22, 2)])
+@pytest.mark.parametrize(("tag", "hamming", "sharpening"), [(340, 0, 0.25), (22, 2, 0.25), (340, 0, 0), (22, 0, 0)])
 @pytest.mark.parametrize("turns", range(4))
-def test_integrated_board_cells(tag: int, hamming: int, turns: int) -> None:
+def test_integrated_board_cells(tag: int, hamming: int, sharpening: float, turns: int) -> None:
     # Each print is an unflipped code: a read may only need fewer corrections.
     frame = cv2.imread(str(FIXTURES / f"compact-board-{tag}.png"), cv2.IMREAD_GRAYSCALE)
-    hits = NapaDetector(min_tag_px=8).detect(np.ascontiguousarray(np.rot90(frame, turns)))
+    hits = NapaDetector(min_tag_px=8, sharpening=sharpening).detect(np.ascontiguousarray(np.rot90(frame, turns)))
     found = [hit.hamming for hit in hits if hit.tag_id == tag]
     assert len(found) == 1 and found[0] <= hamming
 
@@ -327,6 +346,31 @@ def test_compact_axis_aligned_rim(row, tag_id, hamming, bounds) -> None:
         hit = next(hit for hit in NapaDetector(soft_decode=soft).detect(frame) if hit.tag_id == tag_id)
         assert hit.hamming == hamming
         assert np.linalg.norm(hit.corners - truth, axis=1).max() < 0.25
+
+
+@pytest.mark.parametrize("regrow", [False, True])
+def test_rim_majority_side_on_compact_tag(regrow: bool) -> None:
+    # 48x48 crop of ICRA frame 00017 around tag 36 (12 px, 1.5 px cells). Its right
+    # border straddles two pixels, so two of the six refinement profiles on that side
+    # find the stronger payload edge two cells in.
+    frame = cv2.imread(str(FIXTURES / "rim-majority-36.png"), cv2.IMREAD_GRAYSCALE)
+    hits = [hit for hit in NapaDetector(regrow_small_tags=regrow).detect(frame) if hit.tag_id == 36]
+    assert [hit.hamming for hit in hits] == [0]
+    left, top, right, bottom = 18.25, 18.76, 30.05, 30.56
+    truth = [[right, bottom], [left, bottom], [left, top], [right, top]]
+    assert np.linalg.norm(hits[0].corners - truth, axis=1).max() < 0.25
+
+
+@pytest.mark.parametrize("min_tag_px", [8, 16])
+def test_rim_majority_side_kept_when_fit_keeps_rim(min_tag_px: int) -> None:
+    # 48x48 crop of a dense synthetic board around tag 2 (10 px, 1.25 px cells). In the
+    # first refinement pass its bottom side has five profiles on the rim and one on the
+    # payload edge, and the ordinary fit keeps all six, so that fit must stand.
+    frame = cv2.imread(str(FIXTURES / "rim-crossing-board-2.png"), cv2.IMREAD_GRAYSCALE)
+    hits = [hit for hit in NapaDetector(min_tag_px=min_tag_px).detect(frame) if hit.tag_id == 2]
+    assert [hit.hamming for hit in hits] == [0]
+    truth = [[19.5, 18.83], [29.5, 18.83], [29.5, 28.83], [19.5, 28.83]]
+    assert np.linalg.norm(hits[0].corners - truth, axis=1).max() < 0.25
 
 
 def test_coarse_profiles_on_oblique_board_tag() -> None:
@@ -449,6 +493,16 @@ def test_offset_border_applies_hamming_limit_after_repair(tag_id, limit, bits) -
         assert tag_id not in [hit.tag_id for hit in NapaDetector(max_hamming=0).detect(frame)]
 
 
+def test_ordinary_rough_read_may_resolve_to_another_id() -> None:
+    # Generated board 9401479 (no ID 326 on it): one corner of a 15-pixel tag's first fit is 4.5 px off, and that
+    # quad reads ID 326 at four bits, within the H2 limit plus slack. Refinement reads ID 540 exactly; only
+    # provisional reads must keep their ID.
+    frame = cv2.imread(str(FIXTURES / "rough-id-switch-540.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(min_tag_px=22, max_hamming=2, max_detections=4096).detect(frame)
+    assert (540, 0) in [(hit.tag_id, hit.hamming) for hit in hits]
+    assert 326 not in [hit.tag_id for hit in hits]
+
+
 @pytest.mark.parametrize("limit", [0, 1, 3])
 def test_internally_exact_candidate_retains_rough_read(limit) -> None:
     # The 40-pixel crop needs the larger frame's sampling stride.
@@ -456,6 +510,15 @@ def test_internally_exact_candidate_retains_rough_read(limit) -> None:
     frame = np.pad(crop, 172, constant_values=240)
     hits = NapaDetector(max_hamming=limit).detect(frame)
     assert (8, 0) in [(hit.tag_id, hit.hamming) for hit in hits]
+
+
+@pytest.mark.parametrize("limit", [0, 1])
+def test_closed_border_rough_read_at_strict_limits(limit) -> None:
+    # A 13-pixel board tag at the frame edge (generated board 9401561) whose first fit is 1.3 px short: its closed
+    # border earns the family's rough allowance, and the refined read is exact.
+    frame = cv2.imread(str(FIXTURES / "closed-rough-449.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(min_tag_px=22, max_hamming=limit, max_detections=4096).detect(frame)
+    assert (449, 0) in [(hit.tag_id, hit.hamming) for hit in hits]
 
 
 @pytest.mark.parametrize(
@@ -495,3 +558,26 @@ def test_field_payload_on_resolved_geometry(name: str, tag_id: int, hamming: int
     frame = cv2.imread(str(FIXTURES / f"{name}.png"), cv2.IMREAD_GRAYSCALE)
     hits = NapaDetector(min_tag_px=8).detect(frame)
     assert (tag_id, hamming) in [(hit.tag_id, hit.hamming) for hit in hits]
+
+
+@pytest.mark.parametrize(
+    ("source", "tag_id", "hamming", "truth", "limit"),
+    [
+        ("tilted", 523, 1, [[15.3594, 7.2994], [16.8020, 16.9476], [6.0918, 15.3603], [6.8021, 6.7555]], 0.721),
+        ("tilted", 216, 0, [[14.6490, 6.6950], [15.0367, 18.6562], [8.4070, 25.7404], [6.3745, 14.2514]], 0.739),
+        ("tilted", 246, 0, [[15.4190, 6.3943], [22.8176, 12.8196], [14.1710, 13.7723], [6.4645, 7.0991]], 0.790),
+        ("icra", 43, 1, [[18.99, 18.98], [8.79, 18.98], [8.79, 8.79], [18.99, 8.79]], 0.6),
+        ("icra", 134, 1, [[81.44, 59.994], [71.01, 59.994], [71.01, 49.562], [81.44, 49.562]], 0.5),
+        # Labelled camera crops whose ordinary fits already close to a parallelogram.
+        ("locus", 11, 0, [[40.69021, 25.5047], [28.38921, 34.65034], [12.09871, 22.12113], [24.42248, 12.84734]], 0.5),
+        ("vk", 279, 0, [[13.7737, 12.9981], [25.5962, 14.8025], [23.9946, 26.3984], [12.1221, 24.598]], 0.1),
+    ],
+)
+def test_compact_rim_corner_accuracy(source, tag_id, hamming, truth, limit) -> None:
+    frame = cv2.imread(str(FIXTURES / f"{source}-rim-{tag_id}.png"), cv2.IMREAD_GRAYSCALE)
+    (hit,) = [hit for hit in NapaDetector(min_tag_px=8).detect(frame) if hit.tag_id == tag_id]
+    assert hit.hamming == hamming
+    assert np.linalg.norm(hit.corners - truth, axis=1).max() < limit
+    (with_soft,) = [hit for hit in NapaDetector(min_tag_px=8, soft_decode=True).detect(frame) if hit.tag_id == tag_id]
+    assert with_soft.hamming == hamming
+    np.testing.assert_array_equal(with_soft.corners, hit.corners)
