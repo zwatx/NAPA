@@ -179,7 +179,7 @@ def test_coarse_first_fit_preserves_border_on_dense_print(tag_id, minimum, cente
     assert [(hit.tag_id, hit.hamming) for hit in near] == [(tag_id, 0)]
 
 
-@pytest.mark.parametrize(("tag_id", "hamming"), [(193, 2), (216, 1)])
+@pytest.mark.parametrize(("tag_id", "hamming"), [(193, 2), (216, 1), (366, 0)])
 @pytest.mark.parametrize("turns", range(4))
 def test_native_border_fit_resists_neighbouring_edges(tag_id, hamming, turns) -> None:
     frame = cv2.imread(str(FIXTURES / f"dense-rim-{tag_id}.png"), cv2.IMREAD_GRAYSCALE)
@@ -493,3 +493,26 @@ def test_field_payload_on_resolved_geometry(name: str, tag_id: int, hamming: int
     frame = cv2.imread(str(FIXTURES / f"{name}.png"), cv2.IMREAD_GRAYSCALE)
     hits = NapaDetector(min_tag_px=8).detect(frame)
     assert (tag_id, hamming) in [(hit.tag_id, hit.hamming) for hit in hits]
+
+
+@pytest.mark.parametrize(
+    ("source", "tag_id", "hamming", "truth", "limit"),
+    [
+        ("tilted", 523, 1, [[15.3594, 7.2994], [16.8020, 16.9476], [6.0918, 15.3603], [6.8021, 6.7555]], 0.721),
+        ("tilted", 216, 0, [[14.6490, 6.6950], [15.0367, 18.6562], [8.4070, 25.7404], [6.3745, 14.2514]], 0.739),
+        ("tilted", 246, 0, [[15.4190, 6.3943], [22.8176, 12.8196], [14.1710, 13.7723], [6.4645, 7.0991]], 0.790),
+        ("icra", 43, 1, [[18.99, 18.98], [8.79, 18.98], [8.79, 8.79], [18.99, 8.79]], 0.6),
+        ("icra", 134, 1, [[81.44, 59.994], [71.01, 59.994], [71.01, 49.562], [81.44, 49.562]], 0.5),
+        # Labelled camera crops whose ordinary fits already close to a parallelogram.
+        ("locus", 11, 0, [[40.69021, 25.5047], [28.38921, 34.65034], [12.09871, 22.12113], [24.42248, 12.84734]], 0.5),
+        ("vk", 279, 0, [[13.7737, 12.9981], [25.5962, 14.8025], [23.9946, 26.3984], [12.1221, 24.598]], 0.1),
+    ],
+)
+def test_compact_rim_corner_accuracy(source, tag_id, hamming, truth, limit) -> None:
+    frame = cv2.imread(str(FIXTURES / f"{source}-rim-{tag_id}.png"), cv2.IMREAD_GRAYSCALE)
+    (hit,) = [hit for hit in NapaDetector(min_tag_px=8).detect(frame) if hit.tag_id == tag_id]
+    assert hit.hamming == hamming
+    assert np.linalg.norm(hit.corners - truth, axis=1).max() < limit
+    (with_soft,) = [hit for hit in NapaDetector(min_tag_px=8, soft_decode=True).detect(frame) if hit.tag_id == tag_id]
+    assert with_soft.hamming == hamming
+    np.testing.assert_array_equal(with_soft.corners, hit.corners)

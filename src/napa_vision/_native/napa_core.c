@@ -4468,6 +4468,42 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
     return 1;
 }
 
+/* A compact side has six profiles. When the window ends between the first
+ * and second cells, the falling edge beyond a white payload cell is only
+ * partially observed. Equal support for that edge and the confirmed rim can
+ * put the TLS line between them with neither edge represented. */
+static NAPA_NOINLINE int fit_unresolved_side(double px[], double py[], double wt[], double reach,
+                                             vec2 a, vec2 b, double nx, double ny, double cell,
+                                             double *lx, double *ly, double *dx, double *dy) {
+    enum { HALF = INITIAL_SIDE_POINTS / 2 };
+    double x[HALF], y[HALF], w[HALF];
+    int kept = 0;
+    for (int i = 0; i < INITIAL_SIDE_POINTS; i++) {
+        const double offset = (px[i] - a.x) * nx + (py[i] - a.y) * ny;
+        if (fabs(offset) <= 0.5) {
+            if (kept == HALF) {
+                kept = 0;
+                break;
+            }
+            x[kept] = px[i], y[kept] = py[i], w[kept++] = wt[i];
+        } else if (offset < cell) {
+            kept = 0;
+            break;
+        }
+    }
+    if (!fit_side_line(px, py, wt, INITIAL_SIDE_POINTS, reach, lx, ly, dx, dy)) return 0;
+    if (kept == HALF) {
+        /* Only move a line that misses the seed inward along its entire
+         * length. A line crossing the seed can describe a genuine tilt. */
+        const double alignment = *dx * ny - *dy * nx;
+        const double da = ((*lx - a.x) * -(*dy) + (*ly - a.y) * *dx) * alignment;
+        const double db = ((*lx - b.x) * -(*dy) + (*ly - b.y) * *dx) * alignment;
+        if (da > 0.5 && db > 0.5)
+            return fit_side_line(x, y, w, kept, reach, lx, ly, dx, dy);
+    }
+    return 1;
+}
+
 /* Wide profiles can cross a nearby cell. Require a majority within half a
  * native pixel of a line through two samples before discarding a crossing. */
 static int fit_profile_majority(const double px[], const double py[], const double wt[], int n, double reach,
@@ -5767,7 +5803,10 @@ retake:
                 if (wt[i] > whi) whi = wt[i];
             }
         }
-        if (!fit_side_line(px, py, wt, good, reach, &lx[k], &ly[k], &dx[k], &dy[k]))
+        if (!outermost && !use_lens && good == INITIAL_SIDE_POINTS && reach > cell_len && reach < 2 * cell_len &&
+            levels && levels->all_border_dark && levels->supported_word) {
+            if (!fit_unresolved_side(px, py, wt, reach, a, b, nx, ny, cell_len, &lx[k], &ly[k], &dx[k], &dy[k])) return 0;
+        } else if (!fit_side_line(px, py, wt, good, reach, &lx[k], &ly[k], &dx[k], &dy[k]))
             return 0;
         /* Fit the same profiles with stronger weights when edge strengths differ substantially or
          * the profile windows overlap on a coarse level. In the latter case the stronger line
@@ -12969,6 +13008,46 @@ static rim_use clipped_rim_use(const image_view *view, const family_layout *fami
     return RIM_PAYLOAD;
 }
 
+/* Each corner shares a side with independent subpixel crossings when an
+ * opposite pair traverses sensor rows or columns. For a single tilted side
+ * whose closure error stays within one pixel, require the weakest rim contrast
+ * to improve by a full contrast threshold per sample on a corrected word. */
+static int native_compact_corners(const image_view *view, const vec2 prior[4], int corrected,
+                                  int min_contrast, vec2 measured[4]) {
+    /* Fewer than two native pixel areas per cell leaves the rim's phase
+     * unresolved. If three corners predict the fourth within half a pixel,
+     * the ordinary side fits already agree at native sampling precision. */
+    const double warp_x = prior[0].x - prior[1].x + prior[2].x - prior[3].x;
+    const double warp_y = prior[0].y - prior[1].y + prior[2].y - prior[3].y;
+    const double warp2 = warp_x * warp_x + warp_y * warp_y;
+    if (signed_area(prior) >= 2 * CLIP_GRID * CLIP_GRID || warp2 <= 0.25) return 0;
+    int tilted = 0;
+    for (int k = 0; k < 4; k++) {
+        const vec2 a = prior[k], b = prior[(k + 1) & 3];
+        if (fmin(fabs(a.x - b.x), fabs(a.y - b.y)) >= 1) tilted |= 1 << k;
+    }
+    const int opposing = (tilted & 5) == 5 || (tilted & 10) == 10;
+    if ((!opposing && (!tilted || !corrected)) || !measured_tiny_rim(view, prior, measured, 1)) return 0;
+    if (!opposing && warp2 <= 1) {
+        double h[9];
+        square_to_quad(prior, h);
+        const double before = contour_rim_support(view, h, min_contrast);
+        square_to_quad(measured, h);
+        if (contour_rim_support(view, h, min_contrast) <= before + 8 * min_contrast) return 0;
+    }
+    /* Each reported vertex already locates the native pixels containing its
+     * fitted sides. Apply at most half a pixel of subpixel correction. */
+    for (int k = 0; k < 4; k++) {
+        const double dx = measured[k].x - prior[k].x, dy = measured[k].y - prior[k].y;
+        const double shift = vec_length(dx, dy);
+        if (shift > 0.5) {
+            measured[k].x = prior[k].x + 0.5 * dx / shift;
+            measured[k].y = prior[k].y + 0.5 * dy / shift;
+        }
+    }
+    return 1;
+}
+
 static refinement_result refine_decoded_candidate(napa_detector *det, const image_view *view, const decode_policy *policy,
                                     candidate_fit *fit, napa_detection *result, image_view *result_view, pass_timer *timer) {
     const int W = det->fam.width, width = view->w, height = view->h, stride = view->stride;
@@ -13130,15 +13209,22 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
         int oblique = 0;
         int outside = 0;
         for (int k = 0; k < 4; k++) outside += !sample_is_observed(rview, prior[k].x, prior[k].y);
-        /* The small-tag mode already measures compact rims on its refined
-         * grid. Preserve that measurement for its full-resolution proposals. */
-        int raster = policy->params->min_tag_px >= 16 && q.cell < NAPA_SMALL_CELL_PX && !outside &&
+        /* When the border is narrower than two pixels, an axis-aligned rim's
+         * outer pixel row still gives uniform coverage. In small-tag mode use
+         * it when the ordinary fit fails half-pixel parallelogram closure. */
+        const double warp_x = prior[0].x - prior[1].x + prior[2].x - prior[3].x;
+        const double warp_y = prior[0].y - prior[1].y + prior[2].y - prior[3].y;
+        const int raster_eligible = policy->params->min_tag_px >= 16 ||
+            (!rview->lens && !det->has_camera_gamma && warp_x * warp_x + warp_y * warp_y > 0.25);
+        int raster = raster_eligible && q.cell < NAPA_SMALL_CELL_PX && !outside &&
                      compact_raster_quad(rview, prior, measured, q.final_lv.black, q.final_lv.white);
         const int compact = policy->params->min_tag_px < 16 && tiny_sampling_quad(prior, sample, &oblique, 0, 0);
         /* Wider cells already have resolved crossings on the linearized
          * image. A clipped corner alone does not call for the compact fit. */
         const int clipped_compact = outside == 1 && (rview != &lin_view || compact);
-        if (raster || (policy->params->min_tag_px < 16 && ((compact && oblique) || clipped_compact) &&
+        const int native = !raster && compact && !oblique && !outside && !rview->lens && !det->has_camera_gamma &&
+            native_compact_corners(rview, prior, q.d.hamming > 0, policy->params->min_contrast, measured);
+        if (raster || native || (policy->params->min_tag_px < 16 && ((compact && oblique) || clipped_compact) &&
             measured_tiny_rim(rview, prior, measured, 1))) {
             for (int k = 0; k < 4; k++) {
                 result->corners[2*k] = measured[k].x;
