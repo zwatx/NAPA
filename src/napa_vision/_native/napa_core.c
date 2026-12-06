@@ -8391,6 +8391,10 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     vec2 sample_quad[4];
     int oblique = 0, independent = 0, measured_oblique = 0;
     int tiny = params->min_tag_px < 16 && W == 8 && G == 8 && tiny_sampling_quad(q, sample_quad, &oblique, slack, 1);
+    /* Reads of native sensor pixels belong to the sharpened first pass over
+     * straight, linear light: no lens model, camera gamma, probe or recovery. */
+    const int native_pixels = L->nbits == 36 && params->sharpening_x100 > 0 && !det->grid_probe &&
+                              !det->recovery_support && !im->lens && !det->has_camera_gamma;
     const int native_compact = tiny && !oblique;
     if (oblique) {
         vec2 measured[4];
@@ -8443,7 +8447,8 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
                 tiny = oblique = 0;
                 square_to_quad(q, H);
                 if (((weak && measured_oblique && white - black - dispersion >= params->min_contrast) ||
-                     (native_compact && !independent && unresolved_area)) && memcmp(sample_quad, q, sizeof sample_quad) != 0) {
+                     (native_compact && native_pixels && !independent && unresolved_area)) &&
+                    memcmp(sample_quad, q, sizeof sample_quad) != 0) {
                     /* The fitted payload and its border threshold must use the same grid. */
                     dark = read_border(L, im, H, params->min_contrast, grid, border, &black, &white, NULL);
                     if (dark < 0) return 0;
@@ -8474,9 +8479,9 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     if (tiny && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
         !det->grid_probe && !det->recovery_support)
         raster = read_compact_raster(im, sample_quad, grid, thr, raster_bounds, params->min_contrast);
-    const int measured_rim = raster != COMPACT_GRID_RASTER && native_compact && L->nbits == 36 &&
-        params->sharpening_x100 > 0 && !det->grid_probe && !det->recovery_support &&
-        !im->lens && !det->has_camera_gamma;
+    /* Only a flat two-level raster is read through a lens model or camera gamma. */
+    if (raster != COMPACT_GRID_RASTER && !native_pixels) raster = 0;
+    const int measured_rim = raster != COMPACT_GRID_RASTER && native_compact && native_pixels;
     /* One rim measurement decides the payload samples before any dictionary
      * lookup. Between whole pixel pitches, integer cell centres hold only if
      * a common translation of two levels explains the native pixels. Below
@@ -8492,8 +8497,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     const int calibrated = !raster && !weak && unresolved && !oblique && L->nbits == 36 && prior != NULL &&
                            params->sharpening_x100 > 0 && det->recovery_support == NULL;
     const int provisional = unresolved && !oblique && !raster && !slack && prior && early_samples &&
-                            early_samples->provisional_errors && L->nbits == 36 &&
-                            params->sharpening_x100 > 0 && !det->recovery_support;
+                            early_samples->provisional_errors && native_pixels;
     if (unresolved && !calibrated && !raster) {
         double gain = params->sharpening_x100 / 100.0;
         for (int r = 1; r < 7; r++)
@@ -8630,6 +8634,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         thr = payload_midpoint(L, grid, thr, !oblique);
     int aligned = !raster && slack && unresolved && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
                   aligned_payload(im, sample_quad, q, grid, thr, black, white, params->min_contrast);
+    if (levels != NULL) levels->compact_grid = raster ? raster : aligned ? COMPACT_GRID_SHARED : 0;
     uint64_t code = sampled_word(L, grid, thr);
     int max_hamming = params->max_hamming < L->max_hamming ? params->max_hamming : L->max_hamming;
     int soft = L->soft_hamming > max_hamming ? L->soft_hamming : max_hamming;
@@ -8657,7 +8662,6 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     const int repair = allowance == SAMPLE_PROVISIONAL_REPAIR && !guarded && L->recommended_hamming > max_hamming;
     int hard_distance = 64;
     int hard = nearest_code(det, code, repair ? L->recommended_hamming + slack : limit, &hard_distance);
-    if (levels != NULL) levels->compact_grid = raster ? raster : aligned ? COMPACT_GRID_SHARED : 0;
     int best = hard_distance;
     int bi = best <= limit ? hard : -1;
     if (bi < 0 && !raster && slack == 0 && params->sharpening_x100 > 0 && L->piece_hamming >= 0) {
