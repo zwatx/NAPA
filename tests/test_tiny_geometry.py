@@ -187,6 +187,13 @@ def test_uncertain_initial_cell_on_intact_tilted_tag(max_hamming) -> None:
     assert [(hit.tag_id, hit.hamming) for hit in hits] == [(298, 0)]
 
 
+def test_refinement_keeps_independently_confirmed_exact_read() -> None:
+    # Both fits read the intact ICRA-forward tag exactly before compact calibration.
+    frame = cv2.imread(str(FIXTURES / "compact-confirmed-23.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(min_tag_px=8, max_hamming=0).detect(frame)
+    assert [(hit.tag_id, hit.hamming) for hit in hits] == [(23, 0)]
+
+
 @pytest.mark.parametrize(("fixture", "tag_id"), [("compact-axis-near", 384), ("compact-visible-rim", 172)])
 def test_compact_remains_exact_with_a_side_near_the_sensor_axis(fixture, tag_id) -> None:
     frame = cv2.imread(str(FIXTURES / f"{fixture}.png"), cv2.IMREAD_GRAYSCALE)

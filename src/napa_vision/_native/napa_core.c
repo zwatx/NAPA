@@ -8020,7 +8020,11 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         }
     }
 
-    if (calibrated) {
+    /* Both fits measured the same exact word. Keep the independently read
+     * refined cells at the rim threshold when they confirm the first fit. */
+    const int confirmed_direct = calibrated && support == SAMPLE_EXACT_SEED &&
+        sampled_word(L, grid, thr) == *prior;
+    if (calibrated && !confirmed_direct) {
         /* A cell supported by one dominant sensor pixel supplies an
          * independent level where its preliminary label was uncertain. */
         double direct[36], weight[36];
@@ -8047,7 +8051,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         }
     } else if (binary_threshold >= 0)
         thr = binary_threshold;
-    else if (unresolved && !raster)
+    else if (unresolved && !raster && !confirmed_direct)
         thr = payload_midpoint(L, grid, thr, !oblique);
     int aligned = !raster && slack && unresolved && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
                   aligned_payload(im, sample_quad, q, grid, thr, black, white, params->min_contrast);
