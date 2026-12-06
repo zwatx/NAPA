@@ -415,7 +415,7 @@ class NapaDetector:
             # Sampling every pixel or every other one across: coarser loses more than it saves.
             limit = (12 * layout.width - 1) // 3
             raise ValueError(f"tag_shape needs fine sampling: min_tag_px from 8 to {limit} for {family}")
-        # The family's default keeps chance matches as rare as tag36h11's at 3 bits; larger values are capped.
+        # The family's default (napa_family_layout.recommended_hamming); larger values are capped.
         max_hamming = layout.recommended_hamming if max_hamming is None else min(max_hamming, layout.max_hamming)
         handle = library.napa_create_family(family.encode())
         if not handle:

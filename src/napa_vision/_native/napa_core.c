@@ -293,8 +293,9 @@ typedef struct {
 typedef struct {
     const napa_family *f;
     int width, outer, grid, nbits, ncodes, nrot, max_hamming;
-    int recommended_hamming; /* the default correction: chance matches no likelier than tag36h11's at 3 */
-    int soft_hamming; /* families whose default corrects fewer bits than 3: the most bits a soft correction may fix */
+    int hard_hamming;        /* the most bits corrected outright: chance matches at most 1e-4 per candidate */
+    int soft_hamming;        /* families with close codes: the most bits, least certain ones only, or 0 */
+    int recommended_hamming; /* the default max_hamming: soft_hamming if the family has one, else hard_hamming */
     int piece_hamming; /* split_touching: the most bits a piece may correct, or -1 if pieces aren't decoded */
     double cells;      /* width as a double */
     double fill_limit; /* largest dark fraction a blob may have of its grown quad */
@@ -617,8 +618,8 @@ static int init_layout(family_layout *L, const napa_family *f, int8_t perm[64]) 
         }
     }
     /* How likely a random pattern is to fall within h bits of some rotated code: nrot * sum_k C(n, k) / 2^n,
-     * with three-bit corrections counted only for touching cells (errors_connected). Recommend the
-     * largest h whose chance is at most 1e-4, about three times tag36h11's at its default of 3. */
+     * with three-bit corrections counted only for touching cells (errors_connected). Correct outright up to
+     * the largest h whose chance is at most 1e-4, about three times tag36h11's at 3. */
     double placements[4] = {1, f->nbits, 0.5 * f->nbits * (f->nbits - 1), 0};
     for (int a = 0; a < f->nbits; a++)
         for (int b = a + 1; b < f->nbits; b++)
@@ -631,7 +632,7 @@ static int init_layout(family_layout *L, const napa_family *f, int8_t perm[64]) 
     L->piece_hamming = -1;
     for (int h = 0; h <= 3 && h <= L->max_hamming; h++) {
         chance += L->nrot * placements[h] / ldexp(1.0, f->nbits);
-        if (h == 0 || chance <= 1e-4) L->recommended_hamming = h;
+        if (h == 0 || chance <= 1e-4) L->hard_hamming = h;
         /* split_touching proposes many more blobs, mostly not tags: its pieces may correct only as many
          * bits as keep chance matches no likelier than tag36h11's at 2 (2.3e-5). Short codes (tag16h5,
          * the 21h7 families) match random pieces too often even exactly, and aren't split. */
@@ -640,7 +641,8 @@ static int init_layout(family_layout *L, const napa_family *f, int8_t perm[64]) 
     }
     /* Families that can't afford three hard corrections get soft ones (decode_quad), up to 3 bits. */
     int cap = L->max_hamming < 3 ? L->max_hamming : 3;
-    L->soft_hamming = L->recommended_hamming < cap ? cap : 0;
+    L->soft_hamming = L->hard_hamming < cap ? cap : 0;
+    L->recommended_hamming = L->soft_hamming ? L->soft_hamming : L->hard_hamming;
     return 0;
 }
 
@@ -4751,10 +4753,11 @@ static int decode_quad_impl(napa_detector *det, const image_view *im, vec2 q[4],
 
     uint64_t code = 0;
     for (int k = 0; k < L->nbits; k++) code = (code << 1) | (grid[L->cell[k]] > thr ? 1u : 0u);
-    int max_hamming = params->max_hamming < L->max_hamming ? params->max_hamming : L->max_hamming;
-    int soft = L->soft_hamming > max_hamming ? L->soft_hamming : max_hamming;
+    /* max_hamming caps every corrected bit. Past hard_hamming, wrong bits must be the least certain ones. */
+    int soft = params->max_hamming < L->max_hamming ? params->max_hamming : L->max_hamming;
+    int hard = soft < L->hard_hamming ? soft : L->hard_hamming;
     int best = 64;
-    int bi = nearest_code(det, code, exact ? 0 : (slack ? soft : max_hamming) + slack, &best);
+    int bi = nearest_code(det, code, exact ? 0 : (slack ? soft : hard) + slack, &best);
     if (bi < 0 && slack == 0 && params->sharpening_x100 > 0 && L->piece_hamming >= 0) {
         /* Sharpening can flip a cell that read correctly before it. Only an exact code counts here: a corrected one
          * would raise the chance of a false match for a very small gain. Families with short codes don't retry. */
@@ -4763,7 +4766,7 @@ static int decode_quad_impl(napa_detector *det, const image_view *im, vec2 q[4],
         int unsharpened_best = 64, match = nearest_code(det, unsharpened_code, 0, &unsharpened_best);
         if (match >= 0) bi = match, best = unsharpened_best, code = unsharpened_code, memcpy(grid, unsharpened, sizeof(double) * (size_t)(G * G));
     }
-    if (!exact && bi < 0 && slack == 0 && soft > max_hamming) {
+    if (!exact && bi < 0 && slack == 0 && soft > hard) {
         /* Soft decision, for families whose codes are too close for more hard corrections: accept up to
          * `soft` wrong bits only if they are exactly the least certain readings (nearest the threshold),
          * as blur and compression make them. A random pattern's wrong bits are that set by chance only

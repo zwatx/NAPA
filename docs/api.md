@@ -145,12 +145,12 @@ the tag size to give pose solvers, and `min_tag_px` is measured on it. Corner or
 | Family | Codes | Min distance | Square, cells | Printed, cells | Default `max_hamming` | Notes |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | `tag36h11` | 587 | 11 | 8 | 10 | 3 | FRC since 2024. The default. |
-| `tag16h5` | 30 | 5 | 6 | 8 | 0 | FRC 2023. Codes are close. See below. |
-| `tag25h9` | 35 | 9 | 7 | 9 | 0 | |
-| `tag36h10` | 2320 | 10 | 8 | 10 | 2 | |
+| `tag16h5` | 30 | 5 | 6 | 8 | 2 | FRC 2023. Codes are close. See below. |
+| `tag25h9` | 35 | 9 | 7 | 9 | 3 | |
+| `tag36h10` | 2320 | 10 | 8 | 10 | 3 | |
 | `tagStandard41h12` | 2115 | 12 | 5 | 9 | 3 | Upstream's recommended family |
 | `tagStandard52h13` | 48714 | 13 | 6 | 10 | 3 | |
-| `tagCircle21h7` | 38 | 7 | 5 | 9 | 0 | |
+| `tagCircle21h7` | 38 | 7 | 5 | 9 | 3 | |
 | `tagCircle49h12` | 65535 | 12 | 5 | 11 | 3 | |
 | `tagCustom48h12` | 42211 | 12 | 6 | 10 | 3 | |
 
@@ -159,16 +159,16 @@ payload, with a white quiet zone around it. That square is the tag size. The tag
 families are the reverse: a white square inside a one-cell black frame, with more data cells outside the frame. The
 white square is the tag size. NAPA reads them on the inverted image, where they look like a classic tag.
 
-Each family's default `max_hamming` is the most bits it can correct while a random tag-shaped pattern stays no
-likelier to decode than it is in tag36h11 at 3 bits (about 1 in 10,000 per candidate). Families whose codes sit close
-together get fewer. tag16h5's 30 codes are only 5 bits apart, so correcting even one bit would let about 1 in 30
-random patterns through.
+NAPA corrects bits outright only while a random tag-shaped pattern stays unlikely to decode: at most about 1 in
+10,000 per candidate, which tag36h11 meets at 3 bits. Families whose codes sit close together get fewer. tag16h5's
+30 codes are only 5 bits apart, so correcting even one bit outright would let about 1 in 30 random patterns through.
 
-Those families also get a soft correction. Up to three bits (at most what the code distance allows) may be corrected,
-but only when they are exactly the payload's least certain readings, the samples nearest the black/white threshold,
-as blur and compression leave them. A random pattern's wrong bits are its least certain ones only rarely, so this
-adds about as many false IDs as exact decoding has. This is separate from the experimental `soft_decode` option,
-despite the similar name.
+Past that limit, those families correct bits only when they are exactly the payload's least certain readings, the
+samples nearest the black/white threshold, as blur and compression leave them. A random pattern's wrong bits are its
+least certain ones only rarely, so this adds about as many false IDs as exact decoding has. Their default
+`max_hamming` is the most bits this correction may fix (up to three, at most what the code distance allows), and
+`max_hamming` caps it like any other correction: 0 accepts exact codes only. This is separate from the experimental
+`soft_decode` option, despite the similar name.
 
 ### `estimate_camera_gamma(frames, *, min_frames=30, **detector_options) -> CameraGammaEstimate`
 

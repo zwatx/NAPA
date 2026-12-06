@@ -142,12 +142,12 @@ def test_detects_every_family_with_napa_corner_order(family: str) -> None:
     ("family", "recommended", "maximum"),
     [
         ("tag36h11", 3, 3),
-        ("tag16h5", 0, 2),
-        ("tag25h9", 0, 3),
-        ("tag36h10", 2, 3),
+        ("tag16h5", 2, 2),
+        ("tag25h9", 3, 3),
+        ("tag36h10", 3, 3),
         ("tagStandard41h12", 3, 3),
         ("tagStandard52h13", 3, 3),
-        ("tagCircle21h7", 0, 3),
+        ("tagCircle21h7", 3, 3),
         ("tagCircle49h12", 3, 3),
         ("tagCustom48h12", 3, 3),
     ],
@@ -159,6 +159,21 @@ def test_family_correction_limits(family: str, recommended: int, maximum: int) -
     detector = NapaDetector(family=family, max_hamming=3)
     assert detector.max_hamming == maximum
     detector.close()
+
+
+@pytest.mark.parametrize("family", ["tag16h5", "tag25h9", "tag36h10"])
+def test_max_hamming_zero_accepts_exact_codes_only(family: str) -> None:
+    """Close-code families correct a bit that reads just across the threshold by default, but not at 0."""
+
+    cells = tag_cells(3, family=family, quiet_zone_cells=1)
+    image = np.where(cells, 235, 20).astype(np.uint8)
+    width = family_layout(family).width
+    y, x = next((y, x) for y in range(2, width) for x in range(2, width) if cells[y, x])  # a white payload cell
+    image[y, x] = 70  # wrong, yet nearer the threshold than any other cell
+    image = np.pad(np.repeat(np.repeat(image, 12, 0), 12, 1), 40, constant_values=235)
+    [observation] = NapaDetector(family=family).detect(image)
+    assert (observation.tag_id, observation.hamming) == (3, 1)
+    assert NapaDetector(family=family, max_hamming=0).detect(image) == []
 
 
 def test_tag16h5_rejects_random_patterns() -> None:
