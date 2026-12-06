@@ -1401,6 +1401,48 @@ static void sample_at(const image_view *im, const double *x, const double *y, in
     }
 #elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
     for (; i + 2 <= n; i += 2) vst1q_f64(out + i, sample_bilinear_pair(im, vld1q_f64(x + i), vld1q_f64(y + i)));
+#elif defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    const uint8_t *img = im->p;
+    const int stride = im->stride, invert = im->invert;
+    const double xmax = im->w - 1.001, ymax = im->h - 1.001;
+    enum { SC_SAT_BATCH = 16 };
+    while (i < n) {
+        int m = n - i;
+        if (m > SC_SAT_BATCH) m = SC_SAT_BATCH;
+        double fxs[SC_SAT_BATCH], fys[SC_SAT_BATCH];
+        double p0[SC_SAT_BATCH], pd[SC_SAT_BATCH], q0[SC_SAT_BATCH], qd[SC_SAT_BATCH];
+        const uint8_t *ptrs[SC_SAT_BATCH];
+        for (int j = 0; j < m; j++) {
+            double cx = x[i + j], cy = y[i + j];
+            cx = cx >= 0 ? cx : 0;
+            cy = cy >= 0 ? cy : 0;
+            cx = cx <= xmax ? cx : xmax;
+            cy = cy <= ymax ? cy : ymax;
+            const int x0 = (int)cx, y0 = (int)cy;
+            fxs[j] = cx - x0;
+            fys[j] = cy - y0;
+            ptrs[j] = img + (size_t)y0 * stride + x0;
+        }
+        for (int j = 0; j < m; j++) {
+            uint16_t ta, ba;
+            memcpy(&ta, ptrs[j], 2), memcpy(&ba, ptrs[j] + stride, 2);
+            const int a0 = ta & 255, b0 = ba & 255;
+            p0[j] = (double)a0, pd[j] = (double)((ta >> 8) - a0);
+            q0[j] = (double)b0, qd[j] = (double)((ba >> 8) - b0);
+        }
+        if (!invert) {
+            for (int j = 0; j < m; j++) {
+                const double a = p0[j] + pd[j] * fxs[j], b = q0[j] + qd[j] * fxs[j];
+                out[i + j] = a + (b - a) * fys[j];
+            }
+        } else {
+            for (int j = 0; j < m; j++) {
+                const double a = p0[j] + pd[j] * fxs[j], b = q0[j] + qd[j] * fxs[j];
+                out[i + j] = 255.0 - (a + (b - a) * fys[j]);
+            }
+        }
+        i += m;
+    }
 #endif
     for (; i < n; i++) out[i] = sample_bilinear(im, x[i], y[i]);
 }
@@ -3590,7 +3632,7 @@ static NAPA_FORCE_INLINE int runs_from_edges(const uint64_t *mask, int lw, int w
 
 /* Whether bits lo..hi (lo <= hi) hold a set bit. */
 static NAPA_FORCE_INLINE int bits_any(const uint64_t *b, int lo, int hi) {
-#ifdef NAPA_SSE2
+#if defined(NAPA_SSE2) || (defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64)))
     /* The row has a spare zero word. An unaligned little-endian load covers
      * short intervals even when the original word boundary falls inside. */
     int high = hi - (lo & ~7);
@@ -5361,7 +5403,8 @@ enum { INITIAL_PROFILE_POINTS = 11, REFINEMENT_PROFILE_POINTS = 15 };
 
 /* Bilinear profiles at 16.16 positions, returned at 40.24 precision. The caller checks image bounds and pads
  * prof to a multiple of four: the SIMD path writes all four lanes of the final group, even past K. */
-#if defined(NAPA_SSE2) || (defined(NAPA_LINUX_AARCH64) && defined(__GNUC__) && !defined(__clang__))
+#if defined(NAPA_SSE2) || (defined(NAPA_LINUX_AARCH64) && defined(__GNUC__) && !defined(__clang__)) || \
+    (defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64)))
 #define NAPA_PROFILE_INLINE NAPA_FORCE_INLINE
 #else
 #define NAPA_PROFILE_INLINE
@@ -5432,6 +5475,34 @@ static NAPA_PROFILE_INLINE void profile_fixed(const uint8_t *img, int stride, in
         /* top*4096 + diff*fy lies in [0, 255<<24]. Its low word is the exact result. */
         vst1q_u32(prof + j, vreinterpretq_u32_s32(vmlaq_s32(vshlq_n_s32(top, 12), diff, fy)));
     }
+#elif defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    if (K <= 16) {
+        int32_t t0[16], td[16], b0[16], bd[16], fxs[16], fys[16];
+        for (int j = 0; j < K; j++, fxp += ixp, fyp += iyp) {
+            const uint8_t *q = img + (size_t)(fyp >> 16) * stride + (fxp >> 16);
+            uint16_t a, b;
+            memcpy(&a, q, 2), memcpy(&b, q + stride, 2);
+            const int32_t a0 = a & 255, b0v = b & 255;
+            t0[j] = a0, td[j] = (a >> 8) - a0;
+            b0[j] = b0v, bd[j] = (b >> 8) - b0v;
+            fxs[j] = (fxp >> 4) & 4095;
+            fys[j] = (fyp >> 4) & 4095;
+        }
+        for (int j = 0; j < K; j++) {
+            const int32_t top = (t0[j] << 12) + td[j] * fxs[j];
+            const int32_t bot = (b0[j] << 12) + bd[j] * fxs[j];
+            prof[j] = ((uint32_t)top << 12) + (uint32_t)(bot - top) * (uint32_t)fys[j];
+        }
+        return;
+    }
+    for (int j = 0; j < K; j++, fxp += ixp, fyp += iyp) {
+        int x0 = fxp >> 16, y0 = fyp >> 16;
+        int32_t fx = (fxp >> 4) & 4095, fy = (fyp >> 4) & 4095;
+        const uint8_t *q = img + (size_t)y0 * stride + x0;
+        int32_t top = (q[0] << 12) + (q[1] - q[0]) * fx;
+        int32_t bot = (q[stride] << 12) + ((q + stride)[1] - q[stride]) * fx;
+        prof[j] = ((uint32_t)top << 12) + (uint32_t)(bot - top) * (uint32_t)fy;
+    }
 #else
     for (int j = 0; j < K; j++, fxp += ixp, fyp += iyp) {
         int x0 = fxp >> 16, y0 = fyp >> 16;
@@ -5444,7 +5515,8 @@ static NAPA_PROFILE_INLINE void profile_fixed(const uint8_t *img, int stride, in
 #endif
 }
 
-#if defined(NAPA_SSE2) || (defined(NAPA_LINUX_AARCH64) && defined(__GNUC__) && !defined(__clang__))
+#if defined(NAPA_SSE2) || (defined(NAPA_LINUX_AARCH64) && defined(__GNUC__) && !defined(__clang__)) || \
+    (defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64)))
 /* Keep both lengths specialized without spilling the surrounding fit state. */
 #if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER) && defined(__x86_64__)
 __attribute__((target("sse4.1")))
@@ -5601,7 +5673,7 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
         (*dx) = ct;
         (*dy) = st;
         if (pass == 0) {
-#ifdef NAPA_SSE2
+#if defined(NAPA_SSE2) || (defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64)))
             const double lim = 1.0 + 0.1 * reach, ndy = -(*dy), ddx = *dx;
             uint8_t keep[NAPA_SIDE_SAMPLES];
             int kept = 0;
@@ -6855,6 +6927,20 @@ retake:
                 max_g = sse2_select(_mm_cmpgt_epi32(other, max_g), other, max_g);
                 best = (uint32_t)_mm_cvtsi128_si32(max_g) ^ UINT32_C(0x80000000);
                 }
+#elif defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+                if (K == INITIAL_PROFILE_POINTS) {
+                    for (int j = 1; j < INITIAL_PROFILE_POINTS - 1; j++) {
+                        const uint32_t d = prof[j - 1] > prof[j + 1] ? prof[j - 1] - prof[j + 1] : 0;
+                        g[j] = d;
+                        if (d > best) best = d;
+                    }
+                } else {
+                    for (int j = 1; j < K - 1; j++) {
+                        const uint32_t d = prof[j - 1] > prof[j + 1] ? prof[j - 1] - prof[j + 1] : 0;
+                        g[j] = d;
+                        if (d > best) best = d;
+                    }
+                }
 #else
                 for (int j = 1; j < K - 1; j++) {
                     g[j] = prof[j - 1] > prof[j + 1] ? prof[j - 1] - prof[j + 1] : 0;
@@ -7479,6 +7565,107 @@ static void sample_points_impl(const image_view *im, const double H[9], const do
         for (int j = 0; j < pairs; j++)
             vst1q_f64(out + i + 2 * j, read_bilinear_pair(im, samples[j]));
         i += 2 * pairs;
+    }
+#elif defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    const uint8_t *img = im->p;
+    const int stride = im->stride, invert = im->invert;
+    const double xmax = im->w - 1.001, ymax = im->h - 1.001;
+    const double h0 = H[0], h1 = H[1], h2 = H[2], h3 = H[3], h4 = H[4], h5 = H[5], h6 = H[6], h7 = H[7], h8 = H[8];
+    enum { SC_BATCH = 16 };
+    while (i + SC_BATCH <= n) {
+        double xs[SC_BATCH], ys[SC_BATCH], fxs[SC_BATCH], fys[SC_BATCH];
+        double p0[SC_BATCH], pd[SC_BATCH], q0[SC_BATCH], qd[SC_BATCH];
+        const uint8_t *ptrs[SC_BATCH];
+        for (int j = 0; j < SC_BATCH; j++) {
+            const int k = i + j;
+            const double iz = 1.0 / (h6 * u[k] + h7 * v[k] + h8);
+            xs[j] = (h0 * u[k] + h1 * v[k] + h2) * iz;
+            ys[j] = (h3 * u[k] + h4 * v[k] + h5) * iz;
+        }
+        if (rawcoords) {
+            for (int j = 0; j < SC_BATCH; j++) {
+                rawcoords[i + j].x = xs[j];
+                rawcoords[i + j].y = ys[j];
+            }
+        }
+        for (int j = 0; j < SC_BATCH; j++) {
+            double x = xs[j], y = ys[j];
+            x = x >= 0 ? x : 0;
+            y = y >= 0 ? y : 0;
+            x = x <= xmax ? x : xmax;
+            y = y <= ymax ? y : ymax;
+            const int x0 = (int)x, y0 = (int)y;
+            fxs[j] = x - x0;
+            fys[j] = y - y0;
+            ptrs[j] = img + (size_t)y0 * stride + x0;
+        }
+        for (int j = 0; j < SC_BATCH; j++) {
+            uint16_t ta, ba;
+            memcpy(&ta, ptrs[j], 2), memcpy(&ba, ptrs[j] + stride, 2);
+            const int a0 = ta & 255, b0 = ba & 255;
+            p0[j] = (double)a0, pd[j] = (double)((ta >> 8) - a0);
+            q0[j] = (double)b0, qd[j] = (double)((ba >> 8) - b0);
+        }
+        if (!invert) {
+            for (int j = 0; j < SC_BATCH; j++) {
+                const double a = p0[j] + pd[j] * fxs[j], b = q0[j] + qd[j] * fxs[j];
+                out[i + j] = a + (b - a) * fys[j];
+            }
+        } else {
+            for (int j = 0; j < SC_BATCH; j++) {
+                const double a = p0[j] + pd[j] * fxs[j], b = q0[j] + qd[j] * fxs[j];
+                out[i + j] = 255.0 - (a + (b - a) * fys[j]);
+            }
+        }
+        i += SC_BATCH;
+    }
+    if (i < n) {
+        const int m = n - i;
+        double xs[SC_BATCH], ys[SC_BATCH], fxs[SC_BATCH], fys[SC_BATCH];
+        double p0[SC_BATCH], pd[SC_BATCH], q0[SC_BATCH], qd[SC_BATCH];
+        const uint8_t *ptrs[SC_BATCH];
+        for (int j = 0; j < m; j++) {
+            const int k = i + j;
+            const double iz = 1.0 / (h6 * u[k] + h7 * v[k] + h8);
+            xs[j] = (h0 * u[k] + h1 * v[k] + h2) * iz;
+            ys[j] = (h3 * u[k] + h4 * v[k] + h5) * iz;
+        }
+        if (rawcoords) {
+            for (int j = 0; j < m; j++) {
+                rawcoords[i + j].x = xs[j];
+                rawcoords[i + j].y = ys[j];
+            }
+        }
+        for (int j = 0; j < m; j++) {
+            double x = xs[j], y = ys[j];
+            x = x >= 0 ? x : 0;
+            y = y >= 0 ? y : 0;
+            x = x <= xmax ? x : xmax;
+            y = y <= ymax ? y : ymax;
+            const int x0 = (int)x, y0 = (int)y;
+            fxs[j] = x - x0;
+            fys[j] = y - y0;
+            ptrs[j] = img + (size_t)y0 * stride + x0;
+        }
+        for (int j = 0; j < m; j++) {
+            uint16_t ta, ba;
+            memcpy(&ta, ptrs[j], 2), memcpy(&ba, ptrs[j] + stride, 2);
+            const int a0 = ta & 255, b0 = ba & 255;
+            p0[j] = (double)a0, pd[j] = (double)((ta >> 8) - a0);
+            q0[j] = (double)b0, qd[j] = (double)((ba >> 8) - b0);
+        }
+        if (!invert) {
+            for (int j = 0; j < m; j++) {
+                const double a = p0[j] + pd[j] * fxs[j], b = q0[j] + qd[j] * fxs[j];
+                out[i + j] = a + (b - a) * fys[j];
+            }
+        } else {
+            for (int j = 0; j < m; j++) {
+                const double a = p0[j] + pd[j] * fxs[j], b = q0[j] + qd[j] * fxs[j];
+                out[i + j] = 255.0 - (a + (b - a) * fys[j]);
+            }
+        }
+        i += m;
     }
 #endif
     for (; i < n; i++) {
@@ -9872,6 +10059,48 @@ static inline void update_extrema(component *c, int y, int lx, int rx, int ly, i
         c->has_extrema = 1;
         return;
     }
+#elif defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    if (!aspect) {
+        static const int32_t dx_lut[16] = {1, 2, 1, 1, 0, -1, -1, -2, -1, -2, -1, -1, 0, 1, 1, 2};
+        static const int32_t dy_lut[16] = {0, 1, 1, 2, 1, 2, 1, 1, 0, -1, -1, -2, -1, -2, -1, -1};
+        int32_t px[16], py[16];
+        for (int k = 0; k < 16; k++) {
+            px[k] = dx_lut[k] > 0 ? rx : lx;
+            py[k] = y;
+        }
+        if (ly != y) {
+            const int32_t dyy = ly - y;
+            for (int k = 0; k < 16; k++) {
+                const int32_t x2 = dx_lut[k] > 0 ? rx2 : lx2;
+                const int pick = dx_lut[k] * (x2 - px[k]) + dy_lut[k] * dyy > 0;
+                px[k] = pick ? x2 : px[k];
+                py[k] = pick ? ly : py[k];
+            }
+        }
+        if (c->has_extrema) {
+            int32_t ox[16], oy[16];
+            for (int k = 0; k < 16; k++) {
+                ox[k] = c->ext[k][0];
+                oy[k] = c->ext[k][1];
+            }
+            for (int k = 0; k < 16; k++) {
+                const int pick = dx_lut[k] * (px[k] - ox[k]) + dy_lut[k] * (py[k] - oy[k]) > 0;
+                ox[k] = pick ? px[k] : ox[k];
+                oy[k] = pick ? py[k] : oy[k];
+            }
+            for (int k = 0; k < 16; k++) {
+                c->ext[k][0] = (uint16_t)ox[k];
+                c->ext[k][1] = (uint16_t)oy[k];
+            }
+        } else {
+            for (int k = 0; k < 16; k++) {
+                c->ext[k][0] = (uint16_t)px[k];
+                c->ext[k][1] = (uint16_t)py[k];
+            }
+        }
+        c->has_extrema = 1;
+        return;
+    }
 #endif
     for (int k = 0; k < 16; k++) {
         int dx = comp_dirs[k][0] * xscale, dy = comp_dirs[k][1] * yscale;
@@ -9935,6 +10164,20 @@ static NAPA_FORCE_INLINE int bits_count_both_impl(const uint64_t *a, const uint6
 }
 static int bits_count_both(const uint64_t *a, const uint64_t *b, int x0, int x1) {
     return bits_count_both_impl(a, b, x0, x1, 0);
+}
+#elif defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+static int bits_count_both(const uint64_t *a, const uint64_t *b, int x0, int x1) {
+    int high = x1 - (x0 & ~7);
+    if (high < 64) {
+        uint64_t va, vb;
+        memcpy(&va, (const uint8_t *)a + (x0 >> 3), sizeof va);
+        memcpy(&vb, (const uint8_t *)b + (x0 >> 3), sizeof vb);
+        return napa_popcount64(((va & vb) << (63 - high)) >> (63 - (x1 - x0)));
+    }
+    int w = x0 >> 6, last = x1 >> 6, count = 0;
+    uint64_t v = a[w] & b[w] & (~(uint64_t)0 << (x0 & 63));
+    for (; w < last; w++, v = a[w] & b[w]) count += napa_popcount64(v);
+    return count + napa_popcount64(v & (~(uint64_t)0 >> (63 - (x1 & 63))));
 }
 #else
 static int bits_count_both(const uint64_t *a, const uint64_t *b, int x0, int x1) {
@@ -11610,6 +11853,34 @@ static NAPA_NOINLINE void rough_pick(const component *comp, int undersized_whole
     ROUGH_AREA(4, 10, 12, 14); ROUGH_AREA(6, 8, 10, 12); ROUGH_AREA(6, 8, 10, 14); ROUGH_AREA(6, 8, 12, 14);
     ROUGH_AREA(6, 10, 12, 14); ROUGH_AREA(8, 10, 12, 14);
 #undef ROUGH_AREA
+#elif defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    (void)best2;
+    int32_t ex[8], ey[8];
+    for (int p = 0; p < 8; p++) ex[p] = E[2 * p][0], ey[p] = E[2 * p][1];
+    /* Coordinates fit below NAPA_MAX_SIDE (30000), so |2 * area| <= 2 * 30000^2 < INT32_MAX. */
+    int32_t best32 = -1;
+    int best_pack = 0;
+    for (int i = 0; i < 5; i++) {
+        const int32_t xi = ex[i], yi = ey[i];
+        for (int j = i + 1; j < 6; j++) {
+            const int32_t xj = ex[j], yj = ey[j];
+            const int ij = (i << 12) | (j << 8);
+            for (int k = j + 1; k < 7; k++) {
+                const int32_t dx_ik = ex[k] - xi, dy_ik = ey[k] - yi;
+                const int ijk = ij | (k << 4);
+                for (int l = k + 1; l < 8; l++) {
+                    const int32_t a2 = dx_ik * (ey[l] - yj) - dy_ik * (ex[l] - xj);
+                    if (a2 > best32) best32 = a2, best_pack = ijk | l;
+                }
+            }
+        }
+    }
+    if (best32 >= 0) {
+        idx[0] = ((best_pack >> 12) & 7) * 2;
+        idx[1] = ((best_pack >> 8) & 7) * 2;
+        idx[2] = ((best_pack >> 4) & 7) * 2;
+        idx[3] = (best_pack & 7) * 2;
+    }
 #else
     for (int i = 0; i < 10; i += 2) {
         for (int j = i + 2; j < 12; j += 2) {
@@ -12235,7 +12506,7 @@ static inline uint64_t reverse_contour_bits(uint64_t x) {
     uint64_t reversed;
     __asm__("rbit %0, %1" : "=r"(reversed) : "r"(x));
     return reversed;
-#elif defined(NAPA_SSE2) && (defined(__GNUC__) || defined(__clang__))
+#elif (defined(NAPA_SSE2) || (defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64)))) && (defined(__GNUC__) || defined(__clang__))
     x = __builtin_bswap64(x);
     x = ((x >> 1) & UINT64_C(0x5555555555555555)) | ((x & UINT64_C(0x5555555555555555)) << 1);
     x = ((x >> 2) & UINT64_C(0x3333333333333333)) | ((x & UINT64_C(0x3333333333333333)) << 2);
@@ -14733,6 +15004,25 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         for (int r = 0; r < nroots; r++) {
             __m128i v = _mm_xor_si128(_mm_loadl_epi64((const __m128i *)&B[r].minx), bias);
             _mm_storel_epi64((__m128i *)&B[r].minx, v);
+        }
+#elif defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+        for (int i = 0; i < level->nruns; i++) {
+            const int32_t pi = P[i];
+            const uint16_t x0 = R[i].x0, x1 = R[i].x1, y = R[i].y, rows = R[i].rows;
+            const uint16_t maxy = (uint16_t)(y + (rows >> 1));
+            int32_t r;
+            if (pi == i) {
+                r = nroots++;
+                B[r].count = 0;
+                B[r].minx = x0, B[r].maxx = x1;
+                B[r].miny = (uint16_t)(y + !(rows & 1)), B[r].maxy = maxy;
+            } else {
+                r = -P[pi] - 1;
+                B[r].minx = x0 < B[r].minx ? x0 : B[r].minx;
+                B[r].maxx = x1 > B[r].maxx ? x1 : B[r].maxx;
+                B[r].maxy = maxy > B[r].maxy ? maxy : B[r].maxy;
+            }
+            P[i] = -r - 1;
         }
 #else
         for (int i = 0; i < level->nruns; i++) {
