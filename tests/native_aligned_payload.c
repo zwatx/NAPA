@@ -10,7 +10,8 @@ static int reader(napa_detector *det, const image_view *im, int minimum) {
     vec2 quad[4] = {{7.5, 7.5}, {17.5, 7.5}, {17.5, 17.5}, {7.5, 17.5}};
     napa_detection out;
     edge_levels levels = {0};
-    decode_sampled_quad(det, im, quad, &params, 1, &out, NULL, &levels, NULL, NULL, NULL, SAMPLE_NORMAL, SAMPLE_CALLER_LIMIT);
+    decode_sampled_quad(det, im, quad, &params, 1, &out, NULL, &levels, NULL, NULL, NULL, SAMPLE_NORMAL, SAMPLE_CALLER_LIMIT,
+                        NULL);
     return levels.compact_grid;
 }
 
