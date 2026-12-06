@@ -991,7 +991,7 @@ static void cpu_features(int *ssse3, int *popcnt) {
 #else
     __builtin_cpu_init();
     *ssse3 = __builtin_cpu_supports("ssse3") != 0;
-    *popcnt = __builtin_cpu_supports("popcnt") != 0;
+    *popcnt = (__builtin_cpu_supports("popcnt") != 0) | ((__builtin_cpu_supports("popcnt") && __builtin_cpu_supports("bmi2")) ? 2 : 0);
 #endif
 }
 #endif
@@ -3347,7 +3347,7 @@ static NAPA_FORCE_INLINE int bits_any(const uint64_t *b, int lo, int hi) {
     if (high < 64) {
         uint64_t v;
         memcpy(&v, (const uint8_t *)b + (lo >> 3), sizeof(v));
-        return (v & (~UINT64_C(0) << (lo & 7)) & (~UINT64_C(0) >> (63 - high))) != 0;
+        return ((v << (63 - high)) >> (63 - (hi - lo))) != 0;
     }
 #endif
     int w = lo >> 6, last = hi >> 6;
@@ -3559,6 +3559,664 @@ static NAPA_FORCE_INLINE int label_row_pair(const label_context *ctx, int lw, in
     }
     return n;
 }
+
+#ifdef NAPA_SSSE3_DISPATCH
+typedef char napa_run_pack_check[(sizeof(napa_run) == 8 && offsetof(napa_run, x0) == 0 && offsetof(napa_run, x1) == 2 &&
+                                  offsetof(napa_run, y) == 4 && offsetof(napa_run, rows) == 6) ? 1 : -1];
+typedef char napa_link_pack_check[(sizeof(row_link) == 8 && offsetof(row_link, x0) == 0 && offsetof(row_link, x1) == 2 &&
+                                   offsetof(row_link, parent) == 4) ? 1 : -1];
+static const uint16_t __attribute__((aligned(64))) napa_edge_pos16_lut[256][8] = {
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{1,0,0,0,0,0,0,0},
+{0,1,0,0,0,0,0,0},
+{2,0,0,0,0,0,0,0},
+{0,2,0,0,0,0,0,0},
+{1,2,0,0,0,0,0,0},
+{0,1,2,0,0,0,0,0},
+{3,0,0,0,0,0,0,0},
+{0,3,0,0,0,0,0,0},
+{1,3,0,0,0,0,0,0},
+{0,1,3,0,0,0,0,0},
+{2,3,0,0,0,0,0,0},
+{0,2,3,0,0,0,0,0},
+{1,2,3,0,0,0,0,0},
+{0,1,2,3,0,0,0,0},
+{4,0,0,0,0,0,0,0},
+{0,4,0,0,0,0,0,0},
+{1,4,0,0,0,0,0,0},
+{0,1,4,0,0,0,0,0},
+{2,4,0,0,0,0,0,0},
+{0,2,4,0,0,0,0,0},
+{1,2,4,0,0,0,0,0},
+{0,1,2,4,0,0,0,0},
+{3,4,0,0,0,0,0,0},
+{0,3,4,0,0,0,0,0},
+{1,3,4,0,0,0,0,0},
+{0,1,3,4,0,0,0,0},
+{2,3,4,0,0,0,0,0},
+{0,2,3,4,0,0,0,0},
+{1,2,3,4,0,0,0,0},
+{0,1,2,3,4,0,0,0},
+{5,0,0,0,0,0,0,0},
+{0,5,0,0,0,0,0,0},
+{1,5,0,0,0,0,0,0},
+{0,1,5,0,0,0,0,0},
+{2,5,0,0,0,0,0,0},
+{0,2,5,0,0,0,0,0},
+{1,2,5,0,0,0,0,0},
+{0,1,2,5,0,0,0,0},
+{3,5,0,0,0,0,0,0},
+{0,3,5,0,0,0,0,0},
+{1,3,5,0,0,0,0,0},
+{0,1,3,5,0,0,0,0},
+{2,3,5,0,0,0,0,0},
+{0,2,3,5,0,0,0,0},
+{1,2,3,5,0,0,0,0},
+{0,1,2,3,5,0,0,0},
+{4,5,0,0,0,0,0,0},
+{0,4,5,0,0,0,0,0},
+{1,4,5,0,0,0,0,0},
+{0,1,4,5,0,0,0,0},
+{2,4,5,0,0,0,0,0},
+{0,2,4,5,0,0,0,0},
+{1,2,4,5,0,0,0,0},
+{0,1,2,4,5,0,0,0},
+{3,4,5,0,0,0,0,0},
+{0,3,4,5,0,0,0,0},
+{1,3,4,5,0,0,0,0},
+{0,1,3,4,5,0,0,0},
+{2,3,4,5,0,0,0,0},
+{0,2,3,4,5,0,0,0},
+{1,2,3,4,5,0,0,0},
+{0,1,2,3,4,5,0,0},
+{6,0,0,0,0,0,0,0},
+{0,6,0,0,0,0,0,0},
+{1,6,0,0,0,0,0,0},
+{0,1,6,0,0,0,0,0},
+{2,6,0,0,0,0,0,0},
+{0,2,6,0,0,0,0,0},
+{1,2,6,0,0,0,0,0},
+{0,1,2,6,0,0,0,0},
+{3,6,0,0,0,0,0,0},
+{0,3,6,0,0,0,0,0},
+{1,3,6,0,0,0,0,0},
+{0,1,3,6,0,0,0,0},
+{2,3,6,0,0,0,0,0},
+{0,2,3,6,0,0,0,0},
+{1,2,3,6,0,0,0,0},
+{0,1,2,3,6,0,0,0},
+{4,6,0,0,0,0,0,0},
+{0,4,6,0,0,0,0,0},
+{1,4,6,0,0,0,0,0},
+{0,1,4,6,0,0,0,0},
+{2,4,6,0,0,0,0,0},
+{0,2,4,6,0,0,0,0},
+{1,2,4,6,0,0,0,0},
+{0,1,2,4,6,0,0,0},
+{3,4,6,0,0,0,0,0},
+{0,3,4,6,0,0,0,0},
+{1,3,4,6,0,0,0,0},
+{0,1,3,4,6,0,0,0},
+{2,3,4,6,0,0,0,0},
+{0,2,3,4,6,0,0,0},
+{1,2,3,4,6,0,0,0},
+{0,1,2,3,4,6,0,0},
+{5,6,0,0,0,0,0,0},
+{0,5,6,0,0,0,0,0},
+{1,5,6,0,0,0,0,0},
+{0,1,5,6,0,0,0,0},
+{2,5,6,0,0,0,0,0},
+{0,2,5,6,0,0,0,0},
+{1,2,5,6,0,0,0,0},
+{0,1,2,5,6,0,0,0},
+{3,5,6,0,0,0,0,0},
+{0,3,5,6,0,0,0,0},
+{1,3,5,6,0,0,0,0},
+{0,1,3,5,6,0,0,0},
+{2,3,5,6,0,0,0,0},
+{0,2,3,5,6,0,0,0},
+{1,2,3,5,6,0,0,0},
+{0,1,2,3,5,6,0,0},
+{4,5,6,0,0,0,0,0},
+{0,4,5,6,0,0,0,0},
+{1,4,5,6,0,0,0,0},
+{0,1,4,5,6,0,0,0},
+{2,4,5,6,0,0,0,0},
+{0,2,4,5,6,0,0,0},
+{1,2,4,5,6,0,0,0},
+{0,1,2,4,5,6,0,0},
+{3,4,5,6,0,0,0,0},
+{0,3,4,5,6,0,0,0},
+{1,3,4,5,6,0,0,0},
+{0,1,3,4,5,6,0,0},
+{2,3,4,5,6,0,0,0},
+{0,2,3,4,5,6,0,0},
+{1,2,3,4,5,6,0,0},
+{0,1,2,3,4,5,6,0},
+{7,0,0,0,0,0,0,0},
+{0,7,0,0,0,0,0,0},
+{1,7,0,0,0,0,0,0},
+{0,1,7,0,0,0,0,0},
+{2,7,0,0,0,0,0,0},
+{0,2,7,0,0,0,0,0},
+{1,2,7,0,0,0,0,0},
+{0,1,2,7,0,0,0,0},
+{3,7,0,0,0,0,0,0},
+{0,3,7,0,0,0,0,0},
+{1,3,7,0,0,0,0,0},
+{0,1,3,7,0,0,0,0},
+{2,3,7,0,0,0,0,0},
+{0,2,3,7,0,0,0,0},
+{1,2,3,7,0,0,0,0},
+{0,1,2,3,7,0,0,0},
+{4,7,0,0,0,0,0,0},
+{0,4,7,0,0,0,0,0},
+{1,4,7,0,0,0,0,0},
+{0,1,4,7,0,0,0,0},
+{2,4,7,0,0,0,0,0},
+{0,2,4,7,0,0,0,0},
+{1,2,4,7,0,0,0,0},
+{0,1,2,4,7,0,0,0},
+{3,4,7,0,0,0,0,0},
+{0,3,4,7,0,0,0,0},
+{1,3,4,7,0,0,0,0},
+{0,1,3,4,7,0,0,0},
+{2,3,4,7,0,0,0,0},
+{0,2,3,4,7,0,0,0},
+{1,2,3,4,7,0,0,0},
+{0,1,2,3,4,7,0,0},
+{5,7,0,0,0,0,0,0},
+{0,5,7,0,0,0,0,0},
+{1,5,7,0,0,0,0,0},
+{0,1,5,7,0,0,0,0},
+{2,5,7,0,0,0,0,0},
+{0,2,5,7,0,0,0,0},
+{1,2,5,7,0,0,0,0},
+{0,1,2,5,7,0,0,0},
+{3,5,7,0,0,0,0,0},
+{0,3,5,7,0,0,0,0},
+{1,3,5,7,0,0,0,0},
+{0,1,3,5,7,0,0,0},
+{2,3,5,7,0,0,0,0},
+{0,2,3,5,7,0,0,0},
+{1,2,3,5,7,0,0,0},
+{0,1,2,3,5,7,0,0},
+{4,5,7,0,0,0,0,0},
+{0,4,5,7,0,0,0,0},
+{1,4,5,7,0,0,0,0},
+{0,1,4,5,7,0,0,0},
+{2,4,5,7,0,0,0,0},
+{0,2,4,5,7,0,0,0},
+{1,2,4,5,7,0,0,0},
+{0,1,2,4,5,7,0,0},
+{3,4,5,7,0,0,0,0},
+{0,3,4,5,7,0,0,0},
+{1,3,4,5,7,0,0,0},
+{0,1,3,4,5,7,0,0},
+{2,3,4,5,7,0,0,0},
+{0,2,3,4,5,7,0,0},
+{1,2,3,4,5,7,0,0},
+{0,1,2,3,4,5,7,0},
+{6,7,0,0,0,0,0,0},
+{0,6,7,0,0,0,0,0},
+{1,6,7,0,0,0,0,0},
+{0,1,6,7,0,0,0,0},
+{2,6,7,0,0,0,0,0},
+{0,2,6,7,0,0,0,0},
+{1,2,6,7,0,0,0,0},
+{0,1,2,6,7,0,0,0},
+{3,6,7,0,0,0,0,0},
+{0,3,6,7,0,0,0,0},
+{1,3,6,7,0,0,0,0},
+{0,1,3,6,7,0,0,0},
+{2,3,6,7,0,0,0,0},
+{0,2,3,6,7,0,0,0},
+{1,2,3,6,7,0,0,0},
+{0,1,2,3,6,7,0,0},
+{4,6,7,0,0,0,0,0},
+{0,4,6,7,0,0,0,0},
+{1,4,6,7,0,0,0,0},
+{0,1,4,6,7,0,0,0},
+{2,4,6,7,0,0,0,0},
+{0,2,4,6,7,0,0,0},
+{1,2,4,6,7,0,0,0},
+{0,1,2,4,6,7,0,0},
+{3,4,6,7,0,0,0,0},
+{0,3,4,6,7,0,0,0},
+{1,3,4,6,7,0,0,0},
+{0,1,3,4,6,7,0,0},
+{2,3,4,6,7,0,0,0},
+{0,2,3,4,6,7,0,0},
+{1,2,3,4,6,7,0,0},
+{0,1,2,3,4,6,7,0},
+{5,6,7,0,0,0,0,0},
+{0,5,6,7,0,0,0,0},
+{1,5,6,7,0,0,0,0},
+{0,1,5,6,7,0,0,0},
+{2,5,6,7,0,0,0,0},
+{0,2,5,6,7,0,0,0},
+{1,2,5,6,7,0,0,0},
+{0,1,2,5,6,7,0,0},
+{3,5,6,7,0,0,0,0},
+{0,3,5,6,7,0,0,0},
+{1,3,5,6,7,0,0,0},
+{0,1,3,5,6,7,0,0},
+{2,3,5,6,7,0,0,0},
+{0,2,3,5,6,7,0,0},
+{1,2,3,5,6,7,0,0},
+{0,1,2,3,5,6,7,0},
+{4,5,6,7,0,0,0,0},
+{0,4,5,6,7,0,0,0},
+{1,4,5,6,7,0,0,0},
+{0,1,4,5,6,7,0,0},
+{2,4,5,6,7,0,0,0},
+{0,2,4,5,6,7,0,0},
+{1,2,4,5,6,7,0,0},
+{0,1,2,4,5,6,7,0},
+{3,4,5,6,7,0,0,0},
+{0,3,4,5,6,7,0,0},
+{1,3,4,5,6,7,0,0},
+{0,1,3,4,5,6,7,0},
+{2,3,4,5,6,7,0,0},
+{0,2,3,4,5,6,7,0},
+{1,2,3,4,5,6,7,0},
+{0,1,2,3,4,5,6,7}
+};
+static const uint8_t napa_edge_cnt_lut[256] = {0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4,1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5,1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5,2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5,2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5,2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,4,5,5,6,5,6,6,7,5,6,6,7,6,7,7,8};
+
+__attribute__((target("popcnt"))) static NAPA_NOINLINE int label_row_pair_fallback_x86(
+    const label_context *ctx, int lw, int lh, int factor, int y, int n,
+    const uint64_t *up, const uint64_t *top, const uint64_t *bot, int words,
+    const row_link *prank, row_link *rank, uint64_t *mask, int32_t *prefix,
+    uint64_t *tmask, int32_t *tprefix, uint64_t *junction) {
+    napa_run *R = ctx->runs;
+    int32_t *P = ctx->parent;
+    const int start = n;
+    if (prank) boundary_windows(ctx, lw, lh, factor, up, top, words, y, junction);
+    index_edges(top, top, words, tmask, tprefix, 1);
+    n = runs_from_edges(tmask, lw, words, y, R, n);
+    for (int c = start; c < n; c++)
+        P[c] = prank ? join_above(ctx, c, c, &prank, junction) : c;
+    const int mid = n;
+    index_edges(bot, bot, words, mask, prefix, 1);
+    n = runs_from_edges(mask, lw, words, y + 1, R, n);
+    for (int b = mid; b < n; b++) {
+        label_indexed_run(ctx, lw, lh, factor, b, start, tmask, tprefix, 0, 1);
+        rank[b - mid] = (row_link){R[b].x0, R[b].x1, P[b]};
+    }
+    rank[n - mid] = (row_link){UINT16_MAX, UINT16_MAX, 0};
+    return n;
+}
+
+__attribute__((target("popcnt"))) static NAPA_NOINLINE int index_pair_x86_both(
+    const label_context *ctx, int lw, int lh, int factor, const uint64_t *up,
+    const uint64_t *top, const uint64_t *bot, int words, int y,
+    uint16_t *edges, uint64_t *ft, uint64_t *fb,
+    uint64_t *junction, uint64_t *mask, int32_t *prefix, int *top_runs) {
+    uint64_t carry = 0, ct = 0, cb = 0;
+    int count = 0, n_top = 0, boundary = 0;
+    const __m128i v8 = _mm_set1_epi16(8);
+    for (int w = 0; w < words; w++) {
+        const uint64_t t = top[w], b = bot[w], x = t | b;
+        if (!x) {
+            if (carry) {
+                edges[count++] = (uint16_t)(64 * w);
+                mask[w] = 1;
+            } else {
+                mask[w] = 0;
+            }
+            prefix[w] = count;
+            ft[w] = ct;
+            n_top += (int)ct;
+            fb[w] = cb;
+            carry = ct = cb = 0;
+            if (!(boundary & 2)) {
+                boundary = (int)(up[w] >> 63);
+                junction[w] = 0;
+            } else {
+                junction[w] = boundary_word(ctx, lw, lh, factor, up, top, w, y, &boundary);
+            }
+            continue;
+        }
+        const uint64_t diff = t ^ b;
+        if (diff) {
+            uint64_t diagonal = diff & (diff >> 1) & (t ^ (t >> 1));
+            if ((int64_t)diff < 0) {
+                const uint64_t t1 = top[w + 1] & 1, b1 = bot[w + 1] & 1;
+                diagonal |= ((t1 ^ b1) & ((t >> 63) ^ t1)) << 63;
+            }
+            if (diagonal) {
+                const uint64_t tp = t << 1 | (w ? top[w - 1] >> 63 : 0), t2 = t >> 2 | top[w + 1] << 62;
+                const uint64_t bp = b << 1 | (w ? bot[w - 1] >> 63 : 0), b2 = b >> 2 | bot[w + 1] << 62;
+                for (uint64_t d = diagonal & ((t & tp & b2) | (b & bp & t2)); d; d &= d - 1) {
+                    const int at = 64 * w + napa_ctz64(d);
+                    if (separate_bit_contact(ctx, lw, lh, factor, top, bot, at, y + 1, (int)(t >> (at & 63)) & 1)) return -1;
+                }
+            }
+        }
+        const uint64_t e = x ^ (x << 1 | carry);
+        carry = x >> 63;
+        mask[w] = e;
+        if (e) {
+            uint16_t *out = edges + count;
+            __m128i vbase = _mm_set1_epi16((short)(64 * w));
+            if ((uint32_t)e) {
+                uint32_t lo = (uint32_t)e;
+                for (int j = 0; j < 4; j++, lo >>= 8, vbase = _mm_add_epi16(vbase, v8)) {
+                    const unsigned byte = lo & 0xffu;
+                    _mm_storeu_si128((__m128i *)out, _mm_add_epi16(_mm_loadu_si128((const __m128i *)napa_edge_pos16_lut[byte]), vbase));
+                    out += napa_edge_cnt_lut[byte];
+                }
+            } else {
+                vbase = _mm_add_epi16(vbase, _mm_set1_epi16(32));
+            }
+            if (e >> 32) {
+                uint32_t hi = (uint32_t)(e >> 32);
+                for (int j = 0; j < 4; j++, hi >>= 8, vbase = _mm_add_epi16(vbase, v8)) {
+                    const unsigned byte = hi & 0xffu;
+                    _mm_storeu_si128((__m128i *)out, _mm_add_epi16(_mm_loadu_si128((const __m128i *)napa_edge_pos16_lut[byte]), vbase));
+                    out += napa_edge_cnt_lut[byte];
+                }
+            }
+            count = (int)(out - edges);
+        }
+        prefix[w] = count;
+        uint64_t sum = x + t, v = sum + ct;
+        ct = (uint64_t)((sum < x) | (v < sum));
+        ft[w] = v & ~x;
+        n_top += __builtin_popcountll(ft[w]);
+        sum = x + b, v = sum + cb;
+        cb = (uint64_t)((sum < x) | (v < sum));
+        fb[w] = v & ~x;
+        junction[w] = boundary_word(ctx, lw, lh, factor, up, top, w, y, &boundary);
+    }
+    mask[words] = 0;
+    prefix[words] = count;
+    ft[words] = ct, fb[words] = cb;
+    junction[words] = 0;
+    *top_runs = n_top + (int)ct;
+    return count;
+}
+
+__attribute__((target("popcnt"))) static NAPA_NOINLINE int label_row_pair_x86(
+    const label_context *ctx, int lw, int lh, int factor, int y, int has_bottom, int n,
+    const row_link *prank, row_link *rank,
+    uint64_t *mask, int32_t *prefix,
+    const uint64_t *pmask, const int32_t *pprefix,
+    uint64_t *scratch[3], int32_t *tprefix) {
+    napa_run *R = ctx->runs;
+    int32_t *P = ctx->parent;
+    const int words = (lw + 63) / 64, stride = words + 1;
+    const uint64_t *top = ctx->level_bits + (size_t)y * stride, *bot = top + stride;
+    const uint64_t *up = prank ? top - stride : NULL;
+    uint64_t *junction = ctx->scratch->row_bits, *ft = scratch[0], *fb = scratch[1];
+    uint16_t *edge = ctx->scratch->row_edges;
+    int top_runs;
+    int ne;
+    if (has_bottom && up) {
+        ne = index_pair_x86_both(ctx, lw, lh, factor, up, top, bot, words, y, edge, ft, fb, junction, mask, prefix, &top_runs);
+    } else {
+        ne = index_pair(ctx, lw, lh, factor, up, top, bot, has_bottom, words, y, edge, ft, fb, junction, &top_runs, 1);
+        if (ne >= 0) index_edges(top, has_bottom ? bot : top, words, mask, prefix, 1);
+    }
+    if (ne < 0) {
+        return label_row_pair_fallback_x86(ctx, lw, lh, factor, y, n, up, top, bot, words,
+                                           prank, rank, mask, prefix, scratch[2], tprefix, junction);
+    }
+    const row_link *above = prank;
+    int bottom_slot = n + top_runs;
+    if (ne & 1) edge[ne++] = (uint16_t)lw;
+    const uint16_t y16 = (uint16_t)y;
+    const uint64_t y_high = (uint64_t)y16 << 32;
+    const uint64_t y_top_high = y_high | (UINT64_C(1) << 48);
+    if (!prank) {
+        for (int k = 0; k < ne; k += 2) {
+            uint32_t pair_e;
+            memcpy(&pair_e, edge + k, 4);
+            const uint32_t span = pair_e - 0x00010000u;
+            const int end = (int)(pair_e >> 16);
+            const int top_bit = (int)((ft[end >> 6] >> (end & 63)) & 1);
+            const int bottom_bit = (int)((fb[end >> 6] >> (end & 63)) & 1);
+            const int id = top_bit ? n++ : bottom_slot++;
+            const uint64_t r64 = (uint64_t)span | y_high | ((uint64_t)(top_bit | (bottom_bit << 1)) << 48);
+            const uint64_t lk64 = (uint64_t)span | ((uint64_t)(uint32_t)id << 32);
+            memcpy(&R[id], &r64, 8);
+            P[id] = id;
+            memcpy(&rank[k >> 1], &lk64, 8);
+        }
+    } else {
+        for (int k = 0; k < ne; k += 2) {
+            uint32_t pair_e;
+            memcpy(&pair_e, edge + k, 4);
+            const uint32_t span = pair_e - 0x00010000u;
+            const int x0 = (int)(pair_e & 0xffffu), end = (int)(pair_e >> 16);
+            const int top_bit = (int)((ft[end >> 6] >> (end & 63)) & 1);
+            const int bottom_bit = (int)((fb[end >> 6] >> (end & 63)) & 1);
+            if (!top_bit) {
+                const int id = bottom_slot++;
+                const uint64_t r64 = (uint64_t)span | y_high | ((uint64_t)bottom_bit << 49);
+                const uint64_t lk64 = (uint64_t)span | ((uint64_t)(uint32_t)id << 32);
+                memcpy(&R[id], &r64, 8);
+                P[id] = id;
+                memcpy(&rank[k >> 1], &lk64, 8);
+                continue;
+            }
+            const int id = n++;
+            const uint64_t r64 = (uint64_t)span | y_top_high | ((uint64_t)bottom_bit << 49);
+            memcpy(&R[id], &r64, 8);
+            int parent = id;
+            if (bits_any(junction, x0, end)) {
+                const row_link *link = above + (edges_before(pmask, pprefix, x0, 1) >> 1);
+                if (link[1].x0 > end) {
+                    parent = link->parent;
+                } else {
+                    const int x1 = end - 1;
+                    const row_link *cur = link;
+                    for (; cur->x0 <= end; cur++) {
+                        if (cur->parent == parent) continue;
+                        int lo = cur->x0 > x0 ? cur->x0 : x0;
+                        int hi = (cur->x1 < x1 ? cur->x1 : x1) + 1;
+                        if (!bits_any(junction, lo, hi)) continue;
+                        if (parent == id) parent = cur->parent;
+                        else union_roots(P, parent, cur->parent);
+                    }
+                }
+            }
+            P[id] = parent;
+            const uint64_t lk64 = (uint64_t)span | ((uint64_t)(uint32_t)parent << 32);
+            memcpy(&rank[k >> 1], &lk64, 8);
+        }
+    }
+    rank[ne >> 1] = (row_link){UINT16_MAX, UINT16_MAX, 0};
+    return bottom_slot;
+}
+
+#if !defined(_MSC_VER)
+__attribute__((target("popcnt,bmi2"))) static NAPA_NOINLINE int index_pair_x86_both_bmi2(
+    const label_context *ctx, int lw, int lh, int factor, const uint64_t *up,
+    const uint64_t *top, const uint64_t *bot, int words, int y,
+    uint16_t *edges, uint64_t *ft, uint64_t *fb,
+    uint64_t *junction, uint64_t *mask, int32_t *prefix, int *top_runs) {
+    uint64_t carry = 0, ct = 0, cb = 0;
+    int count = 0, n_top = 0, boundary = 0;
+    const __m128i v8 = _mm_set1_epi16(8);
+    for (int w = 0; w < words; w++) {
+        const uint64_t t = top[w], b = bot[w], x = t | b;
+        if (!x) {
+            if (carry) {
+                edges[count++] = (uint16_t)(64 * w);
+                mask[w] = 1;
+            } else {
+                mask[w] = 0;
+            }
+            prefix[w] = count;
+            ft[w] = ct;
+            n_top += (int)ct;
+            fb[w] = cb;
+            carry = ct = cb = 0;
+            if (!(boundary & 2)) {
+                boundary = (int)(up[w] >> 63);
+                junction[w] = 0;
+            } else {
+                junction[w] = boundary_word(ctx, lw, lh, factor, up, top, w, y, &boundary);
+            }
+            continue;
+        }
+        const uint64_t diff = t ^ b;
+        if (diff) {
+            uint64_t diagonal = diff & (diff >> 1) & (t ^ (t >> 1));
+            if ((int64_t)diff < 0) {
+                const uint64_t t1 = top[w + 1] & 1, b1 = bot[w + 1] & 1;
+                diagonal |= ((t1 ^ b1) & ((t >> 63) ^ t1)) << 63;
+            }
+            if (diagonal) {
+                const uint64_t tp = t << 1 | (w ? top[w - 1] >> 63 : 0), t2 = t >> 2 | top[w + 1] << 62;
+                const uint64_t bp = b << 1 | (w ? bot[w - 1] >> 63 : 0), b2 = b >> 2 | bot[w + 1] << 62;
+                for (uint64_t d = diagonal & ((t & tp & b2) | (b & bp & t2)); d; d &= d - 1) {
+                    const int at = 64 * w + napa_ctz64(d);
+                    if (separate_bit_contact(ctx, lw, lh, factor, top, bot, at, y + 1, (int)(t >> (at & 63)) & 1)) return -1;
+                }
+            }
+        }
+        const uint64_t e = x ^ (x << 1 | carry);
+        carry = x >> 63;
+        mask[w] = e;
+        if (e) {
+            uint16_t *out = edges + count;
+            __m128i vbase = _mm_set1_epi16((short)(64 * w));
+            if ((uint32_t)e) {
+                uint32_t lo = (uint32_t)e;
+                for (int j = 0; j < 4; j++, lo >>= 8, vbase = _mm_add_epi16(vbase, v8)) {
+                    const unsigned byte = lo & 0xffu;
+                    _mm_storeu_si128((__m128i *)out, _mm_add_epi16(_mm_loadu_si128((const __m128i *)napa_edge_pos16_lut[byte]), vbase));
+                    out += napa_edge_cnt_lut[byte];
+                }
+            } else {
+                vbase = _mm_add_epi16(vbase, _mm_set1_epi16(32));
+            }
+            if (e >> 32) {
+                uint32_t hi = (uint32_t)(e >> 32);
+                for (int j = 0; j < 4; j++, hi >>= 8, vbase = _mm_add_epi16(vbase, v8)) {
+                    const unsigned byte = hi & 0xffu;
+                    _mm_storeu_si128((__m128i *)out, _mm_add_epi16(_mm_loadu_si128((const __m128i *)napa_edge_pos16_lut[byte]), vbase));
+                    out += napa_edge_cnt_lut[byte];
+                }
+            }
+            count = (int)(out - edges);
+        }
+        prefix[w] = count;
+        uint64_t sum = x + t, v = sum + ct;
+        ct = (uint64_t)((sum < x) | (v < sum));
+        ft[w] = v & ~x;
+        n_top += __builtin_popcountll(ft[w]);
+        sum = x + b, v = sum + cb;
+        cb = (uint64_t)((sum < x) | (v < sum));
+        fb[w] = v & ~x;
+        junction[w] = boundary_word(ctx, lw, lh, factor, up, top, w, y, &boundary);
+    }
+    mask[words] = 0;
+    prefix[words] = count;
+    ft[words] = ct, fb[words] = cb;
+    junction[words] = 0;
+    *top_runs = n_top + (int)ct;
+    return count;
+}
+
+__attribute__((target("popcnt,bmi2"))) static NAPA_NOINLINE int label_row_pair_x86_bmi2(
+    const label_context *ctx, int lw, int lh, int factor, int y, int has_bottom, int n,
+    const row_link *prank, row_link *rank,
+    uint64_t *mask, int32_t *prefix,
+    const uint64_t *pmask, const int32_t *pprefix,
+    uint64_t *scratch[3], int32_t *tprefix) {
+    napa_run *R = ctx->runs;
+    int32_t *P = ctx->parent;
+    const int words = (lw + 63) / 64, stride = words + 1;
+    const uint64_t *top = ctx->level_bits + (size_t)y * stride, *bot = top + stride;
+    const uint64_t *up = prank ? top - stride : NULL;
+    uint64_t *junction = ctx->scratch->row_bits, *ft = scratch[0], *fb = scratch[1];
+    uint16_t *edge = ctx->scratch->row_edges;
+    int top_runs;
+    int ne;
+    if (has_bottom && up) {
+        ne = index_pair_x86_both_bmi2(ctx, lw, lh, factor, up, top, bot, words, y, edge, ft, fb, junction, mask, prefix, &top_runs);
+    } else {
+        ne = index_pair(ctx, lw, lh, factor, up, top, bot, has_bottom, words, y, edge, ft, fb, junction, &top_runs, 1);
+        if (ne >= 0) index_edges(top, has_bottom ? bot : top, words, mask, prefix, 1);
+    }
+    if (ne < 0) {
+        return label_row_pair_fallback_x86(ctx, lw, lh, factor, y, n, up, top, bot, words,
+                                           prank, rank, mask, prefix, scratch[2], tprefix, junction);
+    }
+    const row_link *above = prank;
+    int bottom_slot = n + top_runs;
+    if (ne & 1) edge[ne++] = (uint16_t)lw;
+    const uint16_t y16 = (uint16_t)y;
+    const uint64_t y_high = (uint64_t)y16 << 32;
+    const uint64_t y_top_high = y_high | (UINT64_C(1) << 48);
+    if (!prank) {
+        for (int k = 0; k < ne; k += 2) {
+            uint32_t pair_e;
+            memcpy(&pair_e, edge + k, 4);
+            const uint32_t span = pair_e - 0x00010000u;
+            const int end = (int)(pair_e >> 16);
+            const int top_bit = (int)((ft[end >> 6] >> (end & 63)) & 1);
+            const int bottom_bit = (int)((fb[end >> 6] >> (end & 63)) & 1);
+            const int id = top_bit ? n++ : bottom_slot++;
+            const uint64_t r64 = (uint64_t)span | y_high | ((uint64_t)(top_bit | (bottom_bit << 1)) << 48);
+            const uint64_t lk64 = (uint64_t)span | ((uint64_t)(uint32_t)id << 32);
+            memcpy(&R[id], &r64, 8);
+            P[id] = id;
+            memcpy(&rank[k >> 1], &lk64, 8);
+        }
+    } else {
+        for (int k = 0; k < ne; k += 2) {
+            uint32_t pair_e;
+            memcpy(&pair_e, edge + k, 4);
+            const uint32_t span = pair_e - 0x00010000u;
+            const int x0 = (int)(pair_e & 0xffffu), end = (int)(pair_e >> 16);
+            const int top_bit = (int)((ft[end >> 6] >> (end & 63)) & 1);
+            const int bottom_bit = (int)((fb[end >> 6] >> (end & 63)) & 1);
+            if (!top_bit) {
+                const int id = bottom_slot++;
+                const uint64_t r64 = (uint64_t)span | y_high | ((uint64_t)bottom_bit << 49);
+                const uint64_t lk64 = (uint64_t)span | ((uint64_t)(uint32_t)id << 32);
+                memcpy(&R[id], &r64, 8);
+                P[id] = id;
+                memcpy(&rank[k >> 1], &lk64, 8);
+                continue;
+            }
+            const int id = n++;
+            const uint64_t r64 = (uint64_t)span | y_top_high | ((uint64_t)bottom_bit << 49);
+            memcpy(&R[id], &r64, 8);
+            int parent = id;
+            if (bits_any(junction, x0, end)) {
+                const row_link *link = above + (edges_before(pmask, pprefix, x0, 1) >> 1);
+                if (link[1].x0 > end) {
+                    parent = link->parent;
+                } else {
+                    const int x1 = end - 1;
+                    const row_link *cur = link;
+                    for (; cur->x0 <= end; cur++) {
+                        if (cur->parent == parent) continue;
+                        int lo = cur->x0 > x0 ? cur->x0 : x0;
+                        int hi = (cur->x1 < x1 ? cur->x1 : x1) + 1;
+                        if (!bits_any(junction, lo, hi)) continue;
+                        if (parent == id) parent = cur->parent;
+                        else union_roots(P, parent, cur->parent);
+                    }
+                }
+            }
+            P[id] = parent;
+            const uint64_t lk64 = (uint64_t)span | ((uint64_t)(uint32_t)parent << 32);
+            memcpy(&rank[k >> 1], &lk64, 8);
+        }
+    }
+    rank[ne >> 1] = (row_link){UINT16_MAX, UINT16_MAX, 0};
+    return bottom_slot;
+}
+#endif
+#endif
 
 /* Join the first pair of a band (threshold_banded), whose runs are c..end - 1 and whose top row y is even, to
  * the pair above it (top row y - 2), the last of the band before, whose runs end at c. That pair's touchable
@@ -4099,6 +4757,20 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                 }
                 row_link *rank = ctx->scratch->pair_rank + (size_t)side * (lw / 2 + 2);
                 const row_link *prank = prev_y == y - 1 ? ctx->scratch->pair_rank + (size_t)(side ^ 1) * (lw / 2 + 2) : NULL;
+#ifdef NAPA_SSSE3_DISPATCH
+                if (hw) {
+#if !defined(_MSC_VER)
+                    if (ctx->popcnt & 2)
+                        n = label_row_pair_x86_bmi2(ctx, lw, lh, factor, y, has_bottom, n, prank, rank,
+                                                    masks[side], prefixes[side], masks[side ^ 1], prefixes[side ^ 1],
+                                                    pair_scratch, prefixes[2]);
+                    else
+#endif
+                        n = label_row_pair_x86(ctx, lw, lh, factor, y, has_bottom, n, prank, rank,
+                                               masks[side], prefixes[side], masks[side ^ 1], prefixes[side ^ 1],
+                                               pair_scratch, prefixes[2]);
+                } else
+#endif
                 n = label_row_pair(ctx, lw, lh, factor, y, has_bottom, n, prank, rank,
                                    masks[side], prefixes[side], pair_scratch, prefixes[2], hw);
                 prev_y = y + has_bottom;
