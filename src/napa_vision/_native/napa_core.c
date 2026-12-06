@@ -8116,6 +8116,8 @@ static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 
     }
     if (m->rim == COMPACT_GRID_FILTERED_RASTER) return COMPACT_GRID_FILTERED_RASTER;
     if (m->rim != COMPACT_GRID_INTEGRATED || !cells) return 0;
+    /* Fitted samples read a rim of two native pixels per cell in area. */
+    if ((m->edge[1] - m->edge[0]) * (m->edge[3] - m->edge[2]) >= 2 * 64) return 0;
     /* The reported corners remain those of the fitted quad. After
      * refinement, cells measured from the rim describe that quad only
      * where it lies on the rim. */
@@ -8483,9 +8485,13 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     }
     /* Keep provisional calibration only if the refined border also closes. */
     if (support == SAMPLE_PROVISIONAL_SEED && dark != 4 * (W - 1)) weak = 1;
-    /* Resolved tilted cells retain the fitted perspective. Close to a
-     * sensor axis the phase-adjusted grid still stabilizes sampling. */
-    if (tiny && ((independent && unresolved_area) || (!oblique && !unresolved_area && !independent)))
+    /* Resolved cells keep the fitted grid that read their border. A quad
+     * whose sides could each lie half a pixel outside an unresolved rim at
+     * both ends keeps the phase-adjusted grid close to a sensor axis, as
+     * does any read through a lens model, camera gamma or without sharpening. */
+    const double resolved_side = sqrt(2.0 * W * W) + 1;
+    const int resolved = native_pixels && signed_area(q) >= resolved_side * resolved_side;
+    if (tiny && ((independent && unresolved_area) || (!oblique && !unresolved_area && !independent && !resolved)))
         square_to_quad(sample_quad, H);
     if (levels != NULL) {
         levels->black = black; levels->white = white; levels->has_model = 0; levels->model_pending = 0;
@@ -8511,8 +8517,10 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
      * lookup. Between whole pixel pitches, integer cell centres hold only if
      * a common translation of two levels explains the native pixels. Below
      * two native pixels per cell in area, where fitted sampling needs a
-     * reconstruction, other measured rims supply integrated native cells. */
-    const int integrate = measured_rim && allowance != SAMPLE_CENTRED && signed_area(q) < 2 * W * W;
+     * reconstruction, other measured rims supply integrated native cells.
+     * The rim decides that area: measure it unless the quad is resolved
+     * with half a pixel to spare on every side. */
+    const int integrate = measured_rim && allowance != SAMPLE_CENTRED && !resolved;
     const int optical = measured_rim && (raster == COMPACT_GRID_UNVERIFIED_RASTER || integrate)
         ? read_integrated_cells(im, q, grid, thr, params->min_contrast, params->sharpening_x100, slack,
                                 integrate, compact, levels ? &levels->compact : NULL) : 0;
