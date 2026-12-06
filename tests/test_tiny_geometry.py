@@ -201,6 +201,40 @@ def test_uncertain_initial_cell_on_intact_tilted_tag(max_hamming) -> None:
     assert [(hit.tag_id, hit.hamming) for hit in hits] == [(298, 0)]
 
 
+def test_refined_grid_resolves_provisional_cell_errors() -> None:
+    frame = cv2.imread(str(FIXTURES / "compact-provisional-35.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(min_tag_px=8, max_hamming=1).detect(frame)
+    assert [(hit.tag_id, hit.hamming) for hit in hits] == [(35, 1)]
+
+
+def test_filtered_raster_preserves_integer_cell_phases() -> None:
+    frame = cv2.imread(str(FIXTURES / "compact-filtered-raster-482.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(min_tag_px=8, soft_decode=True).detect(frame)
+    assert [(hit.tag_id, hit.hamming) for hit in hits] == [(482, 0)]
+
+
+def test_native_raster_preserves_three_disconnected_errors() -> None:
+    # The print differs from ID 455 in three disconnected cells. Erasing
+    # one disagreement would turn it into an admissible two-bit correction.
+    frame = cv2.imread(str(FIXTURES / "compact-three-error-raster.png"), cv2.IMREAD_GRAYSCALE)
+    assert NapaDetector(min_tag_px=8, max_hamming=3).detect(frame) == []
+
+
+def test_provisional_sample_check_requires_connected_three_bit_budget() -> None:
+    # Leaving three disconnected provisional errors must not bypass compact unmixing
+    # on the refined quad and fall back to a worse centred geometry.
+    frame = cv2.imread(str(FIXTURES / "compact-provisional-44.png"), cv2.IMREAD_GRAYSCALE)
+    truth = np.array([[19.0595, 20.2241], [10.342, 25.942], [11.1145, 15.8876], [17.5736, 10.5001]])
+    (hit,) = NapaDetector(min_tag_px=8, max_hamming=3).detect(frame)
+    assert (hit.tag_id, hit.hamming) == (44, 0)
+    error = min(
+        np.linalg.norm(np.roll(corners, shift, axis=0) - truth, axis=1).max()
+        for corners in (hit.corners, hit.corners[::-1])
+        for shift in range(4)
+    )
+    assert error < 0.6
+
+
 def test_refinement_keeps_independently_confirmed_exact_read() -> None:
     # Both fits read the intact ICRA-forward tag exactly before compact calibration.
     frame = cv2.imread(str(FIXTURES / "compact-confirmed-23.png"), cv2.IMREAD_GRAYSCALE)

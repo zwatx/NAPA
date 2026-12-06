@@ -4353,11 +4353,12 @@ typedef struct {
     double black, white;
     double midpoint[3], independent_midpoint[3], cx, cy, scale;
     int has_model, model_pending;
-    int compact_grid; /* preliminary compact read: shared pixel mixture or exact integer raster */
+    int compact_grid; /* preliminary compact read: shared pixel mixture or integer raster */
     int supported_word; /* the early read independently supports the measured code */
     uint64_t sampled_word; /* preliminary payload before sharpening */
     uint64_t stable_cells; /* preliminary cell signs preserved by sharpening */
     uint64_t uncertain_cells; /* provisional compact measurements with unstable sign or low margin */
+    uint64_t provisional_errors; /* corrections needed by the provisional measured word */
     unsigned all_border_dark : 1, weak_small_border : 1;
     const family_layout *model_family;
 } edge_levels;
@@ -7625,7 +7626,7 @@ static NAPA_NOINLINE int aligned_payload(const image_view *im, const vec2 q[4], 
     return 1;
 }
 
-enum { COMPACT_GRID_SHARED = 1, COMPACT_GRID_RASTER };
+enum { COMPACT_GRID_SHARED = 1, COMPACT_GRID_RASTER, COMPACT_GRID_FILTERED_RASTER };
 
 /* For a pixel-aligned, two-level raster, adjacent pixel rows and columns
  * change only at cell boundaries. Find integer cell centres consistent with
@@ -7702,12 +7703,16 @@ static NAPA_NOINLINE int read_compact_raster(const image_view *im, const vec2 q[
         if (y && row != rows[y - 1]) rows_changed |= 1u << y;
         columns_changed |= row ^ (row << 1);
     }
-    /* Each level's spread must be below the contrast floor, and the gap
-     * between them must still exceed both spreads together. */
-    int ink_spread = ink_max - ink_min, paper_spread = paper_max - paper_min;
-    if (rows[0] || rows[h - 1] || paper_min > 255 || quiet_min - ink_max < contrast ||
-        ink_spread > contrast || paper_spread > contrast ||
-        paper_min - ink_max <= ink_spread + paper_spread) return 0;
+    if (rows[0] || rows[h - 1] || paper_min > 255 || quiet_min - ink_max < contrast) return 0;
+    const int ink_spread = ink_max - ink_min, paper_spread = paper_max - paper_min;
+    const int gap = paper_min - ink_max;
+    const int flat = ink_spread <= contrast && paper_spread <= contrast && gap > ink_spread + paper_spread;
+    /* Filtering can broaden both levels while preserving all transitions. Require the
+     * native ink/paper midpoint and the rim threshold to fall in the same empty gap.
+     * The gap must exceed the contrast floor and the radius of each observed class. */
+    const int twice_midpoint = ink_min + paper_max;
+    if (!flat && (twice_midpoint <= 2 * ink_max || twice_midpoint >= 2 * paper_min ||
+                  gap <= contrast || 2 * gap <= ink_spread || 2 * gap <= paper_spread)) return 0;
     const uint8_t *top = im->p + (size_t)(y0 - 1) * im->stride + x0;
     const uint8_t *bottom = im->p + (size_t)(y1 + 1) * im->stride + x0;
     for (int x = 0; x < w; x++)
@@ -7725,7 +7730,7 @@ static NAPA_NOINLINE int read_compact_raster(const image_view *im, const vec2 q[
         if ((vertical ? q[1].y : q[3].y) < q[0].y) y = 7 - y;
         grid[8 * r + c] = im->p[(size_t)(y0 + ys[y]) * im->stride + x0 + xs[x]] ^ mask;
     }
-    return 1;
+    return flat ? COMPACT_GRID_RASTER : COMPACT_GRID_FILTERED_RASTER;
 }
 
 /* A clipped quiet ring contains replicated pixels. Use visible ink and paper medians
@@ -7810,6 +7815,43 @@ static uint64_t sampled_word(const family_layout *L, const double *grid, double 
     return word;
 }
 
+/* A provisional seed retains its measured bits. Trust independent fitted
+ * samples if they preserve reliable cells and resolve enough preliminary
+ * errors to satisfy the caller's budget. */
+static NAPA_NOINLINE int supports_refined_samples(const image_view *im, const double H[9], const family_layout *L,
+                                                  const double *center, double grid[64], int calibrated,
+                                                  double threshold, double gain, uint64_t provisional,
+                                                  const edge_levels *early, int budget) {
+    double linear[64];
+    const double *src = grid;
+    if (!calibrated) {
+        memcpy(linear, grid, sizeof linear);
+        for (int r = 1; r < 7; r++)
+            for (int c = 1; c < 7; c++)
+                linear[8 * r + c] = sample_bilinear(im, project(H, center[c], center[r]).x,
+                                                    project(H, center[c], center[r]).y);
+        src = linear;
+    }
+    uint64_t sharpened = 0;
+    for (int k = 0; k < 36; k++) {
+        const int i = L->cell[k];
+        double lap = 4 * src[i];
+        lap -= src[i - 8];
+        lap -= src[i + 8];
+        lap -= src[i - 1];
+        lap -= src[i + 1];
+        sharpened = (sharpened << 1) | (src[i] + gain * lap > threshold);
+    }
+    const uint64_t errors = early->provisional_errors, changed = sharpened ^ provisional;
+    const uint64_t remaining = errors ^ changed;
+    const int distance = napa_popcount64(remaining);
+    int ok = (!(changed & ~(errors | early->uncertain_cells)) &&
+              distance <= budget && (distance < 3 || errors_connected(L, remaining))) ||
+             (sampled_word(L, src, threshold) ^ provisional) == errors;
+    if (ok && !calibrated) memcpy(grid, linear, sizeof linear);
+    return ok;
+}
+
 /* Whether the corrected cells are among the least certain samples. A
  * read with a misplaced grid tends to disagree even on cells whose values
  * lie far from the threshold. Compare ranks so the test follows contrast. */
@@ -7845,7 +7887,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         levels->compact_grid = 0, levels->supported_word = 0;
         levels->sampled_word = 0;
         levels->stable_cells = 0;
-        levels->uncertain_cells = 0;
+        levels->uncertain_cells = levels->provisional_errors = 0;
     }
     if (signed_area(q) < 0) {
         vec2 t = q[1];
@@ -7857,6 +7899,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     vec2 sample_quad[4];
     int oblique = 0, independent = 0, measured_oblique = 0;
     int tiny = params->min_tag_px < 16 && W == 8 && G == 8 && tiny_sampling_quad(q, sample_quad, &oblique, slack, 1);
+    const int native_compact = tiny && !oblique;
     if (oblique) {
         vec2 measured[4];
         measured_oblique = measured_tiny_rim(im, q, measured, 0);
@@ -7907,10 +7950,9 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
             if (!partial || visible_rim_contrast(im, H, border, ring, amplification * amplification) < params->min_contrast) {
                 tiny = oblique = 0;
                 square_to_quad(q, H);
-                if (weak && measured_oblique && white - black - dispersion >= params->min_contrast &&
-                    memcmp(sample_quad, q, sizeof sample_quad) != 0) {
-                    /* With separable ink and paper levels, an unsupported seed
-                     * can measure both on the fitted grid used for its payload. */
+                if (((weak && measured_oblique && white - black - dispersion >= params->min_contrast) ||
+                     (native_compact && !independent && unresolved_area)) && memcmp(sample_quad, q, sizeof sample_quad) != 0) {
+                    /* The fitted payload and its border threshold must use the same grid. */
                     dark = read_border(L, im, H, params->min_contrast, grid, border, &black, &white, NULL);
                     if (dark < 0) return 0;
                 }
@@ -7936,11 +7978,15 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
      * per cell in area. Oblique cells can still be narrow along one axis. */
     const int unresolved = tiny && (oblique || unresolved_area);
     vec2 raster_bounds[4];
-    const int raster = tiny && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
-                       !det->grid_probe && !det->recovery_support &&
-                       read_compact_raster(im, sample_quad, grid, thr, raster_bounds, params->min_contrast);
+    int raster = 0;
+    if (tiny && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
+        !det->grid_probe && !det->recovery_support)
+        raster = read_compact_raster(im, sample_quad, grid, thr, raster_bounds, params->min_contrast);
     const int calibrated = !raster && !weak && unresolved && !oblique && L->nbits == 36 && prior != NULL &&
                            params->sharpening_x100 > 0 && det->recovery_support == NULL;
+    const int provisional = unresolved && !oblique && !raster && !slack && prior && early_samples &&
+                            early_samples->provisional_errors && L->nbits == 36 &&
+                            params->sharpening_x100 > 0 && !det->recovery_support;
     if (unresolved && !calibrated && !raster) {
         double gain = params->sharpening_x100 / 100.0;
         for (int r = 1; r < 7; r++)
@@ -7998,8 +8044,11 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         e->black = (float)black, e->white = (float)white, e->order = 1;
         for (int k = 0; k < 64; k++) e->grid[k] = (float)grid[k];
     }
+    const int supported_direct = provisional &&
+        supports_refined_samples(im, H, L, center, grid, calibrated, thr, params->sharpening_x100 / 100.0,
+                                 *prior, early_samples, params->max_hamming);
     double binary_threshold = -1;
-    if (unresolved && !calibrated && !raster) {
+    if (unresolved && !calibrated && !raster && !supported_direct) {
         int confirm = weak && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
                       det->recovery_support == NULL;
         unmix_tiny_payload(im, H, grid, !oblique, black, white, L, prior, confirm ? &binary_threshold : NULL);
@@ -8041,8 +8090,8 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
 
     /* Both fits measured the same exact word. Keep the independently read
      * refined cells at the rim threshold when they confirm the first fit. */
-    const int confirmed_direct = calibrated && support == SAMPLE_EXACT_SEED &&
-        sampled_word(L, grid, thr) == *prior;
+    const int confirmed_direct = supported_direct || (calibrated && support == SAMPLE_EXACT_SEED &&
+        sampled_word(L, grid, thr) == *prior);
     if (calibrated && !confirmed_direct) {
         /* A cell supported by one dominant sensor pixel supplies an
          * independent level where its preliminary label was uncertain. */
@@ -8074,7 +8123,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         thr = payload_midpoint(L, grid, thr, !oblique);
     int aligned = !raster && slack && unresolved && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
                   aligned_payload(im, sample_quad, q, grid, thr, black, white, params->min_contrast);
-    if (levels != NULL) levels->compact_grid = raster ? COMPACT_GRID_RASTER : aligned ? COMPACT_GRID_SHARED : 0;
+    if (levels != NULL) levels->compact_grid = raster ? raster : aligned ? COMPACT_GRID_SHARED : 0;
     uint64_t code = sampled_word(L, grid, thr);
     int max_hamming = params->max_hamming < L->max_hamming ? params->max_hamming : L->max_hamming;
     int soft = L->soft_hamming > max_hamming ? L->soft_hamming : max_hamming;
@@ -8086,7 +8135,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     /* The raster proves a complete dark border and a unique word. Apply
      * final correction rules now. An internally exact undersized proposal
      * may carry a one-bit read to the caller's small-tag policy check. */
-    const int final_raster = raster && !im->lens && !det->has_camera_gamma;
+    const int final_raster = raster == COMPACT_GRID_RASTER && !im->lens && !det->has_camera_gamma;
     if (final_raster) {
         if (slack && allowance == SAMPLE_INTERNAL_ROUGH && max_hamming == 0) max_hamming = 1;
         slack = 0;
@@ -8207,7 +8256,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     int rot = L->rotations[bi];
     /* Observed grid == rot90(canonical, rot); the canonical top-left sits at corner index (4 - rot) % 4. */
     for (int k = 0; k < 4; k++) {
-        vec2 c = (raster ? raster_bounds : q)[(k - rot + 4) & 3];
+        vec2 c = (raster == COMPACT_GRID_RASTER ? raster_bounds : q)[(k - rot + 4) & 3];
         out->corners[2 * k] = c.x;
         out->corners[2 * k + 1] = c.y;
     }
@@ -8226,6 +8275,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     out->decision_margin = (float)(wm < bm ? wm : bm);
     if (levels != NULL && slack) {
         if (best > 0 && L->nbits == 36 && params->min_tag_px < 16 && params->sharpening_x100 > 0) {
+            if (best > max_hamming) levels->provisional_errors = code ^ L->codes[bi];
             for (int k = 0; k < 36; k++) {
                 int j = L->cell[k];
                 double v = grid[j] - thr;
