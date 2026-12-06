@@ -8479,9 +8479,11 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     const double rim_threshold = thr;
     if (tiny && !oblique && L->nbits == 36 && !det->grid_probe && !det->recovery_support)
         raster = read_compact_raster(im, sample_quad, grid, thr, raster_bounds, params->min_contrast);
+    /* The integrated cell read models blur in linear light: with a camera
+     * gamma only the linearized copy qualifies. */
+    const int linear_light = !det->has_camera_gamma || im->p == det->linear_frame;
     const int allow_integrated = raster != COMPACT_GRID_RASTER && native_compact && L->nbits == 36 &&
-        !det->grid_probe && !det->recovery_support &&
-        !im->lens && !det->has_camera_gamma;
+        !det->grid_probe && !det->recovery_support && !im->lens && linear_light;
     if (raster == COMPACT_GRID_UNVERIFIED_RASTER) {
         /* Between whole pixel pitches, integer cell centres hold only if a
          * common translation of two levels explains the native pixels. */

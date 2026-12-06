@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import cv2
 import numpy as np
 import pytest
@@ -109,3 +111,12 @@ def test_camera_gamma_undersized_raw_fallback_and_cut_edge() -> None:
     cut_obs = NapaDetector(min_tag_px=22, camera_gamma=2.2).detect(cropped)
     assert [obs.tag_id for obs in cut_obs] == [42]
     assert np.all(np.isfinite(cut_obs[0].corners))
+
+
+@pytest.mark.parametrize("tag_id", [374, 416])
+def test_gamma_encoded_compact_tags(tag_id: int) -> None:
+    # Nine-pixel tags from a dense board encoded with gamma 2.2. Skipping the integrated cell read on the
+    # linearized copy as well as on the encoded frame lost both.
+    frame = cv2.imread(str(Path(__file__).with_name("fixtures") / f"gamma-compact-{tag_id}.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(min_tag_px=8, max_hamming=3, camera_gamma=2.2).detect(frame)
+    assert [(hit.tag_id, hit.hamming) for hit in hits] == [(tag_id, 0)]
