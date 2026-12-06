@@ -12577,15 +12577,20 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
         int oblique = 0;
         int outside = 0;
         for (int k = 0; k < 4; k++) outside += !sample_is_observed(rview, prior[k].x, prior[k].y);
-        /* The small-tag mode already measures compact rims on its refined
-         * grid. Preserve that measurement for its full-resolution proposals. */
-        int raster = policy->params->min_tag_px >= 16 && q.cell < NAPA_SMALL_CELL_PX && !outside &&
+        /* When the border is narrower than two pixels, an axis-aligned rim's
+         * outer pixel row still gives uniform coverage. In small-tag mode use
+         * it when the ordinary fit fails half-pixel parallelogram closure. */
+        const double warp_x = prior[0].x - prior[1].x + prior[2].x - prior[3].x;
+        const double warp_y = prior[0].y - prior[1].y + prior[2].y - prior[3].y;
+        const int raster_eligible = policy->params->min_tag_px >= 16 ||
+            (!rview->lens && !det->has_camera_gamma && warp_x * warp_x + warp_y * warp_y > 0.25);
+        int raster = raster_eligible && q.cell < NAPA_SMALL_CELL_PX && !outside &&
                      compact_raster_quad(rview, prior, measured, q.final_lv.black, q.final_lv.white);
         const int compact = policy->params->min_tag_px < 16 && tiny_sampling_quad(prior, sample, &oblique, 0, 0);
         /* Wider cells already have resolved crossings on the linearized
          * image. A clipped corner alone does not call for the compact fit. */
         const int clipped_compact = outside == 1 && (rview != &lin_view || compact);
-        const int native = compact && !oblique && !outside && !rview->lens && !det->has_camera_gamma &&
+        const int native = !raster && compact && !oblique && !outside && !rview->lens && !det->has_camera_gamma &&
             native_compact_corners(rview, prior, q.d.hamming > 0, policy->params->min_contrast, measured);
         if (raster || native || (policy->params->min_tag_px < 16 && ((compact && oblique) || clipped_compact) &&
             measured_tiny_rim(rview, prior, measured, 1))) {
