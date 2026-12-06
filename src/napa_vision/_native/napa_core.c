@@ -4348,6 +4348,27 @@ static NAPA_NOINLINE int frame_side(const image_view *im, vec2 a, vec2 b, double
     return 1;
 }
 
+/* The native pixels that a compact rim selects on the sensor: the pixel of
+ * each expected transition, the samples along both pairs of sides, the box
+ * around the print and the order in which the quad reads its cells. Quads
+ * that select the same pixels measure the same rim and the same cells. */
+typedef struct {
+    const uint8_t *pixels;
+    int width, height, stride, order, contrast, sharpening;
+    int centre[4], first[2], last[2], box[4];
+} compact_frame;
+
+/* One measurement of that rim: its four transitions, the ink and paper
+ * levels, and the payload cells relative to the decision threshold before
+ * and after the shared-mixture refinement, in the quad's reading order. */
+typedef struct {
+    compact_frame frame;
+    double edge[4], upper_midpoint;
+    float measured[36], refined[36];
+    int ink, paper;
+    uint8_t rim, cells, mixture;
+} compact_cells;
+
 /* Edge levels for the midpoint-crossing estimator; black >= white disables it. */
 typedef struct {
     double black, white;
@@ -4361,6 +4382,7 @@ typedef struct {
     uint64_t provisional_errors; /* corrections needed by the provisional measured word */
     unsigned all_border_dark : 1, weak_small_border : 1;
     const family_layout *model_family;
+    compact_cells compact; /* the preliminary rim measurement, reused when the final quad selects the same pixels */
 } edge_levels;
 
 /* A whole set aside for the terminal replay, with the stride and fit policy of the level that found it. */
@@ -7521,32 +7543,41 @@ static void estimate_axis_fractions(compact_axis *along, const compact_axis *acr
             numerator += (observed - a) * (b - a);
             denominator += (b - a) * (b - a);
         }
-        if (denominator > 0) along->fraction[i] = fmax(0, fmin(1, numerator / denominator));
+        if (denominator > 0) {
+            const double fraction = numerator / denominator;
+            along->fraction[i] = fraction > 0 ? (fraction < 1 ? fraction : 1) : 0;
+        }
     }
 }
 
-/* First-pass payload bits only, on compact axis-aligned grids with mixed pixels.
- * Corners stay fixed. Dictionary, Hamming and border checks still decide acceptance. */
-static NAPA_NOINLINE int aligned_payload(const image_view *im, const vec2 q[4], const vec2 measured[4],
-                                         double grid[64], double threshold, double rim_ink, double white, int contrast) {
+/* Native pixels between the payload cell centres of an axis-aligned compact
+ * grid, scaled from the darkest sample to paper, with the two cells that each
+ * pixel column and row mixes. */
+typedef struct {
+    compact_axis cols, rows;
+    double pixels[COMPACT_SAMPLES][COMPACT_SAMPLES], black, white, upper_midpoint;
+} aligned_mixture;
+
+static int aligned_mixture_samples(const image_view *im, const vec2 q[4], double rim_ink, double white, int contrast,
+                                   aligned_mixture *m) {
     int vertical = q[0].x == q[1].x;
     if (vertical ? (q[0].y != q[3].y || q[2].x != q[3].x || q[1].y != q[2].y)
                  : (q[0].y != q[1].y || q[0].x != q[3].x || q[2].y != q[3].y || q[1].x != q[2].x)) return 0;
-    compact_axis cols, rows;
+    compact_axis *cols = &m->cols, *rows = &m->rows;
     if (!compact_axis_samples(vertical ? q[0].y : q[0].x, vertical ? q[1].y : q[1].x,
-                              vertical ? im->h : im->w, &cols) ||
+                              vertical ? im->h : im->w, cols) ||
         !compact_axis_samples(vertical ? q[0].x : q[0].y, vertical ? q[3].x : q[3].y,
-                              vertical ? im->w : im->h, &rows)) return 0;
+                              vertical ? im->w : im->h, rows)) return 0;
 
-    double pixels[COMPACT_SAMPLES][COMPACT_SAMPLES], black = 255, paper = 0;
-    for (int y = 0; y < rows.count; y++) {
-        for (int x = 0; x < cols.count; x++) {
-            int u = cols.first + x, v = rows.first + y;
+    double black = 255, paper = 0;
+    for (int y = 0; y < rows->count; y++) {
+        for (int x = 0; x < cols->count; x++) {
+            int u = cols->first + x, v = rows->first + y;
             const uint8_t *row = im->p + (size_t)(vertical ? u : v) * im->stride;
             double value = row[vertical ? v : u] ^ (im->invert ? 255 : 0);
-            black = fmin(black, value);
-            paper = fmax(paper, value);
-            pixels[y][x] = value;
+            if (value < black) black = value;
+            if (value > paper) paper = value;
+            m->pixels[y][x] = value;
         }
     }
     if (paper <= black) return 0;
@@ -7555,41 +7586,50 @@ static NAPA_NOINLINE int aligned_payload(const image_view *im, const vec2 q[4], 
      * with ambiguous rim geometry cannot supply subpixel fractions. */
     const double band = fmin(contrast, 0.25 * (paper - black));
     int mixed = 0;
-    for (int y = 0; y < rows.count; y++) {
-        for (int x = 0; x < cols.count; x++) {
-            double value = pixels[y][x];
+    for (int y = 0; y < rows->count; y++) {
+        for (int x = 0; x < cols->count; x++) {
+            double value = m->pixels[y][x];
             mixed |= value > black + band && value < paper - band;
-            pixels[y][x] = (value - black) / (white - black);
+            m->pixels[y][x] = (value - black) / (white - black);
         }
     }
     if (!mixed) return 0;
-
+    m->black = black, m->white = white;
     /* Pooling a tilted rim can erase a change of pixel phase along an edge.
      * Trust that approximation only if the payload threshold is consistent
      * with a half-ink mixture: allow one mixed-pixel band above the interior
      * midpoint, or the higher ink estimate from a rim contaminated by paper. */
-    double upper_midpoint = 0.5 * (white + fmax(black + 2 * band, rim_ink));
-    if (threshold > upper_midpoint) {
-        for (int i = 0; i < 4; i++) {
-            vec2 a = measured[i], b = measured[(i + 1) % 4];
-            if (fmin(fabs(a.x - b.x), fabs(a.y - b.y)) > 0.5) return 0;
-        }
-    }
+    m->upper_midpoint = 0.5 * (white + fmax(black + 2 * band, rim_ink));
+    return 1;
+}
 
-    double bits[64] = {0}; /* the eight-cell print has a one-cell black border */
-    for (int y = 1; y < 7; y++)
-        for (int x = 1; x < 7; x++) bits[8 * y + x] = grid[8 * y + x] > threshold;
+/* A threshold above the half-ink midpoint is consistent with the shared
+ * mixtures only when no measured side changes pixel phase along its length. */
+static int aligned_mixture_refused(double upper_midpoint, double threshold, const vec2 measured[4]) {
+    if (!(threshold > upper_midpoint)) return 0;
+    for (int i = 0; i < 4; i++) {
+        vec2 a = measured[i], b = measured[(i + 1) % 4];
+        if (fmin(fabs(a.x - b.x), fabs(a.y - b.y)) > 0.5) return 1;
+    }
+    return 0;
+}
+
+/* Classify the payload from first-pass bits. Returns the cells that the
+ * samples support, with their levels between ink (0) and paper (1). */
+static uint64_t solve_aligned_mixture(aligned_mixture *m, double bits[64], double level_out[64]) {
+    compact_axis *cols = &m->cols, *rows = &m->rows;
+    uint64_t solved = 0;
     for (int pass = 0; pass < 4; pass++) {
-        estimate_axis_fractions(&cols, &rows, 1, bits, pixels);
-        estimate_axis_fractions(&rows, &cols, 0, bits, pixels);
+        estimate_axis_fractions(cols, rows, 1, bits, m->pixels);
+        estimate_axis_fractions(rows, cols, 0, bits, m->pixels);
         double correction[64] = {0}, normal[64][9] = {{0}};
-        for (int y = 0; y < rows.count; y++) {
-            for (int x = 0; x < cols.count; x++) {
-                int k = 8 * rows.cell[y] + cols.cell[x];
+        for (int y = 0; y < rows->count; y++) {
+            for (int x = 0; x < cols->count; x++) {
+                int k = 8 * rows->cell[y] + cols->cell[x];
                 int at[4] = {k, k + 1, k + 8, k + 9};
-                double u = cols.fraction[x], v = rows.fraction[y];
+                double u = cols->fraction[x], v = rows->fraction[y];
                 double weights[4] = {(1 - u) * (1 - v), u * (1 - v), (1 - u) * v, u * v};
-                double residual = pixels[y][x];
+                double residual = m->pixels[y][x];
                 for (int j = 0; j < 4; j++) residual -= weights[j] * bits[at[j]];
                 for (int j = 0; j < 4; j++) {
                     correction[at[j]] += weights[j] * residual;
@@ -7618,11 +7658,31 @@ static NAPA_NOINLINE int aligned_payload(const image_view *im, const vec2 q[4], 
                     changed = 1;
                 }
                 bits[k] = bit;
-                grid[k] = threshold + (level - 0.5) * (white - black);
+                level_out[k] = level;
+                solved |= UINT64_C(1) << k;
             }
         }
         if (!changed) break;
     }
+    return solved;
+}
+
+/* First-pass payload bits only, on compact axis-aligned grids with mixed pixels.
+ * Corners stay fixed. Dictionary, Hamming and border checks still decide acceptance. */
+static NAPA_NOINLINE int aligned_payload(const image_view *im, const vec2 q[4], const vec2 measured[4],
+                                         double grid[64], double threshold, double rim_ink, double white, int contrast) {
+    aligned_mixture m;
+    if (!aligned_mixture_samples(im, q, rim_ink, white, contrast, &m) ||
+        aligned_mixture_refused(m.upper_midpoint, threshold, measured)) return 0;
+    double bits[64] = {0}, level[64]; /* the eight-cell print has a one-cell black border */
+    for (int y = 1; y < 7; y++)
+        for (int x = 1; x < 7; x++) bits[8 * y + x] = grid[8 * y + x] > threshold;
+    const uint64_t solved = solve_aligned_mixture(&m, bits, level);
+    for (int y = 1; y < 7; y++)
+        for (int x = 1; x < 7; x++) {
+            const int k = 8 * y + x;
+            if (solved >> k & 1) grid[k] = threshold + (level[k] - 0.5) * (m.white - m.black);
+        }
     return 1;
 }
 
@@ -7635,10 +7695,9 @@ typedef struct {
     double position, blur, coverage, exterior, variation;
 } compact_step;
 
-static int measure_compact_step(const image_view *im, int vertical, double expected, double start, double end,
+static int measure_compact_step(const image_view *im, int vertical, int center, int first, int last,
                                 int inward, double ink, double span, compact_step *step) {
-    const int first = (int)ceil(start + 1.5), last = (int)floor(end - 1.5);
-    const int count = last - first + 1, center = (int)floor(expected + .5);
+    const int count = last - first + 1;
     const int extent = vertical ? im->w : im->h;
     if (count < 3 || count > COMPACT_SAMPLES || first < 0 || last >= (vertical ? im->h : im->w) ||
         center < 2 || center >= extent - 2) return 0;
@@ -7724,7 +7783,8 @@ static int measure_compact_step(const image_view *im, int vertical, double expec
     double minimum = 2, maximum = -2;
     for (int i = 0; i < count; i++) {
         const double value = edge[i] - slope * inner[i];
-        minimum = fmin(minimum, value); maximum = fmax(maximum, value);
+        if (value < minimum) minimum = value;
+        if (value > maximum) maximum = value;
     }
     step->variation = maximum - minimum;
     return 1;
@@ -7751,7 +7811,8 @@ static int measure_compact_aperture(compact_step a, compact_step b, compact_aper
         const int at = axis->first + i - 1;
         for (int j = 0; j < 8; j++) {
             const double lo = a.position + j * pitch, hi = lo + pitch;
-            overlap[i][j] = fmax(0, fmin(at + .5, hi) - fmax(at - .5, lo));
+            const double left = at - .5 > lo ? at - .5 : lo, right = at + .5 < hi ? at + .5 : hi;
+            overlap[i][j] = right > left ? right - left : 0;
         }
     }
     for (int i = 0; i < axis->count; i++) {
@@ -7763,23 +7824,30 @@ static int measure_compact_aperture(compact_step a, compact_step b, compact_aper
         }
         axis->quiet[i] = 1 - covered;
     }
-    double normal[6][12] = {{0}};
-    for (int j = 0; j < 6; j++) {
-        for (int i = 0; i < axis->count; i++)
-            for (int k = 0; k < 6; k++) normal[j][k] += axis->weight[i][j] * axis->weight[i][k];
-        normal[j][6 + j] = 1;
-    }
-    for (int j = 0; j < 6; j++) {
-        const double pivot = normal[j][j];
-        if (pivot < .03) return 0;
-        for (int k = j; k < 12; k++) normal[j][k] /= pivot;
-        for (int i = 0; i < 6; i++) {
-            if (i == j) continue;
-            const double factor = normal[i][j];
-            for (int k = j; k < 12; k++) normal[i][k] -= factor * normal[j][k];
+    /* Cholesky factor of the normal matrix. The square of each diagonal entry
+     * is the support left to that cell once the preceding cells are solved. */
+    double lower[6][6], reduced[6][6];
+    for (int j = 0; j < 6; j++)
+        for (int i = j; i < 6; i++) {
+            double sum = 0;
+            for (int n = 0; n < axis->count; n++) sum += axis->weight[n][i] * axis->weight[n][j];
+            for (int k = 0; k < j; k++) sum -= lower[i][k] * lower[j][k];
+            if (i > j) lower[i][j] = sum / lower[j][j];
+            else if (sum < .03) return 0;
+            else lower[j][j] = sqrt(sum);
         }
-    }
-    for (int j = 0; j < 6; j++) memcpy(axis->inverse[j], normal[j] + 6, sizeof axis->inverse[j]);
+    for (int j = 0; j < 6; j++)
+        for (int i = j; i < 6; i++) {
+            double sum = i == j;
+            for (int k = j; k < i; k++) sum -= lower[i][k] * reduced[k][j];
+            reduced[i][j] = sum / lower[i][i];
+        }
+    for (int i = 0; i < 6; i++)
+        for (int j = 0; j <= i; j++) {
+            double sum = 0;
+            for (int k = i; k < 6; k++) sum += reduced[k][i] * reduced[k][j];
+            axis->inverse[i][j] = axis->inverse[j][i] = sum;
+        }
     return 1;
 }
 
@@ -7814,10 +7882,11 @@ static int translated_binary_raster(const image_view *im, const compact_step rim
     return 1;
 }
 
-static int measure_compact_rim(const image_view *im, const vec2 q[4], int contrast,
-                               double x[2], double y[2], compact_step rim[4],
-                               int *ink_out, int *paper_out, double *exterior_out) {
-    x[0] = im->w; x[1] = 0; y[0] = im->h; y[1] = 0;
+/* Select the native pixels of a compact rim. Every side must lie within 2.5
+ * pixels of a sensor row or column and two pixels inside the frame. */
+static int select_compact_frame(const image_view *im, const vec2 q[4], int contrast, int sharpening,
+                                compact_frame *frame) {
+    double x[2] = {im->w, 0}, y[2] = {im->h, 0};
     for (int i = 0; i < 4; i++) {
         const vec2 a = q[i], b = q[(i + 1) & 3];
         const double dx = fabs(a.x - b.x), dy = fabs(a.y - b.y);
@@ -7828,20 +7897,42 @@ static int measure_compact_rim(const image_view *im, const vec2 q[4], int contra
     }
     if (x[0] < 2 || y[0] < 2 || x[1] >= im->w - 2 || y[1] >= im->h - 2 ||
         x[1] - x[0] > COMPACT_SAMPLES || y[1] - y[0] > COMPACT_SAMPLES) return 0;
+    /* Reading order: the axis of the first side, the direction of both axes
+     * and the half of the print that holds each corner. */
+    const int vertical = fabs(q[1].y - q[0].y) > fabs(q[1].x - q[0].x);
+    int order = (im->invert != 0) | vertical << 1 | ((vertical ? q[3].x : q[1].x) < q[0].x) << 2 |
+                ((vertical ? q[1].y : q[3].y) < q[0].y) << 3;
+    for (int i = 0; i < 4; i++)
+        order |= (q[i].x < .5 * (x[0] + x[1])) << (4 + 2 * i) | (q[i].y < .5 * (y[0] + y[1])) << (5 + 2 * i);
+    frame->pixels = im->p;
+    frame->width = im->w, frame->height = im->h, frame->stride = im->stride;
+    frame->order = order, frame->contrast = contrast, frame->sharpening = sharpening;
+    frame->centre[0] = (int)floor(x[0] + .5), frame->centre[1] = (int)floor(x[1] + .5);
+    frame->centre[2] = (int)floor(y[0] + .5), frame->centre[3] = (int)floor(y[1] + .5);
+    frame->first[0] = (int)ceil(y[0] + 1.5), frame->last[0] = (int)floor(y[1] - 1.5);
+    frame->first[1] = (int)ceil(x[0] + 1.5), frame->last[1] = (int)floor(x[1] - 1.5);
+    frame->box[0] = (int)floor(x[0]) - 1, frame->box[1] = (int)ceil(x[1]) + 1;
+    frame->box[2] = (int)floor(y[0]) - 1, frame->box[3] = (int)ceil(y[1]) + 1;
+    return 1;
+}
+
+static int measure_compact_rim(const image_view *im, const compact_frame *frame, compact_step rim[4],
+                               int *ink_out, int *paper_out, double *exterior_out) {
     const int mask = im->invert ? 255 : 0;
     int ink = 255, paper = 0;
-    for (int j = (int)floor(y[0]) - 1; j <= (int)ceil(y[1]) + 1; j++)
-        for (int i = (int)floor(x[0]) - 1; i <= (int)ceil(x[1]) + 1; i++) {
+    for (int j = frame->box[2]; j <= frame->box[3]; j++)
+        for (int i = frame->box[0]; i <= frame->box[1]; i++) {
             const int value = im->p[(size_t)j * im->stride + i] ^ mask;
             if (value < ink) ink = value;
             if (value > paper) paper = value;
         }
     const double span = paper - ink;
-    if (span < contrast || span == 0) return 0;
-    if (!measure_compact_step(im, 1, x[0], y[0], y[1], 1, ink, span, &rim[0]) ||
-        !measure_compact_step(im, 1, x[1], y[0], y[1], -1, ink, span, &rim[1]) ||
-        !measure_compact_step(im, 0, y[0], x[0], x[1], 1, ink, span, &rim[2]) ||
-        !measure_compact_step(im, 0, y[1], x[0], x[1], -1, ink, span, &rim[3])) return 0;
+    if (span < frame->contrast || span == 0) return 0;
+    if (!measure_compact_step(im, 1, frame->centre[0], frame->first[0], frame->last[0], 1, ink, span, &rim[0]) ||
+        !measure_compact_step(im, 1, frame->centre[1], frame->first[0], frame->last[0], -1, ink, span, &rim[1]) ||
+        !measure_compact_step(im, 0, frame->centre[2], frame->first[1], frame->last[1], 1, ink, span, &rim[2]) ||
+        !measure_compact_step(im, 0, frame->centre[3], frame->first[1], frame->last[1], -1, ink, span, &rim[3]))
+        return 0;
     const double pitch_x = (rim[1].position - rim[0].position) / 8;
     const double pitch_y = (rim[3].position - rim[2].position) / 8;
     const double blur = fmax(fmax(rim[0].blur, rim[1].blur), fmax(rim[2].blur, rim[3].blur));
@@ -7859,35 +7950,57 @@ static int measure_compact_rim(const image_view *im, const vec2 q[4], int contra
     return 1;
 }
 
-/* Estimate cell levels from the exterior edge response before the dictionary
- * lookup. Only sample coordinates use the measured rim. The caller retains its
- * fitted quad for refinement and for the reported corners. */
-static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 q[4], double grid[64],
-                                               double threshold, int contrast, double sharpening, int rough,
-                                               int cells) {
-    double x[2], y[2], exterior;
-    compact_step rim[4];
-    int ink, paper;
-    if (!measure_compact_rim(im, q, contrast, x, y, rim, &ink, &paper, &exterior)) return 0;
-    const int mask = im->invert ? 255 : 0;
-    const double span = paper - ink;
-    const double pitch_x = (rim[1].position - rim[0].position) / 8;
-    const double pitch_y = (rim[3].position - rim[2].position) / 8;
-    if (translated_binary_raster(im, rim, ink, span)) return COMPACT_GRID_FILTERED_RASTER;
-    if (!cells) return 0;
-    /* The reported corners remain those of the fitted quad. After
-     * refinement, cells measured from the rim describe that quad only
-     * where its corners lie within half a pixel of the rim. */
-    for (int i = 0; i < 4 && !rough; i++) {
-        const double rim_x = q[i].x < .5 * (x[0] + x[1]) ? rim[0].position : rim[1].position;
-        const double rim_y = q[i].y < .5 * (y[0] + y[1]) ? rim[2].position : rim[3].position;
-        if (fabs(q[i].x - rim_x) > .5 || fabs(q[i].y - rim_y) > .5) return 0;
+/* The corners of the measured rim in the quad's own order. */
+static void compact_rim_corners(const compact_cells *m, vec2 corner[4]) {
+    for (int i = 0; i < 4; i++) {
+        corner[i].x = m->edge[m->frame.order >> (4 + 2 * i) & 1 ? 0 : 1];
+        corner[i].y = m->edge[m->frame.order >> (5 + 2 * i) & 1 ? 2 : 3];
     }
+}
+
+/* Classify the measured cells with the pixel mixtures shared along the rim's
+ * own rows and columns. Unsupported cells keep their measured level. */
+static void refine_compact_cells(aligned_mixture *mixture, const float measured[36], float refined[36]) {
+    double bits[64] = {0}, level[64];
+    for (int k = 0; k < 36; k++) bits[8 * (k / 6) + k % 6 + 9] = measured[k] > 0;
+    const uint64_t solved = solve_aligned_mixture(mixture, bits, level);
+    for (int k = 0; k < 36; k++) {
+        const int cell = 8 * (k / 6) + k % 6 + 9;
+        refined[k] = solved >> cell & 1 ? (float)((level[cell] - 0.5) * (mixture->white - mixture->black))
+                                        : measured[k];
+    }
+}
+
+/* Measure the rim that the frame selects, and whether a translated integer
+ * raster explains the pixels inside it. */
+static NAPA_NOINLINE void measure_compact_edges(const image_view *im, const compact_frame *frame, compact_cells *m,
+                                                compact_step rim[4], double *exterior) {
+    m->frame = *frame;
+    m->rim = m->cells = m->mixture = 0;
+    if (!measure_compact_rim(im, frame, rim, &m->ink, &m->paper, exterior)) return;
+    for (int k = 0; k < 4; k++) m->edge[k] = rim[k].position;
+    m->rim = translated_binary_raster(im, rim, m->ink, m->paper - m->ink) ? COMPACT_GRID_FILTERED_RASTER
+                                                                           : COMPACT_GRID_INTEGRATED;
+}
+
+/* Estimate cell levels from the exterior edge response. Each level is stored
+ * relative to the decision threshold, so that it holds for any quad that
+ * selects the same native pixels. `measured` gives the sides of the quad
+ * being read: its threshold must be consistent with the shared mixtures
+ * before they refine the cells. */
+static NAPA_NOINLINE void measure_compact_cells(const image_view *im, compact_cells *m, const compact_step rim[4],
+                                                double exterior, double threshold, const vec2 measured[4]) {
+    const compact_frame *frame = &m->frame;
+    m->cells = 1;
     compact_aperture col_aperture, row_aperture;
     if (!measure_compact_aperture(rim[0], rim[1], &col_aperture) ||
         !measure_compact_aperture(rim[2], rim[3], &row_aperture))
-        return 0;
+        return;
     const compact_aperture *cols = &col_aperture, *rows = &row_aperture;
+    const int mask = im->invert ? 255 : 0, ink = m->ink;
+    const double span = m->paper - ink;
+    const double pitch_x = (rim[1].position - rim[0].position) / 8;
+    const double pitch_y = (rim[3].position - rim[2].position) / 8;
     /* Solve the column cells of each sensor row, then accumulate the row
      * weights of those six levels for the solve along the other axis. */
     double weighted[6][6] = {{0}};
@@ -7904,10 +8017,8 @@ static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 
             for (int n = 0; n < 6; n++) weighted[n][k] += rows->weight[j][n] * solved;
         }
     }
-    const int vertical = fabs(q[1].y - q[0].y) > fabs(q[1].x - q[0].x);
-    const int reverse_x = (vertical ? q[3].x : q[1].x) < q[0].x;
-    const int reverse_y = (vertical ? q[1].y : q[3].y) < q[0].y;
-    double measured[64], deviation = 0;
+    const int vertical = frame->order >> 1 & 1, reverse_x = frame->order >> 2 & 1, reverse_y = frame->order >> 3 & 1;
+    double deviation = 0;
     for (int r = 1; r < 7; r++)
         for (int c = 1; c < 7; c++) {
             int ix = vertical ? r : c, iy = vertical ? c : r;
@@ -7920,22 +8031,74 @@ static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 
             const double noise = cols->inverse[ix - 1][ix - 1] * rows->inverse[iy - 1][iy - 1];
             if (noise > 1) {
                 const vec2 p = {rim[0].position + (ix + .5) * pitch_x, rim[2].position + (iy + .5) * pitch_y};
-                const double local = sample_tiny_cell(im, p, sharpening) - ink;
+                const double local = sample_tiny_cell(im, p, frame->sharpening / 100.0) - ink;
                 level = local + (level - local) / sqrt(noise);
             }
-            measured[8 * r + c] = threshold + level - .5 * span;
-            const double fraction = (measured[8 * r + c] - threshold) / span + .5;
+            const float above = (float)(level - .5 * span);
+            m->measured[6 * (r - 1) + c - 1] = above;
+            const double fraction = above / span + .5;
             deviation += fabs(fraction - (fraction > .5));
         }
     /* A narrow quiet strip may attenuate the local estimate of paper. */
-    if (deviation / 36 > 2 * contrast / span + fmax(0, 1 - exterior)) return 0;
-    for (int r = 1; r < 7; r++) memcpy(&grid[8 * r + 1], &measured[8 * r + 1], 6 * sizeof(double));
-    vec2 axis[4];
-    for (int i = 0; i < 4; i++) {
-        axis[i].x = q[i].x < .5 * (x[0] + x[1]) ? rim[0].position : rim[1].position;
-        axis[i].y = q[i].y < .5 * (y[0] + y[1]) ? rim[2].position : rim[3].position;
+    if (deviation / 36 > 2 * frame->contrast / span + fmax(0, 1 - exterior)) return;
+    m->cells = 2;
+    vec2 corner[4];
+    compact_rim_corners(m, corner);
+    aligned_mixture mixture;
+    if (!aligned_mixture_samples(im, corner, ink, m->paper, frame->contrast, &mixture)) return;
+    m->upper_midpoint = mixture.upper_midpoint;
+    m->mixture = 1;
+    if (aligned_mixture_refused(m->upper_midpoint, threshold, measured)) return;
+    refine_compact_cells(&mixture, m->measured, m->refined);
+    m->mixture = 2;
+}
+
+/* Read integrated native cells before the dictionary lookup. Only sample
+ * coordinates use the measured rim. The caller retains its fitted quad for
+ * refinement and for the reported corners. An earlier measurement of the
+ * same native pixels is reused: `early` is read only. */
+static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 q[4], double grid[64],
+                                               double threshold, int contrast, int sharpening, int rough,
+                                               int cells, const compact_cells *early, compact_cells *measurement) {
+    compact_frame frame;
+    if (!select_compact_frame(im, q, contrast, sharpening, &frame)) return 0;
+    compact_cells local;
+    compact_cells *fresh = measurement != NULL ? measurement : &local;
+    const compact_cells *m = early;
+    compact_step rim[4];
+    double exterior = 0;
+    const int reused = early != NULL && early->rim && (early->cells || !cells) &&
+                       memcmp(&early->frame, &frame, sizeof frame) == 0;
+    if (!reused) {
+        measure_compact_edges(im, &frame, fresh, rim, &exterior);
+        m = fresh;
+    } else if (measurement != NULL) {
+        *measurement = *early; /* later reads of nearby quads share it in turn */
     }
-    aligned_payload(im, axis, q, grid, threshold, ink, paper, contrast);
+    if (m->rim == COMPACT_GRID_FILTERED_RASTER) return COMPACT_GRID_FILTERED_RASTER;
+    if (m->rim != COMPACT_GRID_INTEGRATED || !cells) return 0;
+    /* The reported corners remain those of the fitted quad. After
+     * refinement, cells measured from the rim describe that quad only
+     * where its corners lie within half a pixel of the rim. */
+    vec2 corner[4];
+    compact_rim_corners(m, corner);
+    for (int i = 0; i < 4 && !rough; i++)
+        if (fabs(q[i].x - corner[i].x) > .5 || fabs(q[i].y - corner[i].y) > .5) return 0;
+    if (!reused) measure_compact_cells(im, fresh, rim, exterior, threshold, q);
+    if (m->cells != 2) return 0;
+    const float *above = m->measured;
+    float refined[36];
+    if (m->mixture && !aligned_mixture_refused(m->upper_midpoint, threshold, q)) {
+        above = m->refined;
+        if (m->mixture != 2) {
+            /* The preliminary threshold did not admit the shared mixtures. */
+            aligned_mixture mixture;
+            aligned_mixture_samples(im, corner, m->ink, m->paper, contrast, &mixture);
+            refine_compact_cells(&mixture, m->measured, refined);
+            above = refined;
+        }
+    }
+    for (int k = 0; k < 36; k++) grid[8 * (k / 6) + k % 6 + 9] = threshold + above[k];
     return COMPACT_GRID_INTEGRATED;
 }
 
@@ -8193,7 +8356,8 @@ static int corrections_uncertain(const family_layout *L, const double *grid, dou
 static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[4],
                                const napa_params *params, int slack, napa_detection *out, double side_level[4],
                                edge_levels *levels, uint64_t *code_out, const uint64_t *prior,
-                               const edge_levels *early_samples, sample_support support, sampled_allowance allowance) {
+                               const edge_levels *early_samples, sample_support support, sampled_allowance allowance,
+                               const compact_cells *compact) {
     const family_layout *L = &det->fam;
     const int W = L->width, o = L->outer, G = L->grid;
     int weak = support == SAMPLE_WEAK || support == SAMPLE_WEAK_RESOLVED;
@@ -8202,6 +8366,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         levels->sampled_word = 0;
         levels->stable_cells = 0;
         levels->uncertain_cells = levels->provisional_errors = 0;
+        levels->compact.rim = 0;
     }
     if (signed_area(q) < 0) {
         vec2 t = q[1];
@@ -8304,8 +8469,8 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
      * a common translation of two levels explains the native pixels. Other
      * measured rims supply integrated native cells in place of fitted samples. */
     const int optical = allow_integrated && (raster == COMPACT_GRID_UNVERIFIED_RASTER || allowance != SAMPLE_CENTRED)
-        ? read_integrated_cells(im, q, grid, thr, params->min_contrast, params->sharpening_x100 / 100.0, slack,
-                                allowance != SAMPLE_CENTRED) : 0;
+        ? read_integrated_cells(im, q, grid, thr, params->min_contrast, params->sharpening_x100, slack,
+                                allowance != SAMPLE_CENTRED, compact, levels ? &levels->compact : NULL) : 0;
     if (raster == COMPACT_GRID_UNVERIFIED_RASTER)
         raster = optical == COMPACT_GRID_FILTERED_RASTER ? COMPACT_GRID_FILTERED_RASTER : 0;
     if (optical == COMPACT_GRID_INTEGRATED) raster = COMPACT_GRID_INTEGRATED;
@@ -8629,7 +8794,16 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
 static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
                        const napa_params *params, int slack, napa_detection *out, double side_level[4],
                        edge_levels *levels, uint64_t *code_out) {
-    return decode_sampled_quad(det, im, q, params, slack, out, side_level, levels, code_out, NULL, NULL, SAMPLE_NORMAL, SAMPLE_CALLER_LIMIT);
+    return decode_sampled_quad(det, im, q, params, slack, out, side_level, levels, code_out, NULL, NULL, SAMPLE_NORMAL,
+                               SAMPLE_CALLER_LIMIT, NULL);
+}
+
+/* A final decode of a quad adjusted from one already read. `compact` is the
+ * rim measurement of that read, shared if both select the same native pixels. */
+static int decode_adjusted_quad(napa_detector *det, const image_view *im, vec2 q[4], const napa_params *params,
+                                napa_detection *out, double side_level[4], const compact_cells *compact) {
+    return decode_sampled_quad(det, im, q, params, 0, out, side_level, NULL, NULL, NULL, NULL, SAMPLE_NORMAL,
+                               SAMPLE_CALLER_LIMIT, compact);
 }
 
 /* Points on the inner edge of the square's border along one side (0 top, v = 0, then clockwise), for the square
@@ -11792,7 +11966,7 @@ static void correct_border_geometry(napa_detector *det, const image_view *rview,
             vec2 grown[4];
             napa_detection d3;
             grow_quad(q->finer, share * delta, grown);
-            if (decode_quad(det, rview, grown, policy->decode_params, 0, &d3, NULL, NULL, NULL) &&
+            if (decode_adjusted_quad(det, rview, grown, policy->decode_params, &d3, NULL, &q->final_lv.compact) &&
                 within_bit_limit(policy, d3.hamming) && d3.id == q->d.id &&
                 (!policy->piece || q->d.hamming > det->fam.piece_hamming || d3.hamming <= det->fam.piece_hamming)) {
                 q->d = d3;
@@ -11811,7 +11985,8 @@ static void correct_border_geometry(napa_detector *det, const image_view *rview,
         double alternative_border[4];
         /* The fits share the same biased edge location, so they share its correction. */
         if (c->edge_shift != 0) grow_quad(q->alternative, c->edge_shift, q->alternative);
-        if (decode_quad(det, rview, q->alternative, policy->decode_params, 0, &refined, alternative_border, NULL, NULL) &&
+        if (decode_adjusted_quad(det, rview, q->alternative, policy->decode_params, &refined, alternative_border,
+                                 &q->final_lv.compact) &&
             refined.id == q->d.id && redecode_within_limits(det, policy, refined.hamming)) {
             double border_sum = 0;
             for (int k = 0; k < 4; k++) border_sum += alternative_border[k];
@@ -12092,7 +12267,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
     int decoded_ = decode_sampled_quad(det, rview, att->q.finer, policy->decode_params, 0, &att->q.d,
                                        att->q.side_level, &att->q.final_lv, &att->code, prior,
                                        &fit_in->lv, support,
-                                       repair ? SAMPLE_PROVISIONAL_REPAIR : SAMPLE_CALLER_LIMIT);
+                                       repair ? SAMPLE_PROVISIONAL_REPAIR : SAMPLE_CALLER_LIMIT, &fit_in->lv.compact);
     if (decoded_ && (!within_bit_limit(policy, att->q.d.hamming) ||
                      (policy->bit_limit == 1 && (att->q.d.hamming > 0 || att->fit.early.hamming == 0) &&
                       att->q.d.id != att->fit.early.id)))
@@ -12119,7 +12294,8 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
             uint64_t alt_code = 0;
             if (move > 0.02 &&
                 decode_sampled_quad(det, rview, alt_q, policy->decode_params, 0, &alt_d, alt_side, &alt_lv,
-                                    &alt_code, prior, &fit_in->lv, support, SAMPLE_CALLER_LIMIT) &&
+                                    &alt_code, prior, &fit_in->lv, support, SAMPLE_CALLER_LIMIT,
+                                    &fit_in->lv.compact) &&
                 alt_d.id == att->fit.early.id && redecode_within_limits(det, policy, alt_d.hamming)) {
                 att->q.d = alt_d;
                 memcpy(att->q.side_level, alt_side, sizeof alt_side);
@@ -12144,7 +12320,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
         vec2 rep[4];
         memcpy(rep, centred, sizeof rep);
         int cok = decode_sampled_quad(det, rview, rep, policy->decode_params, 0, &cd, cside, &clv,
-                                      &ccode, prior, NULL, support, SAMPLE_CENTRED);
+                                      &ccode, prior, NULL, support, SAMPLE_CENTRED, &fit_in->lv.compact);
         if (cok && (!within_bit_limit(policy, cd.hamming) ||
                     (!undersized && cd.id != att->fit.early.id) ||
                     (policy->bit_limit == 1 && (cd.hamming > 0 || att->fit.early.hamming == 0) &&
@@ -13603,7 +13779,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
     /* Preserve the ordinary geometry selection before considering a provisional rough fit. */
     int reserved = decode_sampled_quad(det, view, probe, decode_params, 2, &fit->early, NULL,
                                        &fit->lv, &fit->early_code, NULL, NULL, SAMPLE_NORMAL,
-                                       lookahead ? SAMPLE_PROVISIONAL_REPAIR : rough_allowance);
+                                       lookahead ? SAMPLE_PROVISIONAL_REPAIR : rough_allowance, NULL);
     if (!view->lens && !det->has_camera_gamma && fit->lv.compact_grid == COMPACT_GRID_RASTER) return reserved;
     if (reserved) {
         if (!lookahead || fit->early.hamming <= ordinary + 2) return 1;
@@ -13622,7 +13798,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
         if (regrown) {
             memcpy(probe, finer, sizeof probe);
             if (decode_sampled_quad(det, view, probe, decode_params, 2, &fit->early, NULL, &fit->lv,
-                                    &fit->early_code, NULL, NULL, SAMPLE_NORMAL, rough_allowance)) {
+                                    &fit->early_code, NULL, NULL, SAMPLE_NORMAL, rough_allowance, NULL)) {
                 memcpy(fit->fine, finer, sizeof fit->fine);
                 fit->edge_w = grown_width, fit->reach = 2.0, fit->frame_sides = 0;
                 return 1;
@@ -13681,7 +13857,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
             if (fit_sides(view, inner, finer, r_out, r, params->min_contrast, 0, 8, &fit->edge_w, NULL, cells, &rescue_sides)) {
                 memcpy(probe, finer, sizeof probe);
                 if (decode_sampled_quad(det, view, probe, decode_params, 2, &fit->early, NULL, &fit->lv,
-                                        &fit->early_code, NULL, NULL, SAMPLE_NORMAL, rough_allowance)) {
+                                        &fit->early_code, NULL, NULL, SAMPLE_NORMAL, rough_allowance, NULL)) {
                     memcpy(fit->fine, finer, sizeof fit->fine);
                     fit->reach = r_out;
                     fit->frame_sides = rescue_sides;
