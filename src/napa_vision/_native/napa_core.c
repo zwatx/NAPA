@@ -5771,8 +5771,19 @@ retake:
                     }
                     const int line_majority = s_tight * 2 > good && outlier_sides != 0 && outlier_sides != 3 && !near_outlier;
                     if (!loses_inlier && s_tight >= 3 && s_hi >= 2 && l_sum >= 2.0 * s_sum &&
-                        (unequal_strength || line_majority))
-                        lx[k] = slx, ly[k] = sly, dx[k] = sdx, dy[k] = sdy;
+                        (unequal_strength || line_majority)) {
+                        /* A strong neighbouring edge can pull the fit beyond the
+                         * profile window. Keep the native outline when it agrees
+                         * with the ordinary line and most of the measured points. */
+                        int linear_tight = 0;
+                        if (r_out <= 2.5 && fabs(ex * dy[k] - ey * dx[k]) * len <= 1 &&
+                            fabs(ex * sdy - ey * sdx) * len > r_out + r_in) {
+                            for (int i = 0; i < good; i++)
+                                linear_tight += fabs((px0[i] - lx[k]) * dy[k] - (py0[i] - ly[k]) * dx[k]) <= 0.5;
+                        }
+                        if (2 * linear_tight <= good)
+                            lx[k] = slx, ly[k] = sly, dx[k] = sdx, dy[k] = sdy;
+                    }
                 }
             }
         }

@@ -173,6 +173,14 @@ def test_coarse_first_fit_preserves_border_on_dense_print(tag_id, minimum, cente
     assert [(hit.tag_id, hit.hamming) for hit in near] == [(tag_id, 0)]
 
 
+@pytest.mark.parametrize(("tag_id", "hamming"), [(193, 2), (216, 1)])
+@pytest.mark.parametrize("turns", range(4))
+def test_native_border_fit_resists_neighbouring_edges(tag_id, hamming, turns) -> None:
+    frame = cv2.imread(str(FIXTURES / f"dense-rim-{tag_id}.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(min_tag_px=16).detect(np.rot90(frame, turns))
+    assert [(hit.tag_id, hit.hamming) for hit in hits] == [(tag_id, hamming)]
+
+
 @pytest.mark.parametrize("tag_id", [270, 278, 353, 359, 435])
 def test_compact_read_can_correct_two_clearly_damaged_cells(tag_id) -> None:
     frame = cv2.imread(str(FIXTURES / f"compact-damaged-{tag_id}.png"), cv2.IMREAD_GRAYSCALE)
