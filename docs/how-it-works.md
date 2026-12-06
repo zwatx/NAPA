@@ -72,7 +72,8 @@ covered) NAPA found 357, WPILib's AprilTag 330.
 An obstruction that hides a whole side or corner can prevent the border search from finding the tag. A tag cut by
 the image boundary is a special case: NAPA can use the visible inner border beside decoded white cells to measure
 its missing side. If too much of the border or payload is outside the frame, it is still missed. With a
-calibrated lens, a tag the frame cuts is fitted in pixels, as without the lens, so its corners keep the lens's bend.
+calibrated lens, a tag the frame cuts is fitted with straight sides in pixels, as without the lens, so its corners
+get no lens correction.
 
 ## Limits
 

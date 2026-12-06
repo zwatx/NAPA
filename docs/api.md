@@ -80,7 +80,7 @@ feature the loaded native library does not have raises `NativeLibraryError`.
 | --- | --- | --- |
 | `family` | `families()` | The tag family. The default, tag36h11, is the FRC family. One detector per family. |
 | `min_tag_px` | 8 to 30000 | Smallest tag-size square side, in pixels, that the search is guaranteed to sample. Default 22. The value 32 with `recover_shadows=False` runs at about NAPA 0.5.1's speed. |
-| `max_hamming` | `None`, 0 to 3 | Payload bits that may be corrected. Families with close codes correct some of them only when they read nearest the threshold (see [Tag families](#tag-families)). `None` uses the family's default (see [Tag families](#tag-families)). Larger values are capped at what the family's code distance allows. Read the value in use from `detector.max_hamming`. |
+| `max_hamming` | `None`, 0 to 3 | Payload bits that may be corrected. Families with close codes correct some of them only when they read nearest the threshold. `None` uses the family's default (see [Tag families](#tag-families)). Larger values are capped at what the family's code distance allows. Read the value in use from `detector.max_hamming`. |
 | `min_contrast` | 1 to 255 | Smallest grey-level gap between tag black and its white quiet zone |
 | `min_border_cells` | 0 to 28 | Border cells that must read dark before decoding, out of tag36h11's 28. Scaled for other families. |
 | `sharpening` | 0 to 1 | Cell sharpening before decoding |
@@ -161,7 +161,8 @@ white square is the tag size. NAPA reads them on the inverted image, where they 
 
 NAPA corrects bits outright only while a random tag-shaped pattern stays unlikely to decode: at most about 1 in
 10,000 per candidate, which tag36h11 meets at 3 bits. Families whose codes sit close together get fewer. tag16h5's
-30 codes are only 5 bits apart, so correcting even one bit outright would let about 1 in 30 random patterns through.
+30 codes are only 5 bits apart, so correcting even one bit outright would let about 1 in 30 random patterns through;
+even exact codes let about 1 in 550 through.
 
 Past that limit, those families correct bits only when they are exactly the payload's least certain readings, the
 samples nearest the black/white threshold, as blur and compression leave them. A random pattern's wrong bits are its

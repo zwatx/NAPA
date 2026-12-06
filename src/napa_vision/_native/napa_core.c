@@ -2545,8 +2545,8 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
     return fit_side_line_impl(px, py, wt, good, reach, lx, ly, dx, dy, NULL);
 }
 
-/* fit_side_line_impl, setting side's bit in *mask if it dropped any samples as outliers, even when the fit
- * then fails for want of inliers. */
+/* fit_side_line_impl, setting side's bit in *mask if any sample lay off the first line, including when too few
+ * inliers were left to refit without them. */
 static NAPA_FORCE_INLINE int fit_initial_side_observed(double px[], double py[], double wt[], int good, double reach,
                      double *lx, double *ly, double *dx, double *dy, unsigned *mask, unsigned side) {
     int rejected = 0;
@@ -6927,7 +6927,6 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         int t_minx = B[i].minx, t_maxx = B[i].maxx, t_miny = B[i].miny, t_maxy = B[i].maxy;
         int bw = t_maxx - t_minx + 1, bh = t_maxy - t_miny + 1;
         int big = bw > bh ? bw : bh, small = bw < bh ? bw : bh;
-        /* Large finest-grid outlines are deferred below instead; split pieces keep the size cap. */
         if (small < min_size || big > max_size || big > 8 * small) {
             if (big >= 4) TRACE(small < min_size ? 1 : big > max_size ? 2 : 3);
             continue;
