@@ -242,6 +242,15 @@ def test_integrated_board_cells(tag: int, hamming: int, sharpening: float, turns
     assert len(found) == 1 and found[0] <= hamming
 
 
+@pytest.mark.parametrize("tag_id", [66, 399])
+def test_mixture_keeps_clearly_measured_cells(tag_id: int) -> None:
+    # Board tags under ten pixels whose integrated cells measure the exact code. The shared mixtures classify only
+    # cells measured below the read's mean level: applied to every cell they flipped a clear one.
+    frame = cv2.imread(str(FIXTURES / f"compact-decided-{tag_id}.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(min_tag_px=8, max_hamming=0).detect(frame)
+    assert [(hit.tag_id, hit.hamming) for hit in hits] == [(tag_id, 0)]
+
+
 def test_native_raster_preserves_three_disconnected_errors() -> None:
     # The print differs from ID 455 in three disconnected cells. Erasing
     # one disagreement would turn it into an admissible two-bit correction.

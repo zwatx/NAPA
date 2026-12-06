@@ -8072,15 +8072,17 @@ static void compact_rim_corners(const compact_cells *m, vec2 corner[4]) {
 }
 
 /* Classify the measured cells with the pixel mixtures shared along the rim's
- * own rows and columns. Unsupported cells keep their measured level. */
+ * own rows and columns. A mixture attenuates a cell toward the threshold:
+ * only a cell measured below the mean level of the read is classified.
+ * Unsupported cells keep their measured level as well. */
 static void refine_compact_cells(aligned_mixture *mixture, const float measured[36], float refined[36]) {
-    double bits[64] = {0}, level[64];
-    for (int k = 0; k < 36; k++) bits[8 * (k / 6) + k % 6 + 9] = measured[k] > 0;
+    double bits[64] = {0}, level[64], mean = 0;
+    for (int k = 0; k < 36; k++) bits[8 * (k / 6) + k % 6 + 9] = measured[k] > 0, mean += fabs(measured[k]) / 36;
     const uint64_t solved = solve_aligned_mixture(mixture, bits, level);
     for (int k = 0; k < 36; k++) {
         const int cell = 8 * (k / 6) + k % 6 + 9;
-        refined[k] = solved >> cell & 1 ? (float)((level[cell] - 0.5) * (mixture->white - mixture->black))
-                                        : measured[k];
+        refined[k] = (solved >> cell & 1) && fabs(measured[k]) < mean
+            ? (float)((level[cell] - 0.5) * (mixture->white - mixture->black)) : measured[k];
     }
 }
 
