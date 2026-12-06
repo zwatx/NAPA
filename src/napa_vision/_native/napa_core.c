@@ -4468,38 +4468,46 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
     return 1;
 }
 
-/* A compact side has six profiles. When the window ends between the first
- * and second cells, the falling edge beyond a white payload cell is only
- * partially observed. Equal support for that edge and the confirmed rim can
- * put the TLS line between them with neither edge represented. */
-static NAPA_NOINLINE int fit_unresolved_side(double px[], double py[], double wt[], double reach,
+/* When the window ends between the first and second cells, the falling edge
+ * beyond a white payload cell is only partially observed. Profiles on that
+ * edge and on the confirmed rim can put the TLS line between them with neither
+ * edge represented: on a compact side (six profiles) with equal support, or
+ * with the rim in the majority when the payload profiles tilt the line enough
+ * for its outlier pass to reject a rim profile and keep a payload one. */
+static NAPA_NOINLINE int fit_unresolved_side(double px[], double py[], double wt[], int good, double reach,
                                              vec2 a, vec2 b, double nx, double ny, double cell,
                                              double *lx, double *ly, double *dx, double *dy) {
-    enum { HALF = INITIAL_SIDE_POINTS / 2 };
-    double x[HALF], y[HALF], w[HALF];
-    int kept = 0;
-    for (int i = 0; i < INITIAL_SIDE_POINTS; i++) {
+    double x[NAPA_SIDE_SAMPLES], y[NAPA_SIDE_SAMPLES], w[NAPA_SIDE_SAMPLES];
+    double ix[NAPA_SIDE_SAMPLES], iy[NAPA_SIDE_SAMPLES];
+    int kept = 0, inward = 0;
+    for (int i = 0; i < good; i++) {
         const double offset = (px[i] - a.x) * nx + (py[i] - a.y) * ny;
         if (fabs(offset) <= 0.5) {
-            if (kept == HALF) {
-                kept = 0;
-                break;
-            }
             x[kept] = px[i], y[kept] = py[i], w[kept++] = wt[i];
         } else if (offset < cell) {
             kept = 0;
             break;
+        } else {
+            ix[inward] = px[i], iy[inward++] = py[i];
         }
     }
-    if (!fit_side_line(px, py, wt, INITIAL_SIDE_POINTS, reach, lx, ly, dx, dy)) return 0;
-    if (kept == HALF) {
+    if (!fit_side_line(px, py, wt, good, reach, lx, ly, dx, dy)) return 0;
+    const double alignment = *dx * ny - *dy * nx;
+    const double da = ((*lx - a.x) * -(*dy) + (*ly - a.y) * *dx) * alignment;
+    const double db = ((*lx - b.x) * -(*dy) + (*ly - b.y) * *dx) * alignment;
+    if (good == INITIAL_SIDE_POINTS && 2 * kept == good) {
         /* Only move a line that misses the seed inward along its entire
          * length. A line crossing the seed can describe a genuine tilt. */
-        const double alignment = *dx * ny - *dy * nx;
-        const double da = ((*lx - a.x) * -(*dy) + (*ly - a.y) * *dx) * alignment;
-        const double db = ((*lx - b.x) * -(*dy) + (*ly - b.y) * *dx) * alignment;
-        if (da > 0.5 && db > 0.5)
-            return fit_side_line(x, y, w, kept, reach, lx, ly, dx, dy);
+        if (da > 0.5 && db > 0.5) return fit_side_line(x, y, w, kept, reach, lx, ly, dx, dy);
+    } else if (2 * kept > good && kept < good && (fabs(da) > 0.5 || fabs(db) > 0.5)) {
+        /* A line that leaves the seed is a real correction unless it treats a
+         * rim profile as an outlier while still passing through a payload one
+         * (fit_side_line's outlier distance). */
+        const double limit = 1.0 + 0.1 * reach;
+        int rim_out = 0, payload_in = 0;
+        for (int i = 0; i < kept; i++) rim_out |= fabs((x[i] - *lx) * -(*dy) + (y[i] - *ly) * *dx) > limit;
+        for (int i = 0; i < inward; i++) payload_in |= fabs((ix[i] - *lx) * -(*dy) + (iy[i] - *ly) * *dx) <= limit;
+        if (rim_out && payload_in) return fit_side_line(x, y, w, kept, reach, lx, ly, dx, dy);
     }
     return 1;
 }
@@ -5803,9 +5811,9 @@ retake:
                 if (wt[i] > whi) whi = wt[i];
             }
         }
-        if (!outermost && !use_lens && good == INITIAL_SIDE_POINTS && reach > cell_len && reach < 2 * cell_len &&
+        if (!outermost && !use_lens && reach > cell_len && reach < 2 * cell_len &&
             levels && levels->all_border_dark && levels->supported_word) {
-            if (!fit_unresolved_side(px, py, wt, reach, a, b, nx, ny, cell_len, &lx[k], &ly[k], &dx[k], &dy[k])) return 0;
+            if (!fit_unresolved_side(px, py, wt, good, reach, a, b, nx, ny, cell_len, &lx[k], &ly[k], &dx[k], &dy[k])) return 0;
         } else if (!fit_side_line(px, py, wt, good, reach, &lx[k], &ly[k], &dx[k], &dy[k]))
             return 0;
         /* Fit the same profiles with stronger weights when edge strengths differ substantially or

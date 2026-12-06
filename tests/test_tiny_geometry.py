@@ -327,6 +327,31 @@ def test_compact_axis_aligned_rim(row, tag_id, hamming, bounds) -> None:
         assert np.linalg.norm(hit.corners - truth, axis=1).max() < 0.25
 
 
+@pytest.mark.parametrize("regrow", [False, True])
+def test_rim_majority_side_on_compact_tag(regrow: bool) -> None:
+    # 48x48 crop of ICRA frame 00017 around tag 36 (12 px, 1.5 px cells). Its right
+    # border straddles two pixels, so two of the six refinement profiles on that side
+    # find the stronger payload edge two cells in.
+    frame = cv2.imread(str(FIXTURES / "rim-majority-36.png"), cv2.IMREAD_GRAYSCALE)
+    hits = [hit for hit in NapaDetector(regrow_small_tags=regrow).detect(frame) if hit.tag_id == 36]
+    assert [hit.hamming for hit in hits] == [0]
+    left, top, right, bottom = 18.25, 18.76, 30.05, 30.56
+    truth = [[right, bottom], [left, bottom], [left, top], [right, top]]
+    assert np.linalg.norm(hits[0].corners - truth, axis=1).max() < 0.25
+
+
+@pytest.mark.parametrize("min_tag_px", [8, 16])
+def test_rim_majority_side_kept_when_fit_keeps_rim(min_tag_px: int) -> None:
+    # 48x48 crop of a dense synthetic board around tag 2 (10 px, 1.25 px cells). In the
+    # first refinement pass its bottom side has five profiles on the rim and one on the
+    # payload edge, and the ordinary fit keeps all six, so that fit must stand.
+    frame = cv2.imread(str(FIXTURES / "rim-crossing-board-2.png"), cv2.IMREAD_GRAYSCALE)
+    hits = [hit for hit in NapaDetector(min_tag_px=min_tag_px).detect(frame) if hit.tag_id == 2]
+    assert [hit.hamming for hit in hits] == [0]
+    truth = [[19.5, 18.83], [29.5, 18.83], [29.5, 28.83], [19.5, 28.83]]
+    assert np.linalg.norm(hits[0].corners - truth, axis=1).max() < 0.25
+
+
 def test_coarse_profiles_on_oblique_board_tag() -> None:
     frame = cv2.imread(str(FIXTURES / "coarse-oblique.png"), cv2.IMREAD_GRAYSCALE)
     for threads in (1, 4):
