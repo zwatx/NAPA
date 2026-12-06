@@ -21,6 +21,7 @@ those and keeps only what was checked.
   Banded vs serial labelling was compared under ASan and TSan.
 - **Lens model.** Compared against OpenCV 5.0.0 `projectPoints`, `undistortPoints` and `cv::fisheye`.
 - **Public API.** Contract repros in `repro-E/`.
+- **Sanitizer gap.** GCC's `-fsanitize=undefined` leaves out `float-cast-overflow`; see should-fix 15.
 - **Not run.** NEON was checked by reading only: this host has no aarch64 compiler or qemu, and no Pi was used.
   Nothing here was timed on the Pi.
 
@@ -347,6 +348,52 @@ Under PhotonVision's AI policy these get a PR closed on sight. One comment per p
 - **Fix:** `const double far_offset = -1.3 * c + dp * (offsets - 1);`, size the profile array to 21, and drop the dead
   conditions.
 
+### 15. Float-to-int UB in the fixed-point profile step, reachable from `napa_border_bias_cells`
+
+- **Where:** `napa_core.c:3443-3444`. The same pattern is in `lens_profiles` at 3286-3287.
+- **Current text:**
+  ```c
+  double ixd = nx * step * 65536.0, iyd = ny * step * 65536.0;
+  int32_t ixp = (int32_t)(ixd < 0 ? ixd - 0.5 : ixd + 0.5), iyp = (int32_t)(iyd < 0 ? iyd - 0.5 : iyd + 0.5);
+  ```
+- **Problem:** the cast runs before `inside` is checked. `napa_border_bias_cells` accepts any finite corners, so large ones
+  (around 1e8) push `step * 65536` past `INT32_MAX`. UBSan reports
+  `napa_core.c:3444:103: runtime error: 4.38858e+10 is outside the range of representable values of type 'int'`
+  (`second-review/verify_bugs3.c`, repro A).
+- **Why it was missed:** GCC's `-fsanitize=undefined` doesn't include `float-cast-overflow`, so the CI fuzz job can't see
+  this class of bug.
+- **Fix:**
+  - Range-check before casting, and treat an out-of-range step as not `inside`:
+    ```c
+    const int fixed_ok = fabs(ixd) < 2e9 && fabs(iyd) < 2e9;
+    int32_t ixp = fixed_ok ? (int32_t)(ixd < 0 ? ixd - 0.5 : ixd + 0.5) : 0, iyp = fixed_ok ? (int32_t)(iyd < 0 ? iyd - 0.5 : iyd + 0.5) : 0;
+    ```
+  - Also reject corners outside the image by more than a tag width in `napa_border_bias_cells`.
+  - Add `-fsanitize=float-cast-overflow` to the fuzz test's `SANITIZE` flags and to the CI sanitizer job.
+- **Verified:** I re-ran the repro. JNI doesn't call this function, and the `napa_detect` path can't produce such corners
+  because the frame size is capped at 30000.
+
+### 16. `polish_decoded_corners` skips the wrong corner on rotated tags
+
+- **Where:** `napa_core.c:6431` (`select_curve_geometry`) and `napa_core.c:6520`.
+- **Current text:**
+  ```c
+  c->corner_out[k] = !inside_frame(rview, q->finer[k]) || !inside_frame(rview, ordered[k]);
+  ...
+  if (c->corner_out[k]) continue;
+  ```
+- **Problem:** `corner_out` is indexed in the observed order (`q->finer`). The corners being refined, `start[k]`, come from
+  `q->d.corners`, which `decode_quad_impl` rotated by `rot` (4790-4796): `d.corners[k] = q[(k - rot) & 3]`. For a tag with
+  `rot != 0` and one corner off the frame, the in-frame corner is skipped and the off-frame one is refitted. That only
+  happens when `near_frame` was cleared because another clear corner showed the bow (6441).
+- **Why a maintainer cares:** it's a silent corner error on rotated tags at the frame edge, which feeds straight into pose.
+- **Fix:** test the corner actually being refined, and make `corner_out` local to `select_curve_geometry`:
+  ```c
+  if (!inside_frame(rview, start[k])) continue;
+  ```
+- **Verified:** by reading, and by `second-review/verify_bugs2.c` test 3b, which shows the index mismatch. The pose
+  effect on real frames is not measured.
+
 ## Nits
 
 - **`napa_core.c:8491`** `NAPA_API void *PyInit__napa_core(void) { return 0; }` is a Python linker placeholder exported
@@ -498,6 +545,41 @@ No blockers. Two repros were clean. `repro-A/fam.c` creates and destroys every f
 - **JNI:** `static_assert`s tie the Java constants to the C ones, there is no exception path, and strings and nulls are
   handled correctly.
 - **ctypes:** the struct layouts match the header, guarded by `napa_params_size`.
+
+## Second, independent review
+
+A second reviewer went over the same scope without seeing this file (`second-review/REVIEW.md`, repros in
+`second-review/`).
+
+- **Agreement:** it found the same blockers and API issues independently:
+  - `max_hamming = 0`
+  - the frame-size return codes
+  - the duplicated intersection and solver code
+  - the long functions
+  - the tuned constants
+  - `PyInit`
+  - the worst comments
+
+  It also judged the same areas fine: the thread pool, SIMD parity, lens vs OpenCV, and homography and ctypes.
+- **Its two new bugs:** should-fix 15 and 16 above, both checked here.
+
+Its other new items have not been re-checked here:
+
+- **Licence (a question to settle before upstreaming, not a conflict):** `napa_core.{c,h}` are GPL-3.0-only with an
+  attribution clause, while `napa_jni.cpp` is GPL-3.0-or-later.
+- **JNI** (`napa_jni.cpp:173-189`): -1 and -2 both become `null`, and there is no `static_assert` on
+  `kValuesPerDetection == 11`.
+- **Python:** `napa_detector.py:413, 430, 434, 440` ignore the return codes of four native setters.
+- **Gamma path:** it keeps a full-frame `linear_frame` per detector (6621-6626).
+- **Neck-split restart:** deferred outline entries run twice on the restart path (7160, 7169).
+- **Soft decode:** `soft_pass` de-duplicates before sorting by lead, which makes the second overlap check dead (8095,
+  8137).
+- **Blocked pass:** it rounds refined corners through `float` (8266).
+- **`stride == INT_MAX`:** `stride + 1` overflows (916, 2416, 3872). This is UB in theory, but it needs a buffer over
+  32 GB, so treat it as a nit.
+
+One item is overstated: the `grow_quad` divide by zero (4415-4433) shows up when the function is called directly, but the
+public detect path on the same shape returned 0 tags and no NaN reached the output.
 
 ## Fine as is: leave these alone
 
