@@ -120,3 +120,13 @@ def test_gamma_encoded_compact_tags(tag_id: int) -> None:
     frame = cv2.imread(str(Path(__file__).with_name("fixtures") / f"gamma-compact-{tag_id}.png"), cv2.IMREAD_GRAYSCALE)
     hits = NapaDetector(min_tag_px=8, max_hamming=3, camera_gamma=2.2).detect(frame)
     assert [(hit.tag_id, hit.hamming) for hit in hits] == [(tag_id, 0)]
+
+
+def test_gamma_encoded_compact_corners() -> None:
+    # A nine-pixel tag with one-pixel cells, gamma 2.2. Its rim is measured on the linearized copy that decoded it;
+    # the plain fit there lands on the inner edge of the one-pixel border.
+    frame = cv2.imread(str(Path(__file__).with_name("fixtures") / "gamma-compact-283.png"), cv2.IMREAD_GRAYSCALE)
+    expected = np.array([[6.1667, 3.5], [15.1667, 3.5], [15.1667, 12.5], [6.1667, 12.5]])
+    hits = NapaDetector(min_tag_px=8, max_hamming=3, camera_gamma=2.2).detect(frame)
+    assert [hit.tag_id for hit in hits] == [283]
+    assert _worst_corner_error(np.asarray(hits[0].corners, float).reshape(4, 2), expected) < 0.25
