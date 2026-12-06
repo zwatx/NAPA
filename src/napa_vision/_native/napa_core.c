@@ -3370,12 +3370,9 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
     /* Through a known lens the sides are fitted where they are straight: in the plane facing the tag (lens_frame). */
     lens_frame lens_view;
     vec2 plane[4], plane_out[4];
-    /* The frame edge isn't straight in the lens plane, so a tag the frame may cut is fitted in pixels. */
-    int frame_cut = 0;
-    for (int k = 0; k < 4 && frame_sides != NULL && im->lens != NULL; k++) {
-        double fl[4];
-        frame_cut |= frame_side(im, in[k], in[(k + 1) & 3], r_out, &fl[0], &fl[1], &fl[2], &fl[3]);
-    }
+    /* The frame edge isn't straight in the lens plane, so a tag with a side on it (marked by the first fit, which is
+     * always in pixels) is fitted in pixels. */
+    const int frame_cut = frame_sides != NULL && *frame_sides != 0;
     const int use_lens = im->lens != NULL && !outermost && capture == NULL && !frame_cut && lens_frame_init(im->lens, in, &lens_view, plane,
                                                         max_points > 24 ? NAPA_LENS_STRAIGHT_PX : NAPA_LENS_STRAIGHT_COARSE_PX);
     side_samples samples, crossing_samples;

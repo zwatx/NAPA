@@ -552,7 +552,8 @@ def test_split_touching_must_be_a_bool_or_auto() -> None:
 
 
 def _barrel_lens(shape: tuple[int, ...]) -> tuple[np.ndarray, np.ndarray]:
-    """A mild barrel lens: enough bow at the frame edge that the fit would use the lens plane."""
+    """A mild barrel lens, bowed enough at the frame edge that the fit would use the lens plane. The frames aren't
+    rendered through it: it only checks that setting a lens doesn't lose cut tags (test_lens_model measures that)."""
 
     h, w = shape[:2]
     matrix = np.array([[0.9 * w, 0, (w - 1) / 2], [0, 0.9 * w, (h - 1) / 2], [0, 0, 1]])
