@@ -4359,10 +4359,7 @@ typedef struct {
     uint64_t stable_cells; /* preliminary cell signs preserved by sharpening */
     uint64_t uncertain_cells; /* provisional compact measurements with unstable sign or low margin */
     uint64_t provisional_errors; /* corrections needed by the provisional measured word */
-    uint64_t integrated_word; /* preliminary word measured from integrated native cells */
     unsigned all_border_dark : 1, weak_small_border : 1;
-    unsigned integrated_measured : 1; /* the preliminary read measured integrated native cells */
-    unsigned integrated_accepted : 1; /* that word was reported and meets the final bit rules */
     const family_layout *model_family;
 } edge_levels;
 
@@ -7848,19 +7845,12 @@ static int measure_compact_rim(const image_view *im, const vec2 q[4], int contra
     return 1;
 }
 
-static NAPA_NOINLINE int verify_translated_raster(const image_view *im, const vec2 q[4], int contrast) {
-    double x[2], y[2], exterior;
-    compact_step rim[4];
-    int ink, paper;
-    if (!measure_compact_rim(im, q, contrast, x, y, rim, &ink, &paper, &exterior)) return 0;
-    return translated_binary_raster(im, rim, ink, paper - ink);
-}
-
 /* Estimate cell levels from the exterior edge response before the dictionary
  * lookup. Only sample coordinates use the measured rim. The caller retains its
  * fitted quad for refinement and for the reported corners. */
 static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 q[4], double grid[64],
-                                               double threshold, int contrast, double sharpening, int rough) {
+                                               double threshold, int contrast, double sharpening, int rough,
+                                               int cells) {
     double x[2], y[2], exterior;
     compact_step rim[4];
     int ink, paper;
@@ -7870,6 +7860,7 @@ static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 
     const double pitch_x = (rim[1].position - rim[0].position) / 8;
     const double pitch_y = (rim[3].position - rim[2].position) / 8;
     if (translated_binary_raster(im, rim, ink, span)) return COMPACT_GRID_FILTERED_RASTER;
+    if (!cells) return 0;
     /* The reported corners remain those of the fitted quad. After
      * refinement, cells measured from the rim describe that quad only
      * where its corners lie within half a pixel of the rim. */
@@ -8169,80 +8160,6 @@ static int corrections_uncertain(const family_layout *L, const double *grid, dou
     return clearer * denominator >= agreeing * (denominator - 1);
 }
 
-/* A second complete measurement of the payload: its word, threshold and
- * cell levels after and before sharpening. */
-typedef struct {
-    uint64_t word;
-    double threshold, cells[64], plain[64];
-    int grid, differs;
-} compact_read;
-
-static void exchange_compact_read(compact_read *other, double grid[64], double plain[64], double *threshold,
-                                  int *kind, uint64_t *word) {
-    for (int r = 1; r < 7; r++)
-        for (int c = 1; c < 7; c++) {
-            const int k = 8 * r + c;
-            double t = grid[k]; grid[k] = other->cells[k]; other->cells[k] = t;
-            t = plain[k]; plain[k] = other->plain[k]; other->plain[k] = t;
-        }
-    const double t = *threshold; *threshold = other->threshold; other->threshold = t;
-    const int g = *kind; *kind = other->grid; other->grid = g;
-    const uint64_t w = *word; *word = other->word; other->word = w;
-}
-
-/* Measure integrated native cells off decode_sampled_quad's stack. A measured
- * integrated word replaces the fitted samples before one dictionary lookup.
- * On preliminary reads, seed refinement with the nearer word. */
-static NAPA_NOINLINE int lookup_integrated_compact(napa_detector *det, const image_view *im, const vec2 q[4],
-                                                   const napa_params *params, int slack,
-                                                   const edge_levels *early_samples, double rim_threshold,
-                                                   int search_limit, double grid[64], double unsharpened[64],
-                                                   double *thr, int *raster, uint64_t *code, int *hard_distance,
-                                                   int *integrated_out, uint64_t *integrated_word_out,
-                                                   uint64_t *other_word_out) {
-    const family_layout *L = &det->fam;
-    double cells[64];
-    const int optical = read_integrated_cells(im, q, cells, rim_threshold, params->min_contrast,
-                                              params->sharpening_x100 / 100.0, slack);
-    /* The rim fixes most of the integrated measurement. After refinement,
-     * a repeat of a preliminary word that failed the final bit rules adds
-     * no evidence. The fitted samples then provide the independent read. */
-    const int rejected = early_samples != NULL && early_samples->integrated_measured &&
-                         !early_samples->integrated_accepted;
-    const uint64_t word = optical == COMPACT_GRID_INTEGRATED ? sampled_word(L, cells, rim_threshold) : 0;
-    const int repeated = !slack && rejected && optical == COMPACT_GRID_INTEGRATED &&
-        word == early_samples->integrated_word;
-    const int integrated = optical == COMPACT_GRID_INTEGRATED && !repeated;
-    *integrated_out = integrated;
-    *integrated_word_out = integrated ? word : 0;
-    if (!integrated) {
-        *other_word_out = 0;
-        return nearest_code(det, *code, search_limit, hard_distance);
-    }
-    compact_read other;
-    other.word = word;
-    other.threshold = rim_threshold;
-    other.grid = COMPACT_GRID_INTEGRATED;
-    for (int r = 1; r < 7; r++) {
-        memcpy(&other.cells[8 * r + 1], &cells[8 * r + 1], 6 * sizeof(double));
-        memcpy(&other.plain[8 * r + 1], &cells[8 * r + 1], 6 * sizeof(double));
-    }
-    other.differs = word != *code;
-    exchange_compact_read(&other, grid, unsharpened, thr, raster, code);
-    int hard = nearest_code(det, *code, search_limit, hard_distance);
-    /* The preliminary read seeds refinement with the measurement nearer
-     * the code that this one lookup found. */
-    if (slack && other.differs && hard >= 0) {
-        const int distance = napa_popcount64(other.word ^ L->codes[hard]);
-        if (distance < *hard_distance) {
-            exchange_compact_read(&other, grid, unsharpened, thr, raster, code);
-            *hard_distance = distance;
-        }
-    }
-    *other_word_out = other.word;
-    return hard;
-}
-
 /* Decode the tag inside quad q (reordered in place to a consistent winding). `slack` loosens the
  * border and Hamming limits, for a cheap early decode on unrefined corners. Optionally reports each
  * side's border level (side_level), the tag's black and white levels, and its matched code in q's
@@ -8260,8 +8177,6 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         levels->sampled_word = 0;
         levels->stable_cells = 0;
         levels->uncertain_cells = levels->provisional_errors = 0;
-        levels->integrated_measured = levels->integrated_accepted = 0;
-        levels->integrated_word = 0;
     }
     if (signed_area(q) < 0) {
         vec2 t = q[1];
@@ -8353,19 +8268,22 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     const int unresolved = tiny && (oblique || unresolved_area);
     vec2 raster_bounds[4];
     int raster = 0;
-    const double rim_threshold = thr;
     if (tiny && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
         !det->grid_probe && !det->recovery_support)
         raster = read_compact_raster(im, sample_quad, grid, thr, raster_bounds, params->min_contrast);
     const int allow_integrated = raster != COMPACT_GRID_RASTER && native_compact && L->nbits == 36 &&
         params->sharpening_x100 > 0 && !det->grid_probe && !det->recovery_support &&
         !im->lens && !det->has_camera_gamma;
-    if (raster == COMPACT_GRID_UNVERIFIED_RASTER) {
-        /* Between whole pixel pitches, integer cell centres hold only if a
-         * common translation of two levels explains the native pixels. */
-        raster = allow_integrated && verify_translated_raster(im, q, params->min_contrast)
-            ? COMPACT_GRID_FILTERED_RASTER : 0;
-    }
+    /* One rim measurement decides the payload samples before any dictionary
+     * lookup. Between whole pixel pitches, integer cell centres hold only if
+     * a common translation of two levels explains the native pixels. Other
+     * measured rims supply integrated native cells in place of fitted samples. */
+    const int optical = allow_integrated && (raster == COMPACT_GRID_UNVERIFIED_RASTER || allowance != SAMPLE_CENTRED)
+        ? read_integrated_cells(im, q, grid, thr, params->min_contrast, params->sharpening_x100 / 100.0, slack,
+                                allowance != SAMPLE_CENTRED) : 0;
+    if (raster == COMPACT_GRID_UNVERIFIED_RASTER)
+        raster = optical == COMPACT_GRID_FILTERED_RASTER ? COMPACT_GRID_FILTERED_RASTER : 0;
+    if (optical == COMPACT_GRID_INTEGRATED) raster = COMPACT_GRID_INTEGRATED;
     const int calibrated = !raster && !weak && unresolved && !oblique && L->nbits == 36 && prior != NULL &&
                            params->sharpening_x100 > 0 && det->recovery_support == NULL;
     const int provisional = unresolved && !oblique && !raster && !slack && prior && early_samples &&
@@ -8532,14 +8450,8 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     const int rough_limit = compact_rough ? L->recommended_hamming : soft;
     const int limit = (slack ? (rough_limit > soft ? rough_limit : soft) : max_hamming) + slack;
     const int repair = allowance == SAMPLE_PROVISIONAL_REPAIR && !guarded && L->recommended_hamming > max_hamming;
-    int hard_distance = 64, integrated = 0;
-    uint64_t integrated_word = 0, other_word = 0;
-    const int search_limit = repair ? L->recommended_hamming + slack : limit;
-    int hard = allow_integrated && allowance != SAMPLE_CENTRED
-        ? lookup_integrated_compact(det, im, q, params, slack, early_samples, rim_threshold, search_limit,
-                                    grid, unsharpened, &thr, &raster, &code, &hard_distance,
-                                    &integrated, &integrated_word, &other_word)
-        : nearest_code(det, code, search_limit, &hard_distance);
+    int hard_distance = 64;
+    int hard = nearest_code(det, code, repair ? L->recommended_hamming + slack : limit, &hard_distance);
     if (levels != NULL) levels->compact_grid = raster ? raster : aligned ? COMPACT_GRID_SHARED : 0;
     int best = hard_distance;
     int bi = best <= limit ? hard : -1;
@@ -8613,12 +8525,8 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     /* Require more evidence for multiple corrections on estimated cells
      * or centred sides. An earlier independent read of the same word with
      * its own support also supplies that evidence. */
-    const uint64_t other_errors = raster == COMPACT_GRID_INTEGRATED ? other_word ^ L->codes[bi] : 0;
-    const int other_distance = raster == COMPACT_GRID_INTEGRATED ? napa_popcount64(other_errors) : 64;
     const int corroborated = support == SAMPLE_EXACT_SEED ||
-        (support == SAMPLE_SUPPORTED_SEED && allowance != SAMPLE_CENTRED) ||
-        (raster == COMPACT_GRID_INTEGRATED && other_distance <= max_hamming &&
-         (other_distance < 3 || errors_connected(L, other_errors)));
+        (support == SAMPLE_SUPPORTED_SEED && allowance != SAMPLE_CENTRED);
     if (slack == 0 && L->nbits == 36 && best > 1 &&
         (raster == COMPACT_GRID_INTEGRATED || (!raster && (unresolved || allowance == SAMPLE_CENTRED))) &&
         !(corroborated && prior != NULL && *prior == L->codes[bi]) &&
@@ -8669,10 +8577,6 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     double wm = white_n ? white_sum / white_n : 0, bm = black_n ? black_sum / black_n : 0;
     out->decision_margin = (float)(wm < bm ? wm : bm);
     if (levels != NULL && slack) {
-        levels->integrated_measured = integrated;
-        levels->integrated_word = integrated_word;
-        levels->integrated_accepted = raster == COMPACT_GRID_INTEGRATED && best <= max_hamming &&
-            (best < 3 || errors_connected(L, code ^ L->codes[bi]));
         if (best > 0 && L->nbits == 36 && params->min_tag_px < 16 && params->sharpening_x100 > 0) {
             if (best > max_hamming) levels->provisional_errors = code ^ L->codes[bi];
             for (int k = 0; k < 36; k++) {
