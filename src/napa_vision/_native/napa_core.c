@@ -7728,14 +7728,6 @@ typedef struct {
     double weight[COMPACT_SAMPLES][8], cell[6][COMPACT_SAMPLES], quiet[COMPACT_SAMPLES], noise[6];
 } compact_aperture;
 
-/* The measured apertures of both sensor axes, with the ink level, the span
- * to paper and the orientation of the sampling grid on the sensor. */
-typedef struct {
-    compact_aperture cols, rows;
-    double ink, span;
-    int vertical, reverse_x, reverse_y;
-} compact_optics;
-
 static int measure_compact_aperture(compact_step a, compact_step b, compact_aperture *axis) {
     axis->first = (int)ceil(a.position + .5);
     axis->count = (int)floor(b.position - .5) - axis->first + 1;
@@ -7811,37 +7803,6 @@ static int translated_binary_raster(const image_view *im, const compact_step rim
     return 1;
 }
 
-/* Squared error of the native pixels inside the rim against a measured word
- * imaged through the measured apertures. No dictionary word takes part. */
-static NAPA_NOINLINE double integrated_residual(const image_view *im, const family_layout *L,
-                                                const compact_optics *optics, uint64_t word) {
-    uint8_t cells[8][8] = {{0}};
-    for (int k = 0; k < 36; k++) {
-        const int r = L->cell[k] >> 3, c = L->cell[k] & 7;
-        int ix = optics->vertical ? r : c, iy = optics->vertical ? c : r;
-        if (optics->reverse_x) ix = 7 - ix;
-        if (optics->reverse_y) iy = 7 - iy;
-        cells[iy][ix] = word >> (35 - k) & 1;
-    }
-    const compact_aperture *cols = &optics->cols, *rows = &optics->rows;
-    const int mask = im->invert ? 255 : 0;
-    double error = 0;
-    for (int j = 0; j < rows->count; j++) {
-        double profile[8] = {0};
-        for (int a = 1; a < 7; a++)
-            for (int b = 1; b < 7; b++)
-                if (cells[a][b]) profile[b] += rows->weight[j][a];
-        const uint8_t *line = im->p + (size_t)(j + rows->first) * im->stride + cols->first;
-        for (int i = 0; i < cols->count; i++) {
-            double paper = 1 - (1 - rows->quiet[j]) * (1 - cols->quiet[i]);
-            for (int b = 1; b < 7; b++) paper += profile[b] * cols->weight[i][b];
-            const double difference = ((line[i] ^ mask) - optics->ink) / optics->span - paper;
-            error += difference * difference;
-        }
-    }
-    return error;
-}
-
 static int measure_compact_rim(const image_view *im, const vec2 q[4], int contrast,
                                double x[2], double y[2], compact_step rim[4],
                                int *ink_out, int *paper_out, double *exterior_out) {
@@ -7899,8 +7860,7 @@ static NAPA_NOINLINE int verify_translated_raster(const image_view *im, const ve
  * lookup. Only sample coordinates use the measured rim. The caller retains its
  * fitted quad for refinement and for the reported corners. */
 static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 q[4], double grid[64],
-                                               double threshold, int contrast, double sharpening, int rough,
-                                               compact_optics *optics) {
+                                               double threshold, int contrast, double sharpening, int rough) {
     double x[2], y[2], exterior;
     compact_step rim[4];
     int ink, paper;
@@ -7918,10 +7878,11 @@ static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 
         const double rim_y = q[i].y < .5 * (y[0] + y[1]) ? rim[2].position : rim[3].position;
         if (fabs(q[i].x - rim_x) > .5 || fabs(q[i].y - rim_y) > .5) return 0;
     }
-    if (!measure_compact_aperture(rim[0], rim[1], &optics->cols) ||
-        !measure_compact_aperture(rim[2], rim[3], &optics->rows))
+    compact_aperture col_aperture, row_aperture;
+    if (!measure_compact_aperture(rim[0], rim[1], &col_aperture) ||
+        !measure_compact_aperture(rim[2], rim[3], &row_aperture))
         return 0;
-    const compact_aperture *cols = &optics->cols, *rows = &optics->rows;
+    const compact_aperture *cols = &col_aperture, *rows = &row_aperture;
     double column_levels[COMPACT_SAMPLES][6] = {{0}};
     for (int j = 0; j < rows->count; j++)
         for (int i = 0; i < cols->count; i++) {
@@ -7932,8 +7893,6 @@ static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 
     const int vertical = fabs(q[1].y - q[0].y) > fabs(q[1].x - q[0].x);
     const int reverse_x = (vertical ? q[3].x : q[1].x) < q[0].x;
     const int reverse_y = (vertical ? q[1].y : q[3].y) < q[0].y;
-    optics->ink = ink, optics->span = span;
-    optics->vertical = vertical, optics->reverse_x = reverse_x, optics->reverse_y = reverse_y;
     double measured[64], deviation = 0;
     for (int r = 1; r < 7; r++)
         for (int c = 1; c < 7; c++) {
@@ -8231,9 +8190,9 @@ static void exchange_compact_read(compact_read *other, double grid[64], double p
     const uint64_t w = *word; *word = other->word; other->word = w;
 }
 
-/* Measure integrated native cells off decode_sampled_quad's stack, pick
- * between the two measured words by aperture residual before one dictionary
- * lookup, and on preliminary reads seed refinement with the nearer word. */
+/* Measure integrated native cells off decode_sampled_quad's stack. A measured
+ * integrated word replaces the fitted samples before one dictionary lookup.
+ * On preliminary reads, seed refinement with the nearer word. */
 static NAPA_NOINLINE int lookup_integrated_compact(napa_detector *det, const image_view *im, const vec2 q[4],
                                                    const napa_params *params, int slack,
                                                    const edge_levels *early_samples, double rim_threshold,
@@ -8243,9 +8202,8 @@ static NAPA_NOINLINE int lookup_integrated_compact(napa_detector *det, const ima
                                                    uint64_t *other_word_out) {
     const family_layout *L = &det->fam;
     double cells[64];
-    compact_optics optics;
     const int optical = read_integrated_cells(im, q, cells, rim_threshold, params->min_contrast,
-                                              params->sharpening_x100 / 100.0, slack, &optics);
+                                              params->sharpening_x100 / 100.0, slack);
     /* The rim fixes most of the integrated measurement. After refinement,
      * a repeat of a preliminary word that failed the final bit rules adds
      * no evidence. The fitted samples then provide the independent read. */
@@ -8270,9 +8228,7 @@ static NAPA_NOINLINE int lookup_integrated_compact(napa_detector *det, const ima
         memcpy(&other.plain[8 * r + 1], &cells[8 * r + 1], 6 * sizeof(double));
     }
     other.differs = word != *code;
-    if (!other.differs || integrated_residual(im, L, &optics, word) <=
-                          integrated_residual(im, L, &optics, *code))
-        exchange_compact_read(&other, grid, unsharpened, thr, raster, code);
+    exchange_compact_read(&other, grid, unsharpened, thr, raster, code);
     int hard = nearest_code(det, *code, search_limit, hard_distance);
     /* The preliminary read seeds refinement with the measurement nearer
      * the code that this one lookup found. */
