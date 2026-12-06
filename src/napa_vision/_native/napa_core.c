@@ -1234,8 +1234,14 @@ static inline __m128i sse2_select(__m128i mask, __m128i a, __m128i b) {
     return _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b));
 }
 
-/* sample_bilinear at two points at once: the scalar operation order and NaN-safe clamps, so the same values. */
-static inline __m128d sample_bilinear_pair(const image_view *im, __m128d x, __m128d y) {
+typedef struct {
+    const uint8_t *pa, *pb;
+    __m128d fx, fy;
+} sse2_bilinear_pair;
+
+/* Separate clamping and address calculation from pixel loads so batched calls
+ * overlap divisions and memory reads. Uses the scalar NaN-safe clamp order. */
+static inline sse2_bilinear_pair prepare_bilinear_pair_sse2(const image_view *im, __m128d x, __m128d y) {
     const uint8_t *img = im->p;
     const int stride = im->stride;
     const __m128d zero = _mm_setzero_pd(), xmax = _mm_set1_pd(im->w - 1.001), ymax = _mm_set1_pd(im->h - 1.001);
@@ -1243,21 +1249,36 @@ static inline __m128d sample_bilinear_pair(const image_view *im, __m128d x, __m1
     x = _mm_min_pd(_mm_max_pd(x, zero), xmax);
     y = _mm_min_pd(_mm_max_pd(y, zero), ymax);
     __m128i xi = _mm_cvttpd_epi32(x), yi = _mm_cvttpd_epi32(y);
+#if defined(__x86_64__) || defined(_M_X64)
+    const uint64_t x64 = (uint64_t)_mm_cvtsi128_si64(xi), y64 = (uint64_t)_mm_cvtsi128_si64(yi);
+    const uint8_t *pa = img + (size_t)(uint32_t)y64 * stride + (uint32_t)x64;
+    const uint8_t *pb = img + (size_t)(uint32_t)(y64 >> 32) * stride + (uint32_t)(x64 >> 32);
+#else
     const uint8_t *pa = img + (size_t)_mm_cvtsi128_si32(yi) * stride + _mm_cvtsi128_si32(xi);
     const uint8_t *pb = img + (size_t)_mm_cvtsi128_si32(_mm_srli_si128(yi, 4)) * stride +
                         _mm_cvtsi128_si32(_mm_srli_si128(xi, 4));
+#endif
+    sse2_bilinear_pair pair = {pa, pb, _mm_sub_pd(x, _mm_cvtepi32_pd(xi)), _mm_sub_pd(y, _mm_cvtepi32_pd(yi))};
+    return pair;
+}
+
+static inline __m128d read_bilinear_pair_sse2(int stride, sse2_bilinear_pair pair) {
     uint16_t ta, tb, ba, bb;
-    memcpy(&ta, pa, 2), memcpy(&tb, pb, 2);
-    memcpy(&ba, pa + stride, 2), memcpy(&bb, pb + stride, 2);
+    memcpy(&ta, pair.pa, 2), memcpy(&tb, pair.pb, 2);
+    memcpy(&ba, pair.pa + stride, 2), memcpy(&bb, pair.pb + stride, 2);
+#if defined(__x86_64__) || defined(_M_X64)
+    const __m128i pixels = _mm_unpacklo_epi64(
+        _mm_cvtsi64_si128((int64_t)((uint64_t)ta | ((uint64_t)tb << 32))),
+        _mm_cvtsi64_si128((int64_t)((uint64_t)ba | ((uint64_t)bb << 32))));
+#else
     const __m128i pixels = _mm_setr_epi32(ta, tb, ba, bb);
+#endif
     const __m128i left = _mm_and_si128(pixels, _mm_set1_epi32(255));
     const __m128i delta = _mm_sub_epi32(_mm_srli_epi32(pixels, 8), left);
     __m128d p0 = _mm_cvtepi32_pd(left), p2 = _mm_cvtepi32_pd(_mm_srli_si128(left, 8));
     __m128d d01 = _mm_cvtepi32_pd(delta), d23 = _mm_cvtepi32_pd(_mm_srli_si128(delta, 8));
-    __m128d fx = _mm_sub_pd(x, _mm_cvtepi32_pd(xi)), fy = _mm_sub_pd(y, _mm_cvtepi32_pd(yi));
-    __m128d a = _mm_add_pd(p0, _mm_mul_pd(d01, fx)), b = _mm_add_pd(p2, _mm_mul_pd(d23, fx));
-    __m128d val = _mm_add_pd(a, _mm_mul_pd(_mm_sub_pd(b, a), fy));
-    return im->invert ? _mm_sub_pd(_mm_set1_pd(255.0), val) : val;
+    __m128d a = _mm_add_pd(p0, _mm_mul_pd(d01, pair.fx)), b = _mm_add_pd(p2, _mm_mul_pd(d23, pair.fx));
+    return _mm_add_pd(a, _mm_mul_pd(_mm_sub_pd(b, a), pair.fy));
 }
 #elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
 /* Separating the clamp and address calculation lets projected samples finish their
@@ -1324,7 +1345,24 @@ static inline float64x2_t sample_bilinear_pair(const image_view *im, float64x2_t
 static void sample_at(const image_view *im, const double *x, const double *y, int n, double *out) {
     int i = 0;
 #ifdef NAPA_SSE2
-    for (; i + 2 <= n; i += 2) _mm_storeu_pd(out + i, sample_bilinear_pair(im, _mm_loadu_pd(x + i), _mm_loadu_pd(y + i)));
+    const int stride = im->stride, invert = im->invert;
+    enum { SSE2_SAT_BATCH = 16 };
+    while (n - i >= 2) {
+        sse2_bilinear_pair samples[SSE2_SAT_BATCH];
+        int pairs = (n - i) / 2;
+        if (pairs > SSE2_SAT_BATCH) pairs = SSE2_SAT_BATCH;
+        for (int j = 0; j < pairs; j++)
+            samples[j] = prepare_bilinear_pair_sse2(im, _mm_loadu_pd(x + i + 2 * j), _mm_loadu_pd(y + i + 2 * j));
+        if (!invert) {
+            for (int j = 0; j < pairs; j++)
+                _mm_storeu_pd(out + i + 2 * j, read_bilinear_pair_sse2(stride, samples[j]));
+        } else {
+            const __m128d c255 = _mm_set1_pd(255.0);
+            for (int j = 0; j < pairs; j++)
+                _mm_storeu_pd(out + i + 2 * j, _mm_sub_pd(c255, read_bilinear_pair_sse2(stride, samples[j])));
+        }
+        i += 2 * pairs;
+    }
 #elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
     for (; i + 2 <= n; i += 2) vst1q_f64(out + i, sample_bilinear_pair(im, vld1q_f64(x + i), vld1q_f64(y + i)));
 #endif
@@ -6272,18 +6310,35 @@ static void sample_points_impl(const image_view *im, const double H[9], const do
     const __m128d h0 = _mm_set1_pd(H[0]), h1 = _mm_set1_pd(H[1]), h2 = _mm_set1_pd(H[2]), h3 = _mm_set1_pd(H[3]);
     const __m128d h4 = _mm_set1_pd(H[4]), h5 = _mm_set1_pd(H[5]), h6 = _mm_set1_pd(H[6]), h7 = _mm_set1_pd(H[7]);
     const __m128d h8 = _mm_set1_pd(H[8]), one = _mm_set1_pd(1.0);
-    for (; i + 2 <= n; i += 2) {
-        __m128d U = _mm_loadu_pd(u + i), V = _mm_loadu_pd(v + i);
-        __m128d iz = _mm_div_pd(one, _mm_add_pd(_mm_add_pd(_mm_mul_pd(h6, U), _mm_mul_pd(h7, V)), h8));
-        __m128d x = _mm_mul_pd(_mm_add_pd(_mm_add_pd(_mm_mul_pd(h0, U), _mm_mul_pd(h1, V)), h2), iz);
-        __m128d y = _mm_mul_pd(_mm_add_pd(_mm_add_pd(_mm_mul_pd(h3, U), _mm_mul_pd(h4, V)), h5), iz);
-        if (rawcoords) {
-            rawcoords[i].x = _mm_cvtsd_f64(x);
-            rawcoords[i].y = _mm_cvtsd_f64(y);
-            rawcoords[i + 1].x = _mm_cvtsd_f64(_mm_unpackhi_pd(x, x));
-            rawcoords[i + 1].y = _mm_cvtsd_f64(_mm_unpackhi_pd(y, y));
+    const int stride = im->stride, invert = im->invert;
+    enum { SSE2_BATCH_PAIRS = 16 };
+    while (n - i >= 2) {
+        sse2_bilinear_pair samples[SSE2_BATCH_PAIRS];
+        int pairs = (n - i) / 2;
+        if (pairs > SSE2_BATCH_PAIRS) pairs = SSE2_BATCH_PAIRS;
+        for (int j = 0; j < pairs; j++) {
+            const int k = i + 2 * j;
+            __m128d U = _mm_loadu_pd(u + k), V = _mm_loadu_pd(v + k);
+            __m128d iz = _mm_div_pd(one, _mm_add_pd(_mm_add_pd(_mm_mul_pd(h6, U), _mm_mul_pd(h7, V)), h8));
+            __m128d x = _mm_mul_pd(_mm_add_pd(_mm_add_pd(_mm_mul_pd(h0, U), _mm_mul_pd(h1, V)), h2), iz);
+            __m128d y = _mm_mul_pd(_mm_add_pd(_mm_add_pd(_mm_mul_pd(h3, U), _mm_mul_pd(h4, V)), h5), iz);
+            if (rawcoords) {
+                rawcoords[k].x = _mm_cvtsd_f64(x);
+                rawcoords[k].y = _mm_cvtsd_f64(y);
+                rawcoords[k + 1].x = _mm_cvtsd_f64(_mm_unpackhi_pd(x, x));
+                rawcoords[k + 1].y = _mm_cvtsd_f64(_mm_unpackhi_pd(y, y));
+            }
+            samples[j] = prepare_bilinear_pair_sse2(im, x, y);
         }
-        _mm_storeu_pd(out + i, sample_bilinear_pair(im, x, y));
+        if (!invert) {
+            for (int j = 0; j < pairs; j++)
+                _mm_storeu_pd(out + i + 2 * j, read_bilinear_pair_sse2(stride, samples[j]));
+        } else {
+            const __m128d c255 = _mm_set1_pd(255.0);
+            for (int j = 0; j < pairs; j++)
+                _mm_storeu_pd(out + i + 2 * j, _mm_sub_pd(c255, read_bilinear_pair_sse2(stride, samples[j])));
+        }
+        i += 2 * pairs;
     }
 #elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
     const float64x2_t h0 = vdupq_n_f64(H[0]), h1 = vdupq_n_f64(H[1]), h2 = vdupq_n_f64(H[2]), h3 = vdupq_n_f64(H[3]);
