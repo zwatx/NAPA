@@ -7773,9 +7773,10 @@ static int measure_compact_step(const image_view *im, int vertical, int center, 
     /* On a straight rim, the adjacent payload can brighten the same locations
      * in the edge profile. Measure the remaining variation along the edge. */
     double sx = 0, sy = 0, sxx = 0, sxy = 0, inner[COMPACT_SAMPLES], edge[COMPACT_SAMPLES];
+    const double per_span = 1 / span;
     for (int i = 0; i < count; i++) {
-        const double x = inner[i] = (strips[peak + 1][i] - ink) / span;
-        const double y = edge[i] = (strips[peak][i] - ink) / span;
+        const double x = inner[i] = (strips[peak + 1][i] - ink) * per_span;
+        const double y = edge[i] = (strips[peak][i] - ink) * per_span;
         sx += x; sy += y; sxx += x * x; sxy += x * y;
     }
     const double denominator = count * sxx - sx * sx;
@@ -7918,14 +7919,18 @@ static int select_compact_frame(const image_view *im, const vec2 q[4], int contr
 
 static int measure_compact_rim(const image_view *im, const compact_frame *frame, compact_step rim[4],
                                int *ink_out, int *paper_out, double *exterior_out) {
-    const int mask = im->invert ? 255 : 0;
-    int ink = 255, paper = 0;
-    for (int j = frame->box[2]; j <= frame->box[3]; j++)
-        for (int i = frame->box[0]; i <= frame->box[1]; i++) {
-            const int value = im->p[(size_t)j * im->stride + i] ^ mask;
-            if (value < ink) ink = value;
-            if (value > paper) paper = value;
+    const uint8_t mask = im->invert ? 255 : 0;
+    const int width = frame->box[1] - frame->box[0] + 1;
+    uint8_t darkest = 255, lightest = 0;
+    for (int j = frame->box[2]; j <= frame->box[3]; j++) {
+        const uint8_t *row = im->p + (size_t)j * im->stride + frame->box[0];
+        for (int i = 0; i < width; i++) {
+            const uint8_t value = row[i] ^ mask;
+            if (value < darkest) darkest = value;
+            if (value > lightest) lightest = value;
         }
+    }
+    const int ink = darkest, paper = lightest;
     const double span = paper - ink;
     if (span < frame->contrast || span == 0) return 0;
     if (!measure_compact_step(im, 1, frame->centre[0], frame->first[0], frame->last[0], 1, ink, span, &rim[0]) ||
@@ -8018,6 +8023,14 @@ static NAPA_NOINLINE void measure_compact_cells(const image_view *im, compact_ce
         }
     }
     const int vertical = frame->order >> 1 & 1, reverse_x = frame->order >> 2 & 1, reverse_y = frame->order >> 3 & 1;
+    /* The inverse of each axis amplifies independent sensor noise by the
+     * square root of its diagonal. */
+    double col_gain[6], row_gain[6];
+    for (int k = 0; k < 6; k++) {
+        col_gain[k] = 1 / sqrt(cols->inverse[k][k]);
+        row_gain[k] = 1 / sqrt(rows->inverse[k][k]);
+    }
+    const double per_span = 1 / span;
     double deviation = 0;
     for (int r = 1; r < 7; r++)
         for (int c = 1; c < 7; c++) {
@@ -8028,15 +8041,15 @@ static NAPA_NOINLINE void measure_compact_cells(const image_view *im, compact_ce
             for (int n = 0; n < 6; n++) level += rows->inverse[iy - 1][n] * weighted[n][ix - 1];
             /* Bound the high-frequency correction by the inverse filter's
              * noise gain, using the local interpolant as the reference. */
-            const double noise = cols->inverse[ix - 1][ix - 1] * rows->inverse[iy - 1][iy - 1];
-            if (noise > 1) {
+            const double gain = col_gain[ix - 1] * row_gain[iy - 1];
+            if (gain < 1) {
                 const vec2 p = {rim[0].position + (ix + .5) * pitch_x, rim[2].position + (iy + .5) * pitch_y};
                 const double local = sample_tiny_cell(im, p, frame->sharpening / 100.0) - ink;
-                level = local + (level - local) / sqrt(noise);
+                level = local + (level - local) * gain;
             }
             const float above = (float)(level - .5 * span);
             m->measured[6 * (r - 1) + c - 1] = above;
-            const double fraction = above / span + .5;
+            const double fraction = above * per_span + .5;
             deviation += fabs(fraction - (fraction > .5));
         }
     /* A narrow quiet strip may attenuate the local estimate of paper. */
