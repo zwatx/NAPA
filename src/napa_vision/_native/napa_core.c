@@ -8066,10 +8066,21 @@ static NAPA_NOINLINE void measure_compact_cells(const image_view *im, compact_ce
     m->mixture = 2;
 }
 
+/* Whether every corner of the quad lies within half a pixel of the measured
+ * rim: both then round to the same native pixels. */
+static int on_compact_rim(const compact_cells *m, const vec2 q[4]) {
+    vec2 corner[4];
+    compact_rim_corners(m, corner);
+    for (int i = 0; i < 4; i++)
+        if (fabs(q[i].x - corner[i].x) > .5 || fabs(q[i].y - corner[i].y) > .5) return 0;
+    return 1;
+}
+
 /* Read integrated native cells before the dictionary lookup. Only sample
  * coordinates use the measured rim. The caller retains its fitted quad for
  * refinement and for the reported corners. An earlier measurement of the
- * same native pixels is reused: `early` is read only. */
+ * same print is reused: one that selected the same native pixels, or whose
+ * rim the final quad lies on in the same reading order. `early` is read only. */
 static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 q[4], double grid[64],
                                                double threshold, int contrast, int sharpening, int rough,
                                                int cells, const compact_cells *early, compact_cells *measurement) {
@@ -8081,7 +8092,8 @@ static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 
     compact_step rim[4];
     double exterior = 0;
     const int reused = early != NULL && early->rim && (early->cells || !cells) &&
-                       memcmp(&early->frame, &frame, sizeof frame) == 0;
+                       memcmp(&early->frame, &frame, offsetof(compact_frame, centre)) == 0 &&
+                       (memcmp(&early->frame, &frame, sizeof frame) == 0 || (!rough && on_compact_rim(early, q)));
     if (!reused) {
         measure_compact_edges(im, &frame, fresh, rim, &exterior);
         m = fresh;
@@ -8092,11 +8104,10 @@ static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 
     if (m->rim != COMPACT_GRID_INTEGRATED || !cells) return 0;
     /* The reported corners remain those of the fitted quad. After
      * refinement, cells measured from the rim describe that quad only
-     * where its corners lie within half a pixel of the rim. */
+     * where it lies on the rim. */
+    if (!rough && !on_compact_rim(m, q)) return 0;
     vec2 corner[4];
     compact_rim_corners(m, corner);
-    for (int i = 0; i < 4 && !rough; i++)
-        if (fabs(q[i].x - corner[i].x) > .5 || fabs(q[i].y - corner[i].y) > .5) return 0;
     if (!reused) measure_compact_cells(im, fresh, rim, exterior, threshold, q);
     if (m->cells != 2) return 0;
     const float *above = m->measured;
