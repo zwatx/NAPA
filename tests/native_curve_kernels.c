@@ -53,6 +53,16 @@ static void check_initial_plateau_peak(void) {
     for (int i = 0; i < 11; i++) p[i] = i == 10 ? 100 : 140;
     assert(check_profile_against_residuals(p, 10 * unit, &split) == 9 && split == 10);
 
+    /* Only splits 3 and 10 have positive drops. Their squared scores round
+     * to the same double, so split 3 must win even if split 10 is tried first. */
+    uint32_t tied[11];
+    for (int i = 0; i < 11; i++) tied[i] = UINT32_C(1) << 31;
+    tied[2] += 206230862;
+    tied[3] -= 206230862;
+    tied[9] += 133121449;
+    tied[10] -= 133121449;
+    assert(initial_plateau_peak(tied, 11, 0) == 2);
+
     /* Equality passes; one fixed-point unit above the measured step does not. */
     for (int i = 0; i < 11; i++) p[i] = i < 6 ? 140 : 100;
     assert(check_profile_against_residuals(p, 40 * unit, &split) == 5 && split == 6);

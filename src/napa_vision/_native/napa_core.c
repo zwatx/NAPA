@@ -5243,17 +5243,27 @@ static int observed_profile_edge(const image_view *im, const uint32_t *prof, int
  * gradient-strength gate applies to the fitted amplitude too. The original
  * gradient-lobe centroid still supplies the subpixel location. */
 static int initial_plateau_peak(const uint32_t *prof, int K, double min_drop) {
-    int64_t total = 0, left = 0;
+    int64_t total = 0, left = 0, right = 0;
     for (int j = 0; j < K; j++) total += prof[j];
     double best_score = 0;
     int split = -1;
-    for (int j = 1; j < K; j++) {
+    /* Splits j and K-j have the same divisor. Only the larger positive drop
+     * can win, with the earlier split winning ties. At eleven 8.24 samples
+     * these integer drops are below 2^40, so distinct positive drops still
+     * have distinct squared scores when divided by the same product. */
+    for (int j = 1; j <= K / 2; j++) {
         left += prof[j - 1];
-        double product = j * (K - j);
-        double drop = (double)(left * K - total * j);
+        right += prof[K - j];
+        const int64_t a = left * K - total * j, b = total * j - right * K;
+        const int at = a >= b ? j : K - j;
+        const double drop = (double)(a >= b ? a : b);
+        const double product = j * (K - j);
         if (drop <= 0 || drop < min_drop * product) continue;
-        double score = drop * drop / product;
-        if (score > best_score) best_score = score, split = j;
+        const double score = drop * drop / product;
+        if (score > best_score || (score == best_score && at < split)) {
+            best_score = score;
+            split = at;
+        }
     }
     if (split < 0) return -1;
     int peak = split - 1;
