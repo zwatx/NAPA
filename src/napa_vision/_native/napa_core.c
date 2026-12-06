@@ -9399,30 +9399,41 @@ static inline void update_extrema(component *c, int y, int lx, int rx, int ly, i
     }
 #elif defined(NAPA_SSE2)
     /* Keep (x,y) together: pmaddwd projects four coordinate differences
-     * directly onto their directions. Subtract before projecting, so large
-     * absolute coordinates are safe (level coordinates are below NAPA_MAX_SIDE). */
+     * directly onto their directions. comp_dirs signs are constant per group:
+     * 0..3 all dx>0, 4..7 and 8..11 all dx<=0, 12..15 only lane 0 has dx<=0. */
     if (!aspect) {
         const __m128i zero = _mm_setzero_si128();
         const __m128i left = _mm_set1_epi32((int)((uint32_t)y << 16 | (uint16_t)lx));
         const __m128i right = _mm_set1_epi32((int)((uint32_t)y << 16 | (uint16_t)rx));
-        const __m128i left2 = _mm_set1_epi32((int)((uint32_t)ly << 16 | (uint16_t)lx2));
-        const __m128i right2 = _mm_set1_epi32((int)((uint32_t)ly << 16 | (uint16_t)rx2));
-        for (int k = 0; k < 16; k += 4) {
-            const __m128i dir = _mm_loadu_si128((const __m128i *)&comp_dirs[k][0]);
-            const __m128i positive = _mm_cmpgt_epi32(_mm_slli_epi32(dir, 16), zero);
-            __m128i pt = sse2_select(positive, right, left);
-            if (ly != y) {
-                const __m128i bot = sse2_select(positive, right2, left2);
-                const __m128i gain = _mm_madd_epi16(_mm_sub_epi16(bot, pt), dir);
-                pt = sse2_select(_mm_cmpgt_epi32(gain, zero), bot, pt);
-            }
-            if (c->has_extrema) {
-                const __m128i old = _mm_loadu_si128((const __m128i *)&c->ext[k][0]);
-                const __m128i gain = _mm_madd_epi16(_mm_sub_epi16(pt, old), dir);
-                pt = sse2_select(_mm_cmpgt_epi32(gain, zero), pt, old);
-            }
-            _mm_storeu_si128((__m128i *)&c->ext[k][0], pt);
+        const __m128i d0 = _mm_loadu_si128((const __m128i *)&comp_dirs[0][0]);
+        const __m128i d1 = _mm_loadu_si128((const __m128i *)&comp_dirs[4][0]);
+        const __m128i d2 = _mm_loadu_si128((const __m128i *)&comp_dirs[8][0]);
+        const __m128i d3 = _mm_loadu_si128((const __m128i *)&comp_dirs[12][0]);
+        __m128i p0 = right, p1 = left, p2 = left;
+        __m128i p3 = _mm_unpacklo_epi64(_mm_unpacklo_epi32(left, right), right);
+        if (ly != y) {
+            const __m128i left2 = _mm_set1_epi32((int)((uint32_t)ly << 16 | (uint16_t)lx2));
+            const __m128i right2 = _mm_set1_epi32((int)((uint32_t)ly << 16 | (uint16_t)rx2));
+            const __m128i b3 = _mm_unpacklo_epi64(_mm_unpacklo_epi32(left2, right2), right2);
+            p0 = sse2_select(_mm_cmpgt_epi32(_mm_madd_epi16(_mm_sub_epi16(right2, p0), d0), zero), right2, p0);
+            p1 = sse2_select(_mm_cmpgt_epi32(_mm_madd_epi16(_mm_sub_epi16(left2, p1), d1), zero), left2, p1);
+            p2 = sse2_select(_mm_cmpgt_epi32(_mm_madd_epi16(_mm_sub_epi16(left2, p2), d2), zero), left2, p2);
+            p3 = sse2_select(_mm_cmpgt_epi32(_mm_madd_epi16(_mm_sub_epi16(b3, p3), d3), zero), b3, p3);
         }
+        if (c->has_extrema) {
+            const __m128i o0 = _mm_loadu_si128((const __m128i *)&c->ext[0][0]);
+            const __m128i o1 = _mm_loadu_si128((const __m128i *)&c->ext[4][0]);
+            const __m128i o2 = _mm_loadu_si128((const __m128i *)&c->ext[8][0]);
+            const __m128i o3 = _mm_loadu_si128((const __m128i *)&c->ext[12][0]);
+            p0 = sse2_select(_mm_cmpgt_epi32(_mm_madd_epi16(_mm_sub_epi16(p0, o0), d0), zero), p0, o0);
+            p1 = sse2_select(_mm_cmpgt_epi32(_mm_madd_epi16(_mm_sub_epi16(p1, o1), d1), zero), p1, o1);
+            p2 = sse2_select(_mm_cmpgt_epi32(_mm_madd_epi16(_mm_sub_epi16(p2, o2), d2), zero), p2, o2);
+            p3 = sse2_select(_mm_cmpgt_epi32(_mm_madd_epi16(_mm_sub_epi16(p3, o3), d3), zero), p3, o3);
+        }
+        _mm_storeu_si128((__m128i *)&c->ext[0][0], p0);
+        _mm_storeu_si128((__m128i *)&c->ext[4][0], p1);
+        _mm_storeu_si128((__m128i *)&c->ext[8][0], p2);
+        _mm_storeu_si128((__m128i *)&c->ext[12][0], p3);
         c->has_extrema = 1;
         return;
     }
@@ -9472,12 +9483,32 @@ static int last_bit(const uint64_t *b, int x) {
 }
 
 /* Samples x0..x1 dark in both rows a and b. */
+#ifdef NAPA_SSE2
+static NAPA_FORCE_INLINE int bits_count_both_impl(const uint64_t *a, const uint64_t *b, int x0, int x1, const int hw) {
+    int high = x1 - (x0 & ~7);
+    if (high < 64) {
+        uint64_t va, vb;
+        memcpy(&va, (const uint8_t *)a + (x0 >> 3), sizeof va);
+        memcpy(&vb, (const uint8_t *)b + (x0 >> 3), sizeof vb);
+        uint64_t v = ((va & vb) << (63 - high)) >> (63 - (x1 - x0));
+        return INDEX_POPCOUNT(hw, v);
+    }
+    int w = x0 >> 6, last = x1 >> 6, count = 0;
+    uint64_t v = a[w] & b[w] & (~(uint64_t)0 << (x0 & 63));
+    for (; w < last; w++, v = a[w] & b[w]) count += INDEX_POPCOUNT(hw, v);
+    return count + INDEX_POPCOUNT(hw, v & (~(uint64_t)0 >> (63 - (x1 & 63))));
+}
+static int bits_count_both(const uint64_t *a, const uint64_t *b, int x0, int x1) {
+    return bits_count_both_impl(a, b, x0, x1, 0);
+}
+#else
 static int bits_count_both(const uint64_t *a, const uint64_t *b, int x0, int x1) {
     int w = x0 >> 6, last = x1 >> 6, count = 0;
     uint64_t v = a[w] & b[w] & (~(uint64_t)0 << (x0 & 63));
     for (; w < last; w++, v = a[w] & b[w]) count += napa_popcount64(v);
     return count + napa_popcount64(v & (~(uint64_t)0 >> (63 - (x1 & 63))));
 }
+#endif
 
 /* Both rows of a pair, y (x0t..x1t) and y + 1 (x0b..x1b), in one update: comp_flush_row on the top row, then on
  * the bottom row. Per direction the bottom row's value replaces the top row's only when strictly greater, so the
@@ -9869,6 +9900,105 @@ static int noise_spread(const uint32_t hist[64], uint32_t n) {
 }
 
 /* out[i] = min(|row[2i + 1] - row[2i]|, 63) for i < n: neighbouring-sample differences, 16 at a time. */
+#ifdef NAPA_SSSE3_DISPATCH
+__attribute__((target("popcnt"))) static NAPA_NOINLINE void comp_add_pair_runs_popcnt(
+    component *cands, const napa_run *R, const int32_t *list, int nl, const uint64_t *bits, int stride) {
+    for (int k = 0; k < nl; k++) {
+        component *c = &cands[list[2 * k + 1]];
+        const napa_run *r = &R[list[2 * k]];
+        const int pair_y = r->y & ~1;
+        if (c->count == 0 || c->work.rows.pair_y == -2) {
+            const int first_y = r->y + (r->rows == 2);
+            const int expected_y = c->count ? c->work.rows.y + 1 : c->miny;
+            if (first_y == expected_y && r->x0 == c->minx && r->x1 == c->maxx) {
+                const int width = r->x1 - r->x0 + 1;
+                const uint64_t *top = bits + (size_t)r->y * stride;
+                if (r->rows != 3 || bits_count_both_impl(top, top + stride, r->x0, r->x1, 1) == width) {
+                    c->count += r->rows == 3 ? 2 * width : width;
+                    c->work.rows.y = first_y + (r->rows == 3);
+                    c->work.rows.pair_y = -2;
+                    continue;
+                }
+            }
+        }
+        if (pair_y != c->work.rows.pair_y) {
+            comp_flush_pair(c, bits, stride);
+            c->work.rows.pair_y = pair_y, c->work.rows.top_x0 = c->work.rows.bot_x0 = -1;
+        }
+        if (r->rows == 3) {
+            const uint64_t *t = bits + (size_t)r->y * stride, *b = t + stride;
+            c->count += r->x1 - r->x0 + 1 + bits_count_both_impl(t, b, r->x0, r->x1, 1);
+            if (c->work.rows.top_x0 < 0) c->work.rows.top_x0 = first_bit(t, r->x0);
+            c->work.rows.top_x1 = -r->x1 - 1;
+            if (c->work.rows.bot_x0 < 0) c->work.rows.bot_x0 = first_bit(b, r->x0);
+            c->work.rows.bot_x1 = -r->x1 - 1;
+            continue;
+        }
+        c->count += r->x1 - r->x0 + 1;
+        if (!(r->y & 1) && r->rows == 1) {
+            if (c->work.rows.top_x0 < 0) c->work.rows.top_x0 = r->x0;
+            c->work.rows.top_x1 = r->x1;
+        } else if (c->work.rows.bot_x0 < 0) {
+            c->work.rows.bot_x0 = r->x0, c->work.rows.bot_x1 = r->x1;
+        } else {
+            if (r->x0 < c->work.rows.bot_x0) c->work.rows.bot_x0 = r->x0;
+            const int end = c->work.rows.bot_x1;
+            const int prev_x1 = end >= 0 ? end : -end - 1;
+            if (r->x1 > prev_x1) c->work.rows.bot_x1 = r->x1;
+        }
+    }
+}
+#if !defined(_MSC_VER)
+__attribute__((target("popcnt,bmi2"))) static NAPA_NOINLINE void comp_add_pair_runs_bmi2(
+    component *cands, const napa_run *R, const int32_t *list, int nl, const uint64_t *bits, int stride) {
+    for (int k = 0; k < nl; k++) {
+        component *c = &cands[list[2 * k + 1]];
+        const napa_run *r = &R[list[2 * k]];
+        const int pair_y = r->y & ~1;
+        if (c->count == 0 || c->work.rows.pair_y == -2) {
+            const int first_y = r->y + (r->rows == 2);
+            const int expected_y = c->count ? c->work.rows.y + 1 : c->miny;
+            if (first_y == expected_y && r->x0 == c->minx && r->x1 == c->maxx) {
+                const int width = r->x1 - r->x0 + 1;
+                const uint64_t *top = bits + (size_t)r->y * stride;
+                if (r->rows != 3 || bits_count_both_impl(top, top + stride, r->x0, r->x1, 1) == width) {
+                    c->count += r->rows == 3 ? 2 * width : width;
+                    c->work.rows.y = first_y + (r->rows == 3);
+                    c->work.rows.pair_y = -2;
+                    continue;
+                }
+            }
+        }
+        if (pair_y != c->work.rows.pair_y) {
+            comp_flush_pair(c, bits, stride);
+            c->work.rows.pair_y = pair_y, c->work.rows.top_x0 = c->work.rows.bot_x0 = -1;
+        }
+        if (r->rows == 3) {
+            const uint64_t *t = bits + (size_t)r->y * stride, *b = t + stride;
+            c->count += r->x1 - r->x0 + 1 + bits_count_both_impl(t, b, r->x0, r->x1, 1);
+            if (c->work.rows.top_x0 < 0) c->work.rows.top_x0 = first_bit(t, r->x0);
+            c->work.rows.top_x1 = -r->x1 - 1;
+            if (c->work.rows.bot_x0 < 0) c->work.rows.bot_x0 = first_bit(b, r->x0);
+            c->work.rows.bot_x1 = -r->x1 - 1;
+            continue;
+        }
+        c->count += r->x1 - r->x0 + 1;
+        if (!(r->y & 1) && r->rows == 1) {
+            if (c->work.rows.top_x0 < 0) c->work.rows.top_x0 = r->x0;
+            c->work.rows.top_x1 = r->x1;
+        } else if (c->work.rows.bot_x0 < 0) {
+            c->work.rows.bot_x0 = r->x0, c->work.rows.bot_x1 = r->x1;
+        } else {
+            if (r->x0 < c->work.rows.bot_x0) c->work.rows.bot_x0 = r->x0;
+            const int end = c->work.rows.bot_x1;
+            const int prev_x1 = end >= 0 ? end : -end - 1;
+            if (r->x1 > prev_x1) c->work.rows.bot_x1 = r->x1;
+        }
+    }
+}
+#endif
+#endif
+
 static void pair_diffs(const uint8_t *row, int n, uint8_t *out) {
     int i = 0;
 #ifdef NAPA_SSE2
@@ -9915,6 +10045,50 @@ static void floor_row_regions(void *arg, int ry, int worker) {
     for (int rx = 0; rx < cols; rx++) {
         /* Four interleaved histograms: a flat region repeats the same few differences, and
          * consecutive increments of one counter would wait on each other. */
+#if defined(NAPA_SSE2) && NAPA_REGION == 64
+        /* NAPA_REGION is 64: at most 8 sampled rows x 8 pairs per lane = 64 <= 255. */
+        uint8_t h4[4][64];
+        uint32_t hist[64];
+        memset(h4, 0, sizeof h4);
+        int x0 = rx * NAPA_REGION, x1 = x0 + NAPA_REGION < lw ? x0 + NAPA_REGION : lw;
+        int y1 = (ry + 1) * NAPA_REGION < lh ? (ry + 1) * NAPA_REGION : lh;
+        int pairs = (x1 - x0) / 2;
+        uint32_t n = 0;
+        for (int y = ry * NAPA_REGION; y < y1; y += 8) {
+            uint8_t d[NAPA_REGION / 2];
+            pair_diffs(job->L + (size_t)y * lw + x0, pairs, d);
+            int k = 0;
+            for (; k + 4 <= pairs; k += 4) {
+                h4[0][d[k]]++;
+                h4[1][d[k + 1]]++;
+                h4[2][d[k + 2]]++;
+                h4[3][d[k + 3]]++;
+            }
+            for (; k < pairs; k++) h4[k & 3][d[k]]++;
+            n += (uint32_t)pairs;
+        }
+        const __m128i zero = _mm_setzero_si128();
+        for (int k = 0; k < 64; k += 16) {
+            __m128i a = _mm_loadu_si128((const __m128i *)(h4[0] + k));
+            __m128i b = _mm_loadu_si128((const __m128i *)(h4[1] + k));
+            __m128i c = _mm_loadu_si128((const __m128i *)(h4[2] + k));
+            __m128i d = _mm_loadu_si128((const __m128i *)(h4[3] + k));
+            __m128i slo = _mm_add_epi16(_mm_add_epi16(_mm_unpacklo_epi8(a, zero), _mm_unpacklo_epi8(b, zero)),
+                                        _mm_add_epi16(_mm_unpacklo_epi8(c, zero), _mm_unpacklo_epi8(d, zero)));
+            __m128i shi = _mm_add_epi16(_mm_add_epi16(_mm_unpackhi_epi8(a, zero), _mm_unpackhi_epi8(b, zero)),
+                                        _mm_add_epi16(_mm_unpackhi_epi8(c, zero), _mm_unpackhi_epi8(d, zero)));
+            __m128i v0 = _mm_unpacklo_epi16(slo, zero), v1 = _mm_unpackhi_epi16(slo, zero);
+            __m128i v2 = _mm_unpacklo_epi16(shi, zero), v3 = _mm_unpackhi_epi16(shi, zero);
+            _mm_storeu_si128((__m128i *)(hist + k), v0);
+            _mm_storeu_si128((__m128i *)(hist + k + 4), v1);
+            _mm_storeu_si128((__m128i *)(hist + k + 8), v2);
+            _mm_storeu_si128((__m128i *)(hist + k + 12), v3);
+            _mm_storeu_si128((__m128i *)(all + k), _mm_add_epi32(_mm_loadu_si128((const __m128i *)(all + k)), v0));
+            _mm_storeu_si128((__m128i *)(all + k + 4), _mm_add_epi32(_mm_loadu_si128((const __m128i *)(all + k + 4)), v1));
+            _mm_storeu_si128((__m128i *)(all + k + 8), _mm_add_epi32(_mm_loadu_si128((const __m128i *)(all + k + 8)), v2));
+            _mm_storeu_si128((__m128i *)(all + k + 12), _mm_add_epi32(_mm_loadu_si128((const __m128i *)(all + k + 12)), v3));
+        }
+#else
         uint32_t h4[4][64], hist[64], n = 0;
         memset(h4, 0, sizeof h4);
         int x0 = rx * NAPA_REGION, x1 = x0 + NAPA_REGION < lw ? x0 + NAPA_REGION : lw;
@@ -9936,6 +10110,7 @@ static void floor_row_regions(void *arg, int ry, int worker) {
             hist[k] = h4[0][k] + h4[1][k] + h4[2][k] + h4[3][k];
             n += hist[k], all[k] += hist[k];
         }
+#endif
         job->det->floors[ry * cols + rx] = (uint8_t)(n >= 16 ? floor_from(hist, n, job->min_contrast, job->sigmas, job->cap) : 0);
     }
 }
@@ -10874,18 +11049,24 @@ static void small_quad_indices(const component *comp, int idx[4]) {
     __m128i p2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(e + 8)), select);
     __m128i p3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(e + 12)), select);
     __m128i xy = _mm_unpacklo_epi64(_mm_unpacklo_epi32(p0, p1), _mm_unpacklo_epi32(p2, p3));
-    const __m128i xy_order = _mm_set1_epi16(0x0100), yx_order = _mm_set1_epi16(0x0001);
+    static const uint8_t shuf[9][4][16] = {
+        {{0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1}, {3,2,3,2,3,2,3,2,3,2,3,2,3,2,3,2}, {4,5,4,5,4,5,4,5,4,5,6,7,6,7,6,7}, {7,6,9,8,11,10,13,12,15,14,9,8,11,10,13,12}},
+        {{0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1}, {3,2,3,2,3,2,3,2,3,2,3,2,3,2,5,4}, {6,7,8,9,8,9,8,9,10,11,10,11,12,13,6,7}, {15,14,11,10,13,12,15,14,13,12,15,14,15,14,9,8}},
+        {{0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1}, {5,4,5,4,5,4,5,4,5,4,5,4,5,4,5,4}, {6,7,6,7,6,7,8,9,8,9,8,9,10,11,10,11}, {11,10,13,12,15,14,11,10,13,12,15,14,13,12,15,14}},
+        {{0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1}, {5,4,7,6,7,6,7,6,7,6,7,6,7,6,9,8}, {12,13,8,9,8,9,8,9,10,11,10,11,12,13,10,11}, {15,14,11,10,13,12,15,14,13,12,15,14,15,14,13,12}},
+        {{0,1,0,1,0,1,2,3,2,3,2,3,2,3,2,3}, {9,8,9,8,11,10,5,4,5,4,5,4,5,4,5,4}, {10,11,12,13,12,13,6,7,6,7,6,7,6,7,8,9}, {15,14,15,14,15,14,9,8,11,10,13,12,15,14,11,10}},
+        {{2,3,2,3,2,3,2,3,2,3,2,3,2,3,2,3}, {5,4,5,4,5,4,5,4,5,4,7,6,7,6,7,6}, {8,9,8,9,10,11,10,11,12,13,8,9,8,9,8,9}, {13,12,15,14,13,12,15,14,15,14,11,10,13,12,15,14}},
+        {{2,3,2,3,2,3,2,3,2,3,2,3,2,3,4,5}, {7,6,7,6,7,6,9,8,9,8,9,8,11,10,7,6}, {10,11,10,11,12,13,10,11,10,11,12,13,12,13,8,9}, {13,12,15,14,15,14,13,12,15,14,15,14,15,14,11,10}},
+        {{4,5,4,5,4,5,4,5,4,5,4,5,4,5,4,5}, {7,6,7,6,7,6,7,6,7,6,9,8,9,8,9,8}, {8,9,8,9,10,11,10,11,12,13,10,11,10,11,12,13}, {13,12,15,14,13,12,15,14,15,14,13,12,15,14,15,14}},
+        {{4,5,6,7,6,7,6,7,6,7,8,9,8,9,8,9}, {11,10,9,8,9,8,9,8,11,10,11,10,11,10,11,10}, {12,13,10,11,10,11,12,13,12,13,12,13,12,13,12,13}, {15,14,13,12,15,14,15,14,15,14,15,14,15,14,15,14}}
+    };
     const __m128i sign = _mm_set1_epi16(-255); /* signed byte multipliers +1, -1 */
     __m128i best = _mm_set1_epi16(-1), at = _mm_setzero_si128();
     __m128i lanes = _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7);
     for (int group = 0; group < 9; group++) {
         __m128i v[4];
-        for (int j = 0; j < 4; j++) {
-            __m128i t = _mm_loadl_epi64((const __m128i *)quads[group][j]);
-            t = _mm_add_epi8(t, t);
-            __m128i order = j & 1 ? yx_order : xy_order;
-            v[j] = _mm_shuffle_epi8(xy, _mm_or_si128(_mm_unpacklo_epi8(t, t), order));
-        }
+        for (int j = 0; j < 4; j++)
+            v[j] = _mm_shuffle_epi8(xy, _mm_loadu_si128((const __m128i *)shuf[group][j]));
         /* (ac.x, -ac.y) dot (bd.y, bd.x). PMADDUBSW accepts unsigned
          * magnitudes times signed bytes. Twice the box area fits int16_t. */
         __m128i ac = _mm_sign_epi8(_mm_sub_epi8(v[2], v[0]), sign);
@@ -13972,6 +14153,41 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         /* Row-pair runs: the same, with each run's rows giving its first and last row. A blob's
          * first run holds its top row; later runs can end above earlier ones. Splitting alone
          * reads blob counts. */
+#ifdef NAPA_SSE2
+        /* Store minx negated-biased (x ^ 0x7fff) and maxx/miny/maxy sign-biased (x ^ 0x8000) so
+         * signed pmaxsw updates minx, maxx and maxy in one instruction while leaving miny intact. */
+        typedef char napa_box_layout_check[(offsetof(blob_box, maxx) == offsetof(blob_box, minx) + 2 &&
+                                            offsetof(blob_box, miny) == offsetof(blob_box, minx) + 4 &&
+                                            offsetof(blob_box, maxy) == offsetof(blob_box, minx) + 6) ? 1 : -1];
+        (void)sizeof(napa_box_layout_check);
+        const __m128i bias = _mm_setr_epi16(0x7fff, -32768, -32768, -32768, 0, 0, 0, 0);
+        const __m128i mask01 = _mm_setr_epi16(-1, -1, 0, 0, 0, 0, 0, 0);
+        const __m128i mask3 = _mm_setr_epi16(0, 0, 0, -1, 0, 0, 0, 0);
+        for (int i = 0; i < level->nruns; i++) {
+            const int32_t pi = P[i];
+            int32_t r;
+            if (pi == i) {
+                const uint16_t y = R[i].y, rows = R[i].rows;
+                const uint16_t miny = (uint16_t)(y + !(rows & 1)), maxy = (uint16_t)(y + (rows >> 1));
+                r = nroots++;
+                B[r].count = 0;
+                __m128i v = _mm_xor_si128(_mm_setr_epi16((short)R[i].x0, (short)R[i].x1, (short)miny, (short)maxy, 0, 0, 0, 0), bias);
+                _mm_storel_epi64((__m128i *)&B[r].minx, v);
+            } else {
+                r = -P[pi] - 1;
+                __m128i rv = _mm_loadl_epi64((const __m128i *)&R[i]);
+                __m128i maxy_v = _mm_add_epi16(_mm_slli_si128(rv, 2), _mm_srli_epi16(rv, 1));
+                __m128i v = _mm_xor_si128(_mm_or_si128(_mm_and_si128(rv, mask01), _mm_and_si128(maxy_v, mask3)), bias);
+                __m128i cur = _mm_loadl_epi64((const __m128i *)&B[r].minx);
+                _mm_storel_epi64((__m128i *)&B[r].minx, _mm_max_epi16(cur, v));
+            }
+            P[i] = -r - 1;
+        }
+        for (int r = 0; r < nroots; r++) {
+            __m128i v = _mm_xor_si128(_mm_loadl_epi64((const __m128i *)&B[r].minx), bias);
+            _mm_storel_epi64((__m128i *)&B[r].minx, v);
+        }
+#else
         for (int i = 0; i < level->nruns; i++) {
             const uint16_t miny = (uint16_t)(R[i].y + !(R[i].rows & 1)), maxy = (uint16_t)(R[i].y + (R[i].rows >> 1));
             int32_t r;
@@ -13988,6 +14204,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
             }
             P[i] = -r - 1;
         }
+#endif
     } else for (int i = 0; i < level->nruns; i++) {
         int32_t r;
         if (P[i] == i) {
@@ -14134,6 +14351,15 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
             list[2 * nl] = i, list[2 * nl + 1] = c;
             nl += c >= 0;
         }
+#ifdef NAPA_SSSE3_DISPATCH
+        if (det->popcnt) {
+#if !defined(_MSC_VER)
+            if (det->popcnt & 2) comp_add_pair_runs_bmi2(det->cands, R, list, nl, bits, stride);
+            else
+#endif
+                comp_add_pair_runs_popcnt(det->cands, R, list, nl, bits, stride);
+        } else
+#endif
         for (int k = 0; k < nl; k++) comp_add_pair_run(&det->cands[list[2 * k + 1]], &R[list[2 * k]], bits, stride);
         for (int ci = 0; ci < level->ncand; ci++) comp_flush_pair(&det->cands[ci], bits, stride);
     } else if (!paired && level->npieces == 0) {
