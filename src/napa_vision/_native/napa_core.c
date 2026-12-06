@@ -1737,6 +1737,30 @@ static void block_sums(const uint8_t *row, uint16_t *sum, int count, int kernel)
             }
         }
     }
+#elif defined(NAPA_NO_SIMD) && (defined(__x86_64__) || defined(_M_X64))
+    /* Little-endian words of eight bytes: add the byte pairs into 16-bit lanes, then fold
+     * adjacent lanes. No lane can carry: a 16-byte sum is at most 4080. */
+    const uint64_t bytes = UINT64_C(0x00ff00ff00ff00ff), halves = UINT64_C(0x0000ffff0000ffff);
+    const int per = kernel <= 8 ? 8 / kernel : 1;
+    for (; i + per <= count; i += per) {
+        uint64_t x;
+        memcpy(&x, row + kernel * i, sizeof x);
+        uint64_t pairs = (x & bytes) + ((x >> 8) & bytes);
+        if (kernel == 2) {
+            memcpy(sum + i, &pairs, sizeof pairs);
+            continue;
+        }
+        if (kernel == 16) {
+            memcpy(&x, row + kernel * i + 8, sizeof x);
+            pairs += (x & bytes) + ((x >> 8) & bytes);
+        }
+        if (kernel == 4) {
+            const uint64_t fours = (pairs & halves) + ((pairs >> 16) & halves);
+            sum[i] = (uint16_t)fours, sum[i + 1] = (uint16_t)(fours >> 32);
+        } else {
+            sum[i] = (uint16_t)((pairs * UINT64_C(0x0001000100010001)) >> 48);
+        }
+    }
 #endif
     for (; i < count; i++) {
         unsigned total = 0;
