@@ -4743,7 +4743,9 @@ static int decode_quad_impl(napa_detector *det, const image_view *im, vec2 q[4],
     int soft = params->max_hamming < L->max_hamming ? params->max_hamming : L->max_hamming;
     int hard = soft < L->hard_hamming ? soft : L->hard_hamming;
     int best = 64;
-    int bi = nearest_code(det, code, exact ? 0 : (slack ? soft : hard) + slack, &best);
+    /* The early read on unrefined corners only screens candidates, so it searches the family's whole soft range. */
+    int early = soft > L->soft_hamming ? soft : L->soft_hamming;
+    int bi = nearest_code(det, code, exact ? 0 : (slack ? early : hard) + slack, &best);
     if (bi < 0 && slack == 0 && params->sharpening_x100 > 0 && L->piece_hamming >= 0) {
         /* Sharpening can flip a cell that read correctly before it. Only an exact code counts here: a corrected one
          * would raise the chance of a false match for a very small gain. Families with short codes don't retry. */
