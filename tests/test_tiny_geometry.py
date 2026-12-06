@@ -21,17 +21,29 @@ def test_rotated_compact_rim_preserves_payload() -> None:
     assert (hit.tag_id, hit.hamming) == (449, 0)
 
 
+@pytest.mark.parametrize("sharpening", [0.25, 0])
 @pytest.mark.parametrize("side", [11, 13])
 @pytest.mark.parametrize("turns", range(4))
-def test_compact_integer_raster(turns: int, side: int) -> None:
+def test_compact_integer_raster(turns: int, side: int, sharpening: float) -> None:
     dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
     marker = cv2.aruco.generateImageMarker(dictionary, 123, side)
     frame = np.pad(np.rot90(marker, turns), 8, constant_values=239)
-    (hit,) = NapaDetector(min_tag_px=8).detect(frame)
+    (hit,) = NapaDetector(min_tag_px=8, sharpening=sharpening).detect(frame)
     assert (hit.tag_id, hit.hamming) == (123, 0)
     far = 7.5 + side
     corners = np.array([[7.5, 7.5], [far, 7.5], [far, far], [7.5, far]])
     np.testing.assert_array_equal(hit.corners, np.roll(corners, turns, axis=0))
+
+
+@pytest.mark.parametrize(
+    ("name", "tag_id"),
+    [("raster-180", 180), ("raster-477", 477)],
+)
+def test_compact_reads_without_sharpening(name: str, tag_id: int) -> None:
+    # Dense-board tags of about 9-11 pixels that min 8 reads with sharpening off.
+    frame = cv2.imread(str(FIXTURES / f"compact-gain0-{name}.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(min_tag_px=8, max_hamming=3, sharpening=0).detect(frame)
+    assert [hit.tag_id for hit in hits] == [tag_id]
 
 
 @pytest.mark.parametrize(

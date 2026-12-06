@@ -8477,8 +8477,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     vec2 raster_bounds[4];
     int raster = 0;
     const double rim_threshold = thr;
-    if (tiny && !oblique && L->nbits == 36 && params->sharpening_x100 > 0 &&
-        !det->grid_probe && !det->recovery_support)
+    if (tiny && !oblique && L->nbits == 36 && !det->grid_probe && !det->recovery_support)
         raster = read_compact_raster(im, sample_quad, grid, thr, raster_bounds, params->min_contrast);
     const int allow_integrated = raster != COMPACT_GRID_RASTER && native_compact && L->nbits == 36 &&
         params->sharpening_x100 > 0 && !det->grid_probe && !det->recovery_support &&
