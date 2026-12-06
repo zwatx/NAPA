@@ -80,7 +80,7 @@ feature the loaded native library does not have raises `NativeLibraryError`.
 | --- | --- | --- |
 | `family` | `families()` | The tag family. The default, tag36h11, is the FRC family. One detector per family. |
 | `min_tag_px` | 8 to 30000 | Smallest tag-size square side, in pixels, that the search is guaranteed to sample. Default 22. The value 32 with `recover_shadows=False` runs at about NAPA 0.5.1's speed. |
-| `max_hamming` | `None`, 0 to 3 | Payload bits that may be corrected. `None` uses the family's default (see [Tag families](#tag-families)). Larger values are capped at what the family's code distance allows. Read the value in use from `detector.max_hamming`. |
+| `max_hamming` | `None`, 0 to 3 | Payload bits that may be corrected. Families with close codes correct some of them only when they read nearest the threshold (see [Tag families](#tag-families)). `None` uses the family's default (see [Tag families](#tag-families)). Larger values are capped at what the family's code distance allows. Read the value in use from `detector.max_hamming`. |
 | `min_contrast` | 1 to 255 | Smallest grey-level gap between tag black and its white quiet zone |
 | `min_border_cells` | 0 to 28 | Border cells that must read dark before decoding, out of tag36h11's 28. Scaled for other families. |
 | `sharpening` | 0 to 1 | Cell sharpening before decoding |
@@ -166,9 +166,9 @@ NAPA corrects bits outright only while a random tag-shaped pattern stays unlikel
 Past that limit, those families correct bits only when they are exactly the payload's least certain readings, the
 samples nearest the black/white threshold, as blur and compression leave them. A random pattern's wrong bits are its
 least certain ones only rarely, so this adds about as many false IDs as exact decoding has. Their default
-`max_hamming` is the most bits this correction may fix (up to three, at most what the code distance allows), and
-`max_hamming` caps it like any other correction: 0 accepts exact codes only. This is separate from the experimental
-`soft_decode` option, despite the similar name.
+`max_hamming` is the most bits this may fix (up to three, at most what the code distance allows). `max_hamming` caps
+these bits like any others: 0 accepts exact codes only, and bits past the outright limit are corrected only when they
+are the least certain readings, whatever the setting. The experimental `soft_decode` option is unrelated.
 
 ### `estimate_camera_gamma(frames, *, min_frames=30, **detector_options) -> CameraGammaEstimate`
 

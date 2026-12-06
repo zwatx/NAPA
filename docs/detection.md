@@ -161,8 +161,8 @@ on one thread. With several cameras already keeping the cores busy, leave it at 
 ## Tag families
 
 One detector reads one family: `NapaDetector(family="tagStandard41h12")`. `napa_vision.families()` lists all nine.
-Use one detector per family to read several. Families with close-together codes correct fewer bits by default, so
-random patterns stay as unlikely to decode as in tag36h11. Sizes and defaults:
+Use one detector per family to read several. Families with close-together codes correct fewer bits outright and the rest only
+where they read nearest the threshold, so random patterns stay about as unlikely to decode as in tag36h11. Sizes and defaults:
 [API reference](api.md#tag-families).
 
 ## Tall or wide tags
