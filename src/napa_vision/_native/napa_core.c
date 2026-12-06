@@ -12376,6 +12376,45 @@ static rim_use clipped_rim_use(const image_view *view, const family_layout *fami
     return RIM_PAYLOAD;
 }
 
+/* Each corner shares a side with independent subpixel crossings when an
+ * opposite pair traverses sensor rows or columns. For a single tilted side,
+ * require the weakest rim contrast to improve by a full contrast threshold
+ * per sample before using the native fit on a corrected word. */
+static int native_compact_corners(const image_view *view, const vec2 prior[4], int corrected,
+                                  int min_contrast, vec2 measured[4]) {
+    /* Fewer than two native pixel areas per cell leaves the rim's phase
+     * unresolved. If three corners predict the fourth within half a pixel,
+     * the ordinary side fits already agree at native sampling precision. */
+    const double warp_x = prior[0].x - prior[1].x + prior[2].x - prior[3].x;
+    const double warp_y = prior[0].y - prior[1].y + prior[2].y - prior[3].y;
+    if (signed_area(prior) >= 2 * CLIP_GRID * CLIP_GRID || warp_x * warp_x + warp_y * warp_y <= 0.25) return 0;
+    int tilted = 0;
+    for (int k = 0; k < 4; k++) {
+        const vec2 a = prior[k], b = prior[(k + 1) & 3];
+        if (fmin(fabs(a.x - b.x), fabs(a.y - b.y)) >= 1) tilted |= 1 << k;
+    }
+    const int opposing = (tilted & 5) == 5 || (tilted & 10) == 10;
+    if ((!opposing && (!tilted || !corrected)) || !measured_tiny_rim(view, prior, measured, 1)) return 0;
+    if (!opposing) {
+        double h[9];
+        square_to_quad(prior, h);
+        const double before = contour_rim_support(view, h, min_contrast);
+        square_to_quad(measured, h);
+        if (contour_rim_support(view, h, min_contrast) <= before + 8 * min_contrast) return 0;
+    }
+    /* Each reported vertex already locates the native pixels containing its
+     * fitted sides. Apply at most half a pixel of subpixel correction. */
+    for (int k = 0; k < 4; k++) {
+        const double dx = measured[k].x - prior[k].x, dy = measured[k].y - prior[k].y;
+        const double shift = vec_length(dx, dy);
+        if (shift > 0.5) {
+            measured[k].x = prior[k].x + 0.5 * dx / shift;
+            measured[k].y = prior[k].y + 0.5 * dy / shift;
+        }
+    }
+    return 1;
+}
+
 static refinement_result refine_decoded_candidate(napa_detector *det, const image_view *view, const decode_policy *policy,
                                     candidate_fit *fit, napa_detection *result, image_view *result_view, pass_timer *timer) {
     const int W = det->fam.width, width = view->w, height = view->h, stride = view->stride;
@@ -12545,7 +12584,9 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
         /* Wider cells already have resolved crossings on the linearized
          * image. A clipped corner alone does not call for the compact fit. */
         const int clipped_compact = outside == 1 && (rview != &lin_view || compact);
-        if (raster || (policy->params->min_tag_px < 16 && ((compact && oblique) || clipped_compact) &&
+        const int native = compact && !oblique && !outside && !rview->lens && !det->has_camera_gamma &&
+            native_compact_corners(rview, prior, q.d.hamming > 0, policy->params->min_contrast, measured);
+        if (raster || native || (policy->params->min_tag_px < 16 && ((compact && oblique) || clipped_compact) &&
             measured_tiny_rim(rview, prior, measured, 1))) {
             for (int k = 0; k < 4; k++) {
                 result->corners[2*k] = measured[k].x;
