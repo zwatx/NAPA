@@ -127,6 +127,81 @@ def test_resolved_invalid_payload_cannot_calibrate_its_own_decode() -> None:
     assert NapaDetector(min_tag_px=8).detect(frame) == []
 
 
+@pytest.mark.parametrize("max_hamming", [0, 1, 2, 3])
+def test_resolved_tilted_tag_decodes_exactly_at_every_hamming_limit(max_hamming) -> None:
+    # The narrow side still has enough pixels to sample the cells on the fitted quad.
+    frame = cv2.imread(str(FIXTURES / "compact-resolved-tilt.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(min_tag_px=8, max_hamming=max_hamming).detect(frame)
+    assert [(hit.tag_id, hit.hamming) for hit in hits] == [(520, 0)]
+
+
+@pytest.mark.parametrize(("fixture", "tag_id"), [("coarse-border-consensus", 114), ("sheared-outline", 523)])
+@pytest.mark.parametrize("turns", range(4))
+@pytest.mark.parametrize(("dy", "dx"), [(0, 0), (1, 0), (0, 1), (1, 1)])
+def test_first_fit_reads_tags_in_every_stride_two_phase(fixture, tag_id, turns, dy, dx) -> None:
+    frame = cv2.imread(str(FIXTURES / f"{fixture}.png"), cv2.IMREAD_GRAYSCALE)
+    # Shift the print by one native pixel without changing the image dimensions.
+    shifted = np.full_like(frame, frame[0, 0])
+    shifted[dy:, dx:] = frame[: frame.shape[0] - dy, : frame.shape[1] - dx]
+    hits = NapaDetector().detect(np.rot90(shifted, turns))
+    assert [(hit.tag_id, hit.hamming) for hit in hits] == [(tag_id, 0)]
+
+
+@pytest.mark.parametrize("turns", range(4))
+def test_first_fit_accounts_for_pixel_extent_at_frame_boundary(turns) -> None:
+    # The observed corner is the edge pixel's centre, half a pixel inside the sensor boundary.
+    frame = cv2.imread(str(FIXTURES / "clipped-438.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(min_tag_px=8).detect(np.rot90(frame, turns))
+    assert [(hit.tag_id, hit.hamming) for hit in hits] == [(438, 0)]
+
+
+def test_default_first_fit_preserves_small_tag_on_dense_print() -> None:
+    frame = cv2.imread(str(FIXTURES / "compact-dense-border.png"), cv2.IMREAD_GRAYSCALE)
+    hits = [hit for hit in NapaDetector().detect(frame) if np.linalg.norm(hit.corners.mean(axis=0) - [24, 10]) < 3]
+    assert [(hit.tag_id, hit.hamming) for hit in hits] == [(540, 0)]
+
+
+@pytest.mark.parametrize("tag_id", [270, 278, 353, 359, 435])
+def test_compact_read_can_correct_two_clearly_damaged_cells(tag_id) -> None:
+    frame = cv2.imread(str(FIXTURES / f"compact-damaged-{tag_id}.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(min_tag_px=8, max_hamming=2).detect(frame)
+    assert [(hit.tag_id, hit.hamming) for hit in hits] == [(tag_id, 2)]
+
+
+@pytest.mark.parametrize("max_hamming", range(4))
+def test_uncertain_initial_cell_on_intact_tilted_tag(max_hamming) -> None:
+    frame = cv2.imread(str(FIXTURES / "compact-intact-298.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(min_tag_px=8, max_hamming=max_hamming).detect(frame)
+    assert [(hit.tag_id, hit.hamming) for hit in hits] == [(298, 0)]
+
+
+@pytest.mark.parametrize(("fixture", "tag_id"), [("compact-axis-near", 384), ("compact-visible-rim", 172)])
+def test_compact_remains_exact_with_a_side_near_the_sensor_axis(fixture, tag_id) -> None:
+    frame = cv2.imread(str(FIXTURES / f"{fixture}.png"), cv2.IMREAD_GRAYSCALE)
+    hits = NapaDetector(min_tag_px=8, max_hamming=0).detect(frame)
+    assert [(hit.tag_id, hit.hamming) for hit in hits] == [(tag_id, 0)]
+
+
+def test_gamma_refined_corners_on_resolved_clipped_tag() -> None:
+    frame = cv2.imread(str(FIXTURES / "gamma-clipped-460.png"), cv2.IMREAD_GRAYSCALE)
+    truth = [[130.6564, 37.6031], [123.0817, 58.6652], [96.4867, 30.3885], [102.8054, 10.8190]]
+    (hit,) = NapaDetector(min_tag_px=8, camera_gamma=2.2).detect(frame)
+    assert (hit.tag_id, hit.hamming) == (460, 0)
+    assert np.linalg.norm(hit.corners - truth, axis=1).max() < 1.5
+
+
+def test_blurred_random_payload_does_not_decode() -> None:
+    # The 9 px print at the center of this crop has a random payload whose nearest code is six bits away.
+    # Compact reconstruction used to turn it into a two-bit match to tag 572.
+    frame = cv2.imread(str(FIXTURES / "blurred-random-payload.png"), cv2.IMREAD_GRAYSCALE)
+    assert NapaDetector(min_tag_px=8).detect(frame) == []
+
+
+def test_small_tag_with_four_changed_cells_does_not_decode() -> None:
+    frame = cv2.imread(str(FIXTURES / "blurred-four-cell-errors.png"), cv2.IMREAD_GRAYSCALE)
+    assert NapaDetector(min_tag_px=16, max_hamming=3).detect(frame) == []
+
+
 def test_clipped_short_side_retains_measured_endpoint() -> None:
     frame = cv2.imread(str(FIXTURES / "clip-111.png"), cv2.IMREAD_GRAYSCALE)
     detector = NapaDetector(min_tag_px=8)

@@ -10,7 +10,7 @@ static int reader(napa_detector *det, const image_view *im, int minimum) {
     vec2 quad[4] = {{7.5, 7.5}, {17.5, 7.5}, {17.5, 17.5}, {7.5, 17.5}};
     napa_detection out;
     edge_levels levels = {0};
-    decode_sampled_quad(det, im, quad, &params, 1, &out, NULL, &levels, NULL, NULL, 0, SAMPLE_CALLER_LIMIT);
+    decode_sampled_quad(det, im, quad, &params, 1, &out, NULL, &levels, NULL, NULL, NULL, SAMPLE_NORMAL, SAMPLE_CALLER_LIMIT);
     return levels.compact_grid;
 }
 
@@ -29,6 +29,8 @@ int main(void) {
     tile[12][12] = 96;
     assert(reader(det, &im, 8) == COMPACT_GRID_SHARED);
     assert(reader(det, &im, 22) == 0);
+    tile[12][12] = 254;
+    assert(reader(det, &im, 8) == 0);
     napa_destroy(det);
     puts("aligned payload envelope passed");
     return 0;
