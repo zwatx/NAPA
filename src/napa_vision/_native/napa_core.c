@@ -8426,7 +8426,7 @@ static int read_border(const family_layout *L, const image_view *im, const doubl
             nb++;
         }
     }
-    if (nb <= 0) return -1;
+    if (nb <= 0) return -1; /* unreachable for valid families; proves u/v are initialized */
     sample_points(im, H, u, v, nb, border);
     for (int r = 0, k = 0; r < W; r++)
         for (int c = 0; c < W; c += (r == 0 || r == W - 1) ? 1 : W - 1) grid[(r + o) * G + c + o] = border[k++];
@@ -9112,13 +9112,14 @@ static NAPA_NOINLINE double compact_threshold(const family_layout *family, uint6
     }
     double center = 0.5 * (black + white);
     /* A physical 2D separable blur has non-negative dark radiance (allowing two
-     * grey levels of quantization) and cardinal neighbour spill at most half
-     * the centre cell gain (3-tap kernel b <= 1/4). Require the model's mean
-     * squared residual to stay below half the squared bit-decision margin
-     * (0.5 * coeff[1])^2; a quad pulled onto an inner border fails this fit and
-     * keeps the unbiased rim midpoint instead of fitting a split to the prior. */
+     * grey levels of quantization), white radiance within the 8-bit dynamic range,
+     * and cardinal neighbour spill at most half the centre cell gain (3-tap kernel
+     * b <= 1/4). Require at least 12 certain payload cells and mean squared residual
+     * below half the squared bit-decision margin (0.5 * coeff[1])^2; a quad pulled
+     * onto an inner border fails this fit and keeps the unbiased rim midpoint
+     * instead of fitting a split to the prior. */
     if (!(solve_3x3(normal, coeff) && coeff[0] >= -2 && coeff[1] > min_contrast &&
-          coeff[2] >= 0 && 2 * coeff[2] <= coeff[1]))
+          coeff[0] + coeff[1] <= 265 && coeff[2] >= 0 && 2 * coeff[2] <= coeff[1]))
         return center;
     double sse = 0;
     int n_fit = 0;
@@ -9129,7 +9130,7 @@ static NAPA_NOINLINE double compact_threshold(const family_layout *family, uint6
         sse += residual * residual;
         n_fit++;
     }
-    if (!(n_fit > 0 && 8 * sse <= n_fit * coeff[1] * coeff[1])) return center;
+    if (!(n_fit >= 12 && 8 * sse <= n_fit * coeff[1] * coeff[1])) return center;
     center = coeff[0] + 0.5 * coeff[1];
     for (int k = 0; k < 36; k++) {
         const int i = family->cell[k];
@@ -9804,9 +9805,12 @@ static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 
         if (m->mixture != 2) {
             /* The preliminary threshold did not admit the shared mixtures. */
             aligned_mixture mixture;
-            aligned_mixture_samples(im, corner, m->ink, m->paper, contrast, &mixture);
-            refine_compact_cells(&mixture, m->measured, refined);
-            above = refined;
+            if (aligned_mixture_samples(im, corner, m->ink, m->paper, contrast, &mixture)) {
+                refine_compact_cells(&mixture, m->measured, refined);
+                above = refined;
+            } else {
+                above = m->measured;
+            }
         }
     }
     for (int k = 0; k < 36; k++) grid[8 * (k / 6) + k % 6 + 9] = threshold + above[k];
@@ -9986,7 +9990,7 @@ static NAPA_NOINLINE void sample_inner_cells(const image_view *im, const double 
             u[n] = center[c], v[n] = center[r], at[n++] = (r + o) * G + c + o;
         }
     }
-    if (n <= 0) return;
+    if (n <= 0) return; /* unreachable for valid families; proves u/v are initialized */
     sample_points(im, H, u, v, n, val);
     for (int k = 0; k < n; k++) grid[at[k]] = val[k];
 }
@@ -16176,8 +16180,8 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
     const double cells = det->fam.cells;
     const int bw = comp->maxx - comp->minx + 1, bh = comp->maxy - comp->miny + 1;
     const double big_px = s * (bw * sx > bh * sy ? bw * sx : bh * sy);
-    recovery_fit fit;
-    save_fit_geometry(&fit, out);
+    recovery_fit fit = {0};
+    fit.frame_sides = out->frame_sides;
     rough_corners(pick, s, sx, sy, offx, offy, rough);
     /* Ordinary rough corners are dark samples. A completed small corner is a
      * geometric hypothesis from the same component bounds, not a new dark sample.

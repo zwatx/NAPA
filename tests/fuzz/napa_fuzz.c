@@ -80,6 +80,7 @@ static void configure(napa_detector *det, const char *family, const uint8_t *dat
         check(status == (strcmp(family, "tag36h11") == 0 ? 0 : -1), "gamma family contract");
     }
     check(napa_set_regrow_small_tags(det, (data[20] >> 3) & 1) == 0, "regrow small tags");
+    check(napa_set_fast_lens_guide(det, (data[20] >> 4) & 1) == 0, "fast lens guide");
     check(napa_set_threads(det, threads) == 0, "threads");
     if (data[23] % 3) { /* a lens model, mild to extreme, centred anywhere */
         const double f = 0.4 * w + 4.0 * (byte_at(data, size, 24) % 200);
@@ -202,7 +203,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
     configure(det, name, data, size, w, h, shape, threads);
     configure(reference, name, data, size, w, h, shape, 1);
     napa_detection out[MAX_OUT], expected[MAX_OUT];
-    for (int round = 0; round < 2; round++) { /* a second call reuses the detector's grown buffers */
+    for (int round = 0; round < 3; round++) { /* repeat calls reuse grown buffers and same-size split replay */
         int n = detect(det, img, w, h, stride, &p, out, max_out, mode, data, size);
         int nr = detect(reference, img, w, h, stride, &p, expected, max_out, mode, data, size);
         validate(n, out, max_out, L.ncodes, mode);
