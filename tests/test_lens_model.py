@@ -186,8 +186,8 @@ def _beside_left_edge(gap: float) -> tuple[np.ndarray, np.ndarray, tuple[np.ndar
 
 @pytest.mark.parametrize("gap", [1, 3, 8])
 def test_lens_fit_holds_for_a_whole_tag_beside_the_frame_edge(gap) -> None:
-    # Its left side runs along the frame edge with a few pixels of white margin in view: fitted in pixels it is off by
-    # 0.21 px; through the lens it stays within about 0.01 px.
+    # Its left side runs along the frame edge with a few pixels of white margin in view: at gaps 1 and 3, fitting in
+    # pixels would leave it off by 0.21 px; through the lens it stays within about 0.01 px. Gap 8 is a control.
     frame, truth, camera = _beside_left_edge(gap)
     [observation] = _detect(frame, camera=camera)
     assert observation.tag_id == 42

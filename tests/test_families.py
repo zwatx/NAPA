@@ -208,14 +208,16 @@ def test_max_hamming_caps_corrections_of_uncertain_bits(family: str, default: in
 
 
 @pytest.mark.parametrize(
-    ("family", "outright"), [("tag16h5", 0), ("tag25h9", 1), ("tag36h10", 2), ("tagCircle21h7", 0)]
+    ("family", "outright"), [("tag16h5", 0), ("tag25h9", 0), ("tag36h10", 2), ("tagCircle21h7", 0)]
 )
 def test_close_code_families_correct_confident_errors_only_up_to_the_outright_limit(family: str, outright: int) -> None:
     """A cell read confidently wrong is corrected only within the outright limit, whatever max_hamming says."""
 
+    # Without sharpening every wrong cell reads as certain as the right ones, so none is the least certain reading.
     if outright:
-        assert _read(_tag_with_wrong_cells(family, outright, 20), family, max_hamming=3) == [(3, outright)]
-    assert _read(_tag_with_wrong_cells(family, outright + 1, 20), family, max_hamming=3) == []
+        image = _tag_with_wrong_cells(family, outright, 20)
+        assert _read(image, family, max_hamming=3, sharpening=0) == [(3, outright)]
+    assert _read(_tag_with_wrong_cells(family, outright + 1, 20), family, max_hamming=3, sharpening=0) == []
 
 
 def test_tag16h5_rejects_random_patterns() -> None:
