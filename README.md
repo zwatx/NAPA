@@ -111,7 +111,8 @@ Copyright 2026 Zachary Wilson. NAPA is open source under the [GNU General Public
 use, modify, and share it, including in other GPL projects such as PhotonVision. Software that includes NAPA and is
 shared with others must also be released under the GPL and must credit Zachary Wilson as NAPA's author
 ([NOTICE](NOTICE)). For a closed-source product, ask about a commercial license through
-[the repository](https://github.com/zwatx/NAPA).
+[the repository](https://github.com/zwatx/NAPA). QuestNav can also use NAPA under the
+[NAPA QuestNav Integration License](LICENSE-QUESTNAV), which keeps QuestNav's own code MIT.
 
 The tag families' codewords come from [AprilTag](https://github.com/AprilRobotics/apriltag) under its BSD license.
 See [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).

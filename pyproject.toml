@@ -9,7 +9,7 @@ description = "A fast AprilTag detector for every tag family, with sub-pixel cor
 # PyPI's page: the README's essentials, with absolute links, since PyPI can't follow the repository's relative ones.
 readme = "docs/pypi.md"
 license = "GPL-3.0-only"
-license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES"]
+license-files = ["LICENSE", "LICENSE-QUESTNAV", "NOTICE", "THIRD_PARTY_NOTICES"]
 authors = [{ name = "Zachary Wilson" }]
 requires-python = ">=3.11"
 keywords = ["apriltag", "computer-vision", "fiducial", "pose-estimation", "robotics"]

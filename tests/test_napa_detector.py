@@ -602,6 +602,15 @@ def test_split_touching_must_be_a_bool_or_auto() -> None:
         detector.detect(_scene(1, 100)[0])
 
 
+def _barrel_lens(shape: tuple[int, ...]) -> tuple[np.ndarray, np.ndarray]:
+    """A mild barrel lens, bowed enough at the frame edge that the fit would use the lens plane. The frames aren't
+    rendered through it: it only checks that setting a lens doesn't lose cut tags (test_lens_model measures that)."""
+
+    h, w = shape[:2]
+    matrix = np.array([[0.9 * w, 0, (w - 1) / 2], [0, 0.9 * w, (h - 1) / 2], [0, 0, 1]])
+    return matrix, np.array([-0.05, 0.0, 0.0, 0.0, 0.0])
+
+
 @pytest.mark.parametrize("edges", ["left", "top", "right", "bottom", "top-left", "bottom-right"])
 @pytest.mark.parametrize("cut", [4, 10])
 @pytest.mark.parametrize("threads", [1, 4])
@@ -615,7 +624,12 @@ def test_measures_tags_whose_border_runs_off_the_frame(edges: str, cut: int, thr
     x0, y0 = (240 + cut if "left" in edges else 0), (160 + cut if "top" in edges else 0)
     x1, y1 = (401 - cut if "right" in edges else 640), (321 - cut if "bottom" in edges else 480)
     frame = np.ascontiguousarray(image[y0:y1, x0:x1])
-    for detector in (NapaDetector(threads=threads), NapaDetector(min_tag_px=16, threads=threads)):
+    lens = _barrel_lens(frame.shape)
+    for detector in (
+        NapaDetector(threads=threads),
+        NapaDetector(min_tag_px=16, threads=threads),
+        NapaDetector(threads=threads, camera=lens),
+    ):
         [observation] = detector.detect(frame)
         assert observation.tag_id == 42
         assert np.abs(observation.corners - (corners - [x0, y0])).max() < 0.1
@@ -632,7 +646,7 @@ def test_measures_a_tilted_tag_cut_at_a_frame_corner() -> None:
     corners = np.array([[-7.8, -8.9], [208.7, 1.4], [178.2, 210.2], [-8.7, 194.1]])
     homography = cv2.getPerspectiveTransform(source.astype(np.float32), corners.astype(np.float32))
     frame = cv2.warpPerspective(padded, homography, (544, 503), flags=cv2.INTER_AREA, borderValue=255)
-    for detector in (NapaDetector(), NapaDetector(min_tag_px=16)):
+    for detector in (NapaDetector(), NapaDetector(min_tag_px=16), NapaDetector(camera=_barrel_lens(frame.shape))):
         [observation] = detector.detect(frame)
         assert observation.tag_id == 521
         assert np.abs(observation.corners - corners).max() < 0.1

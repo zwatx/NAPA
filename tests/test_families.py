@@ -142,12 +142,12 @@ def test_detects_every_family_with_napa_corner_order(family: str) -> None:
     ("family", "recommended", "maximum"),
     [
         ("tag36h11", 3, 3),
-        ("tag16h5", 0, 2),
-        ("tag25h9", 0, 3),
-        ("tag36h10", 2, 3),
+        ("tag16h5", 2, 2),
+        ("tag25h9", 3, 3),
+        ("tag36h10", 3, 3),
         ("tagStandard41h12", 3, 3),
         ("tagStandard52h13", 3, 3),
-        ("tagCircle21h7", 0, 3),
+        ("tagCircle21h7", 3, 3),
         ("tagCircle49h12", 3, 3),
         ("tagCustom48h12", 3, 3),
     ],
@@ -159,6 +159,65 @@ def test_family_correction_limits(family: str, recommended: int, maximum: int) -
     detector = NapaDetector(family=family, max_hamming=3)
     assert detector.max_hamming == maximum
     detector.close()
+
+
+def _tag_with_wrong_cells(family: str, wrong: int, level: int) -> np.ndarray:
+    """Tag 3, 12 px per cell, with `wrong` touching payload cells misread: white ones painted `level` and black ones
+    255 - `level` (white is 235 and black 20)."""
+
+    layout = family_layout(family)
+    cells = tag_cells(3, family=family, quiet_zone_cells=1)
+    # tag_cells turns the core's grid 180 degrees; reversed families keep the ring that classic ones trim.
+    last, offset = cells.shape[0] - 1, (layout.total_width - layout.width) // 2 + layout.reversed
+    payload = [(last - y - offset, last - x - offset) for x, y in layout.cells]
+    chosen = payload[:1]
+
+    def touches(cell: tuple[int, int]) -> bool:
+        return cell not in chosen and any(max(abs(cell[0] - y), abs(cell[1] - x)) == 1 for y, x in chosen)
+
+    while len(chosen) < wrong:  # three corrected bits must touch
+        chosen.append(next(cell for cell in payload if touches(cell)))
+    image = np.where(cells, 235, 20).astype(np.uint8)
+    for spot in chosen:
+        image[spot] = level if cells[spot] else 255 - level
+    return np.pad(np.repeat(np.repeat(image, 12, 0), 12, 1), 40, constant_values=235)
+
+
+def _read(image: np.ndarray, family: str, **options) -> list[tuple[int, int]]:
+    detector = NapaDetector(family=family, **options)
+    try:
+        return [(observation.tag_id, observation.hamming) for observation in detector.detect(image)]
+    finally:
+        detector.close()
+
+
+@pytest.mark.parametrize(("family", "default"), [("tag16h5", 2), ("tag25h9", 3), ("tag36h10", 3), ("tagCircle21h7", 3)])
+def test_max_hamming_caps_corrections_of_uncertain_bits(family: str, default: int) -> None:
+    """Close-code families correct up to their default number of bits that read nearest the threshold, and
+    max_hamming caps that count like any other: 0 accepts exact codes only."""
+
+    # With the default sharpening, a cell about 57 levels from the threshold still reads wrong among black cells.
+    image = _tag_with_wrong_cells(family, 1, 70)
+    assert _read(image, family) == [(3, 1)]
+    assert _read(image, family, max_hamming=0) == []
+    # Without sharpening, cells about 27 levels from the threshold are plainly the least certain readings.
+    for wrong in range(1, default + 1):
+        image = _tag_with_wrong_cells(family, wrong, 100)
+        assert _read(image, family, sharpening=0) == [(3, wrong)]
+        assert _read(image, family, sharpening=0, max_hamming=wrong - 1) == []
+
+
+@pytest.mark.parametrize(
+    ("family", "outright"), [("tag16h5", 0), ("tag25h9", 0), ("tag36h10", 2), ("tagCircle21h7", 0)]
+)
+def test_close_code_families_correct_confident_errors_only_up_to_the_outright_limit(family: str, outright: int) -> None:
+    """A cell read confidently wrong is corrected only within the outright limit, whatever max_hamming says."""
+
+    # Without sharpening every wrong cell reads as certain as the right ones, so none is the least certain reading.
+    if outright:
+        image = _tag_with_wrong_cells(family, outright, 20)
+        assert _read(image, family, max_hamming=3, sharpening=0) == [(3, outright)]
+    assert _read(_tag_with_wrong_cells(family, outright + 1, 20), family, max_hamming=3, sharpening=0) == []
 
 
 def test_tag16h5_rejects_random_patterns() -> None:

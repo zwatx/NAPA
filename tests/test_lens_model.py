@@ -20,7 +20,15 @@ def _rotation(yaw: float, pitch: float, roll: float) -> np.ndarray:
     return rotation
 
 
-def _lens_render(distortion: np.ndarray, fisheye: bool, center: tuple[float, float], side_m: float, *, tag_id: int = 7):
+def _lens_render(
+    distortion: np.ndarray,
+    fisheye: bool,
+    center: tuple[float, float],
+    side_m: float,
+    *,
+    tag_id: int = 7,
+    turn: tuple[float, float, float] = (18.0, -12.0, 9.0),
+):
     """A tag seen through a lens, rendered by inverse mapping: every one of 4x4 sub-pixels is undistorted with OpenCV,
     met with the tag's plane and read from 40-pixel-per-cell artwork, then averaged. Truth is OpenCV's projection of
     the black square's corners."""
@@ -29,8 +37,9 @@ def _lens_render(distortion: np.ndarray, fisheye: bool, center: tuple[float, flo
     marker = cv2.aruco.generateImageMarker(DICTIONARY, tag_id, 8 * scale, borderBits=1)
     art = np.full((cells * scale, cells * scale), 255, np.uint8)
     art[scale : 9 * scale, scale : 9 * scale] = marker
-    # The tag faces the camera at 0.6 m, turned a little, its middle seen at `center` (normalized coordinates).
-    rotation = _rotation(18.0, -12.0, 9.0)
+    # The tag faces the camera at 0.6 m, turned by `turn` (yaw, pitch, roll), its middle seen at `center` (normalized
+    # coordinates).
+    rotation = _rotation(*turn)
     direction = np.array([center[0], center[1], 1.0])
     translation = 0.6 * direction / np.linalg.norm(direction)
     half = side_m / 2
@@ -178,6 +187,39 @@ def test_lens_aware_fit_finds_distorted_corners(distortion, fisheye, center, sid
     assert [o.tag_id for o in plain] == [o.tag_id for o in lens] == [7]
     before, after = _worst_corner_error(plain[0].corners, truth), _worst_corner_error(lens[0].corners, truth)
     assert after < min(before, 0.05)
+
+
+MILD_BARREL = np.array([-0.05, 0.0, 0.0, 0.0, 0.0])
+
+
+def _beside_left_edge(gap: float) -> tuple[np.ndarray, np.ndarray, tuple[np.ndarray, np.ndarray]]:
+    """Tag 42 through a mild barrel lens, its left side upright in the image (rolled 0.6 degrees), the frame cropped
+    `gap` px left of its leftmost corner (negative cuts into it). Returns the frame, its truth and its camera."""
+
+    image, truth = _lens_render(MILD_BARREL, False, (-0.45, -0.2), 0.2, tag_id=42, turn=(0.0, 0.0, -0.6))
+    x0 = int(np.floor(truth[:, 0].min() - gap))
+    matrix = K.copy()
+    matrix[0, 2] -= x0
+    return np.ascontiguousarray(image[:, x0:]), truth - [x0, 0], (matrix, MILD_BARREL)
+
+
+@pytest.mark.parametrize("gap", [1, 3, 8])
+def test_lens_fit_holds_for_a_whole_tag_beside_the_frame_edge(gap) -> None:
+    # Its left side runs along the frame edge with a few pixels of white margin in view: at gaps 1 and 3, fitting in
+    # pixels would leave it off by 0.21 px; through the lens it stays within about 0.01 px. Gap 8 is a control.
+    frame, truth, camera = _beside_left_edge(gap)
+    [observation] = _detect(frame, camera=camera)
+    assert observation.tag_id == 42
+    assert _worst_corner_error(observation.corners, truth) < 0.05
+
+
+def test_lens_set_keeps_a_tag_the_frame_cuts() -> None:
+    # The frame cuts about 4 px into the black border, leaving both left corners outside it. The frame edge isn't
+    # straight through the lens, so the tag is fitted in pixels, as with no lens set (off by about 0.65 px here).
+    frame, truth, camera = _beside_left_edge(-5)
+    plain, lens = _detect(frame), _detect(frame, camera=camera)
+    assert [o.tag_id for o in plain] == [o.tag_id for o in lens] == [42]
+    assert _worst_corner_error(lens[0].corners, truth) < 1.0
 
 
 def test_a_mildly_wrong_calibration_keeps_subpixel_corners() -> None:
