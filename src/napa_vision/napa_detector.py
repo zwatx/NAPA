@@ -286,7 +286,9 @@ class NapaDetector:
     its extra time; at 22 it takes about as long as ``min_tag_px=32`` and finds more of the narrow tags. The wrong
     direction is worse than not setting it; see the detection guide.
 
-    ``fast_lens_guide=True`` bounds large stride-two scans using sparse contrast samples. It can miss tags.
+    ``fast_lens_guide=True`` (off by default) speeds up large, mostly empty frames such as lens-calibration shots: at
+    two megapixels or more, with ``min_tag_px`` 22 to 31 for tag36h11 and no ``tag_shape``, the search covers only a
+    rectangle around contrast found on a sparse grid. Tags between its samples can be missed; see the detection guide.
 
     ``regrow_small_tags=True`` (off by default) finds more small tags, up to about 28 pixels across, whose thin
     border comes apart when the search samples every other pixel: a candidate that doesn't fit or read is regrown
@@ -299,9 +301,9 @@ class NapaDetector:
     which removes most of the corner error a distorting lens causes; the image is never remapped and corners stay in
     the frame's own pixels. Use the calibration made at this resolution; see the detection guide.
 
-    ``recover_small_tags=True`` retries undersized tag36h11 candidates that already have a first fit.
-    It appends guarded reads with up to two bit corrections. Below ``max_hamming=2``, it has no effect.
-    This option is experimental and off by default.
+    ``recover_small_tags=True`` (experimental, tag36h11 only, off by default) retries undersized candidates that
+    reached a first fit and appends reads with up to two corrected bits. It has no effect below ``max_hamming=2`` and
+    can add wrong IDs; see the detection guide.
 
     ``align_corners=True`` (experimental, tag36h11 only, off by default) moves the corners of blurred tags onto
     their own picture after decoding. It mainly helps motion blur, costs time on every blurred tag, and has no check
@@ -437,14 +439,6 @@ class NapaDetector:
             raise ValueError(f"tag_shape needs fine sampling: min_tag_px from 8 to {limit} for {family}")
         # The family's default (napa_family_layout.recommended_hamming); larger values are capped.
         max_hamming = layout.recommended_hamming if max_hamming is None else min(max_hamming, layout.max_hamming)
-        self._params = _Params(
-            min_tag_px,
-            max_hamming,
-            min_contrast,
-            min_border_cells,
-            round(float(sharpening) * 100),
-            2 if split_touching == "auto" else int(split_touching),
-        )
         handle = library.napa_create_family(family.encode())
         if not handle:
             raise MemoryError("napa_create_family failed")
@@ -453,7 +447,7 @@ class NapaDetector:
         self._handle = ctypes.c_void_p(handle)
         try:
             if recover_small_tags:
-                # Older cores may export napa_detect_options without recognizing the recovery flag.
+                # Older cores may export napa_detect_options without recognising the recovery flag.
                 # Probe only the recovery flag with known-good parameters and no shadow threshold.
                 pixel = ctypes.c_uint8()
                 probe_params = _Params(22, 0, 20, 22, 25, 2)
@@ -496,6 +490,14 @@ class NapaDetector:
             library.napa_destroy(self._handle)
             raise
         self._finalizer = weakref.finalize(self, library.napa_destroy, self._handle)
+        self._params = _Params(
+            min_tag_px,
+            max_hamming,
+            min_contrast,
+            min_border_cells,
+            round(float(sharpening) * 100),
+            2 if split_touching == "auto" else int(split_touching),
+        )
         self._results = (_Detection * max_detections)()
         self._rows = np.ctypeslib.as_array(self._results)  # a numpy view of the same buffer
         self.min_tag_px = min_tag_px

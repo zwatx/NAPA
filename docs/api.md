@@ -110,7 +110,8 @@ raises `MemoryError`.
 One instance reuses buffers between calls. Use one instance per camera stream, and do not call it from two threads
 at once. The native call releases the GIL, so separate instances run in parallel. The settings in force are readable
 as attributes (`family`, `min_tag_px`, `max_hamming`, `split_touching`, `recover_shadows`, `shadow_min_tag_px`,
-`soft_decode`, `align_corners`, `recover_small_tags`, `camera_gamma`, `tag_shape`, `fast_lens_guide`, `regrow_small_tags`, `camera`, `threads`).
+`soft_decode`, `align_corners`, `recover_small_tags`, `camera_gamma`, `tag_shape`, `fast_lens_guide`,
+`regrow_small_tags`, `camera`, `threads`).
 
 ### `FiducialImageObservation`
 

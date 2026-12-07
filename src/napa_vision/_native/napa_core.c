@@ -535,7 +535,7 @@ typedef struct {
     int32_t *parent;
     const label_scratch *scratch;
     uint64_t *level_bits;
-    int popcnt; /* the CPU has POPCNT: label with threshold_index_popcnt */
+    int popcnt; /* x86 label kernels: bit 0 the CPU has POPCNT (threshold_index_popcnt), bit 1 BMI2 as well (label_row_pair_x86_bmi2) */
 #ifdef NAPA_SSSE3_DISPATCH
     int ssse3;
 #endif
@@ -652,7 +652,7 @@ struct napa_detector {
     int recovery_capture, recovery_failed;
     const napa_detection *recovery_support;
     int recovery_support_count; /* ordinary results only, before shadow and soft reads */
-    int ssse3, popcnt; /* the CPU supports SSSE3, POPCNT (x86 only; read once at creation) */
+    int ssse3, popcnt; /* x86 only, read once at creation: SSSE3; POPCNT in bit 0, BMI2 with it in bit 1 */
 
     uint8_t *level; /* owned scratch, even when the finest gray pixels are borrowed */
     const uint8_t *level_view; /* non-owning, only during threshold_level; NULL uses owned scratch */
@@ -9101,12 +9101,13 @@ static NAPA_NOINLINE double compact_threshold(const family_layout *family, uint6
     }
     double center = 0.5 * (black + white);
     /* A physical 2D separable blur has non-negative dark radiance (allowing two
-     * grey levels of quantization), white radiance within the 8-bit dynamic range,
-     * and cardinal neighbour spill at most half the centre cell gain (3-tap kernel
-     * b <= 1/4). Require at least 12 certain payload cells and mean squared residual
-     * below half the squared bit-decision margin (0.5 * coeff[1])^2; a quad pulled
-     * onto an inner border fails this fit and keeps the unbiased rim midpoint
-     * instead of fitting a split to the prior. */
+     * grey levels of quantization), white radiance at most ten grey levels above
+     * 255 (allowing illumination slope across a bright tag), and cardinal neighbour
+     * spill at most half the centre cell gain (3-tap kernel b <= 1/4). Require at
+     * least 12 certain payload cells and mean squared residual below half the
+     * squared bit-decision margin (0.5 * coeff[1])^2; a quad pulled onto an inner
+     * border fails this fit and keeps the unbiased rim midpoint instead of fitting
+     * a split to the prior. */
     if (!(solve_3x3(normal, coeff) && coeff[0] >= -2 && coeff[1] > min_contrast &&
           coeff[0] + coeff[1] <= 265 && coeff[2] >= 0 && 2 * coeff[2] <= coeff[1]))
         return center;
@@ -11272,7 +11273,6 @@ static int noise_spread(const uint32_t hist[64], uint32_t n) {
     return (double)hist[0] + hist[1] - expected <= NAPA_NOISE_EXCESS * sqrt(expected);
 }
 
-/* out[i] = min(|row[2i + 1] - row[2i]|, 63) for i < n: neighbouring-sample differences, 16 at a time. */
 #ifdef NAPA_SSSE3_DISPATCH
 __attribute__((target("popcnt"))) static NAPA_NOINLINE void comp_add_pair_runs_popcnt(
     component *cands, const napa_run *R, const int32_t *list, int nl, const uint64_t *bits, int stride) {
@@ -11372,6 +11372,7 @@ __attribute__((target("popcnt,bmi2"))) static NAPA_NOINLINE void comp_add_pair_r
 #endif
 #endif
 
+/* out[i] = min(|row[2i + 1] - row[2i]|, 63) for i < n: neighbouring-sample differences, 16 at a time. */
 static void pair_diffs(const uint8_t *row, int n, uint8_t *out) {
     int i = 0;
 #ifdef NAPA_SSE2
@@ -14411,7 +14412,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
         decoded_ = 0;
     const int pending = decoded_ && repair && att->q.d.hamming > policy->decode_params->max_hamming;
     if (pending) decoded_ = 0;
-    /* The ordinary fit may fail decoding (or leave a 1-bit error on an undersized tag) because its edge levels were
+    /* The ordinary fit may fail decoding (or leave bit errors on an undersized tag) because its edge levels were
      * mixed by blur. Try the independent-light alternate before falling back to centre-of-mass sides. */
     if ((!decoded_ || (undersized && att->q.d.hamming > 0)) && !att->fit.frame_sides && att->q.lv.has_model) {
         vec2 alt_q[4];

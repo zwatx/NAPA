@@ -132,8 +132,10 @@ NAPA_API int napa_set_lens(napa_detector *det, int model, const double *intrinsi
 #define NAPA_TAG_SHAPE_TALL 1
 #define NAPA_TAG_SHAPE_WIDE 2
 NAPA_API int napa_set_tag_shape(napa_detector *det, int shape);
-/* 1: bound large stride-two proposal scans with a sparse contrast guide. This can skip tags
- * between samples. 0 (default): full search. Applies to later calls. 0, or -1 for invalid input. */
+/* 1: on frames of at least two megapixels sampled every other pixel, the ordinary pass searches only a rectangle
+ * around contrast found on a sparse grid (every eighth column of every sixteenth row), so tags between those samples
+ * can be missed. 0 (the default) searches the whole frame. Applies to every later call on this detector. 0, or -1 for
+ * another value. */
 NAPA_API int napa_set_fast_lens_guide(napa_detector *det, int on);
 /* 1: a small candidate (up to about 28 pixels) at the finest level that doesn't fit or read is regrown at full
  * resolution and tried again in the same pass, at most 32 per pass. It finds small tags whose thin border comes apart
