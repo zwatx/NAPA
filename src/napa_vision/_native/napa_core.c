@@ -5458,9 +5458,9 @@ static NAPA_NOINLINE void refresh_edge_light(const image_view *im, const vec2 q[
 
 enum { INITIAL_SIDE_POINTS = 6 };
 
+/* Weighted total-least-squares line through good <= NAPA_SIDE_SAMPLES samples, then one pass dropping outliers. */
 static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[], int good, double reach,
                      double *lx, double *ly, double *dx, double *dy) {
-    /* Weighted total-least-squares line, then one pass dropping outliers. */
     for (int pass = 0; pass < 2; pass++) {
         double sw = 0, mx = 0, my = 0;
         for (int i = 0; i < good; i++) {
@@ -5506,42 +5506,25 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
         if (pass == 0) {
 #if defined(NAPA_SSE2)
             const double lim = 1.0 + 0.1 * reach, ndy = -(*dy), ddx = *dx;
-            if (good <= NAPA_SIDE_SAMPLES) {
-                uint8_t keep[NAPA_SIDE_SAMPLES];
-                int kept = 0;
-                for (int i = 0; i < good; i++) {
-                    uint8_t ok = (uint8_t)(fabs((px[i] - mx) * ndy + (py[i] - my) * ddx) <= lim);
-                    keep[i] = ok;
-                    kept += ok;
-                }
-                /* Keep the original fit and samples unless enough inliers support a refit. */
-                if (kept == good || kept < 3 || 2 * kept < good) break;
-                kept = 0;
-                for (int i = 0; i < good; i++) {
-                    if (keep[i]) {
-                        px[kept] = px[i];
-                        py[kept] = py[i];
-                        wt[kept] = wt[i];
-                        kept++;
-                    }
-                }
-                good = kept;
-            } else {
-                int kept = 0;
-                for (int i = 0; i < good; i++)
-                    if (fabs((px[i] - mx) * ndy + (py[i] - my) * ddx) <= lim) kept++;
-                if (kept == good || kept < 3 || 2 * kept < good) break;
-                kept = 0;
-                for (int i = 0; i < good; i++) {
-                    if (fabs((px[i] - mx) * ndy + (py[i] - my) * ddx) <= lim) {
-                        px[kept] = px[i];
-                        py[kept] = py[i];
-                        wt[kept] = wt[i];
-                        kept++;
-                    }
-                }
-                good = kept;
+            uint8_t keep[NAPA_SIDE_SAMPLES];
+            int kept = 0;
+            for (int i = 0; i < good; i++) {
+                uint8_t ok = (uint8_t)(fabs((px[i] - mx) * ndy + (py[i] - my) * ddx) <= lim);
+                keep[i] = ok;
+                kept += ok;
             }
+            /* Keep the original fit and samples unless enough inliers support a refit. */
+            if (kept == good || kept < 3 || 2 * kept < good) break;
+            kept = 0;
+            for (int i = 0; i < good; i++) {
+                if (keep[i]) {
+                    px[kept] = px[i];
+                    py[kept] = py[i];
+                    wt[kept] = wt[i];
+                    kept++;
+                }
+            }
+            good = kept;
 #else
             int kept = 0;
             for (int i = 0; i < good; i++) {
