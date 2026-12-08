@@ -16,6 +16,8 @@ WPILIB_TO_OPENCV_ROTATION = np.array(
     dtype=np.float64,
 )
 OPENCV_TO_WPILIB_ROTATION = WPILIB_TO_OPENCV_ROTATION.T
+WPILIB_TO_OPENCV_ROTATION.setflags(write=False)
+OPENCV_TO_WPILIB_ROTATION.setflags(write=False)
 OPENCV_TO_WPILIB_BASIS = np.eye(4, dtype=np.float64)
 OPENCV_TO_WPILIB_BASIS[:3, :3] = OPENCV_TO_WPILIB_ROTATION
 OPENCV_TO_WPILIB_BASIS.setflags(write=False)
@@ -130,6 +132,7 @@ def tag_object_points(tag_size_m: float) -> np.ndarray:
 # Upstream AprilTag's tag coordinates for each of Napa's corners. Napa returns corners in OpenCV's order, which is
 # upstream's p[1], p[0], p[3], p[2]; upstream maps p[0..3] from (-1, 1), (1, 1), (1, -1), (-1, -1).
 _HOMOGRAPHY_TAG_POINTS = np.array([[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]])
+_HOMOGRAPHY_TAG_POINTS.setflags(write=False)
 
 
 def tag_homography(corners: np.ndarray) -> np.ndarray:
