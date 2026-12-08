@@ -75,10 +75,11 @@ jobs:
             os: ubuntu-latest
           - name: windows-msvc
             os: windows-latest
-          # clang-cl compiles the SIMD dispatch the way clang does but links MSVC's runtime
+          # clang-cl compiles the SIMD dispatch the way clang does but links MSVC's runtime. Ninja builds one
+          # configuration, and CMake's own default for it with an MSVC-style compiler is Debug.
           - name: windows-clang-cl
             os: windows-latest
-            cmake-flags: -G Ninja -DCMAKE_C_COMPILER=clang-cl
+            cmake-flags: -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=Release
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
