@@ -4781,6 +4781,8 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                 pair_extrema(hmin + a * hs, hmin + b * hs, hmax + a * hs, hmax + b * hs, hw2, tmin, tmax);
             } else tile_row_minmax(L, lw, lw, lh, r, tw, vmin, vmax, tmin, tmax);
         }
+    const uint8_t rfloor = ctx->rescue_floor ? ctx->rescue_floor : 255;
+    const int filter_bridges = ctx->boxed_source && ctx->quiet_budget > QUIET_BASE_BUDGET;
     for (int ty = ty0; ty < ty1; ty++) {
         const size_t next_slot = (size_t)((ty + 1 - base) & 3) * tw;
         uint8_t *tt = ctx->scratch->nb_t, *hthr = hmax + 8 * hs;
@@ -4832,7 +4834,6 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
             memcpy(ctx->level_extrema_out + at, lo_mid, (size_t)tw);
             memcpy(ctx->level_extrema_out + tile_count + at, hi_mid, (size_t)tw);
         }
-        const uint8_t rfloor = ctx->rescue_floor ? ctx->rescue_floor : 255;
         int fl_dirty = 0;
         const uint8_t *tile_floors = fl, *half_floors = fl;
         if (ctx->boxed_source && native_quiet_floors(ctx, ty, tw, th, rfloor, fl, nlo, nhi, calm_valid, occupied)) {
@@ -4921,7 +4922,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                 if (half) {
                     const uint8_t *thresholds = hthr + ((y - y0) >> 1) * hs;
                     level_pair_bits_half(ctx, L, lw, lh, y, has_bottom, thresholds, top, stride);
-                    if (ctx->boxed_source && ctx->quiet_budget > QUIET_BASE_BUDGET) {
+                    if (filter_bridges) {
                         filter_boxed_bridges(ctx, lw, lh, y, thresholds, top);
                         if (has_bottom) filter_boxed_bridges(ctx, lw, lh, y + 1, thresholds, top + stride);
                     }
@@ -4962,7 +4963,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                 memset(trow + lw, 0, (size_t)(4 * tw + 64 - lw));
             }
             level_row_bits(ctx, L, lw, lh, y, trow, bits);
-            if (half && ctx->boxed_source && ctx->quiet_budget > QUIET_BASE_BUDGET)
+            if (half && filter_bridges)
                 filter_boxed_bridges(ctx, lw, lh, y, hthr + ((y - y0) >> 1) * hs, bits);
             /* Shadow labelling labels each run as it is emitted, against the row above's edge index; split
              * labelling stores the rows' runs unlabelled and joins them below (join_rows). */
