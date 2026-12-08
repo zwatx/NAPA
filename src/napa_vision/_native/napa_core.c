@@ -679,7 +679,9 @@ struct napa_detector {
     int32_t *slot;   /* dense component -> candidate index, or -1 */
     component *cands;
     size_t cand_capacity;
-    uint64_t *level_bits; /* row-pair labelling: every labelled row's dark bits, (lw + 63) / 64 + 1 words a row */
+    /* row-pair labelling: every labelled row's dark bits, (lw + 63) / 64 + 1 words a row; in split labelling with
+     * contour tiles, the half-tile thresholds instead (threshold_index_impl, read by the contour pass) */
+    uint64_t *level_bits;
     size_t level_bits_capacity;
     size_t run_capacity;
     size_t level_capacity;
@@ -3440,8 +3442,8 @@ static NAPA_NOINLINE void half_rows_threshold_ssse3(const uint8_t *NAPA_RESTRICT
  * piece of the two rows, unless the rows meet inside it only diagonally at a corner that single-row
  * labelling keeps apart (separate_corner_contact). A pair without such a corner is labelled as its
  * union runs (napa_run.rows 1, 2 or 3), about half as many union-find nodes as single rows. A pair
- * with one keeps its single-row runs, top row first (rows 1, y their own
- * row), joined exactly as single-row labelling joins them. Either way the runs the next pair can
+ * with one keeps its single-row runs, top row first (rows 1, y their own row), joined exactly as
+ * single-row labelling joins them. Either way the runs the next pair can
  * touch (all union runs, or the bottom row's runs) are disjoint and separated by columns where the
  * pair's bottom row is empty, which makes the window test in join_above exact.
  *
@@ -3500,12 +3502,12 @@ static NAPA_FORCE_INLINE uint64_t boundary_word(const label_context *ctx, int lw
     *carry = (int)(u >> 63) | (int)(d >> 63) << 1;
     uint64_t win = (u | ul) & (d | dl);
     if (!win) return 0;
+    /* Only opposite corners make a diagonal contact; most words have none. */
+    uint64_t diagonals = (u ^ d) & (ul ^ dl) & (u ^ ul);
+    if (!diagonals) return win;
     /* Bit x of u2 / d2: column x - 2 of up / dn; of u1 / d1: column x + 1 (rows end in a zero padding word). A
      * diagonal at window x touches columns x - 1 and x; separate_bit_contact keeps it only when the dark sample
      * before it and the one after it are dark too, so it is called for no other. */
-    /* Only opposite diagonals can be separated. Most adjacent word pairs share their rim. */
-    uint64_t diagonals = (u ^ d) & (ul ^ dl) & (u ^ ul);
-    if (!diagonals) return win;
     const uint64_t u2 = u << 2 | (w ? up[w - 1] >> 62 : 0), d2 = d << 2 | (w ? dn[w - 1] >> 62 : 0);
     const uint64_t u1 = u >> 1 | up[w + 1] << 63, d1 = d >> 1 | dn[w + 1] << 63;
     const uint64_t kept = ((ul & u2 & d1) | (dl & d2 & u1)) & diagonals;
@@ -3517,8 +3519,8 @@ static NAPA_FORCE_INLINE uint64_t boundary_word(const label_context *ctx, int lw
     return win;
 }
 
-/* All the boundary windows. Window lw (in the padding word) is left empty: it holds only column
- * lw - 1, which window lw - 1 holds too. */
+/* All the boundary windows. Window lw holds only column lw - 1, which window lw - 1 covers, so its bit
+ * never matters; the padding word is cleared. */
 static NAPA_FORCE_INLINE void boundary_windows(const label_context *ctx, int lw, int lh, int factor,
                                                const uint64_t *up, const uint64_t *dn, int words, int y,
                                                uint64_t *junction) {
@@ -3617,10 +3619,9 @@ static NAPA_FORCE_INLINE int join_above(const label_context *ctx, int c, int par
 }
 
 /* Label row pair y (has_bottom: whether row y + 1 is in it), whose dark bits are in ctx->level_bits, against
- * the pair above's touchable runs (prank is NULL when the rows are not
- * adjacent). Runs are stored in the order single-row labelling meets them first: those dark in the top
- * row, left to right, then the rest, left to right. Union by smaller index then keeps each blob's root
- * at its first sample in raster order. This pair's touchable runs go to rank, left to right, and their
+ * the pair above's touchable runs (prank is NULL when the rows are not adjacent). Runs are stored in
+ * single-row labelling's order (see above): top-row runs first, then the rest. This pair's touchable runs go to
+ * rank, left to right, and their
  * end sentinel follows the final run. The scratch rows hold the union's run flags and the fallback
  * single-row edges. ctx->scratch->row_bits holds the boundary windows. */
 static NAPA_FORCE_INLINE int label_row_pair(const label_context *ctx, int lw, int lh, int factor, int y, int has_bottom, int n,
@@ -4399,14 +4400,6 @@ static void join_band_rows(const label_context *ctx, int y, int c, int end) {
     }
 }
 
-/* Threshold the level and label its dark samples as runs joined by union-find. Adjacent-row runs
- * connect within one sample, except supported filled-corner contacts in ordinary detection. Returns
- * the run count, or -1 when out of memory. Optional splitting defers the remaining corner contacts
- * (split 1), or also one-sample necks (split 2), in contacts for split_pieces.
- *
- * Works over tile rows [ty0, ty1) of the level. Tile extrema come from level_extrema_in when saved; otherwise they are
- * computed here one tile row ahead, into ctx->scratch->tile_min and tile_max, which hold tile rows from `base`
- * on (a band keeps only its own rows and the one on each side). */
 #ifdef NAPA_SSE2
 /* Bytes whose absolute difference is at most limit. */
 static inline __m128i sse2_close_bytes(__m128i a, __m128i b, __m128i limit) {
@@ -4552,6 +4545,9 @@ static NAPA_NOINLINE int rescue_calm_tiles(const uint8_t *L, int lw, int lh, int
  * expected magnitude for independent Gaussian noise is sqrt(8/pi) times sigma.
  * The baseline admits about seven levels of noise on the print, the ceiling about 23. */
 enum { QUIET_BASE_BUDGET = 11, QUIET_MAX_BUDGET = 36 };
+/* A quiet patch's evidence. The tile threshold (24 px window) tolerates a moderately noisy patch; the half-tile one
+ * (12 px) needs a quieter patch so it doesn't shrink a faint border. */
+enum { QUIET_TILE = 1, QUIET_HALF = 2 };
 
 static unsigned quiet_strip_sum(const uint8_t *a, const uint8_t *b) {
     unsigned sum = 0;
@@ -4592,10 +4588,6 @@ static inline __m128i quiet_strip_four(const uint8_t *a, const uint8_t *b) {
                                                           _MM_SHUFFLE(3, 1, 3, 1))));
 }
 #endif
-
-/* A moderately noisy patch can support the 24 px activation threshold. The
- * 12 px threshold needs a quieter patch to avoid shrinking a faint border. */
-enum { QUIET_TILE = 1, QUIET_HALF = 2 };
 
 static unsigned quiet_strip_limit(unsigned budget) {
     return 4 * (budget + (budget + 2) / 4);
@@ -4703,6 +4695,14 @@ static NAPA_NOINLINE int native_quiet_floors(const label_context *ctx, int ty, i
     return 1;
 }
 
+/* Threshold the level and label its dark samples as runs joined by union-find. Adjacent-row runs
+ * connect within one sample, except supported filled-corner contacts in ordinary detection. Returns
+ * the run count, or -1 when out of memory. Optional splitting defers the remaining corner contacts
+ * (split 1), or also one-sample necks (split 2), in contacts for split_pieces.
+ *
+ * Works over tile rows [ty0, ty1) of the level. Tile extrema come from level_extrema_in when saved; otherwise they are
+ * computed here one tile row ahead, into ctx->scratch->tile_min and tile_max, which hold tile rows from `base`
+ * on (a band keeps only its own rows and the one on each side). */
 static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, const label_contacts *contacts,
                                                   int lw, int lh, int factor, const int split, int shadow, const int hw,
                                                   int ty0, int ty1, int base) {
@@ -4725,9 +4725,10 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
      * into a row padded by one tile at each end (repeating the edge tile), then horizontally. */
     uint8_t *nlo = ctx->scratch->nb_lo, *nhi = ctx->scratch->nb_hi, *fl = ctx->scratch->nb_f;
     const uint8_t contrast_min = ctx->level_contrast_min;
-    /* A tile spans 4 * factor samples of the grid where the floors were measured. */
     int rows = ctx->floor_rows, cols = ctx->floor_cols;
     if (ctx->floor_uniform) memset(fl, ctx->floors[0], (size_t)tw);
+    /* calm_valid: the tile rows in ctx->scratch->calm's ring, which holds quiet patches for boxed levels
+     * (native_quiet_floors) and calm tiles otherwise (rescue_calm_tiles). */
     int floor_row = -1, calm_valid[4] = {-1, -1, -1, -1}, occupied[4] = {0};
     const uint8_t *saved = ctx->level_extrema_in;
     const size_t tile_count = (size_t)tw * th;
@@ -4777,6 +4778,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                 } else tile_row_minmax(L, lw, lw, lh, ty + 1, tw, vmin, vmax, tmin, tmax);
             }
         }
+        /* A tile spans 4 * factor samples of the grid where the floors were measured. */
         int ry = ty * TILE * factor / NAPA_REGION;
         ry = ry < rows ? ry : rows - 1;
         if (!ctx->floor_uniform && ry != floor_row) {
@@ -4963,6 +4965,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                     if ((p = (int32_t *)grown(*contacts->neck_root, contacts->neck_capacity, cap, sizeof(int32_t))) == NULL) return -1;
                     *contacts->neck_root = p;
                 }
+                /* A constant split gives each mode its own copy of the inlined join_rows. */
                 if (split == 2) join_rows(ctx, contacts, prev_start, prev_end, start, n, 2, lw, lh, factor, shadow);
                 else join_rows(ctx, contacts, prev_start, prev_end, start, n, 1, lw, lh, factor, shadow);
             }
@@ -5235,10 +5238,9 @@ static int threshold_level(napa_detector *det, int lw, int lh, int factor, int s
     return threshold_rows(det, lw, lh, factor, split, shadow, 0, (lh + TILE - 1) / TILE, 0);
 }
 
-
 enum { INITIAL_PROFILE_POINTS = 11, REFINEMENT_PROFILE_POINTS = 15 };
 
-/* Bilinear profiles at 16.16 positions, returned at 40.24 precision. The caller checks image bounds and pads
+/* Bilinear profiles at 16.16 positions, returned in 8.24 fixed point. The caller checks image bounds and pads
  * prof to a multiple of four: the SIMD path writes all four lanes of the final group, even past K. */
 #if defined(NAPA_SSE2) || (defined(NAPA_LINUX_AARCH64) && defined(__GNUC__) && !defined(__clang__))
 #define NAPA_PROFILE_INLINE NAPA_FORCE_INLINE
@@ -5430,7 +5432,8 @@ typedef struct {
     uint8_t rim, cells, mixture;
 } compact_cells;
 
-/* Edge levels for the midpoint-crossing estimator; black >= white disables it. */
+/* Per-candidate light levels for the midpoint-crossing estimator (black >= white disables it), and the preliminary
+ * read that the final decode reuses or checks. */
 typedef struct {
     double black, white;
     double midpoint[3], independent_midpoint[3], cx, cy, scale;
@@ -5645,7 +5648,6 @@ static void fit_curve_side(curve_side *s, vec2 a, vec2 b, const double *px, cons
     memset(s, 0, sizeof *s);
     s->a = a;
     s->len = vec_length(b.x - a.x, b.y - a.y);
-    /* n is at most fit_sides_impl's NAPA_SIDE_SAMPLES samples per side. */
     if (n < 12 || n > NAPA_SIDE_SAMPLES || !(s->len >= 6)) return;
     s->ex = (b.x - a.x) / s->len;
     s->ey = (b.y - a.y) / s->len;
@@ -5663,7 +5665,7 @@ static void fit_curve_side(curve_side *s, vec2 a, vec2 b, const double *px, cons
         m[0] += w, m[1] += w * u, m[2] += w * u2, m[3] += w * u3, m[4] += w * u4;
         v[0] += wy, v[1] += wy * u, v[2] += wy * u2;
     }
-    /* Each half of the side needs 15% of the weight, and the samples a spread along it, for a stable curve. */
+    /* Each half of the side needs 15% of the weight, and the samples need some spread along it, for a stable curve. */
     if (!(m[0] > 0) || half[0] < 0.15 * m[0] || half[1] < 0.15 * m[0]) return;
     double variance = m[2] / m[0] - (m[1] / m[0]) * (m[1] / m[0]);
     if (!(variance >= 0.02)) return;
@@ -5844,7 +5846,8 @@ static double side_line(const double *x, const double *y, const double *w, int n
     return least > 0 ? least : 0;
 }
 
-/* The same samples with four independent quadratics, the most a side can be explained without a shared lens. */
+/* One side's samples fitted by a quadratic about their own line; adds its weighted squared residual to *sse. Summed
+ * over the sides, the best fit without a shared lens. */
 static int side_quadratic_residual(const double *x, const double *y, const double *w, int n, double *sse) {
     double mx, my, dx, dy, lo = HUGE_VAL, hi = -HUGE_VAL, a[3][4] = {{0}}, c[3];
     side_line(x, y, w, n, 0, 0, 0, 1, &mx, &my, &dx, &dy);
@@ -5950,7 +5953,6 @@ static int shared_lens_quad(const image_view *im, side_samples *s, const int sid
     }
     return 1;
 }
-
 
 /* Where the profile's area either side of the half level balances over one pixel each way. A level crossing read off
  * bilinear samples moves with a sharp edge's pixel phase, which on a side along the pixel grid doesn't average out. */
