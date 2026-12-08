@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from napa_vision import NapaDetector, napa_detector
+from tests.conftest import NATIVE_CFLAGS
 from tests.test_camera_gamma import _streaked
 from tests.test_napa_detector import _scene
 from tests.test_small_tag_regrowth import _blurred_small_tag
@@ -92,10 +93,7 @@ def fault_library(tmp_path_factory):
     subprocess.run(
         [
             compiler,
-            "-std=c99",
-            "-O2",
-            "-pthread",
-            "-fno-wrapv",
+            *NATIVE_CFLAGS,
             "-shared",
             "-fPIC",
             str(root / "tests/native_allocation_failures.c"),

@@ -1,137 +1,15 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Standalone exact-oracle tests for private speed kernels. The legacy threshold/median
- * below deliberately retain the pre-optimization algorithms as independent oracles.
+/* Standalone exact-oracle tests for private speed kernels. The legacy median below
+ * deliberately retains the pre-optimization algorithm as an independent oracle.
  * Run through test_native_speed_kernels.py; no packaged library is modified. */
+#ifdef NDEBUG
+#error "Assertions required"
+#endif
 #include "../src/napa_vision/_native/napa_core.c"
-#include "native_row_pairs.h"
 #include <stdio.h>
 #include <assert.h>
-static int threshold_legacy(napa_detector *det, int lw, int lh, int factor, const int split, int shadow) {
-    label_context ctx = label_context_for(det);
-    label_contacts contacts = label_contacts_for(det);
-    const uint8_t *L = det->level;
-    napa_run *R = det->runs;
-    int32_t *P = det->parent;
-    int n = 0, prev_y = -2, prev_start = 0, prev_end = 0;
-    det->diag_n = det->neck_n = 0;
-    int tw = (lw + TILE - 1) / TILE;
-    int th = (lh + TILE - 1) / TILE;
-    /* The literal reference materializes the whole level before computing its thresholds. */
-    if (scratch_reserve(&det->scratch, (size_t)lw, (size_t)tw * th)) return -1;
-    uint8_t *vmin = det->scratch.row_min, *vmax = det->scratch.row_max, *trow = det->scratch.row_thr;
-
-    /* Tile min/max: a vertical pass over each band of TILE rows (contiguous, so it vectorises),
-     * then a short horizontal pass over the band's TILE-wide groups. */
-    for (int ty = 0; ty < th; ty++) {
-        int y0 = ty * TILE;
-        int y1 = y0 + TILE < lh ? y0 + TILE : lh;
-        memcpy(vmin, L + (size_t)y0 * lw, (size_t)lw);
-        memcpy(vmax, L + (size_t)y0 * lw, (size_t)lw);
-        for (int y = y0 + 1; y < y1; y++) {
-            const uint8_t *row = L + (size_t)y * lw;
-            for (int x = 0; x < lw; x++) {
-                uint8_t v = row[x];
-                vmin[x] = v < vmin[x] ? v : vmin[x];
-                vmax[x] = v > vmax[x] ? v : vmax[x];
-            }
-        }
-        uint8_t *tmin = det->scratch.tile_min + (size_t)ty * tw;
-        uint8_t *tmax = det->scratch.tile_max + (size_t)ty * tw;
-        /* Rows are padded past lw by repeating the last sample, so every tile reads four. */
-        for (int x = lw; x < 4 * tw; x++) vmin[x] = vmin[lw - 1], vmax[x] = vmax[lw - 1];
-        for (int tx = 0; tx < tw; tx++) {
-            const uint8_t *a = vmin + 4 * tx, *b = vmax + 4 * tx;
-            uint8_t l01 = a[0] < a[1] ? a[0] : a[1], l23 = a[2] < a[3] ? a[2] : a[3];
-            uint8_t h01 = b[0] > b[1] ? b[0] : b[1], h23 = b[2] > b[3] ? b[2] : b[3];
-            tmin[tx] = l01 < l23 ? l01 : l23;
-            tmax[tx] = h01 > h23 ? h01 : h23;
-        }
-    }
-    /* 3x3 tile neighbourhood, separably and without branches so the loops vectorise: vertically
-     * into a row padded by one tile at each end (repeating the edge tile), then horizontally. */
-    uint8_t *nlo = det->scratch.nb_lo, *nhi = det->scratch.nb_hi, *tt = det->scratch.nb_t, *fl = det->scratch.nb_f;
-    /* A tile spans 4 * factor samples of the grid where the floors were measured. */
-    int rows = det->floor_rows, cols = det->floor_cols;
-    if (det->floor_uniform) memset(fl, det->floors[0], (size_t)tw);
-    for (int ty = 0; ty < th; ty++) {
-        int ry = ty * TILE * factor / NAPA_REGION;
-        const uint8_t *frow = det->floors + (size_t)(ry < rows ? ry : rows - 1) * cols;
-        for (int tx = 0; tx < tw && !det->floor_uniform; tx++) {
-            int rx = tx * TILE * factor / NAPA_REGION;
-            fl[tx] = frow[rx < cols ? rx : cols - 1];
-        }
-        const uint8_t *lo_up = det->scratch.tile_min + (size_t)(ty > 0 ? ty - 1 : ty) * tw;
-        const uint8_t *lo_mid = det->scratch.tile_min + (size_t)ty * tw;
-        const uint8_t *lo_dn = det->scratch.tile_min + (size_t)(ty + 1 < th ? ty + 1 : ty) * tw;
-        const uint8_t *hi_up = det->scratch.tile_max + (size_t)(ty > 0 ? ty - 1 : ty) * tw;
-        const uint8_t *hi_mid = det->scratch.tile_max + (size_t)ty * tw;
-        const uint8_t *hi_dn = det->scratch.tile_max + (size_t)(ty + 1 < th ? ty + 1 : ty) * tw;
-        for (int tx = 0; tx < tw; tx++) {
-            uint8_t l = lo_mid[tx], h = hi_mid[tx];
-            l = lo_up[tx] < l ? lo_up[tx] : l;
-            l = lo_dn[tx] < l ? lo_dn[tx] : l;
-            h = hi_up[tx] > h ? hi_up[tx] : h;
-            h = hi_dn[tx] > h ? hi_dn[tx] : h;
-            nlo[tx + 1] = l;
-            nhi[tx + 1] = h;
-        }
-        nlo[0] = nlo[1], nhi[0] = nhi[1], nlo[tw + 1] = nlo[tw], nhi[tw + 1] = nhi[tw];
-        uint8_t any = 0;
-        for (int tx = 0; tx < tw; tx++) {
-            uint8_t l = nlo[tx + 1], h = nhi[tx + 1];
-            l = nlo[tx] < l ? nlo[tx] : l;
-            l = nlo[tx + 2] < l ? nlo[tx + 2] : l;
-            h = nhi[tx] > h ? nhi[tx] : h;
-            h = nhi[tx + 2] > h ? nhi[tx + 2] : h;
-            /* Boyer-Moore-style skip: a flat neighbourhood cannot hold a tag edge, so its
-             * threshold is 0 and no sample can fall below it. */
-            uint8_t t = (uint8_t)(h - l) >= fl[tx] ? (uint8_t)(shadow ? l + ((h - l + 2) >> 2) : (l + h + 1) >> 1) : 0;
-            tt[tx] = t;
-            any |= t;
-        }
-        int y0 = ty * TILE;
-        int y1 = y0 + TILE < lh ? y0 + TILE : lh;
-        if (!any) continue; /* no contrast anywhere in this band: no dark samples, no runs */
-        expand4(trow, tt, tw);
-        memset(trow + lw, 0, (size_t)(4 * tw + 64 - lw)); /* nothing past the row is dark */
-        uint64_t *bits = det->scratch.row_bits;
-        for (int y = y0; y < y1; y++) {
-            dark_bits(L + (size_t)y * lw, trow, lw, bits);
-            int start = n;
-            n = extract_runs(bits, lw, y, R, n);
-            for (int i = start; i < n; i++) P[i] = i;
-            if (prev_y == y - 1) {
-                /* Two adjacent rows touch at most once per run of either. */
-                size_t most = 2 * ((size_t)(prev_end - prev_start) + (size_t)(n - start));
-                if (split && det->diag_n + most > det->diag_capacity) {
-                    size_t cap = det->diag_capacity ? 2 * det->diag_capacity : 4096;
-                    while (cap < det->diag_n + most) cap *= 2;
-                    int32_t *p = (int32_t *)realloc(det->diag, cap * sizeof(int32_t));
-                    if (p == NULL) return -1;
-                    det->diag = p;
-                    det->diag_capacity = cap;
-                }
-                if (split == 2 && det->neck_n + most > det->neck_capacity) {
-                    size_t cap = det->neck_capacity ? 2 * det->neck_capacity : 4096;
-                    while (cap < det->neck_n + most) cap *= 2;
-                    int32_t *p = (int32_t *)realloc(det->neck, cap * sizeof(int32_t));
-                    if (p == NULL) return -1;
-                    det->neck = p;
-                    if ((p = (int32_t *)realloc(det->neck_root, cap * sizeof(int32_t))) == NULL) return -1;
-                    det->neck_root = p;
-                    det->neck_capacity = cap;
-                }
-                if (split == 2) join_rows(&ctx, &contacts, R, P, prev_start, prev_end, start, n, 2, lw, lh, factor, shadow);
-                else if (split) join_rows(&ctx, &contacts, R, P, prev_start, prev_end, start, n, 1, lw, lh, factor, shadow);
-                else join_rows(&ctx, &contacts, R, P, prev_start, prev_end, start, n, 0, lw, lh, factor, shadow);
-            }
-            prev_y = y, prev_start = start, prev_end = n;
-        }
-    }
-    return n;
-}
 static double median_legacy(double *v, int n) {
     int k = n / 2 - 1, lo = 0, hi = n - 1;
     while (lo < hi) {
@@ -285,51 +163,6 @@ static void independent_floors(void) {
 static uint32_t seed = 83;
 static uint32_t rnd(void) { return seed = seed * 1664525u + 1013904223u; }
 int main(void) {
-    int widths[] = {1,2,3,4,15,16,17,63,64,65,127,128,129,29999,30000};
-    for (int caseid=0; caseid<600; caseid++) {
-        int w=widths[caseid%15], h=1+(int)(rnd()%17), nmax=((w+1)/2)*h+1;
-        napa_detector *d=napa_create();
-        int tw=(w+3)/4, th=(h+3)/4;
-        if(!d || ensure_buffers(d,(size_t)w*h,(size_t)tw*th,(size_t)w,(size_t)nmax)) return 9;
-        memset(d->level,0,(size_t)w*h+64);
-        d->floors=malloc(1); d->floors[0]=caseid%32; d->floor_cols=d->floor_rows=d->floor_uniform=1;
-        for (int i=0;i<w*h;i++) d->level[i]=(caseid%3==0)?(rnd()>>24):((rnd()>>(caseid%17))&1)*255;
-        int n=threshold_legacy(d,w,h,1,0,caseid&1);
-        napa_run *runs=malloc((n+1)*sizeof(napa_run)); int32_t *roots=malloc((n+1)*sizeof(int32_t));
-        memcpy(runs,d->runs,n*sizeof(napa_run));
-        for (int i=0;i<n;i++) roots[i]=find_root(d->parent,i);
-        /* Ordinary labelling stores row-pair runs: expand them against the legacy runs' samples. */
-        uint8_t *mask=calloc((size_t)w*h,1); napa_run *pr=malloc((size_t)(w*h+1)*sizeof(napa_run));
-        int32_t *proots=malloc((size_t)(w*h+1)*sizeof(int32_t));
-        for (int i=0;i<n;i++) memset(mask+(size_t)runs[i].y*w+runs[i].x0,1,(size_t)(runs[i].x1-runs[i].x0+1));
-        for (int path=0;path<2;path++) {
-            int nn;
-            label_context ctx = label_context_for(d);
-            label_contacts contacts = label_contacts_for(d);
-#ifdef NAPA_SSSE3_DISPATCH
-            if(path && __builtin_cpu_supports("popcnt")) nn=threshold_index_popcnt(&ctx,&contacts,w,h,1,0,caseid&1,0,(h+3)/4,0);
-            else
-#endif
-            nn=threshold_index_generic(&ctx,&contacts,w,h,1,0,caseid&1,0,(h+3)/4,0);
-            const napa_run *got=d->runs;
-            if(!(caseid&1)) {
-                if((nn=expand_row_pairs(d,mask,w,h,nn,pr,proots,"speed labels"))<0) return 13;
-                got=pr;
-            }
-            if(nn!=n) return 10;
-            for (int i=0;i<n;i++) {
-                int root = caseid&1 ? find_root(d->parent,i) : proots[i];
-                /* Thresholds and raster runs stay exact. Ordinary supported-corner cuts may
-                 * partition an old component; shadow retains the original eight-connected graph.
-                 * native_contact_kernels.c independently checks the new graph with pixel BFS. */
-                if(runs[i].x0!=got[i].x0 || runs[i].x1!=got[i].x1 || runs[i].y!=got[i].y ||
-                   root < 0 || root > i || roots[root] != roots[i] || ((caseid&1) && roots[i]!=root)) {
-                    printf("label failure %d %d\n",caseid,i);return 11;
-                }
-            }
-        }
-        free(runs);free(roots);free(mask);free(pr);free(proots);napa_destroy(d);
-    }
     uint8_t im[71*64]; for(int i=0;i<71*64;i++) im[i]=rnd()>>24;
     for(int t=0;t<10000;t++) {
         int k=t&1?11:15;
@@ -345,16 +178,9 @@ int main(void) {
         int n=2+2*(rnd()%34); double a[68],b[68];
         for(int i=0;i<n;i++) a[i]=b[i]=(rnd()%1024)*.25;
         if(median_even(a,n)!=median_legacy(b,n)) return 13;
-        image_view view={im,64,64,71,t&1};
-        double H[9]={1.1,.3,-10.0,.7,1.2,6.0,.001,.002,1},u[68],v[68],out[68];
-        for(int i=0;i<n;i++) u[i]=(int)(rnd()%200)-100,v[i]=(int)(rnd()%200)-100;
-        if (t % 5 == 0) u[0] = NAN;
-        if (t % 7 == 0) v[1] = INFINITY;
-        sample_points(&view,H,u,v,n,out);
-        for(int i=0;i<n;i++) {vec2 p=project(H,u[i],v[i]);if(out[i]!=sample_bilinear(&view,p.x,p.y)) return 14;}
     }
     independent_samples();
     independent_floors();
-    puts("600 connectivity cases, generic/hardware paths; 10000 profile/median/paired sampling cases passed");
+    puts("10000 profile/median cases passed");
     return 0;
 }

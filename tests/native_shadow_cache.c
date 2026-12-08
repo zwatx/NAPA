@@ -1,4 +1,10 @@
+/* NAPA. Copyright (c) 2026 Zachary Wilson.
+ * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
+ * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
 /* Recovery must agree with a fresh detector after frame dimensions or sampling steps change. */
+#ifdef NDEBUG
+#error "Assertions required"
+#endif
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
