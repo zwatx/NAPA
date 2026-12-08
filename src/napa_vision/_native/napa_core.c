@@ -13616,18 +13616,12 @@ static NAPA_FORCE_INLINE void repair_white_corners(napa_detector *det, const ima
     if (q->d.hamming > before_ends.d.hamming) *q = before_ends, *c = before_c;
 }
 
-static void correct_border_geometry(napa_detector *det, const image_view *rview, const decode_policy *policy,
-                                    refined_quad *q, border_correction *c) {
-    c->corrected_border = 0;
-    c->accepted_clip = 0;
-    c->edge_shift = 0; /* the measured bias moved every side by this, without visible clipping */
-    c->measured_bias = 0; c->whole_share = 0; c->payload_agreement = 1;
-    const int bad = shift_white_sides(det, rview, policy, q, c);
-    repair_white_corners(det, rview, policy, q, c, bad);
-    /* Clipped levels, and gamma-encoded images under blur, bias every edge the same way: the half-level
-     * isn't the true edge. Measure the bias from the border's own width, which is one cell whatever the
-     * camera, and undo it. Without visible clipping only a clear narrowing counts: gamma can only narrow a
-     * black border, while a border that looks wider than a cell is blur, which needs no correction. */
+/* Clipped levels, and gamma-encoded images under blur, bias every edge the same way: the half-level
+ * isn't the true edge. Measure the bias from the border's own width, which is one cell whatever the
+ * camera, and undo it. Without visible clipping only a clear narrowing counts: gamma can only narrow a
+ * black border, while a border that looks wider than a cell is blur, which needs no correction. */
+static NAPA_FORCE_INLINE void undo_border_bias(napa_detector *det, const image_view *rview, const decode_policy *policy,
+                                              refined_quad *q, border_correction *c) {
     c->bias_estimate = 0; /* set even when the sides disagree and the correction is set aside */
     if (!q->cut) {
         double disagreement = 0;
@@ -13680,6 +13674,17 @@ static void correct_border_geometry(napa_detector *det, const image_view *rview,
             }
         }
     }
+}
+
+static void correct_border_geometry(napa_detector *det, const image_view *rview, const decode_policy *policy,
+                                    refined_quad *q, border_correction *c) {
+    c->corrected_border = 0;
+    c->accepted_clip = 0;
+    c->edge_shift = 0; /* the measured bias moved every side by this, without visible clipping */
+    c->measured_bias = 0; c->whole_share = 0; c->payload_agreement = 1;
+    const int bad = shift_white_sides(det, rview, policy, q, c);
+    repair_white_corners(det, rview, policy, q, c, bad);
+    undo_border_bias(det, rview, policy, q, c);
     wind_positive(q->alternative);
     double alternate_move = 0;
     for (int k = 0; k < 4; k++) alternate_move += fabs(q->alternative[k].x - q->finer[k].x) + fabs(q->alternative[k].y - q->finer[k].y);
