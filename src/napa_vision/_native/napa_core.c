@@ -24,10 +24,6 @@
  * The library exposes a plain C ABI and uses the C math library and POSIX or Windows threads.
  */
 
-#ifdef NAPA_PROFILE
-#define _POSIX_C_SOURCE 199309L
-#include <time.h>
-#endif
 #include <math.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -630,9 +626,6 @@ struct napa_detector {
     napa_lens lens; /* model NAPA_LENS_NONE unless napa_set_lens gave one */
     lens_memo lens_cache; /* lens.memo points here */
     replay_arena lens_candidates, lens_wholes;
-#ifdef NAPA_LENS_REPLAY_DIAGNOSTICS
-    uint64_t lens_replay_counts[8];
-#endif
     uint8_t linearize[256]; /* undoes the camera's tone curve; used only while refining a tag */
     uint8_t *linear_frame;  /* frame-sized so a tag keeps its coordinates; only each tag's own rectangle is ever filled */
     size_t linear_capacity;
@@ -1595,59 +1588,6 @@ static void sample_at(const image_view *im, const double *x, const double *y, in
  * NAPA_NOISE_EXCESS standard deviations of a Poisson count; flat cells and other flat areas give far more. */
 #define NAPA_NEAR_EQUAL 0.807
 #define NAPA_NOISE_EXCESS 6.0
-
-/* Debug-only candidate trace (compile with -DNAPA_TRACE): one record per non-trivial blob with the
- * stage that rejected it, for attributing missed tags to a pipeline stage. Not thread-safe. */
-#ifdef NAPA_TRACE
-enum { TRACE_CAP = 1 << 16 };
-static int napa_trace_buf[TRACE_CAP][6];
-static int napa_trace_n;
-NAPA_API int napa_trace_read(int *out, int max) {
-    int n = napa_trace_n < max ? napa_trace_n : max;
-    memcpy(out, napa_trace_buf, sizeof(int) * 6 * (size_t)n);
-    napa_trace_n = 0;
-    return n;
-}
-#define TRACE(stage)                                                                                         \
-    do {                                                                                                     \
-        if (napa_trace_n < TRACE_CAP) {                                                                      \
-            int *r_ = napa_trace_buf[napa_trace_n++];                                                        \
-            r_[0] = s, r_[1] = t_minx * s, r_[2] = t_miny * s, r_[3] = t_maxx * s, r_[4] = t_maxy * s,      \
-            r_[5] = (stage);                                                                                 \
-        }                                                                                                    \
-    } while (0)
-#else
-#define TRACE(stage) ((void)0)
-#endif
-
-/* Debug-only stage timers (compile with -DNAPA_PROFILE): cumulative nanoseconds per stage. */
-#ifdef NAPA_PROFILE
-enum { PROF_RAKE, PROF_THRESHOLD, PROF_BLOBS, PROF_QUAD, PROF_FIT1, PROF_DECODE1, PROF_REFINE, PROF_DECODE2, PROF_N };
-static uint64_t napa_prof[PROF_N + 1];
-static uint64_t prof_now(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
-}
-NAPA_API int napa_profile_read(uint64_t *out, int max) {
-    int n = PROF_N + 1 < max ? PROF_N + 1 : max;
-    memcpy(out, napa_prof, sizeof(uint64_t) * (size_t)n);
-    memset(napa_prof, 0, sizeof napa_prof);
-    return n;
-}
-typedef struct { uint64_t previous; } pass_timer;
-#define PROF_START (timer->previous = prof_now())
-#define PROF_MARK(stage)                                                                                     \
-    do {                                                                                                     \
-        uint64_t prof_c_ = prof_now();                                                                                \
-        napa_prof[stage] += prof_c_ - timer->previous;                                                               \
-        timer->previous = prof_c_;                                                                                   \
-    } while (0)
-#else
-typedef struct { int unused; } pass_timer;
-#define PROF_START ((void)timer)
-#define PROF_MARK(stage) ((void)timer)
-#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define napa_ctz64(x) __builtin_ctzll(x)
@@ -13143,7 +13083,7 @@ typedef struct {
 } candidate_outcome;
 
 static int decode_and_refine(napa_detector *det, const image_view *view, const decode_policy *policy, candidate_fit *fit,
-                             const vec2 rough[4], double regrow_extent, candidate_outcome *out, pass_timer *timer);
+                             const vec2 rough[4], double regrow_extent, candidate_outcome *out);
 
 /* Whether a whole candidate is an extended shape (set aside as undersized or deferred, sparse, or filling under 0.3
  * of its box), which gets stricter tests in process_level_candidates. */
@@ -13281,10 +13221,10 @@ static void reset_lens_replays(napa_detector *det, int whole) {
 
 static int decode_lens_ahead(napa_detector *det, napa_detector *wd, const image_view *view,
                              const decode_policy *policy, candidate_fit *fit, const vec2 rough[4],
-                             double regrow_extent, candidate_outcome *out, pass_timer *timing,
+                             double regrow_extent, candidate_outcome *out,
                              replay_arena *arena, uint32_t *handle) {
     if (view->lens == NULL)
-        return decode_and_refine(wd, view, policy, fit, rough, regrow_extent, out, timing);
+        return decode_and_refine(wd, view, policy, fit, rough, regrow_extent, out);
     lens_memo memo = {0};
     lens_query query;
     query.queried = 0;
@@ -13292,7 +13232,7 @@ static int decode_lens_ahead(napa_detector *det, napa_detector *wd, const image_
     lens.memo = &memo, lens.replay = &query;
     image_view local = *view;
     local.lens = &lens;
-    const int result = decode_and_refine(wd, &local, policy, fit, rough, regrow_extent, out, timing);
+    const int result = decode_and_refine(wd, &local, policy, fit, rough, regrow_extent, out);
     out->view.lens = view->lens;
     *handle = 0;
     if (result == 0 && query.queried) {
@@ -13304,42 +13244,20 @@ static int decode_lens_ahead(napa_detector *det, napa_detector *wd, const image_
     return result;
 }
 
-#ifdef NAPA_LENS_REPLAY_DIAGNOSTICS
-NAPA_API void napa_lens_replay_counts(const napa_detector *det, uint64_t counts[8]) {
-    memcpy(counts, det->lens_replay_counts, sizeof det->lens_replay_counts);
-}
-#define LENS_REPLAY_COUNT(det, k) ((void)++(det)->lens_replay_counts[k])
-#else
-#define LENS_REPLAY_COUNT(det, k) ((void)(det))
-#endif
-
 /* Called only at the serial decode boundary, after coverage and failed-quad checks. Even a
  * failed decode has changed the memo. A skipped candidate must leave it alone. */
 static int take_lens_replay(napa_detector *det, uint32_t handle, int whole) {
-    if (!handle) {
-        LENS_REPLAY_COUNT(det, 0);
-        return 1;
-    }
+    if (!handle) return 1;
     const napa_detector *wd = thread_detector(det, handle % NAPA_MAX_THREADS);
     const replay_arena *arena = whole ? &wd->lens_wholes : &wd->lens_candidates;
     const lens_replay *result = &arena->entries[handle / NAPA_MAX_THREADS - 1];
     lens_memo *m = &det->lens_cache;
     if (m->valid) {
-        if (same_corners(result->query.first, m->key)) {
-            LENS_REPLAY_COUNT(det, 1);
-            return 0;
-        }
-        if (m->chained && same_corners(result->query.first, m->next)) {
-            LENS_REPLAY_COUNT(det, 2);
-            return 0;
-        }
-        if (lens_memo_near(m, result->query.first, result->query.straight)) {
-            LENS_REPLAY_COUNT(det, 3);
-            return 0;
-        }
+        if (same_corners(result->query.first, m->key)) return 0;
+        if (m->chained && same_corners(result->query.first, m->next)) return 0;
+        if (lens_memo_near(m, result->query.first, result->query.straight)) return 0;
     }
     *m = result->after;
-    LENS_REPLAY_COUNT(det, 4);
     return 1;
 }
 
@@ -13359,10 +13277,9 @@ static void decode_ahead(const memo_job *j, napa_detector *wd, cand_memo *m, con
     memcpy(fit.fine, m->fine, sizeof fit.fine);
     const double big_px = s * (bw * j->sx > bh * j->sy ? bw * j->sx : bh * j->sy);
     const decode_policy policy = {j->params, decode_params, j->shadow, 0, -1};
-    pass_timer timing = {0};
     const double regrow_extent = regrow_extent_for(0, j->shadow, 0, j->base, j->shaped, s, big_px);
     m->ahead = decode_lens_ahead(j->det, wd, j->view, &policy, &fit, rough, regrow_extent,
-                                 &m->outcome, &timing, &wd->lens_candidates, &m->replay) == 0;
+                                 &m->outcome, &wd->lens_candidates, &m->replay) == 0;
 }
 
 /* The pixel-space fit has no lens memo or parent-fate side effects. */
@@ -13458,13 +13375,8 @@ static void memo_candidates(void *ctx, int index, int worker) {
  * no camera gamma (its linear frame), small-tag regrowth budget, soft capture or grid probe, and the tone tables built
  * first. Those paths, and the code stamps, are all the shared state that decoding and refining write. */
 static int can_decode_ahead(napa_detector *det) {
-#ifdef NAPA_PROFILE
-    (void)det;
-    return 0; /* the stage timers are one set for the process */
-#else
     return det->worker_count == det->threads - 1 && !det->has_camera_gamma && det->regrow_left <= 0 &&
         !det->soft_capturing && det->grid_probe == NULL && tone_prepare(det);
-#endif
 }
 
 /* Camera gamma disables decode-ahead. The remaining per-frame settings are scalar. */
@@ -13971,7 +13883,7 @@ typedef struct {
 /* Run the coarse-to-fine side refinement and confirming decode on one image view (either the raw frame or a
  * tone-linearized patch) without mutating the caller's fit. */
 static void refine_view_attempt(napa_detector *det, const image_view *rview, const decode_policy *policy,
-                                const candidate_fit *fit_in, refine_attempt *att, pass_timer *timer) {
+                                const candidate_fit *fit_in, refine_attempt *att) {
     const int W = det->fam.width;
     const double cells = det->fam.cells;
     att->fit = *fit_in;
@@ -14023,7 +13935,6 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
                                      &att->q.lv, cells, att->q.alternative, att->q.curved, att->q.lens_quad,
                                      &att->q.lens_ok, att->q.side_widths_seen, &att->fit.frame_sides);
     }
-    PROF_MARK(PROF_REFINE);
     if (!ok) {
         att->status = REFINE_FIT_FAILED;
         return;
@@ -14155,7 +14066,6 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
      * the caller's limit before the result is returned. */
     att->provisional = pending && !decoded_;
     if (pending) decoded_ = 1;
-    PROF_MARK(PROF_DECODE2);
     att->status = decoded_ ? REFINE_ACCEPTED : REFINE_DECODE_FAILED;
 }
 
@@ -14742,7 +14652,7 @@ static int native_compact_corners(const image_view *view, const vec2 prior[4], i
 }
 
 static refinement_result refine_decoded_candidate(napa_detector *det, const image_view *view, const decode_policy *policy,
-                                    candidate_fit *fit, napa_detection *result, image_view *result_view, pass_timer *timer) {
+                                    candidate_fit *fit, napa_detection *result, image_view *result_view) {
     const int W = det->fam.width, width = view->w, height = view->h, stride = view->stride;
     const uint8_t *img = view->p;
     vec2 measured_rim[4];
@@ -14836,7 +14746,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     }
     if (try_linear) {
         refine_attempt lin_att;
-        refine_view_attempt(det, &lin_view, policy, fit, &lin_att, timer);
+        refine_view_attempt(det, &lin_view, policy, fit, &lin_att);
         /* Accept linearized directly unless it failed or (for undersized tags) needed a 1-bit correction, in which
          * case also check whether the raw frame decodes exact (0 bits) before keeping the linearized 1-bit decode. */
         if (lin_att.status == REFINE_ACCEPTED && !(policy->bit_limit == 1 && lin_att.q.d.hamming > 0)) {
@@ -14844,7 +14754,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
             rview = &lin_view;
         } else {
             refine_attempt raw_att;
-            refine_view_attempt(det, view, policy, fit, &raw_att, timer);
+            refine_view_attempt(det, view, policy, fit, &raw_att);
             if (raw_att.status == REFINE_ACCEPTED &&
                 (lin_att.status != REFINE_ACCEPTED || raw_att.q.d.hamming == 0)) {
                 chosen = raw_att;
@@ -14857,7 +14767,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
             }
         }
     } else {
-        refine_view_attempt(det, view, policy, fit, &chosen, timer);
+        refine_view_attempt(det, view, policy, fit, &chosen);
         if (chosen.status != REFINE_ACCEPTED) return chosen.status;
         rview = view;
     }
@@ -14980,7 +14890,7 @@ typedef struct {
 } candidate_level;
 
 static int sample_threshold_level(napa_detector *det, const pass_config *config, const pass_outputs *outputs,
-                                  level_sampling *sampling, candidate_level *level, pass_timer *timer, uint8_t *coarse) {
+                                  level_sampling *sampling, candidate_level *level, uint8_t *coarse) {
     image_view view = config->view;
     const napa_params *params = config->params;
     const uint8_t *pimg = config->pimg;
@@ -14998,7 +14908,6 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
     size_t tiles = (size_t)((level->lw + TILE - 1) / TILE) * ((level->lh + TILE - 1) / TILE);
     if (ensure_buffers(det, pixels, tiles, (size_t)level->lw, pixels / 2 + (size_t)level->lh + 1) != 0) return -2;
 
-    PROF_START;
     /* Contiguous, non-inverted stride-one gray can be read directly. Coarser
      * samples always go into owned scratch; later levels keep the in-place rake. */
     if (level->s == base) {
@@ -15028,7 +14937,6 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
         sampling->gray = coarse;
     }
     sampling->prev_lw = level->lw, sampling->prev_s = level->s;
-    PROF_MARK(PROF_RAKE);
     if (level->s == base || (base == 1 && level->s == 2 && sampling->contrast > NAPA_NOISY_FLOOR)) {
         /* Do not blur stride-one proposals: a tiny border can be just one pixel wide. Its
          * higher floor suppresses raw noise; the next averaged level restores low contrast.
@@ -15138,7 +15046,6 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
     det->level_view = NULL; /* clear even on threshold allocation failure */
     det->level_extrema_out = NULL, det->level_extrema_in = NULL;
     if (level->nruns < 0) return -2;
-    PROF_MARK(PROF_THRESHOLD);
     return 0;
 }
 
@@ -15189,7 +15096,7 @@ typedef struct next_level_job {
 } next_level_job;
 
 static int assemble_level_candidates(napa_detector *det, const pass_config *config, const pass_outputs *outputs,
-                                     candidate_level *level, pass_timer *timer);
+                                     candidate_level *level);
 
 /* Whether a detection so far covers the centre of a candidate's box on a level of stride s (levels run fine to coarse,
  * so a coarser blob there is the same tag). Assembly and keep_uncovered must drop the same candidates. */
@@ -15237,15 +15144,14 @@ static void order_largest_first(napa_detector *det, int ncand) {
 }
 
 static void sample_next_level(next_level_job *job, int worker) {
-    pass_timer timing = {0};
-    job->status = sample_threshold_level(job->det, job->config, job->outputs, job->sampling, job->level, &timing, job->pixels);
+    job->status = sample_threshold_level(job->det, job->config, job->outputs, job->sampling, job->level, job->pixels);
     if (job->status == 0 && job->early) {
         /* The outputs are this level's starting ones until its loop: assembly drops what they cover now, and
          * keep_uncovered what this level's loop adds. */
         napa_detector *det = job->det;
         const pass_config *config = job->config;
         candidate_level *level = job->level;
-        job->status = assemble_level_candidates(det, config, job->outputs, level, &timing);
+        job->status = assemble_level_candidates(det, config, job->outputs, level);
         job->assembled = job->status == 0;
         const int ncand = level->ncand;
         if (job->assembled && ncand > 0 && memo_reserve(det, ncand)) {
@@ -15354,7 +15260,7 @@ static int solid_word_box(const uint64_t *bits, int stride, int x, int y, int bw
 }
 
 static int assemble_level_candidates(napa_detector *det, const pass_config *config, const pass_outputs *outputs,
-                                     candidate_level *level, pass_timer *timer) {
+                                     candidate_level *level) {
     level->contours_deferred = level->extremes_deferred = 0;
     int base = config->base;
     int lo = config->lo;
@@ -15501,10 +15407,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
                       small >= W - 2 && big >= 2 * small;
         int outside_band = slender ? (big > max_size && small > hi) || big > 16 * small
                                    : !ordinary_box_in_band(small, big, min_size, max_size);
-        if (outside_band) {
-            if (big >= 4) TRACE(small < min_size ? 1 : big > max_size ? 2 : 3);
-            continue;
-        }
+        if (outside_band) continue;
         if (check_solid && solid_word_box(det->level_bits, (level->lw + 63) / 64 + 1,
                                           t_minx, t_miny, bw, bh)) continue;
         /* Without split-piece dependencies, a candidate covered by an earlier level
@@ -15541,10 +15444,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         }
         det->slot[i] = level->ncand++;
     }
-    if (!level->ncand && !level->npieces) {
-        PROF_MARK(PROF_BLOBS);
-        return 0;
-    }
+    if (!level->ncand && !level->npieces) return 0;
     if (listed) for (int i = 0; i < nroots; i++) B[i].count = 0;
     /* Extreme points only for the candidates: one more pass over the runs. */
     if (det->diag_n || det->neck_n) {
@@ -15641,7 +15541,6 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         for (int ci = 0; ci < level->ncand; ci++) det->cands[ci].work.candidate.fate = det->fates[outputs->fate_off + ci];
         for (int k = level->fine; k < level->npieces; k++) det->pieces[k].work.candidate.fate = det->fates[outputs->fate_off + level->ncand + k - level->fine];
     }
-    PROF_MARK(PROF_BLOBS);
     return 0;
 }
 
@@ -15777,11 +15676,10 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
 /* decode_initial_candidate, then refine_decoded_candidate if it decoded, updating *fit as they do. Returns -2 when out
  * of memory. */
 static int decode_and_refine(napa_detector *det, const image_view *view, const decode_policy *policy, candidate_fit *fit,
-                             const vec2 rough[4], double regrow_extent, candidate_outcome *out, pass_timer *timer) {
+                             const vec2 rough[4], double regrow_extent, candidate_outcome *out) {
     out->view = *view;
     out->decoded = decode_initial_candidate(det, view, policy, fit, rough, regrow_extent);
     if (out->decoded < 0) return -2;
-    PROF_MARK(PROF_DECODE1);
     if (!out->decoded) return 0;
     /* These four borders and all payload transitions were located on the
      * native lattice. The word and corners already passed final validation. */
@@ -15791,7 +15689,7 @@ static int decode_and_refine(napa_detector *det, const image_view *view, const d
         out->d = fit->early;
         return 0;
     }
-    out->refined = refine_decoded_candidate(det, view, policy, fit, &out->d, &out->view, timer);
+    out->refined = refine_decoded_candidate(det, view, policy, fit, &out->d, &out->view);
     /* A preliminary read past the ordinary limit plus slack was admitted provisionally: only the same ID confirmed
      * within the requested limit escapes. An ordinary rough read may still resolve to another ID after refinement. */
     const int ordinary = policy->decode_params->max_hamming > det->fam.soft_hamming
@@ -15916,10 +15814,9 @@ static void decode_shape_ahead(const memo_job *j, napa_detector *wd, const compo
     if (!stage) return;
     const double big_px = s * (bw * config->sx > bh * config->sy ? bw * config->sx : bh * config->sy);
     const decode_policy policy = {config->params, decode_params, shadow, 0, undersized_whole ? 0 : -1};
-    pass_timer timing = {0};
     const double regrow_extent = regrow_extent_for(regrown, shadow, 0, base, config->shaped, s, big_px);
     dm->ahead = decode_lens_ahead(j->det, wd, j->view, &policy, &fit, dm->rough, regrow_extent,
-                                  &dm->outcome, &timing, &wd->lens_wholes, &dm->replay) == 0;
+                                  &dm->outcome, &wd->lens_wholes, &dm->replay) == 0;
 }
 
 enum { PIECE_MIN = 48 };
@@ -15970,7 +15867,7 @@ static void memo_pieces(void *ctx, int index, int worker) {
 }
 
 static int process_level_candidates(napa_detector *det, const pass_config *config, pass_outputs *outputs,
-                                    const candidate_level *level, pass_timer *timer, next_level_job *next,
+                                    const candidate_level *level, next_level_job *next,
                                     int memo_ready) {
     image_view view = config->view;
     const napa_params *params = config->params;
@@ -16186,7 +16083,6 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         if (covered || (piece && outputs->piece_found > pstart &&
             covered_footprint(det->piece_out + pstart, det->piece_centers + pstart,
                               outputs->piece_found - pstart, ccx, ccy, 0.3 * big_px + 2.0))) {
-            TRACE(5);
             *candidate_fate = CANDIDATE_SKIPPED;
             continue;
         }
@@ -16204,8 +16100,6 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
          * samples sit inside). Solid strokes and filled shapes run well past that. */
         if (piece_ready ? pm->fit == PIECE_BAD_OUTLINE : measured ? mm->outline < 0 :
             rough_quad_too_full(&det->fam, self, pick, &best_area, &perim_q)) {
-            PROF_MARK(PROF_QUAD);
-            TRACE(6);
             *candidate_fate = CANDIDATE_ROUGH_REJECTED;
             continue;
         }
@@ -16214,8 +16108,6 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         int low_box_fill = !piece_ready && best_area < 0.3 * bw * bh;
         extended_shape = !piece && whole_is_extended(base, s, last, undersized_whole, self, bw, bh, best_area);
         if ((piece && low_box_fill) || (extended_shape && extended_shape_rejected(self, pick, best_area, perim_q, params->min_tag_px < 16 && det->fam.width == 8))) {
-            PROF_MARK(PROF_QUAD);
-            TRACE(6);
             *candidate_fate = CANDIDATE_ROUGH_REJECTED;
             continue;
         }
@@ -16226,7 +16118,6 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
                                   ccx, ccy, 0.3 * big_px + 2.0)) continue;
         }
         decode_params = candidate_decode_params(det, params, extended_shape, undersized_whole, &strict_border);
-        PROF_MARK(PROF_QUAD);
         int regrown = 0, fitted;
         if (dm && dm->stage >= 0) { /* decode_whole_ahead's */
             fitted = dm->stage, regrown = dm->regrown;
@@ -16238,21 +16129,16 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             if (fitted < 0) return -2;
         }
         if (!fitted) {
-            PROF_MARK(PROF_FIT1);
-            TRACE(7);
             *candidate_fate = extended_shape ? CANDIDATE_ROUGH_REJECTED : CANDIDATE_FIT_FAILED;
             continue;
         }
         /* The first fit is already within a fraction of a cell: decode now, with two bits of
          * slack, and spend the refinement passes only on quads that are tags. A random quad
          * passes this only about 1.5% of the time. */
-        PROF_MARK(PROF_FIT1);
         /* Levels overlap, so a blob that failed to decode at a finer level often comes back at this one.
          * Cached early failures use the caller's thresholds: a fitted quad within 0.3 px fails
          * again, including when the new proposal requires a stricter border. (The rough quads can match while the fits differ: the window grows with s.) */
         if (failed_before(det, fit.fine, s, 0.3)) {
-            PROF_MARK(PROF_DECODE1);
-            TRACE(8);
             *candidate_fate = extended_shape ? CANDIDATE_ROUGH_REJECTED : CANDIDATE_DECODE_FAILED;
             continue;
         }
@@ -16265,21 +16151,16 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         candidate_outcome computed;
         const candidate_outcome *outcome = &computed;
         if (mm && mm->ahead && (view.lens == NULL || take_lens_replay(det, mm->replay, 0))) {
-            if (view.lens) LENS_REPLAY_COUNT(det, 5);
             outcome = &mm->outcome; /* decode_ahead's, from the same first fit (mm->fit == 1) */
         } else if (dm && dm->ahead && (view.lens == NULL || take_lens_replay(det, dm->replay, 1))) {
-            if (view.lens) LENS_REPLAY_COUNT(det, 6);
             outcome = &dm->outcome; /* decode_whole_ahead's, from the same first fit */
         } else if (decode_and_refine(det, &view, &policy, &fit, rough,
-                                     regrow_extent_for(regrown, shadow, piece, base, shaped, s, big_px), &computed,
-                                     timer) < 0) {
+                                     regrow_extent_for(regrown, shadow, piece, base, shaped, s, big_px), &computed) < 0) {
             return -2;
         }
         if (retry && (!outcome->decoded || outcome->refined != REFINE_ACCEPTED))
             remember_recovery_fit(det, &initial);
         if (!outcome->decoded) {
-            if (view.lens && outcome != &computed) LENS_REPLAY_COUNT(det, 7);
-            TRACE(8);
             *candidate_fate = extended_shape ? CANDIDATE_ROUGH_REJECTED : CANDIDATE_DECODE_FAILED;
             /* Pieces only read the list. A stricter border failure also cannot prove
              * that an ordinary proposal at another level will fail the caller's check. */
@@ -16290,7 +16171,6 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         const refinement_result rejected = outcome->refined;
         if (rejected) {
             int fate = rejected == REFINE_FIT_FAILED ? CANDIDATE_REFINE_FIT_FAILED : CANDIDATE_REFINE_DECODE_FAILED;
-            TRACE(fate);
             if (rejected != REFINE_CUT_FAILED) *candidate_fate = extended_shape ? CANDIDATE_ROUGH_REJECTED : fate;
             continue;
         }
@@ -16318,7 +16198,6 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             continue;
         }
         if (already_found_footprint(outputs->out, det->out_centers, outputs->found < outputs->max_out ? outputs->found : outputs->max_out, &d)) {
-            TRACE(11);
             *candidate_fate = extended_shape ? CANDIDATE_ROUGH_REJECTED : CANDIDATE_DUPLICATE;
             continue;
         }
@@ -16334,10 +16213,8 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             }
             if (!save_center(&det->shape_centers, &det->shape_center_capacity, outputs->shape_found, &d)) return -2;
             det->shape_out[outputs->shape_found++] = d;
-            TRACE(12);
             continue;
         }
-        TRACE(12);
         *candidate_fate = CANDIDATE_DECODED;
         if ((split || watch) && !outputs->necks && !outputs->touching) outputs->touching = corners_touch(rview, &d, cells);
         if (outputs->found < outputs->max_out) {
@@ -16350,7 +16227,6 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         det->dmemo_ready = 0;
         if (view.lens) reset_lens_replays(det, 1);
     }
-    PROF_MARK(PROF_BLOBS);
     return 0;
 }
 
@@ -16486,15 +16362,10 @@ static int detect_pass(napa_detector *det, const uint8_t *img, int width, int he
     det->dmemo_ready = 0;
     if (view.lens) reset_lens_replays(det, 1);
     /* With threads, an ordinary pass labels each next level alongside this level's pre-pass (next_level_job). */
-#ifdef NAPA_PROFILE
-    const int overlap = 0; /* the stage timers are one set for the process */
-#else
     const int overlap = det->pool != NULL && !split && !shadow;
-#endif
 start:;
     outputs.fate_off = 0;
     level_sampling sampling = {NULL, 0, base, params->min_contrast, 0, 0};
-    pass_timer timing, *timer = &timing;
     candidate_level ahead; /* the next level, once sampled alongside this one */
     int sampled_ahead = 0, assembled_ahead = 0, memo_ahead = 0; /* and assembled, and its pre-pass worked out */
     for (int s = base;; s *= 2) {
@@ -16507,14 +16378,14 @@ start:;
             level.lh = (ph + s - 1) / s;
             level.last = (level.lw < NAPA_LAST * W / 8) || (level.lh < NAPA_LAST * W / 8);
             level.redo = s <= outputs.redone;
-            if (sample_threshold_level(det, &config, &outputs, &sampling, &level, timer, NULL) != 0) return -2;
+            if (sample_threshold_level(det, &config, &outputs, &sampling, &level, NULL) != 0) return -2;
         }
         int memo_ready = 0;
         if (assembled_ahead) {
             cand_set_swap(det); /* the terminal level's candidates, in the spare set */
             keep_uncovered(det, &config, &outputs, &level, memo_ahead);
             memo_ready = memo_ahead, assembled_ahead = memo_ahead = 0;
-        } else if (assemble_level_candidates(det, &config, &outputs, &level, timer) != 0) return -2;
+        } else if (assemble_level_candidates(det, &config, &outputs, &level) != 0) return -2;
         next_level_job next;
         memset(&next, 0, sizeof next);
         next.det = det, next.config = &config, next.outputs = &outputs, next.sampling = &sampling, next.level = &ahead;
@@ -16526,7 +16397,7 @@ start:;
             ahead.last = (ahead.lw < NAPA_LAST * W / 8) || (ahead.lh < NAPA_LAST * W / 8);
             ahead.redo = ns <= outputs.redone;
         }
-        if (process_level_candidates(det, &config, &outputs, &level, timer,
+        if (process_level_candidates(det, &config, &outputs, &level,
                                      overlap && !level.last ? &next : NULL, memo_ready) != 0) return -2;
         if (next.done) {
             if (next.status != 0) return -2;
@@ -17442,9 +17313,8 @@ static int replay_small_candidates(napa_detector *det, const image_view *view, c
         memcpy(fit.fine, saved->fine, sizeof fit.fine);
         fit.reach = saved->reach, fit.edge_w = saved->edge_w, fit.frame_sides = saved->frame_sides;
         candidate_outcome result;
-        pass_timer timer = {0};
         /* The first fit already exists. A retry does not regrow a component. */
-        if (decode_and_refine(det, view, &policy, &fit, saved->fine, 0, &result, &timer) < 0) {
+        if (decode_and_refine(det, view, &policy, &fit, saved->fine, 0, &result) < 0) {
             n = -2;
             break;
         }
