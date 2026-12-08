@@ -125,3 +125,16 @@ def test_threads_must_be_a_count_from_1_to_16(threads) -> None:
 def test_threads_attribute() -> None:
     assert NapaDetector().threads == 1
     assert NapaDetector(threads=4).threads == 4
+
+
+def test_narrow_tall_frame_threaded() -> None:
+    # Narrow tall frames (width < 64 after downsampling) exercise the deferred-rake row bound under the 48k ARM64
+    # Linux threaded threshold (covered under TSan in CI via -DNAPA_LINUX_AARCH64=1).
+    image = np.zeros((30000, 16), dtype=np.uint8)
+    image[::2, :] = 255
+    for threads in (1, 2, 4):
+        detector = NapaDetector(min_tag_px=32, threads=threads)
+        try:
+            assert detector.detect(image) == []
+        finally:
+            detector.close()
