@@ -543,7 +543,7 @@ typedef struct {
     int32_t *parent;
     const label_scratch *scratch;
     uint64_t *level_bits;
-    int popcnt; /* x86: bit 0 the CPU has POPCNT (threshold_index_popcnt), bit 1 BMI2 as well */
+    int popcnt; /* x86: the CPU has POPCNT (threshold_index_popcnt) */
 } label_context;
 
 /* Only serial split labelling can grow and append these deferred contacts. */
@@ -654,7 +654,7 @@ struct napa_detector {
     int recovery_capture, recovery_failed;
     const napa_detection *recovery_support;
     int recovery_support_count; /* ordinary results only, before shadow and soft reads */
-    int ssse3, popcnt; /* x86 only, read once at creation: SSSE3; POPCNT in bit 0, BMI2 with it in bit 1 */
+    int ssse3, popcnt; /* x86 only, read once at creation: whether the CPU has SSSE3 and POPCNT */
 
     uint8_t *level; /* owned scratch, even when the finest gray pixels are borrowed */
     const uint8_t *level_view; /* non-owning, only during threshold_level; NULL uses owned scratch */
@@ -1034,8 +1034,7 @@ static void cpu_features(int *ssse3, int *popcnt) {
 #else
     __builtin_cpu_init();
     *ssse3 = __builtin_cpu_supports("ssse3") != 0;
-    const int pc = __builtin_cpu_supports("popcnt") != 0;
-    *popcnt = pc | (pc && __builtin_cpu_supports("bmi2") ? 2 : 0);
+    *popcnt = __builtin_cpu_supports("popcnt") != 0;
 #endif
 }
 #endif
@@ -9582,22 +9581,19 @@ static int last_bit(const uint64_t *b, int x) {
 
 /* Samples x0..x1 dark in both rows a and b. */
 #ifdef NAPA_SSE2
-static NAPA_FORCE_INLINE int bits_count_both_impl(const uint64_t *a, const uint64_t *b, int x0, int x1, const int hw) {
+static int bits_count_both(const uint64_t *a, const uint64_t *b, int x0, int x1) {
     int high = x1 - (x0 & ~7);
     if (high < 64) {
         uint64_t va, vb;
         memcpy(&va, (const uint8_t *)a + (x0 >> 3), sizeof va);
         memcpy(&vb, (const uint8_t *)b + (x0 >> 3), sizeof vb);
         uint64_t v = ((va & vb) << (63 - high)) >> (63 - (x1 - x0));
-        return INDEX_POPCOUNT(hw, v);
+        return napa_popcount64(v);
     }
     int w = x0 >> 6, last = x1 >> 6, count = 0;
     uint64_t v = a[w] & b[w] & (~(uint64_t)0 << (x0 & 63));
-    for (; w < last; w++, v = a[w] & b[w]) count += INDEX_POPCOUNT(hw, v);
-    return count + INDEX_POPCOUNT(hw, v & (~(uint64_t)0 >> (63 - (x1 & 63))));
-}
-static int bits_count_both(const uint64_t *a, const uint64_t *b, int x0, int x1) {
-    return bits_count_both_impl(a, b, x0, x1, 0);
+    for (; w < last; w++, v = a[w] & b[w]) count += napa_popcount64(v);
+    return count + napa_popcount64(v & (~(uint64_t)0 >> (63 - (x1 & 63))));
 }
 #else
 static int bits_count_both(const uint64_t *a, const uint64_t *b, int x0, int x1) {
@@ -9606,12 +9602,6 @@ static int bits_count_both(const uint64_t *a, const uint64_t *b, int x0, int x1)
     for (; w < last; w++, v = a[w] & b[w]) count += napa_popcount64(v);
     return count + napa_popcount64(v & (~(uint64_t)0 >> (63 - (x1 & 63))));
 }
-#endif
-/* bits_count_both for comp_add_pair_run_impl: inlined with the POPCNT instruction when hw is 1, as INDEX_POPCOUNT. */
-#ifdef NAPA_SSSE3_DISPATCH
-#define PAIR_COUNT_BOTH(hw, a, b, x0, x1) ((hw) ? bits_count_both_impl(a, b, x0, x1, 1) : bits_count_both(a, b, x0, x1))
-#else
-#define PAIR_COUNT_BOTH(hw, a, b, x0, x1) ((void)(hw), bits_count_both(a, b, x0, x1))
 #endif
 
 /* Fold the pending row pair into the extremes: its top row, then its bottom row, as comp_add_run's
@@ -9652,8 +9642,7 @@ static void comp_flush_pair(component *c, const uint64_t *bits, int stride) {
  * run. One dark in both counts its samples as its length plus the columns dark in both rows, and its
  * rows' extents come from the dark bits: the top row's last only at the flush. Runs dark in the bottom
  * row arrive in two sweeps, so its extents take the outermost. */
-static NAPA_FORCE_INLINE void comp_add_pair_run_impl(component *c, const napa_run *r, const uint64_t *bits, int stride,
-                                                     const int hw) {
+static NAPA_FORCE_INLINE void comp_add_pair_run(component *c, const napa_run *r, const uint64_t *bits, int stride) {
     const int pair_y = r->y & ~1;
     if (c->count == 0 || c->work.rows.pair_y == -2) {
         const int first_y = r->y + (r->rows == 2);
@@ -9661,7 +9650,7 @@ static NAPA_FORCE_INLINE void comp_add_pair_run_impl(component *c, const napa_ru
         if (first_y == expected_y && r->x0 == c->minx && r->x1 == c->maxx) {
             const int width = r->x1 - r->x0 + 1;
             const uint64_t *top = bits + (size_t)r->y * stride;
-            if (r->rows != 3 || PAIR_COUNT_BOTH(hw, top, top + stride, r->x0, r->x1) == width) {
+            if (r->rows != 3 || bits_count_both(top, top + stride, r->x0, r->x1) == width) {
                 c->count += r->rows == 3 ? 2 * width : width;
                 c->work.rows.y = first_y + (r->rows == 3);
                 c->work.rows.pair_y = -2;
@@ -9675,7 +9664,7 @@ static NAPA_FORCE_INLINE void comp_add_pair_run_impl(component *c, const napa_ru
     }
     if (r->rows == 3) {
         const uint64_t *t = bits + (size_t)r->y * stride, *b = t + stride;
-        c->count += r->x1 - r->x0 + 1 + PAIR_COUNT_BOTH(hw, t, b, r->x0, r->x1);
+        c->count += r->x1 - r->x0 + 1 + bits_count_both(t, b, r->x0, r->x1);
         if (c->work.rows.top_x0 < 0) c->work.rows.top_x0 = first_bit(t, r->x0);
         c->work.rows.top_x1 = -r->x1 - 1;
         /* The first such run is the leftmost dark in the bottom row so far: only top-row runs came before. */
@@ -9694,10 +9683,6 @@ static NAPA_FORCE_INLINE void comp_add_pair_run_impl(component *c, const napa_ru
         if (r->x0 < c->work.rows.bot_x0) c->work.rows.bot_x0 = r->x0;
         if (r->x1 > (c->work.rows.bot_x1 >= 0 ? c->work.rows.bot_x1 : -c->work.rows.bot_x1 - 1)) c->work.rows.bot_x1 = r->x1;
     }
-}
-/* hw is a constant 1 in the copies built for the POPCNT instruction (comp_add_pair_runs_popcnt) and 0 here. */
-static NAPA_FORCE_INLINE void comp_add_pair_run(component *c, const napa_run *r, const uint64_t *bits, int stride) {
-    comp_add_pair_run_impl(c, r, bits, stride, 0);
 }
 
 static double quad_area_pts(int p[4][2]) {
@@ -10006,19 +9991,6 @@ static int noise_like(const uint32_t hist[64], uint32_t n) {
     const double expected = NAPA_NEAR_EQUAL * n / median;
     return (double)hist[0] + hist[1] - expected <= NAPA_NOISE_EXCESS * sqrt(expected);
 }
-
-#ifdef NAPA_SSSE3_DISPATCH
-__attribute__((target("popcnt"))) static NAPA_NOINLINE void comp_add_pair_runs_popcnt(
-    component *cands, const napa_run *R, const int32_t *list, int nl, const uint64_t *bits, int stride) {
-    for (int k = 0; k < nl; k++) comp_add_pair_run_impl(&cands[list[2 * k + 1]], &R[list[2 * k]], bits, stride, 1);
-}
-#if !defined(_MSC_VER)
-__attribute__((target("popcnt,bmi2"))) static NAPA_NOINLINE void comp_add_pair_runs_bmi2(
-    component *cands, const napa_run *R, const int32_t *list, int nl, const uint64_t *bits, int stride) {
-    for (int k = 0; k < nl; k++) comp_add_pair_run_impl(&cands[list[2 * k + 1]], &R[list[2 * k]], bits, stride, 1);
-}
-#endif
-#endif
 
 /* out[i] = min(|row[2i + 1] - row[2i]|, 63) for i < n: neighbouring-sample differences, 16 at a time. */
 static void pair_diffs(const uint8_t *row, int n, uint8_t *out) {
@@ -14590,15 +14562,6 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
             list[2 * nl] = i, list[2 * nl + 1] = c;
             nl += c >= 0;
         }
-#ifdef NAPA_SSSE3_DISPATCH
-        if (det->popcnt) {
-#if !defined(_MSC_VER)
-            if (det->popcnt & 2) comp_add_pair_runs_bmi2(det->cands, R, list, nl, bits, stride);
-            else
-#endif
-                comp_add_pair_runs_popcnt(det->cands, R, list, nl, bits, stride);
-        } else
-#endif
         for (int k = 0; k < nl; k++) comp_add_pair_run(&det->cands[list[2 * k + 1]], &R[list[2 * k]], bits, stride);
         for (int ci = 0; ci < level->ncand; ci++) comp_flush_pair(&det->cands[ci], bits, stride);
     } else if (!paired && level->npieces == 0) {
