@@ -16290,12 +16290,11 @@ static int lens_guide_bounds(const uint8_t *img, int width, int height, int stri
 
 static int detect_pass(napa_detector *det, const uint8_t *img, int width, int height, int stride, const napa_params *params,
                 napa_detection *out, int max_out, int found, int shadow) {
-    if (det == NULL || img == NULL || (max_out > 0 && out == NULL)) return -1;
-    if (stride < width || max_out < 0) return -1;
-    if (width > NAPA_MAX_SIDE || height > NAPA_MAX_SIDE) return -1;
+    if (det == NULL || img == NULL || max_out < 0 || (max_out > 0 && out == NULL)) return -1;
+    if (width < 1 || height < 1 || width > NAPA_MAX_SIDE || height > NAPA_MAX_SIDE || stride < width) return -1;
     if (!params_valid(params)) return -1;
     det->touching_seen = 0;
-    if (width < 16 || height < 16) return 0;
+    if (width < 16 || height < 16) return found;
     const int split = params->split_touching == 1 && det->fam.piece_hamming >= 0;
     /* split_touching 2: an ordinary pass that notes whether a decoded tag touches dark shapes at its corners. */
     const int watch = params->split_touching == 2 && !shadow && det->fam.piece_hamming >= 0;

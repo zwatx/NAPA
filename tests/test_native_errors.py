@@ -48,7 +48,6 @@ def test_native_null_output_is_valid_only_at_zero_capacity(entry, capacity, tagg
         detector.close()
 
 
-@pytest.mark.xfail(strict=True, reason="native detect_pass returns 0 instead of -1 on zero or negative dimensions")
 @pytest.mark.parametrize(
     "entry",
     ["napa_detect", "napa_detect_shadows", "napa_detect_shadows_configured", "napa_detect_soft", "napa_detect_options"],
