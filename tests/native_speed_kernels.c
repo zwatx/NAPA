@@ -126,9 +126,9 @@ static int threshold_legacy(napa_detector *det, int lw, int lh, int factor, cons
                     det->neck_root = p;
                     det->neck_capacity = cap;
                 }
-                if (split == 2) join_rows(&ctx, &contacts, R, P, prev_start, prev_end, start, n, 2, lw, lh, factor, shadow);
-                else if (split) join_rows(&ctx, &contacts, R, P, prev_start, prev_end, start, n, 1, lw, lh, factor, shadow);
-                else join_rows(&ctx, &contacts, R, P, prev_start, prev_end, start, n, 0, lw, lh, factor, shadow);
+                if (split == 2) join_rows(&ctx, &contacts, prev_start, prev_end, start, n, 2, lw, lh, factor, shadow);
+                else if (split) join_rows(&ctx, &contacts, prev_start, prev_end, start, n, 1, lw, lh, factor, shadow);
+                else join_rows(&ctx, &contacts, prev_start, prev_end, start, n, 0, lw, lh, factor, shadow);
             }
             prev_y = y, prev_start = start, prev_end = n;
         }

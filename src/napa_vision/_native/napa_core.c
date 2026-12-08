@@ -1035,7 +1035,8 @@ static void cpu_features(int *ssse3, int *popcnt) {
 #else
     __builtin_cpu_init();
     *ssse3 = __builtin_cpu_supports("ssse3") != 0;
-    *popcnt = (__builtin_cpu_supports("popcnt") != 0) | ((__builtin_cpu_supports("popcnt") && __builtin_cpu_supports("bmi2")) ? 2 : 0);
+    const int pc = __builtin_cpu_supports("popcnt") != 0;
+    *popcnt = pc | (pc && __builtin_cpu_supports("bmi2") ? 2 : 0);
 #endif
 }
 #endif
@@ -1093,9 +1094,7 @@ static napa_detector *thread_detector(napa_detector *det, int worker) {
 }
 
 void napa_destroy(napa_detector *det) {
-    if (det == NULL) {
-        return;
-    }
+    if (det == NULL) return;
     free_workers(det);
     free(det->memo_order), free(det->cand_runs);
     free(det->spare.runs), free(det->spare.parent), free(det->spare.slot), free(det->spare.boxes), free(det->spare.level_bits);
@@ -1549,7 +1548,7 @@ static inline int compact_search(const napa_params *p) { return p->min_tag_px < 
 #define NAPA_SOFT_FIRST_BIN 15
 #define NAPA_SOFT_BINS 20
 #define NAPA_SOFT_NONTAGS 8 /* non-tag payload patterns (nontag_payload) */
-#define NAPA_SOFT_IDS 587
+#define NAPA_SOFT_IDS ((int)(sizeof napa_tag36h11_codes / sizeof napa_tag36h11_codes[0]))
 #define NAPA_SOFT_CODES (4 * NAPA_SOFT_IDS)
 /* A blocked payload: a code explains a failed read if every wrong cell lies in one rectangle of at most this many cells
  * whose samples are this flat, as a fraction of the tag's contrast. A random payload does that rarely, whatever the size. */
@@ -1916,7 +1915,6 @@ static void box_rake(uint8_t *level, int lw, int lh, const uint8_t *img, int w, 
     }
 }
 
-
 /* Bit x of bits[x / 64] is set where row[x] < thr[x], for x < lw; thr is zero (no sample is dark)
  * from lw up to the next multiple of 64, and both rows are readable that far. */
 static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *bits) {
@@ -1966,7 +1964,6 @@ static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *
         bits[w] = word;
     }
 }
-
 
 /* Threshold two adjacent level rows against a single half-tile threshold row hthr (2 samples per hthr byte,
  * zero-padded by 32 bytes past (lw + 1) / 2), avoiding expanding hthr into trow and reading hthr once per pair. */
@@ -2168,9 +2165,9 @@ static void pair_extrema(const uint8_t *a, const uint8_t *b, const uint8_t *c, c
  * writes both half rows' 2x2 extrema (hlo0/hhi0 and hlo1/hhi1), and reduces them in registers to
  * the 4x4 tile extrema (tmin/tmax), avoiding a second pass over the half-row buffers. */
 static void tile_and_half_row_minmax(const uint8_t *L, int lw, int lh, int ty,
-                                                   uint8_t *NAPA_RESTRICT hlo0, uint8_t *NAPA_RESTRICT hhi0,
-                                                   uint8_t *NAPA_RESTRICT hlo1, uint8_t *NAPA_RESTRICT hhi1,
-                                                   uint8_t *NAPA_RESTRICT tmin, uint8_t *NAPA_RESTRICT tmax) {
+                                     uint8_t *NAPA_RESTRICT hlo0, uint8_t *NAPA_RESTRICT hhi0,
+                                     uint8_t *NAPA_RESTRICT hlo1, uint8_t *NAPA_RESTRICT hhi1,
+                                     uint8_t *NAPA_RESTRICT tmin, uint8_t *NAPA_RESTRICT tmax) {
     const int y0 = ty * TILE;
     const uint8_t *a0 = L + (size_t)y0 * lw;
     const uint8_t *a1 = a0 + lw;
@@ -2465,9 +2462,10 @@ static NAPA_NOINLINE int separate_bit_contact(const label_context *ctx, int lw, 
 
 /* Join adjacent rows for optional splitting. Supported filled-corner contacts stay separate, as in
  * ordinary indexing. Other corner contacts (and, with split 2, one-sample necks) are deferred as pairs. */
-static NAPA_FORCE_INLINE void join_rows(const label_context *ctx, const label_contacts *contacts, const napa_run *R,
-                                        int32_t *P, int a, int a_end, int b, int b_end, const int split,
-                                        int lw, int lh, int factor, int shadow) {
+static NAPA_FORCE_INLINE void join_rows(const label_context *ctx, const label_contacts *contacts, int a, int a_end,
+                                        int b, int b_end, const int split, int lw, int lh, int factor, int shadow) {
+    const napa_run *R = ctx->runs;
+    int32_t *P = ctx->parent;
     while (a < a_end && b < b_end) {
         if (R[a].x1 + 1 < R[b].x0) {
             a++;
@@ -2628,8 +2626,9 @@ static NAPA_FORCE_INLINE int edges_before(const uint64_t *mask, const int32_t *p
  * starts and ends + 1, so edge counts before b.x0 and b.x1 + 2 give the 8-connected range of runs above.
  * Outside shadow labelling, a corner contact at either end is dropped if separate_corner_contact says so. b takes its first neighbour's
  * parent, so roots stay at the earliest run. */
-static NAPA_FORCE_INLINE void label_indexed_run(const label_context *ctx, int lw, int lh, int factor,
-                                  int b, int prev_start, const uint64_t *mask, const int32_t *prefix, int shadow, int hw) {
+static NAPA_FORCE_INLINE void label_indexed_run(const label_context *ctx, int lw, int lh, int factor, int b,
+                                                int prev_start, const uint64_t *mask, const int32_t *prefix, int shadow,
+                                                int hw) {
     napa_run *R = ctx->runs;
     int32_t *P = ctx->parent;
     int f = prev_start + (edges_before(mask, prefix, R[b].x0, hw) >> 1);
@@ -2644,8 +2643,8 @@ static NAPA_FORCE_INLINE void label_indexed_run(const label_context *ctx, int lw
 }
 
 static NAPA_FORCE_INLINE int extract_labeled_runs(const label_context *ctx, const uint64_t *bits,
-                                    int lw, int lh, int factor, int y, int n, int prev_start,
-                                    const uint64_t *mask, const int32_t *prefix, const int shadow, int hw) {
+                                                  int lw, int lh, int factor, int y, int n, int prev_start,
+                                                  const uint64_t *mask, const int32_t *prefix, const int shadow, int hw) {
     napa_run *R = ctx->runs;
     int open = 0, x0 = 0;
     for (int w = 0; w * 64 < lw; w++) {
@@ -2687,7 +2686,7 @@ static NAPA_FORCE_INLINE void level_row_bits(const label_context *ctx, const uin
  * component through two diagonal contacts. Keep that bridge only if a
  * majority of its native samples actually fall below its threshold. */
 static NAPA_NOINLINE void filter_boxed_bridges(const label_context *ctx, int lw, int lh, int y,
-                                              const uint8_t *half_thr, uint64_t *bits) {
+                                               const uint8_t *half_thr, uint64_t *bits) {
     const image_view *src = ctx->boxed_source;
     if (y == 0 || y + 1 >= lh || 2 * y + 1 >= src->h) return;
     const uint8_t *row = ctx->level + (size_t)y * lw;
@@ -2704,7 +2703,7 @@ static NAPA_NOINLINE void filter_boxed_bridges(const label_context *ctx, int lw,
             const int t = half_thr[x / 2];
             const uint8_t *p = row + x;
             if (p[-1] < t || p[1] < t || p[-lw] < t || p[lw] < t) continue;
-            int diagonals = (p[-lw-1] < t) + (p[-lw+1] < t) + (p[lw-1] < t) + (p[lw+1] < t);
+            int diagonals = (p[-lw - 1] < t) + (p[-lw + 1] < t) + (p[lw - 1] < t) + (p[lw + 1] < t);
             if (diagonals < 2) continue;
             const uint8_t *a = native + 2 * x, *b = a + src->stride;
             if ((a[0] < t) + (a[1] < t) + (b[0] < t) + (b[1] < t) < 3)
@@ -4982,8 +4981,8 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                     if ((p = (int32_t *)grown(*contacts->neck_root, contacts->neck_capacity, cap, sizeof(int32_t))) == NULL) return -1;
                     *contacts->neck_root = p;
                 }
-                if (split == 2) join_rows(ctx, contacts, R, P, prev_start, prev_end, start, n, 2, lw, lh, factor, shadow);
-                else join_rows(ctx, contacts, R, P, prev_start, prev_end, start, n, 1, lw, lh, factor, shadow);
+                if (split == 2) join_rows(ctx, contacts, prev_start, prev_end, start, n, 2, lw, lh, factor, shadow);
+                else join_rows(ctx, contacts, prev_start, prev_end, start, n, 1, lw, lh, factor, shadow);
             }
             prev_y = y, prev_start = start, prev_end = n;
         }
