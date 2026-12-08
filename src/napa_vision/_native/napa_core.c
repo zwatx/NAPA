@@ -8191,9 +8191,9 @@ static int prefer_coarse_grid(const image_view *im, const vec2 first[4], const v
     return weak[1] < weak[0] && weak[1] <= 2;
 }
 
-/* The params' min_border_cells counts out of tag36h11's 28 border cells; scale it to the family's. */
+/* The params' min_border_cells counts out of NAPA_BORDER_CELLS; scale it to the family's. */
 static int min_border(const family_layout *L, int min_border_cells) {
-    return (min_border_cells * 4 * (L->width - 1) + 14) / 28;
+    return (min_border_cells * 4 * (L->width - 1) + NAPA_BORDER_CELLS / 2) / NAPA_BORDER_CELLS;
 }
 
 /* A plane through the light levels of one colour's samples: a least-squares fit, then three reweighted passes.
@@ -12365,7 +12365,7 @@ enum { QUIET_ZONE_SKIP, QUIET_ZONE_CHECK, QUIET_ZONE_STRICT };
 
 static int rough_screen_mode(int s, int last, int shadow, int piece, int undersized_whole, int min_border_cells) {
     const int strict = shadow || s <= 2 || (s <= 6 && !undersized_whole);
-    if (min_border_cells < 22 || !(shadow || piece || (strict && !last))) return QUIET_ZONE_SKIP;
+    if (min_border_cells < NAPA_DEFAULT_MIN_BORDER_CELLS || !(shadow || piece || (strict && !last))) return QUIET_ZONE_SKIP;
     return strict ? QUIET_ZONE_STRICT : QUIET_ZONE_CHECK;
 }
 
@@ -13123,10 +13123,10 @@ static int extended_shape_rejected(const component *comp, int pick[4][2], double
  * border, using the same samples as decoding; an undersized one needs an exact code. */
 static const napa_params *candidate_decode_params(const napa_detector *det, const napa_params *params, int extended_shape,
                                                   int undersized_whole, napa_params *strict) {
-    if (!extended_shape || !((det->fam.piece_hamming < 0 && params->min_border_cells < 28) ||
+    if (!extended_shape || !((det->fam.piece_hamming < 0 && params->min_border_cells < NAPA_BORDER_CELLS) ||
                              (undersized_whole && params->max_hamming != 0))) return params;
     *strict = *params;
-    if (det->fam.piece_hamming < 0) strict->min_border_cells = 28;
+    if (det->fam.piece_hamming < 0) strict->min_border_cells = NAPA_BORDER_CELLS;
     if (undersized_whole) strict->max_hamming = 0;
     return strict;
 }
@@ -13430,7 +13430,7 @@ static int params_valid(const napa_params *params) {
     return params != NULL && params->min_tag_px >= 8 && params->min_tag_px <= 30000 &&
         params->max_hamming >= 0 && params->max_hamming <= 3 &&
         params->min_contrast >= 1 && params->min_contrast <= 255 &&
-        params->min_border_cells >= 0 && params->min_border_cells <= 28 &&
+        params->min_border_cells >= 0 && params->min_border_cells <= NAPA_BORDER_CELLS &&
         params->sharpening_x100 >= 0 && params->sharpening_x100 <= 100 &&
         params->split_touching >= 0 && params->split_touching <= 2;
 }

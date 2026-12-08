@@ -19,6 +19,10 @@ extern "C" {
 
 typedef struct napa_detector napa_detector;
 
+/* napa_params.min_border_cells counts dark border cells out of tag36h11's 28, whatever the family. */
+#define NAPA_BORDER_CELLS 28
+#define NAPA_DEFAULT_MIN_BORDER_CELLS 22 /* the Python wrapper's default */
+
 typedef struct {
     int min_tag_px;       /* smallest black-square side to guarantee, in pixels (8-30000) */
     int max_hamming;      /* corrected payload bits (0-3), capped by the family (napa_family_layout). Families
