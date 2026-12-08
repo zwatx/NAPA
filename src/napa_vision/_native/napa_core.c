@@ -1143,6 +1143,16 @@ void napa_destroy(napa_detector *det) {
     free(det);
 }
 
+/* Reallocates p to hold `need` elements of `elem` bytes and sets *cap to need. On overflow or when out of memory it
+ * returns NULL and leaves p and *cap as they were. Each caller picks need, so every buffer keeps its own first size and
+ * growth factor. Arrays that share one capacity pass a scratch cap for all but the last. */
+static void *grown(void *p, size_t *cap, size_t need, size_t elem) {
+    if (need > SIZE_MAX / elem) return NULL;
+    void *q = realloc(p, need * elem);
+    if (q != NULL) *cap = need;
+    return q;
+}
+
 /* Half-tile scratch rows: eight of minima and eight of maxima (a ring over half rows) and two of thresholds. */
 enum { TILE = 4, HALF_ROWS = 18 };
 /* Grows s for level rows of up to `row` samples and up to `tiles` tiles. */
@@ -1181,11 +1191,11 @@ static int scratch_reserve(label_scratch *s, size_t row, size_t tiles) {
     }
     if (tiles > s->tile_capacity) {
         uint8_t *p;
-        if ((p = (uint8_t *)realloc(s->tile_min, tiles)) == NULL) return -1;
+        size_t room;
+        if ((p = (uint8_t *)grown(s->tile_min, &room, tiles, 1)) == NULL) return -1;
         s->tile_min = p;
-        if ((p = (uint8_t *)realloc(s->tile_max, tiles)) == NULL) return -1;
+        if ((p = (uint8_t *)grown(s->tile_max, &s->tile_capacity, tiles, 1)) == NULL) return -1;
         s->tile_max = p;
-        s->tile_capacity = tiles;
     }
     return 0;
 }
@@ -1201,10 +1211,9 @@ static void scratch_free(label_scratch *s) {
 
 static int reserve_level_bits(napa_detector *det, size_t bit_words) {
     if (bit_words > det->level_bits_capacity) {
-        uint64_t *p = (uint64_t *)realloc(det->level_bits, bit_words * sizeof(uint64_t));
+        uint64_t *p = (uint64_t *)grown(det->level_bits, &det->level_bits_capacity, bit_words, sizeof(uint64_t));
         if (p == NULL) return -1;
         det->level_bits = p;
-        det->level_bits_capacity = bit_words;
     }
     return 0;
 }
@@ -1215,15 +1224,15 @@ static int ensure_buffers(napa_detector *det, size_t pixels, size_t tiles, size_
     if (reserve_level_bits(det, bit_words) != 0) return -1;
     if (max_runs > det->run_capacity) {
         void *p;
-        if ((p = realloc(det->runs, max_runs * sizeof(napa_run))) == NULL) return -1;
+        size_t room;
+        if ((p = grown(det->runs, &room, max_runs, sizeof(napa_run))) == NULL) return -1;
         det->runs = (napa_run *)p;
-        if ((p = realloc(det->parent, max_runs * sizeof(int32_t))) == NULL) return -1;
+        if ((p = grown(det->parent, &room, max_runs, sizeof(int32_t))) == NULL) return -1;
         det->parent = (int32_t *)p;
-        if ((p = realloc(det->boxes, max_runs * sizeof(blob_box))) == NULL) return -1;
+        if ((p = grown(det->boxes, &room, max_runs, sizeof(blob_box))) == NULL) return -1;
         det->boxes = (blob_box *)p;
-        if ((p = realloc(det->slot, max_runs * sizeof(int32_t))) == NULL) return -1;
+        if ((p = grown(det->slot, &det->run_capacity, max_runs, sizeof(int32_t))) == NULL) return -1;
         det->slot = (int32_t *)p;
-        det->run_capacity = max_runs;
     }
     const size_t window_tiles = 4 * ((row + TILE - 1) / TILE);
     if (scratch_reserve(&det->scratch, row, tiles < window_tiles ? tiles : window_tiles) != 0) return -1;
@@ -4948,20 +4957,18 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                 if (*contacts->diag_n + most > *contacts->diag_capacity) {
                     size_t cap = *contacts->diag_capacity ? 2 * *contacts->diag_capacity : 4096;
                     while (cap < *contacts->diag_n + most) cap *= 2;
-                    int32_t *p = (int32_t *)realloc(*contacts->diag, cap * sizeof(int32_t));
+                    int32_t *p = (int32_t *)grown(*contacts->diag, contacts->diag_capacity, cap, sizeof(int32_t));
                     if (p == NULL) return -1;
                     *contacts->diag = p;
-                    *contacts->diag_capacity = cap;
                 }
                 if (split == 2 && *contacts->neck_n + most > *contacts->neck_capacity) {
-                    size_t cap = *contacts->neck_capacity ? 2 * *contacts->neck_capacity : 4096;
+                    size_t cap = *contacts->neck_capacity ? 2 * *contacts->neck_capacity : 4096, room;
                     while (cap < *contacts->neck_n + most) cap *= 2;
-                    int32_t *p = (int32_t *)realloc(*contacts->neck, cap * sizeof(int32_t));
+                    int32_t *p = (int32_t *)grown(*contacts->neck, &room, cap, sizeof(int32_t));
                     if (p == NULL) return -1;
                     *contacts->neck = p;
-                    if ((p = (int32_t *)realloc(*contacts->neck_root, cap * sizeof(int32_t))) == NULL) return -1;
+                    if ((p = (int32_t *)grown(*contacts->neck_root, contacts->neck_capacity, cap, sizeof(int32_t))) == NULL) return -1;
                     *contacts->neck_root = p;
-                    *contacts->neck_capacity = cap;
                 }
                 if (split == 2) join_rows(ctx, contacts, R, P, prev_start, prev_end, start, n, 2, lw, lh, factor, shadow);
                 else join_rows(ctx, contacts, R, P, prev_start, prev_end, start, n, 1, lw, lh, factor, shadow);
@@ -5025,14 +5032,13 @@ typedef struct {
 /* Room in a for at least `runs` runs; doubling, so a thread's arena settles after a few frames. */
 static int arena_reserve(band_arena *a, size_t runs) {
     if (runs > a->run_capacity) {
-        size_t cap = a->run_capacity ? 2 * a->run_capacity : 4096;
+        size_t cap = a->run_capacity ? 2 * a->run_capacity : 4096, room;
         while (cap < runs) cap *= 2;
         void *p;
-        if ((p = realloc(a->runs, cap * sizeof(napa_run))) == NULL) return -1;
+        if ((p = grown(a->runs, &room, cap, sizeof(napa_run))) == NULL) return -1;
         a->runs = (napa_run *)p;
-        if ((p = realloc(a->parent, cap * sizeof(int32_t))) == NULL) return -1;
+        if ((p = grown(a->parent, &a->run_capacity, cap, sizeof(int32_t))) == NULL) return -1;
         a->parent = (int32_t *)p;
-        a->run_capacity = cap;
     }
     return 0;
 }
@@ -8314,9 +8320,9 @@ static void soft_capture(napa_detector *det, const vec2 q[4], double black, doub
     if (variance < NAPA_SOFT_MIN_SPREAD * NAPA_SOFT_MIN_SPREAD || variance > NAPA_SOFT_MAX_SPREAD * NAPA_SOFT_MAX_SPREAD) return;
     if (det->soft_count == det->soft_capacity) {
         const size_t cap = det->soft_capacity ? 2 * det->soft_capacity : 256;
-        soft_candidate *grown = (soft_candidate *)realloc(det->soft_candidates, cap * sizeof *grown);
-        if (grown == NULL) { det->soft_failed = 1; return; }
-        det->soft_candidates = grown, det->soft_capacity = cap;
+        soft_candidate *more = (soft_candidate *)grown(det->soft_candidates, &det->soft_capacity, cap, sizeof *more);
+        if (more == NULL) { det->soft_failed = 1; return; }
+        det->soft_candidates = more;
     }
     soft_candidate *e = &det->soft_candidates[det->soft_count];
     for (int k = 0; k < 4; k++) e->quad[2 * k] = (float)q[k].x, e->quad[2 * k + 1] = (float)q[k].y;
@@ -8343,9 +8349,9 @@ static void blocked_capture(napa_detector *det, const vec2 q[4], double black, d
     }
     if (det->blocked_count == det->blocked_capacity) {
         const size_t cap = det->blocked_capacity ? 2 * det->blocked_capacity : 256;
-        soft_candidate *grown = (soft_candidate *)realloc(det->blocked_candidates, cap * sizeof *grown);
-        if (grown == NULL) { det->soft_failed = 1; return; }
-        det->blocked_candidates = grown, det->blocked_capacity = cap;
+        soft_candidate *more = (soft_candidate *)grown(det->blocked_candidates, &det->blocked_capacity, cap, sizeof *more);
+        if (more == NULL) { det->soft_failed = 1; return; }
+        det->blocked_candidates = more;
     }
     soft_candidate *e = &det->blocked_candidates[det->blocked_count];
     for (int k = 0; k < 4; k++) e->quad[2 * k] = (float)q[k].x, e->quad[2 * k + 1] = (float)q[k].y;
@@ -10636,17 +10642,16 @@ static int32_t joined_root(blob_box *B, int32_t r) {
 
 static int grow_pieces(napa_detector *det, size_t n) {
     if (n <= det->piece_capacity) return 0;
-    size_t cap = det->piece_capacity ? 2 * det->piece_capacity : 64;
+    size_t cap = det->piece_capacity ? 2 * det->piece_capacity : 64, room;
     void *p;
-    if ((p = realloc(det->pieces, cap * sizeof(component))) == NULL) return -1;
+    if ((p = grown(det->pieces, &room, cap, sizeof(component))) == NULL) return -1;
     det->pieces = (component *)p;
-    if ((p = realloc(det->piece_root, cap * sizeof(int32_t))) == NULL) return -1;
+    if ((p = grown(det->piece_root, &room, cap, sizeof(int32_t))) == NULL) return -1;
     det->piece_root = (int32_t *)p;
-    if ((p = realloc(det->piece_cand, cap * sizeof(int32_t))) == NULL) return -1;
+    if ((p = grown(det->piece_cand, &room, cap, sizeof(int32_t))) == NULL) return -1;
     det->piece_cand = (int32_t *)p;
-    if ((p = realloc(det->piece_next, cap * sizeof(int32_t))) == NULL) return -1;
+    if ((p = grown(det->piece_next, &det->piece_capacity, cap, sizeof(int32_t))) == NULL) return -1;
     det->piece_next = (int32_t *)p;
-    det->piece_capacity = cap;
     return 0;
 }
 
@@ -10679,11 +10684,10 @@ static int whole_set_aside(int base, int lo, int s, int last, int width, int hei
 static int reserve_fine_whole(napa_detector *det, size_t index) {
     if (index >= det->fine_whole_capacity) {
         size_t cap = det->fine_whole_capacity ? 2 * det->fine_whole_capacity : 64;
-        if (cap < det->fine_whole_capacity || cap <= index || cap > SIZE_MAX / sizeof(fine_whole)) return 0;
-        fine_whole *p = (fine_whole *)realloc(det->fine_wholes, cap * sizeof(fine_whole));
+        if (cap < det->fine_whole_capacity || cap <= index) return 0;
+        fine_whole *p = (fine_whole *)grown(det->fine_wholes, &det->fine_whole_capacity, cap, sizeof(fine_whole));
         if (p == NULL) return 0;
         det->fine_wholes = p;
-        det->fine_whole_capacity = cap;
     }
     return 1;
 }
@@ -10797,11 +10801,9 @@ static int save_center(vec2 **centers, size_t *capacity, int index, const napa_d
     if ((size_t)index >= *capacity) {
         size_t cap = *capacity ? 2 * *capacity : 64;
         if (cap <= (size_t)index) cap = (size_t)index + 1;
-        if (cap > SIZE_MAX / sizeof(vec2)) return 0;
-        vec2 *p = (vec2 *)realloc(*centers, cap * sizeof(vec2));
+        vec2 *p = (vec2 *)grown(*centers, capacity, cap, sizeof(vec2));
         if (p == NULL) return 0;
         *centers = p;
-        *capacity = cap;
     }
     vec2 c = {0, 0};
     for (int k = 0; k < 4; k++) {
@@ -11273,16 +11275,14 @@ static int contrast_floors_raked(napa_detector *det, const uint8_t *L, int lw, i
                                  int cap, const gather_job *rake) {
     int cols = (lw + NAPA_REGION - 1) / NAPA_REGION, rows = (lh + NAPA_REGION - 1) / NAPA_REGION;
     if ((size_t)cols * rows > det->floor_alloc) {
-        uint8_t *p = (uint8_t *)realloc(det->floors, (size_t)cols * rows);
+        uint8_t *p = (uint8_t *)grown(det->floors, &det->floor_alloc, (size_t)cols * rows, 1);
         if (p == NULL) return -1;
         det->floors = p;
-        det->floor_alloc = (size_t)cols * rows;
     }
     if ((size_t)rows > det->floor_hist_rows) {
-        uint32_t (*p)[64] = (uint32_t (*)[64])realloc(det->floor_hist, (size_t)rows * sizeof *p);
+        uint32_t (*p)[64] = (uint32_t (*)[64])grown(det->floor_hist, &det->floor_hist_rows, (size_t)rows, sizeof *p);
         if (p == NULL) return -1;
         det->floor_hist = p;
-        det->floor_hist_rows = (size_t)rows;
     }
     det->floor_cols = cols, det->floor_rows = rows;
     det->limit_half_cap = 0;
@@ -11298,9 +11298,9 @@ static int contrast_floors_raked(napa_detector *det, const uint8_t *L, int lw, i
          * alongside its bands (rake_band_job). */
         const int chunks = (lh + RAKE_CHUNK - 1) / RAKE_CHUNK;
         if ((size_t)chunks > det->rake_done_capacity) {
-            int *p = (int *)realloc(det->rake_done, (size_t)chunks * sizeof(int));
+            int *p = (int *)grown(det->rake_done, &det->rake_done_capacity, (size_t)chunks, sizeof(int));
             if (p == NULL) return -1;
-            det->rake_done = p, det->rake_done_capacity = (size_t)chunks;
+            det->rake_done = p;
         }
         memset(det->rake_done, 0, (size_t)chunks * sizeof(int));
         det->rake_img = rake->img, det->rake_width = rake->width, det->rake_stride = rake->stride, det->rake_s = rake->s, det->rake_invert = rake->invert;
@@ -11347,9 +11347,9 @@ static int contrast_floors(napa_detector *det, const uint8_t *L, int lw, int lh,
 static void remember_failure(napa_detector *det, const vec2 q[4], int s) {
     if (det->failed_n == det->failed_capacity) {
         size_t cap = det->failed_capacity ? 2 * det->failed_capacity : 64;
-        failed_quad *p = (failed_quad *)realloc(det->failed, cap * sizeof(failed_quad));
+        failed_quad *p = (failed_quad *)grown(det->failed, &det->failed_capacity, cap, sizeof(failed_quad));
         if (p == NULL) return;
-        det->failed = p, det->failed_capacity = cap;
+        det->failed = p;
     }
     failed_quad *f = &det->failed[det->failed_n++];
     for (int k = 0; k < 4; k++) f->xy[2 * k] = (float)q[k].x, f->xy[2 * k + 1] = (float)q[k].y;
@@ -11903,9 +11903,9 @@ static int halve_frame(napa_detector *det, const uint8_t *img, int width, int he
                        int *oh) {
     const int w = across ? (width + 1) / 2 : width, h = across ? height : (height + 1) / 2;
     if ((size_t)w * h > det->shrunk_capacity) {
-        uint8_t *p = (uint8_t *)realloc(det->shrunk, (size_t)w * h);
+        uint8_t *p = (uint8_t *)grown(det->shrunk, &det->shrunk_capacity, (size_t)w * h, 1);
         if (p == NULL) return -2;
-        det->shrunk = p, det->shrunk_capacity = (size_t)w * h;
+        det->shrunk = p;
     }
     for (int r = 0; r < h; r++) {
         uint8_t *dst = det->shrunk + (size_t)r * w;
@@ -12585,9 +12585,9 @@ static int first_fit_index(first_fit_memo *memo) {
     size_t need = 64;
     while (need < 2 * memo->n) need *= 2;
     if (need > memo->slot_capacity) {
-        uint32_t *slots = (uint32_t *)realloc(memo->slots, need * sizeof *slots);
+        uint32_t *slots = (uint32_t *)grown(memo->slots, &memo->slot_capacity, need, sizeof *slots);
         if (slots == NULL) return 0;
-        memo->slots = slots, memo->slot_capacity = need;
+        memo->slots = slots;
     }
     memset(memo->slots, 0, need * sizeof *memo->slots);
     memo->slot_mask = need - 1;
@@ -13205,10 +13205,10 @@ static int memo_covered(const memo_job *j, const component *c, int s, int from) 
 static int push_lens_replay(replay_arena *arena, const lens_query *query, const lens_memo *memo) {
     if (arena->count == arena->capacity) {
         const size_t n = arena->capacity ? arena->capacity * 2 : 8;
-        if (n > UINT32_MAX / NAPA_MAX_THREADS || n > SIZE_MAX / sizeof *arena->entries) return 0;
-        lens_replay *p = (lens_replay *)realloc(arena->entries, n * sizeof *p);
+        if (n > UINT32_MAX / NAPA_MAX_THREADS) return 0;
+        lens_replay *p = (lens_replay *)grown(arena->entries, &arena->capacity, n, sizeof *p);
         if (p == NULL) return 0;
-        arena->entries = p, arena->capacity = n;
+        arena->entries = p;
     }
     arena->entries[arena->count++] = (lens_replay){*query, *memo};
     return 1;
@@ -13392,14 +13392,12 @@ static void prepare_workers(napa_detector *det) {
 
 /* Room for the pre-pass's results for ncand candidates. */
 static int memo_reserve(napa_detector *det, int ncand) {
-#if SIZE_MAX <= UINT32_MAX
-    if ((size_t)ncand > SIZE_MAX / sizeof(cand_memo)) return 0;
-#endif
     if ((size_t)ncand > det->memo_capacity) {
-        cand_memo *m = (cand_memo *)realloc(det->memo, (size_t)ncand * sizeof(cand_memo));
+        size_t room;
+        cand_memo *m = (cand_memo *)grown(det->memo, &room, (size_t)ncand, sizeof(cand_memo));
         if (m != NULL) det->memo = m;
-        int32_t *o = m != NULL ? (int32_t *)realloc(det->memo_order, (size_t)ncand * sizeof(int32_t)) : NULL;
-        if (o != NULL) det->memo_order = o, det->memo_capacity = (size_t)ncand;
+        int32_t *o = m != NULL ? (int32_t *)grown(det->memo_order, &det->memo_capacity, (size_t)ncand, sizeof(int32_t)) : NULL;
+        if (o != NULL) det->memo_order = o;
     }
     return (size_t)ncand <= det->memo_capacity;
 }
@@ -14964,11 +14962,10 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
             } else
 #endif
             {
-                if ((size_t)pw > det->box_capacity) {
-                    uint16_t *p = (uint16_t *)realloc(det->box_rows, sizeof(uint16_t) * 2 * (size_t)pw);
+                if (2 * (size_t)pw > det->box_capacity) {
+                    uint16_t *p = (uint16_t *)grown(det->box_rows, &det->box_capacity, 2 * (size_t)pw, sizeof(uint16_t));
                     if (p == NULL) return -2;
                     det->box_rows = p;
-                    det->box_capacity = (size_t)pw;
                 }
                 box_rake(det->level, level->lw, level->lh, pimg, pw, ph, pstride, level->s,
                          base == 1 && level->s == 2 ? 3 : level->s, det->box_rows, det->box_rows + pw);
@@ -15005,10 +15002,9 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
             if (reserve_level_bits(det, (caps + 7) / 8) != 0) return -2;
         }
         if (tiles > det->contour_capacity) {
-            uint8_t *p = (uint8_t *)realloc(det->contour_tiles, tiles);
+            uint8_t *p = (uint8_t *)grown(det->contour_tiles, &det->contour_capacity, tiles, 1);
             if (!p) return -2;
             det->contour_tiles = p;
-            det->contour_capacity = tiles;
         }
         det->contour_width = (level->lw + 3) / 4;
     }
@@ -15024,10 +15020,9 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
     det->level_extrema_out = NULL;
     if (det->extrema_wanted && !reuse && saved != NULL) {
         if (2 * tiles > saved->capacity) {
-            uint8_t *p = (uint8_t *)realloc(saved->tiles, 2 * tiles);
+            uint8_t *p = (uint8_t *)grown(saved->tiles, &saved->capacity, 2 * tiles, 1);
             if (p == NULL) return -2;
             saved->tiles = p;
-            saved->capacity = 2 * tiles;
         }
         saved->base = base, saved->boxed = sampling->boxed, saved->valid = 0;
         det->level_extrema_out = saved->tiles;
@@ -15240,9 +15235,9 @@ static int level_pre_pass(const napa_detector *det, const image_view *view, cons
 /* One forward link per run. Each retained tail links to itself. */
 static int reserve_run_lists(napa_detector *det, int nruns) {
     if ((size_t)nruns > det->cand_runs_capacity) {
-        int32_t *p = (int32_t *)realloc(det->cand_runs, (size_t)nruns * sizeof(int32_t));
+        int32_t *p = (int32_t *)grown(det->cand_runs, &det->cand_runs_capacity, (size_t)nruns, sizeof(int32_t));
         if (p == NULL) return 0;
-        det->cand_runs = p, det->cand_runs_capacity = (size_t)nruns;
+        det->cand_runs = p;
     }
     return 1;
 }
@@ -15418,10 +15413,9 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         if ((shadow || !split) && box_covered(det, config, outputs, s, t_minx, t_maxx, t_miny, t_maxy)) continue;
         if ((size_t)level->ncand >= det->cand_capacity) {
             size_t cap = det->cand_capacity ? 2 * det->cand_capacity : 256;
-            component *c = (component *)realloc(det->cands, cap * sizeof(component));
+            component *c = (component *)grown(det->cands, &det->cand_capacity, cap, sizeof(component));
             if (c == NULL) return -2;
             det->cands = c;
-            det->cand_capacity = cap;
         }
         component *c = &det->cands[level->ncand];
         c->boxed_outline = level->boxed_outlines;
@@ -15910,8 +15904,8 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             if (ahead && view.lens) reset_lens_replays(det, 0);
             if (ahead && pending > 0 && pending <= (size_t)INT32_MAX / 2) {
                 if (pending > det->dmemo_capacity) {
-                    delayed_memo *p = (delayed_memo *)realloc(det->dmemo, pending * sizeof(delayed_memo));
-                    if (p != NULL) det->dmemo = p, det->dmemo_capacity = pending;
+                    delayed_memo *p = (delayed_memo *)grown(det->dmemo, &det->dmemo_capacity, pending, sizeof(delayed_memo));
+                    if (p != NULL) det->dmemo = p;
                 }
                 if (pending <= det->dmemo_capacity) det->dmemo_n = (int)pending;
             }
@@ -15921,8 +15915,8 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             const int ready = det->dmemo_ready;
             if (ahead && next != NULL && outputs->fine_whole_count == (size_t)ready && ready <= INT32_MAX - ncand) {
                 if ((size_t)ncand > det->whole_index_capacity) {
-                    int32_t *p = (int32_t *)realloc(det->whole_index, (size_t)ncand * sizeof(int32_t));
-                    if (p != NULL) det->whole_index = p, det->whole_index_capacity = (size_t)ncand;
+                    int32_t *p = (int32_t *)grown(det->whole_index, &det->whole_index_capacity, (size_t)ncand, sizeof(int32_t));
+                    if (p != NULL) det->whole_index = p;
                 }
                 int count = 0;
                 if ((size_t)ncand <= det->whole_index_capacity) {
@@ -15933,8 +15927,8 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
                     }
                     const size_t total = (size_t)ready + (size_t)count;
                     if (total > det->dmemo_capacity && total <= (size_t)INT32_MAX / 2) {
-                        delayed_memo *p = (delayed_memo *)realloc(det->dmemo, total * sizeof(delayed_memo));
-                        if (p != NULL) det->dmemo = p, det->dmemo_capacity = total;
+                        delayed_memo *p = (delayed_memo *)grown(det->dmemo, &det->dmemo_capacity, total, sizeof(delayed_memo));
+                        if (p != NULL) det->dmemo = p;
                     }
                     wholes_now = count > 0 && total <= det->dmemo_capacity;
                     wholes_all = count == 0 || wholes_now;
@@ -16190,10 +16184,9 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             if (d.hamming > det->fam.piece_hamming || already_found_footprint(det->piece_out, det->piece_centers, outputs->piece_found, &d)) continue;
             if ((size_t)outputs->piece_found == det->piece_out_capacity) {
                 size_t cap = det->piece_out_capacity ? 2 * det->piece_out_capacity : 64;
-                napa_detection *p = (napa_detection *)realloc(det->piece_out, cap * sizeof(napa_detection));
+                napa_detection *p = (napa_detection *)grown(det->piece_out, &det->piece_out_capacity, cap, sizeof(napa_detection));
                 if (p == NULL) return -2;
                 det->piece_out = p;
-                det->piece_out_capacity = cap;
             }
             if (!outputs->necks && !outputs->touching) outputs->touching = corners_touch(rview, &d, cells);
             if (!save_center(&det->piece_centers, &det->piece_center_capacity, outputs->piece_found, &d)) return -2;
@@ -16208,11 +16201,10 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             if (already_found_footprint(det->shape_out, det->shape_centers, outputs->shape_found, &d)) continue;
             if ((size_t)outputs->shape_found == det->shape_out_capacity) {
                 size_t cap = det->shape_out_capacity ? 2 * det->shape_out_capacity : 64;
-                if (cap < det->shape_out_capacity || cap > SIZE_MAX / sizeof(napa_detection)) return -2;
-                napa_detection *p = (napa_detection *)realloc(det->shape_out, cap * sizeof(napa_detection));
+                if (cap < det->shape_out_capacity) return -2;
+                napa_detection *p = (napa_detection *)grown(det->shape_out, &det->shape_out_capacity, cap, sizeof(napa_detection));
                 if (p == NULL) return -2;
                 det->shape_out = p;
-                det->shape_out_capacity = cap;
             }
             if (!save_center(&det->shape_centers, &det->shape_center_capacity, outputs->shape_found, &d)) return -2;
             det->shape_out[outputs->shape_found++] = d;
@@ -16239,10 +16231,9 @@ static int save_level_fates(napa_detector *det, pass_outputs *outputs, const can
     if (outputs->fate_off + n > det->fate_capacity) {
         size_t cap = det->fate_capacity ? 2 * det->fate_capacity : 4096;
         while (cap < outputs->fate_off + n) cap *= 2;
-        uint8_t *f = (uint8_t *)realloc(det->fates, cap);
+        uint8_t *f = (uint8_t *)grown(det->fates, &det->fate_capacity, cap, 1);
         if (f == NULL) return -2;
         det->fates = f;
-        det->fate_capacity = cap;
     }
     for (int ci = 0; ci < level->ncand; ci++) det->fates[outputs->fate_off + ci] = (uint8_t)det->cands[ci].work.candidate.fate;
     for (int k = 0; k < level->npieces; k++) det->fates[outputs->fate_off + level->ncand + k] = (uint8_t)det->pieces[k].work.candidate.fate;
