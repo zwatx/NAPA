@@ -37,4 +37,4 @@ def test_cells_flipped_by_sharpening_still_decode_exactly() -> None:
                 found += [(o.tag_id, o.hamming) for o in detector.detect(frame)] == [(tag_id, 0)]
     finally:
         detector.close()
-    assert total >= 30 and found >= 0.8 * total
+    assert total >= 30 and found == total

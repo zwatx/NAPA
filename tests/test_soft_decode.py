@@ -56,7 +56,7 @@ def test_soft_tags_report_corners_in_the_native_order(quarter_turns: int) -> Non
     for observation in found:
         # The artwork's top-left black corner is the third corner reported, as for an ordinary detection.
         expected = [corners for tag_id, corners in truth if tag_id == observation.tag_id]
-        assert min(np.linalg.norm(observation.corners - np.roll(c, 2, axis=0), axis=1).max() for c in expected) < 1.2
+        assert min(np.linalg.norm(observation.corners - np.roll(c, 2, axis=0), axis=1).max() for c in expected) < 0.35
 
 
 def test_soft_tags_are_marked_and_are_not_exact_matches() -> None:

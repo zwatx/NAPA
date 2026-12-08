@@ -26,7 +26,7 @@ def test_extrapolated_corner_follows_nearby_edges(fixture: str, tag_id: int, lim
         detector.close()
     assert [(o.tag_id, o.hamming) for o in observations] == [(tag_id, 0)]
     observed = observations[0].corners
-    error = min(np.abs(np.roll(q, k, axis=0) - corners).max() for q in (observed, observed[::-1]) for k in range(4))
+    error = min(np.abs(np.roll(observed, k, axis=0) - corners).max() for k in range(4))
     assert error < limit
 
 
@@ -49,7 +49,7 @@ def test_radially_warped_tag_corners(minimum: int, recovery: bool, radial: float
     error = min(
         np.linalg.norm(observations[0].corners - np.roll(expected, shift, axis=0), axis=1).max() for shift in range(4)
     )
-    assert error < (0.1 if radial == 0 else 1.0)
+    assert error < (0.02 if radial == 0 else 0.5)  # measured 0.0033 px (0.0) and 0.254 px (0.2)
 
 
 def _warped(side: int, angle: float, k: float) -> tuple[np.ndarray, np.ndarray]:
@@ -260,20 +260,20 @@ def test_a_side_cut_by_the_frame_takes_its_bow_from_the_others() -> None:
     finally:
         detector.close()
     assert len(errors) == 16
-    assert float(np.median(errors)) < 0.25
+    assert max(errors) < 0.15  # measured median 0.022 px, max 0.064 px
 
 
 @pytest.mark.parametrize(
-    "fixture_name",
+    ("fixture_name", "limit"),
     [
-        "pincushion-frame-cut.npz",
-        "pincushion-frame-cut-partial.npz",
-        "pincushion-frame-cut-physical.npz",
-        "barrel-frame-cut-partial.npz",
+        ("pincushion-frame-cut.npz", 0.15),
+        ("pincushion-frame-cut-partial.npz", 0.15),
+        ("pincushion-frame-cut-physical.npz", 0.15),
+        ("barrel-frame-cut-partial.npz", 0.5),
     ],
     ids=["complete", "partial", "physical", "barrel"],
 )
-def test_lens_distorted_tag_cut_by_frame_keeps_subpixel_corners(fixture_name: str) -> None:
+def test_lens_distorted_tag_cut_by_frame_keeps_subpixel_corners(fixture_name: str, limit: float) -> None:
     # _bowed_crossing_frame supplies analytic corner truth for both signs of radial distortion.
     # The physical case blurs before cropping; the others retain the original renderer's reflected boundary.
     # Freeze the pixels so interpolation changes between OpenCV versions cannot hide the regression.
@@ -288,7 +288,7 @@ def test_lens_distorted_tag_cut_by_frame_keeps_subpixel_corners(fixture_name: st
     error = min(
         np.linalg.norm(observations[0].corners - np.roll(expected, shift, axis=0), axis=1).max() for shift in range(4)
     )
-    assert error < 0.5
+    assert error < limit  # measured 0.017-0.066 px (pincushion) and 0.339 px (barrel)
 
 
 def test_large_uncalibrated_tag_with_bowed_sides() -> None:

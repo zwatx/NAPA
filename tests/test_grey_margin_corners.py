@@ -27,12 +27,8 @@ def test_grey_margin_side_ends(seed: int, options: dict) -> None:
         detector.close()
     assert [observation.tag_id for observation in observations] == [tag_id]
     corners = observations[0].corners
-    error = min(
-        np.linalg.norm(np.roll(candidate, shift, axis=0) - expected, axis=1).max()
-        for candidate in (corners, corners[::-1])
-        for shift in range(4)
-    )
-    assert error < 1.0
+    error = min(np.linalg.norm(np.roll(corners, shift, axis=0) - expected, axis=1).max() for shift in range(4))
+    assert error < 0.45  # measured 0.040-0.228 px across all 7 seeds
 
 
 def test_steep_trapezoid_projection_is_bounded() -> None:
@@ -43,7 +39,7 @@ def test_steep_trapezoid_projection_is_bounded() -> None:
     from napa_vision.tags import tag_image
 
     tag = tag_image(3, cell_px=16, quiet_zone_cells=1)
-    src = np.float32([[16, 16], [144, 16], [144, 144], [16, 144]])
+    src = np.float32([[16, 16], [144, 16], [144, 144], [16, 144]]) - 0.5
     # Ratio 9:1 along top/bottom puts the homography pole one cell beyond the wide top edge.
     dst = np.float32([[100, 100], [190, 100], [150, 180], [140, 180]])
     canvas = np.full((260, 280), 220, dtype=np.uint8)
@@ -56,4 +52,7 @@ def test_steep_trapezoid_projection_is_bounded() -> None:
     finally:
         detector.close()
     assert [obs.tag_id for obs in observations] == [3]
-    assert np.all(np.isfinite(observations[0].corners))
+    corners = observations[0].corners
+    assert np.all(np.isfinite(corners))
+    error = min(np.linalg.norm(np.roll(corners, shift, axis=0) - dst, axis=1).max() for shift in range(4))
+    assert error < 0.6  # measured 0.278 px
