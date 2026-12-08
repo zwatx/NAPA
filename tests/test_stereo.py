@@ -130,6 +130,46 @@ def test_monocular_fallback_is_opt_in_and_uses_available_camera_capture_time():
     assert rejected.diagnostics.accepted_groups == []
 
 
+def test_monocular_fallback_reports_the_groups_and_candidates_it_used():
+    calibration, layout, _, observations = stereo_scene(tags=3)
+    # The right camera's view disagrees with the left one, so the joint fit drops right groups before giving up.
+    for observation in observations[1]:
+        observation.corners = observation.corners + [15.0, 0.0]
+    solver = StereoPoseSolver(calibration, layout, TAG_SIZE, max_capture_skew_s=0.01)
+    result = solve(solver, observations, left_time=1.0, right_time=1.005, fallback=True)
+
+    diagnostics = result.diagnostics
+    assert result.status == "monocular"
+    assert diagnostics.accepted_groups == [("right", 0), ("right", 1), ("right", 2)]
+    assert not set(diagnostics.accepted_groups) & set(diagnostics.rejected_group_reasons)
+    assert len(diagnostics.candidate_rms_px) == len(result.poses)
+    assert diagnostics.candidate_rms_px[0] < 0.1  # the shifted view still fits one camera pose closely
+
+
+def test_monocular_fallback_reports_the_tags_its_own_solve_dropped():
+    calibration, layout, truth, observations = stereo_scene(tags=4)
+    observations[0][2].corners += [80.0, -60.0]
+    solver = StereoPoseSolver(calibration, layout, TAG_SIZE, max_capture_skew_s=0.01, max_reprojection_error_px=2.0)
+    result = solve(solver, (observations[0], []), fallback=True)
+
+    assert result.status == "monocular", result.diagnostics
+    assert result.pose.transform == pytest.approx(truth, abs=1e-5)
+    assert result.diagnostics.accepted_groups == [("left", 0), ("left", 1), ("left", 3)]
+    assert ("left", 2) in result.diagnostics.rejected_group_reasons
+    assert len(result.diagnostics.candidate_rms_px) == len(result.poses) == 1
+
+
+def test_monocular_fallback_on_one_tag_reports_both_candidates():
+    calibration, layout, _, observations = stereo_scene(tags=1)
+    solver = StereoPoseSolver(calibration, layout, TAG_SIZE, max_capture_skew_s=0.01)
+    result = solve(solver, (observations[0], []), fallback=True)
+
+    assert result.status == "monocular", result.diagnostics
+    assert len(result.poses) == 2
+    first, second = result.diagnostics.candidate_rms_px
+    assert first < 0.01 < second < solver.max_reprojection_error_px
+
+
 def test_bad_camera_tag_group_can_be_removed_without_removing_other_view_of_tag():
     calibration, layout, truth, observations = stereo_scene(tags=4)
     observations[0][2].corners += [80.0, -60.0]

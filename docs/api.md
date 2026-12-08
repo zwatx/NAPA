@@ -571,8 +571,8 @@ It covers the spread between candidates plus independent corner noise, and treat
 exact.
 
 Diagnostics hold `capture_skew_s`, `attempted_groups`, `accepted_groups`, `rejected_group_reasons`, and `per_group_rms_px`,
-keyed by `(camera_id, tag_id)`. `candidate_rms_px` lists each kept candidate's joint RMS error, and `iterations` counts the
-refinement iterations of fits that converged. `rejection_reason` explains a rejected result, and `fallback_reason` explains
+keyed by `(camera_id, tag_id)`. `candidate_rms_px` lists each kept candidate's joint RMS error (on a monocular
+fallback, that camera's own candidate errors), and `iterations` counts the refinement iterations of fits that converged. `rejection_reason` explains a rejected result, and `fallback_reason` explains
 why a monocular result could not use stereo.
 
 ## Calibration
