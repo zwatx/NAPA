@@ -16010,6 +16010,8 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         int k = piece ? (ci - ncand < npieces - fine ? fine + ci - ncand : ci - ncand - (npieces - fine)) : 0;
         /* Redone levels decode only the pieces deferred until neck splitting. */
         if (!delayed && redo && (!piece || (k >= fine && det->pieces[k].work.candidate.fate != CANDIDATE_WAITING_FOR_NECKS))) continue;
+        /* A redone terminal level was processed in full before the restart, saved outlines included. */
+        if (delayed && redo) continue;
         int t_minx, t_maxx, t_miny, t_maxy;
         napa_params strict_border;
         const napa_params *decode_params = params;
