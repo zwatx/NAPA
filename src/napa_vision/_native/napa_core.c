@@ -13543,21 +13543,16 @@ static NAPA_FORCE_INLINE int shift_white_sides(napa_detector *det, const image_v
     return bad;
 }
 
-static void correct_border_geometry(napa_detector *det, const image_view *rview, const decode_policy *policy,
-                                    refined_quad *q, border_correction *c) {
+/* A corner fitted out on the quiet zone (a speck of the margin joined the blob there): one side pivots out at that
+ * end, or both sides meeting there do. The sides as a whole needn't read white, but their border cells next to that
+ * corner do. Step the corner in a cell at a time, square to each side whose end there reads white, until those
+ * cells read dark, refit twice in a narrow window, and keep the result if the same tag decodes with them dark and
+ * the border as a whole no lighter. Steps may pass through a decode with more corrected bits; the repair as a
+ * whole must not end with more. bad is shift_white_sides' result. */
+static NAPA_FORCE_INLINE void repair_white_corners(napa_detector *det, const image_view *rview, const decode_policy *policy,
+                                                  refined_quad *q, border_correction *c, int bad) {
     const int W = det->fam.width;
     const double cells = det->fam.cells;
-    c->corrected_border = 0;
-    c->accepted_clip = 0;
-    c->edge_shift = 0; /* the measured bias moved every side by this, without visible clipping */
-    c->measured_bias = 0; c->whole_share = 0; c->payload_agreement = 1;
-    const int bad = shift_white_sides(det, rview, policy, q, c);
-    /* A corner fitted out on the quiet zone (a speck of the margin joined the blob there): one side pivots out at that
-     * end, or both sides meeting there do. The sides as a whole needn't read white, but their border cells next to that
-     * corner do. Step the corner in a cell at a time, square to each side whose end there reads white, until those
-     * cells read dark, refit twice in a narrow window, and keep the result if the same tag decodes with them dark and
-     * the border as a whole no lighter. Steps may pass through a decode with more corrected bits; the repair as a
-     * whole must not end with more. */
     const refined_quad before_ends = *q;
     const border_correction before_c = *c;
     /* Each pass repairs the whitest corner end; a pass that keeps nothing ends the repair. */
@@ -13619,6 +13614,16 @@ static void correct_border_geometry(napa_detector *det, const image_view *rview,
         q->lens_ok = 0;
     }
     if (q->d.hamming > before_ends.d.hamming) *q = before_ends, *c = before_c;
+}
+
+static void correct_border_geometry(napa_detector *det, const image_view *rview, const decode_policy *policy,
+                                    refined_quad *q, border_correction *c) {
+    c->corrected_border = 0;
+    c->accepted_clip = 0;
+    c->edge_shift = 0; /* the measured bias moved every side by this, without visible clipping */
+    c->measured_bias = 0; c->whole_share = 0; c->payload_agreement = 1;
+    const int bad = shift_white_sides(det, rview, policy, q, c);
+    repair_white_corners(det, rview, policy, q, c, bad);
     /* Clipped levels, and gamma-encoded images under blur, bias every edge the same way: the half-level
      * isn't the true edge. Measure the bias from the border's own width, which is one cell whatever the
      * camera, and undo it. Without visible clipping only a clear narrowing counts: gamma can only narrow a
