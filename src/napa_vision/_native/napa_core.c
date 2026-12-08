@@ -436,7 +436,7 @@ typedef struct {
     double border_depth[2][BORDER_PROFILE_SAMPLES]; /* profile positions measured from either side */
     double fill_limit; /* largest dark fraction a blob may have of its grown quad */
     double bias_slack; /* border_bias's side-agreement tolerance, relative to tag36h11's */
-    int8_t cell[64];   /* each bit's grid index, most significant first */
+    uint8_t cell[64];  /* each bit's grid index, most significant first */
     int8_t is_data[256];
     uint64_t near[64]; /* bits whose cells touch each bit's cell (8-connected), for errors_connected */
     uint64_t mask;     /* the low nbits bits */
@@ -893,7 +893,7 @@ static int init_layout(family_layout *L, const napa_family *f, int8_t perm[64]) 
         L->cell_center[i] = (i - L->outer - 0.5) / L->cells;
     for (int k = 0; k < f->nbits; k++) {
         int gx = f->x[k] + L->outer, gy = f->y[k] + L->outer;
-        L->cell[k] = (int8_t)(gy * L->grid + gx);
+        L->cell[k] = (uint8_t)(gy * L->grid + gx);
         L->is_data[gy * L->grid + gx] = 1;
     }
     for (int k = 0; k < f->nbits; k++) {
