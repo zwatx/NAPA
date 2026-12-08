@@ -13447,6 +13447,11 @@ typedef struct {
     double edge_shift, measured_bias, whole_share, bias_estimate, payload_agreement, accepted_border_level, curve_span;
 } border_correction;
 
+/* Reorders q to wind positively (clockwise with y down), keeping corner 0. */
+static void wind_positive(vec2 q[4]) {
+    if (signed_area(q) < 0) { vec2 swap = q[1]; q[1] = q[3]; q[3] = swap; }
+}
+
 /* Each side's two border cells at each end (the corner cell and its neighbour along the side) as a fraction of the way
  * from the tag's black to its white: about 0 where the side runs along the border, about 1 where it runs out on the quiet
  * zone. levels[side][end], sides top, right, bottom, left of q's square; end 0 at the side's first corner. 0 if the
@@ -13677,7 +13682,7 @@ static void correct_border_geometry(napa_detector *det, const image_view *rview,
         vec2 bowed[4];
         double bow = 0;
         memcpy(bowed, q->curved, sizeof bowed);
-        if (signed_area(bowed) < 0) { vec2 swap = bowed[1]; bowed[1] = bowed[3]; bowed[3] = swap; }
+        wind_positive(bowed);
         for (int k = 0; k < 4; k++) {
             const double span = vec_length(bowed[k].x - q->finer[k].x, bowed[k].y - q->finer[k].y);
             if (span > bow) bow = span;
@@ -13708,7 +13713,7 @@ static void correct_border_geometry(napa_detector *det, const image_view *rview,
             }
         }
     }
-    if (signed_area(q->alternative) < 0) { vec2 t = q->alternative[1]; q->alternative[1] = q->alternative[3]; q->alternative[3] = t; }
+    wind_positive(q->alternative);
     double alternate_move = 0;
     for (int k = 0; k < 4; k++) alternate_move += fabs(q->alternative[k].x - q->finer[k].x) + fabs(q->alternative[k].y - q->finer[k].y);
     if (!q->cut && alternate_move > 0.02 && q->final_lv.white < 250 && q->final_lv.black > 4) {
@@ -13734,7 +13739,7 @@ static void select_curve_geometry(napa_detector *det, const image_view *rview, c
         vec2 ordered[4];
         double clear_span = 0;
         memcpy(ordered, q->curved, sizeof ordered);
-        if (signed_area(ordered) < 0) { vec2 swap = ordered[1]; ordered[1] = ordered[3]; ordered[3] = swap; }
+        wind_positive(ordered);
         for (int k = 0; k < 4; k++) {
             c->corner_out[k] = !inside_frame(rview, q->finer[k]) || !inside_frame(rview, ordered[k]);
             c->near_frame |= c->corner_out[k];
@@ -13765,7 +13770,7 @@ static void select_curve_geometry(napa_detector *det, const image_view *rview, c
         napa_detection proposal;
         double lens_bias = c->measured_bias;
         if (lens_bias == 0 && q->final_lv.white < 250 && c->bias_estimate >= NAPA_LOCAL_BIAS_MIN && c->bias_estimate < 1.5) lens_bias = c->bias_estimate;
-        if (signed_area(q->lens_quad) < 0) { vec2 swap = q->lens_quad[1]; q->lens_quad[1] = q->lens_quad[3]; q->lens_quad[3] = swap; }
+        wind_positive(q->lens_quad);
         if (lens_bias != 0) grow_quad(q->lens_quad, lens_bias, q->lens_quad);
         if (decode_quad(det, rview, q->lens_quad, policy->decode_params, 0, &proposal, NULL, NULL, NULL) &&
             same_tag_no_worse(&q->d, &proposal) && redecode_within_limits(det, policy, proposal.hamming)) {
@@ -13775,9 +13780,7 @@ static void select_curve_geometry(napa_detector *det, const image_view *rview, c
     }
     /* The final profile points precede these corrections, so keep any later geometry winner. */
     if (!q->cut && !c->corrected_border && !c->accepted_clip && !q->accepted_blur) {
-        if (signed_area(q->curved) < 0) {
-            vec2 swap = q->curved[1]; q->curved[1] = q->curved[3]; q->curved[3] = swap;
-        }
+        wind_positive(q->curved);
         double curve_move = 0;
         for (int k = 0; k < 4; k++)
             curve_move += fabs(q->curved[k].x - q->finer[k].x) + fabs(q->curved[k].y - q->finer[k].y);
@@ -13887,11 +13890,6 @@ typedef struct {
     refinement_result status;
     int provisional;
 } refine_attempt;
-
-/* Reorder q so that its signed area is not negative, keeping corner 0. */
-static void wind_positive(vec2 q[4]) {
-    if (signed_area(q) < 0) { vec2 t = q[1]; q[1] = q[3]; q[3] = t; }
-}
 
 /* The mean length of q's four sides. */
 static double mean_side(const vec2 q[4]) {
