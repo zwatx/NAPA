@@ -105,7 +105,8 @@ typedef pthread_cond_t napa_cond_t;
 #define napa_cond_broadcast(c) pthread_cond_broadcast(c)
 #endif
 
-/* Sampling and dispatch tuned for Linux on AArch64. */
+/* Sampling and dispatch tuned for Linux on AArch64 (the Pi). CI also defines it on x86 to run the scalar parts of
+ * those paths, so code that needs the CPU itself also tests __aarch64__. */
 #if defined(__linux__) && defined(__aarch64__)
 #define NAPA_LINUX_AARCH64 1
 #endif
@@ -128,6 +129,9 @@ typedef struct napa_pool {
 
 #if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
 #define NAPA_ATOMIC_POOL 1
+#endif
+#if defined(NAPA_ATOMIC_POOL) && defined(NAPA_LINUX_AARCH64) && defined(__aarch64__)
+#define NAPA_POOL_SPIN 1 /* pool_run spins on done before sleeping; pool_drain publishes done with release */
 #endif
 
 #ifdef NAPA_ATOMIC_POOL
@@ -157,7 +161,7 @@ static void pool_drain(napa_pool *pool, int worker) {
         index = pool_claim(pool);
     } while (index >= 0);
     napa_mutex_lock(&pool->lock);
-#if defined(NAPA_LINUX_AARCH64) && defined(__aarch64__)
+#ifdef NAPA_POOL_SPIN
     __atomic_store_n(&pool->done, pool->done + completed, __ATOMIC_RELEASE);
 #else
     pool->done += completed;
@@ -271,10 +275,9 @@ static void pool_run(napa_pool *pool, void (*fn)(void *, int, int), void *ctx, i
     pool->generation++;
     napa_cond_broadcast(&pool->work);
     pool_drain(pool, 0);
-#if defined(NAPA_ATOMIC_POOL) && defined(NAPA_LINUX_AARCH64) && defined(__aarch64__)
-    /* The caller often finishes just before another worker publishes the
-     * final result. Give that handoff a short window before sleeping in the
-     * kernel. Pool threads remain asleep between jobs as usual. */
+#ifdef NAPA_POOL_SPIN
+    /* On the Pi the caller usually finishes just before the last worker reports: spin up to 512 yields before
+     * sleeping on done_cond. */
     if (pool->done < pool->jobs) {
         const int jobs = pool->jobs;
         napa_mutex_unlock(&pool->lock);
