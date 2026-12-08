@@ -452,8 +452,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-verify-integrity", action="store_true", help="Skip file hashing and declared SHA checks")
     parser.add_argument("--output", help="Atomically write the JSON summary to this path")
     parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON instead of compact output")
-    parser.add_argument("--min-recall", type=_ratio, help="Fail when measured recall is below this 0–1 value")
-    parser.add_argument("--min-precision", type=_ratio, help="Fail when measured precision is below this 0–1 value")
+    parser.add_argument("--min-recall", type=_ratio, help="Fail when measured recall is below this 0-1 value")
+    parser.add_argument("--min-precision", type=_ratio, help="Fail when measured precision is below this 0-1 value")
     parser.add_argument(
         "--max-p95-total-ms",
         type=_positive_float,

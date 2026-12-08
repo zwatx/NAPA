@@ -86,7 +86,7 @@ def _tag_ids(value: str) -> list[int]:
 
 def tag_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Write tag36h11 tags to print, as SVG (exact printed size) or PNG files",
+        description="Write AprilTags to print, as SVG (exact printed size) or PNG files",
         epilog="Example: napa-tag 0-7 --size-mm 165.1 --output tags/",
     )
     parser.add_argument("ids", type=_tag_ids, nargs="+", help="Tag IDs or ranges, e.g. 3 or 0-9 or 1,4,7-8")
@@ -94,10 +94,13 @@ def tag_parser() -> argparse.ArgumentParser:
     parser.add_argument("--family", default="tag36h11", help="Tag family (default: tag36h11, the FRC family)")
     parser.add_argument("--format", choices=("svg", "png"), default="svg", help="File format (default: svg)")
     parser.add_argument(
-        "--size-mm", type=_positive_float, default=165.1, help="SVG: printed black-square side (default: 165.1, FRC)"
+        "--size-mm",
+        type=_positive_float,
+        default=165.1,
+        help="SVG: printed tag-size square side in mm (default: 165.1, FRC)",
     )
     parser.add_argument("--cell-px", type=_positive_int, default=40, help="PNG: pixels per cell (default: 40)")
-    parser.add_argument("--quiet-zone", type=int, default=1, help="White cells around the black square (default: 1)")
+    parser.add_argument("--quiet-zone", type=int, default=1, help="White cells around the printed tag (default: 1)")
     parser.add_argument("--no-label", action="store_true", help="SVG: leave out the ID caption")
     return parser
 
