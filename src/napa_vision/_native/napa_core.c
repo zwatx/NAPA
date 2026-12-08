@@ -49,6 +49,13 @@
 #endif
 #elif defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
 #include <arm_neon.h>
+#define NAPA_NEON 1
+#ifdef __aarch64__
+#define NAPA_NEON64 1
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define NAPA_NEON64_LE 1
+#endif
+#endif
 #endif
 
 #include "napa_core.h"
@@ -1311,7 +1318,7 @@ static inline __m128d read_bilinear_pair_sse2(int stride, sse2_bilinear_pair pai
     __m128d a = _mm_add_pd(p0, _mm_mul_pd(d01, pair.fx)), b = _mm_add_pd(p2, _mm_mul_pd(d23, pair.fx));
     return _mm_add_pd(a, _mm_mul_pd(_mm_sub_pd(b, a), pair.fy));
 }
-#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#elif defined(NAPA_NEON64)
 /* Separating the clamp and address calculation lets projected samples finish their
  * divisions before the dependent pixel gathers. Each lane describes one sample. */
 typedef struct {
@@ -1347,7 +1354,7 @@ static inline float64x2_t read_bilinear_pair(const image_view *im, bilinear_pair
     const int stride = im->stride;
     const uint8_t *pa = im->p + vgetq_lane_s64(pair.offset, 0);
     const uint8_t *pb = im->p + vgetq_lane_s64(pair.offset, 1);
-#if defined(NAPA_LINUX_AARCH64) && defined(__AARCH64EL__)
+#if defined(NAPA_LINUX_AARCH64) && defined(NAPA_NEON64_LE)
     uint16_t u0, u1, l0, l1;
     memcpy(&u0, pa, 2), memcpy(&u1, pb, 2);
     memcpy(&l0, pa + stride, 2), memcpy(&l1, pb + stride, 2);
@@ -1394,7 +1401,7 @@ static void sample_at(const image_view *im, const double *x, const double *y, in
         }
         i += 2 * pairs;
     }
-#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#elif defined(NAPA_NEON64)
     for (; i + 2 <= n; i += 2) vst1q_f64(out + i, sample_bilinear_pair(im, vld1q_f64(x + i), vld1q_f64(y + i)));
 #endif
     for (; i < n; i++) out[i] = sample_bilinear(im, x[i], y[i]);
@@ -1624,13 +1631,13 @@ static void gather2(uint8_t *dst, const uint8_t *src, int n) {
         __m128i b = _mm_and_si128(_mm_loadu_si128((const __m128i *)(src + 2 * x + 16)), even);
         _mm_storeu_si128((__m128i *)(dst + x), _mm_packus_epi16(a, b));
     }
-#elif defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#elif defined(NAPA_NEON)
     for (; x + 16 <= n; x += 16) vst1q_u8(dst + x, vld2q_u8(src + 2 * x).val[0]);
 #endif
     for (; x < n; x++) dst[x] = src[2 * x];
 }
 
-#if defined(NAPA_LINUX_AARCH64) && defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#if defined(NAPA_LINUX_AARCH64) && defined(NAPA_NEON64)
 /* gather2 while streaming-prefetching a source row two steps ahead, one cache line per 32 output bytes. */
 static void gather2_pf(uint8_t *NAPA_RESTRICT dst, const uint8_t *NAPA_RESTRICT src,
                        const uint8_t *ahead, int n) {
@@ -1681,7 +1688,7 @@ static void gather_row(uint8_t *dst, const uint8_t *src, int n, int s, int ssse3
     } else if (s == 3) {
 #ifdef NAPA_SSSE3_DISPATCH
         if (ssse3 && n > 1) x = gather3_ssse3(dst, src, n - 1); /* the loads read up to src[3x + 47] */
-#elif defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#elif defined(NAPA_NEON)
         for (; x + 16 <= n - 1; x += 16) vst1q_u8(dst + x, vld3q_u8(src + 3 * x).val[0]);
 #endif
     }
@@ -1731,7 +1738,7 @@ static void block_sums(const uint8_t *row, uint16_t *sum, int count, int kernel)
             sum[i] = (uint16_t)(_mm_cvtsi128_si32(a) + _mm_extract_epi16(a, 4));
         }
     }
-#elif defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#elif defined(NAPA_NEON)
     if (kernel == 2) {
         for (; i + 8 <= count; i += 8) vst1q_u16(sum + i, vpaddlq_u8(vld1q_u8(row + 2 * i)));
     } else {
@@ -1761,7 +1768,7 @@ static void block_sums(const uint8_t *row, uint16_t *sum, int count, int kernel)
     }
 }
 
-#if defined(NAPA_LINUX_AARCH64) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#if defined(NAPA_LINUX_AARCH64) && defined(NAPA_NEON)
 /* Each two-by-two average is independent, so the rows need no shared scratch. */
 static void box_rake2_rows(uint8_t *level, int lw, const uint8_t *img, int w, int h, int stride, int begin, int end) {
     const int whole = w / 2;
@@ -1904,8 +1911,7 @@ static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *
             word |= (uint64_t)_mm_movemask_epi8(ge) << (16 * k);
         }
         word = ~word;
-#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD) && \
-      defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#elif defined(NAPA_NEON64_LE)
         /* Fold all four comparisons together: each final byte holds eight consecutive bits.
          * Disjoint weights keep every pairwise sum exact in an unsigned byte. The lane-to-word
          * cast is little-endian; other NEON targets use the path below. */
@@ -1923,7 +1929,7 @@ static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *
         uint8x16_t pairs = vpaddq_u8(vpaddq_u8(a, b), vpaddq_u8(c, d));
         uint8x16_t octets = vpaddq_u8(pairs, pairs);
         word = vget_lane_u64(vreinterpret_u64_u8(vget_low_u8(octets)), 0);
-#elif defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#elif defined(NAPA_NEON)
         static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
         const uint8x16_t wv = vld1q_u8(weights);
         for (int k = 0; k < 4; k++) {
@@ -1947,12 +1953,10 @@ static void dark_bits_half_pair(const uint8_t *NAPA_RESTRICT r0, const uint8_t *
                                 const uint8_t *NAPA_RESTRICT hthr, int lw,
                                 uint64_t *NAPA_RESTRICT b0, uint64_t *NAPA_RESTRICT b1) {
     const int words = (lw + 63) / 64, full = lw / 64;
-#if (defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD) && \
-     defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || defined(NAPA_SSE2)
+#if defined(NAPA_NEON64_LE) || defined(NAPA_SSE2)
     const uint64_t tail_mask = (lw & 63) ? (((uint64_t)1 << (lw & 63)) - 1) : ~(uint64_t)0;
 #endif
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD) && \
-    defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#ifdef NAPA_NEON64_LE
     static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
     const uint8x16_t wv = vld1q_u8(weights);
     for (int w = 0; w < words; w++) {
@@ -2058,7 +2062,7 @@ static void expand4(uint8_t *dst, const uint8_t *src, int n) {
         _mm_storeu_si128((__m128i *)(dst + 4 * i + 32), _mm_unpacklo_epi16(hi, hi));
         _mm_storeu_si128((__m128i *)(dst + 4 * i + 48), _mm_unpackhi_epi16(hi, hi));
     }
-#elif defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#elif defined(NAPA_NEON)
     for (; i + 16 <= n; i += 16) {
         uint8x16_t v = vld1q_u8(src + i);
         uint8x16x2_t a = vzipq_u8(v, v);
@@ -2081,7 +2085,7 @@ static void expand2(uint8_t *dst, const uint8_t *src, int n) {
         _mm_storeu_si128((__m128i *)(dst + 2 * i), _mm_unpacklo_epi8(v, v));
         _mm_storeu_si128((__m128i *)(dst + 2 * i + 16), _mm_unpackhi_epi8(v, v));
     }
-#elif defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#elif defined(NAPA_NEON)
     for (; i + 16 <= n; i += 16) {
         uint8x16_t v = vld1q_u8(src + i);
         uint8x16x2_t a = vzipq_u8(v, v);
@@ -2116,7 +2120,7 @@ static void pair_extrema(const uint8_t *a, const uint8_t *b, const uint8_t *c, c
         _mm_storeu_si128((__m128i *)(lo + i / 2), _mm_packus_epi16(mn0, mn1));
         _mm_storeu_si128((__m128i *)(hi + i / 2), _mm_packus_epi16(mx0, mx1));
     }
-#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#elif defined(NAPA_NEON64)
     for (; i + 32 <= n; i += 32) {
         vst1q_u8(lo + i / 2, vpminq_u8(vminq_u8(vld1q_u8(a + i), vld1q_u8(b + i)), vminq_u8(vld1q_u8(a + i + 16), vld1q_u8(b + i + 16))));
         vst1q_u8(hi + i / 2, vpmaxq_u8(vmaxq_u8(vld1q_u8(c + i), vld1q_u8(d + i)), vmaxq_u8(vld1q_u8(c + i + 16), vld1q_u8(d + i + 16))));
@@ -2153,7 +2157,7 @@ static void tile_and_half_row_minmax(const uint8_t *L, int lw, int lh, int ty,
     const uint8_t *a3 = y0 + 3 < lh ? a2 + lw : a2;
     const int hw2 = (lw + 1) / 2;
     int i = 0;
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#ifdef NAPA_NEON64
     for (; i + 32 <= lw; i += 32) {
         uint8x16_t r0a = vld1q_u8(a0 + i), r0b = vld1q_u8(a0 + i + 16);
         uint8x16_t r1a = vld1q_u8(a1 + i), r1b = vld1q_u8(a1 + i + 16);
@@ -2284,7 +2288,7 @@ static void half_row_minmax(const uint8_t *L, int lw, int lh, int r,
         _mm_storeu_si128((__m128i *)(lo + i / 2), _mm_packus_epi16(mn0, mn1));
         _mm_storeu_si128((__m128i *)(hi + i / 2), _mm_packus_epi16(mx0, mx1));
     }
-#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#elif defined(NAPA_NEON64)
     for (; i + 32 <= lw; i += 32) {
         uint8x16_t a0 = vld1q_u8(a + i), b0 = vld1q_u8(b + i);
         uint8x16_t a1 = vld1q_u8(a + i + 16), b1 = vld1q_u8(b + i + 16);
@@ -2509,7 +2513,7 @@ static void tile_row_minmax(const uint8_t *L, size_t lstride, int lw, int lh, in
                          _mm_packus_epi16(_mm_packs_epi32(hi[0], hi[1]), _mm_packs_epi32(hi[2], hi[3])));
     }
     if (x >= lw) return;
-#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#elif defined(NAPA_NEON64)
     /* Whole 64-sample blocks: each sample's min and max over the band's rows (a short band repeats
      * its first row), then three pairwise min/max steps leave each 4-sample tile in one byte, in order. */
     const uint8_t *row[TILE];
@@ -2765,7 +2769,7 @@ static inline void sse2_column_extrema(const uint8_t *a, const uint8_t *b, const
 }
 #endif
 
-#if !(defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)) && !defined(NAPA_SSE2)
+#if !defined(NAPA_NEON64) && !defined(NAPA_SSE2)
 /* Tiles per chunk of the portable threshold loops below (even, for half tiles). */
 enum { THRESHOLD_CHUNK = 128 };
 
@@ -2799,7 +2803,7 @@ static NAPA_NOINLINE unsigned tile_row_threshold_plain(const uint8_t *NAPA_RESTR
                                                        uint8_t contrast_min, uint8_t rfloor) {
     int tx = 0;
     uint8_t any = 0, high_floor = 0;
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#ifdef NAPA_NEON64
     if (tw >= 16) {
         const uint8x16_t vcmin = vdupq_n_u8(contrast_min), vrf = vdupq_n_u8(rfloor);
         uint8x16_t vany = vdupq_n_u8(0), vhf = vdupq_n_u8(0);
@@ -2960,7 +2964,7 @@ static NAPA_NOINLINE unsigned tile_row_threshold_plain(const uint8_t *NAPA_RESTR
     return (unsigned)(any != 0) | ((unsigned)(high_floor != 0) << 1);
 }
 
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#ifdef NAPA_NEON64
 static inline uint8x16_t capped_half_threshold(uint8x16_t lo, uint8x16_t hi, uint8x16_t tile,
                                                uint8x16_t floor, int limit_half_cap) {
     uint8x16_t range = vsubq_u8(hi, lo);
@@ -3008,7 +3012,7 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
                                               uint8_t *NAPA_RESTRICT out0, uint8_t *NAPA_RESTRICT out1,
                                               int hw2, int has_two, uint8_t contrast_min, int limit_half_cap) {
     int tx = 0;
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#ifdef NAPA_NEON64
     if (has_two && hw2 >= 16) {
         const uint8x16_t vcmin = vdupq_n_u8(contrast_min);
         uint8x16_t ml = vminq_u8(vld1q_u8(lm0), vld1q_u8(lm1));
@@ -4418,8 +4422,7 @@ static NAPA_NOINLINE void tile_row_calm(const uint8_t *L, int lw, int lh, int ty
     const int h = y1 - y0, vpairs = h / 2;
     const unsigned span = 2u * delta_lim;
     int tx = 0;
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD) && \
-    defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#ifdef NAPA_NEON64_LE
     if (h == 4 && delta_lim <= 255) {
         const uint8_t *row0 = L + (size_t)y0 * lw, *row1 = row0 + lw, *row2 = row1 + lw, *row3 = row2 + lw;
         const uint8x16_t vlim = vdupq_n_u8((uint8_t)delta_lim), vone = vdupq_n_u8(1);
@@ -4555,7 +4558,7 @@ static unsigned quiet_strip_sum(const uint8_t *a, const uint8_t *b) {
     return sum;
 }
 
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#ifdef NAPA_NEON64
 static NAPA_FORCE_INLINE int16x8_t quiet_strip_pair(const uint8_t *a, const uint8_t *b) {
     const uint8x8x2_t top = vld2_u8(a), bottom = vld2_u8(b);
     const int16x8_t u = vreinterpretq_s16_u16(vsubl_u8(top.val[0], top.val[1]));
@@ -4613,7 +4616,7 @@ static NAPA_NOINLINE int native_quiet_row(const image_view *src, int ty, int tw,
     if (y + 8 > src->h) return 0;
     const uint8_t *row = src->p + (size_t)y * src->stride;
     int any = 0, tx = 0;
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#ifdef NAPA_NEON64
     for (; tx + 2 <= whole; tx += 2) {
         const uint8_t *a = row + 8 * tx;
         int16x8_t sums = quiet_strip_pair(a, a + src->stride);
@@ -5091,7 +5094,7 @@ static void rake_rows(napa_detector *det, int lw, int y0, int y1) {
     for (int y = y0; y < y1; y++) {
         if (!(y & 7)) continue;
         uint8_t *row = det->level + (size_t)y * lw;
-#if defined(NAPA_LINUX_AARCH64) && defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#if defined(NAPA_LINUX_AARCH64) && defined(NAPA_NEON64)
         if (det->rake_s == 2 && lw <= det->rake_width / 2) {
             const int nxt = ((y + 2) & 7) ? y + 2 : y + 3;
             const uint8_t *src = det->rake_img + (size_t)y * 2 * det->rake_stride;
@@ -5278,7 +5281,7 @@ static NAPA_PROFILE_INLINE void profile_fixed(const uint8_t *img, int stride, in
         __m128i v = _mm_add_epi32(_mm_slli_epi32(_mm_madd_epi16(hi, wy), 15), _mm_madd_epi16(lo, wy));
         _mm_storeu_si128((__m128i *)(prof + g), v);
     }
-#elif defined(__aarch64__) && defined(__AARCH64EL__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#elif defined(NAPA_NEON64_LE)
     /* The scalar formula four samples at a time, all in exact integer arithmetic. Byte pairs move
      * to the NEON registers as two packed words (little-endian: low byte left) instead of through
      * memory, and positions are running sums, as in the SSE2 path above. */
@@ -6775,7 +6778,7 @@ retake:
                  * interval (or rejects the profile), and the lobe expansion stays inside it. */
                 uint32_t g[KMAX];
                 best = 0;
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#ifdef NAPA_NEON64
                 /* K is 11 or 15. Cover every positive central difference with a
                  * four-lane saturating subtract; the last vector overlaps the prior
                  * one so both of its pixel loads stay inside the actual profile. */
@@ -6901,7 +6904,7 @@ retake:
                     double pos0 = -r_out + cj * step, level[2]; /* white outside, black inside */
                     const double level_x[2] = {bx + pnx * (pos0 - half_cell), bx + pnx * (pos0 + half_cell)};
                     const double level_y[2] = {by + pny * (pos0 - half_cell), by + pny * (pos0 + half_cell)};
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#ifdef NAPA_NEON64
                     vst1q_f64(level, sample_bilinear_pair(im, vld1q_f64(level_x), vld1q_f64(level_y)));
 #else
                     sample_at(im, level_x, level_y, 2, level);
@@ -7406,7 +7409,7 @@ static void sample_points_impl(const image_view *im, const double H[9], const do
         }
         i += 2 * pairs;
     }
-#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#elif defined(NAPA_NEON64)
     const float64x2_t h0 = vdupq_n_f64(H[0]), h1 = vdupq_n_f64(H[1]), h2 = vdupq_n_f64(H[2]), h3 = vdupq_n_f64(H[3]);
     const float64x2_t h4 = vdupq_n_f64(H[4]), h5 = vdupq_n_f64(H[5]), h6 = vdupq_n_f64(H[6]), h7 = vdupq_n_f64(H[7]);
     const float64x2_t h8 = vdupq_n_f64(H[8]), one = vdupq_n_f64(1.0);
@@ -10383,7 +10386,7 @@ static const int16_t comp_dirs[16][2] = {{1, 0},  {2, 1},   {1, 1},   {1, 2},  {
  * coordinate difference. This needs no separate array of sixteen scores. */
 static inline void update_extrema(component *c, int y, int lx, int rx, int ly, int lx2, int rx2, int aspect) {
     int xscale = aspect > 0 ? aspect : 1, yscale = aspect < 0 ? -aspect : 1;
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#ifdef NAPA_NEON64
     /* In these boxes every difference projected on (dx, dy) fits a halfword:
      * the largest sum of absolute direction coefficients is three. */
     if (!aspect && c->maxx - c->minx < 8192 && c->maxy - c->miny < 8192) {
@@ -10829,7 +10832,7 @@ static NAPA_FORCE_INLINE int detection_contains(const napa_detection *d, double 
 /* 1 + the index of the first centre within radius of (x, y), or 0. */
 static NAPA_FORCE_INLINE int first_near(const vec2 *centers, int n, double x, double y, double radius) {
     int i = 0;
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#ifdef NAPA_NEON64
     const float64x2_t xx = vdupq_n_f64(x), yy = vdupq_n_f64(y), rr = vdupq_n_f64(radius);
     /* Skip four distant centres together, then locate the first hit in scalar order. */
     for (; sizeof(vec2) == 2 * sizeof(double) && n - i >= 4; i += 4) {
@@ -11025,7 +11028,7 @@ static void pair_diffs(const uint8_t *row, int n, uint8_t *out) {
         __m128i db = _mm_sub_epi16(_mm_max_epi16(be, bo), _mm_min_epi16(be, bo));
         _mm_storeu_si128((__m128i *)(out + i), _mm_min_epu8(_mm_packus_epi16(da, db), cap));
     }
-#elif defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#elif defined(NAPA_NEON)
     for (; i + 16 <= n; i += 16) {
         uint8x16x2_t v = vld2q_u8(row + 2 * i);
         vst1q_u8(out + i, vminq_u8(vabdq_u8(v.val[1], v.val[0]), vdupq_n_u8(63)));
@@ -11151,7 +11154,7 @@ static void gather_rest(void *arg, int k, int worker) {
     const int y1 = (k + 1) * GATHER_ROWS < job->lh ? (k + 1) * GATHER_ROWS : job->lh;
     for (int y = k * GATHER_ROWS; y < y1; y++) {
         uint8_t *row = job->det->level + (size_t)y * job->lw;
-#if defined(NAPA_LINUX_AARCH64) && defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#if defined(NAPA_LINUX_AARCH64) && defined(NAPA_NEON64)
         if ((y & 7) && job->s == 2 && (size_t)job->width * (size_t)job->lh >= 500000 && job->lw <= job->width / 2) {
             const int nxt = ((y + 2) & 7) ? y + 2 : y + 3;
             const uint8_t *src = job->img + (size_t)y * 2 * job->stride;
@@ -11239,7 +11242,7 @@ static int minimum_frame_floor(const uint8_t *level, int lw, int lh, int minimum
         const int y = r < (rows + 1) / 2 ? 16 * r : 16 * (r - (rows + 1) / 2) + 8;
         const uint8_t *row = level + (size_t)y * lw;
         int n = 0, k = 0;
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#ifdef NAPA_NEON64
         uint32x4_t sum = vdupq_n_u32(0);
         uint8x16_t lim = vdupq_n_u8((uint8_t)limit);
         for (; k + 16 <= pairs; k += 16) {
@@ -11528,7 +11531,7 @@ static void tone_across(const float cells[10][10], const float (*blur)[10], int 
         for (int k = 0; k < 10; k++) by_column[k][r] = cells[r][k];
     for (int col = 0; col < 30; col += step) {
         float value[10];
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#ifdef NAPA_NEON64
         float32x4_t v0 = vdupq_n_f32(0), v1 = vdupq_n_f32(0);
         float32x2_t v2 = vdup_n_f32(0);
         for (int k = 0; k < 10; k++) {
@@ -11566,7 +11569,7 @@ static double tone_fit(const float y[NAPA_SOFT_AREA], const float across[10][32]
         memset(values, 0, sizeof values);
         for (int k = kernel->first[r]; k < kernel->end[r]; k++) {
             const float weight = kernel->weights[r][k];
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#ifdef NAPA_NEON64
             const float32x4_t w = vdupq_n_f32(weight);
             const float *pk = across[k];
             int i = 0;
@@ -11620,7 +11623,7 @@ static void tone_standardize(const double raw[NAPA_SOFT_AREA], int step, float y
         }
     }
     const double mean = sum / n, sigma = sqrt(squares / n - mean * mean);
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#ifdef NAPA_NEON64
     if (step == 1) {
         if (sigma > 1e-6) {
             const float64x2_t mv = vdupq_n_f64(mean), sv = vdupq_n_f64(sigma);
@@ -12032,7 +12035,7 @@ static int regrow_small(napa_detector *det, const image_view *view, const vec2 r
 #if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER)
 #define NAPA_ROUGH_SSSE3 1
 #endif
-#if defined(NAPA_ROUGH_SSSE3) || (defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD))
+#if defined(NAPA_ROUGH_SSSE3) || defined(NAPA_NEON64)
 /* Initial maximum-area quad for boxes up to 128 samples on each axis.
  * Coordinate differences fit signed bytes and each cross product difference
  * fits a signed halfword. Keep the first maximum in the scalar search order. */
@@ -12149,7 +12152,7 @@ static NAPA_NOINLINE void rough_pick(const component *comp, int undersized_whole
         return;
     }
     int idx[4] = {0, 4, 8, 12};
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#ifdef NAPA_NEON64
     if (x1 - x0 <= 127 && y1 - y0 <= 127) small_quad_indices(comp, idx);
     else
 #elif defined(NAPA_ROUGH_SSSE3)
@@ -12677,7 +12680,7 @@ static uint64_t contour_dark_row(const uint8_t *row, const uint8_t *tiles, int s
     uint64_t bits = 0;
     for (int x = 0; x < samples; x += 16) {
         unsigned mask;
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD) && defined(__AARCH64EL__)
+#ifdef NAPA_NEON64_LE
         static const uint8_t repeat[16] = {0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3};
         static const uint8_t weights[16] = {1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128};
         uint32_t t;
@@ -12766,7 +12769,7 @@ static int contour_may_change(const contour_level *det, const component *c, int 
         const uint8_t *cap = caps + (size_t)hy * (lw / 2 + 67);
         const uint8_t *row = det->level + (size_t)(2 * hy) * lw;
         int hx = hx0;
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD) && defined(__AARCH64EL__)
+#ifdef NAPA_NEON64_LE
         /* Eight caps cover sixteen samples on each of two rows. Load from an
          * even half-tile boundary so each tile threshold is duplicated twice. */
         for (int j = hx0 & ~1; j + 8 <= (lw / 2); j += 8) {
@@ -14954,7 +14957,7 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
         if (sampling->contrast > NAPA_NOISY_FLOOR && level->s > 1 && level->s <= 16) {
             det->rake_deferred = 0; /* the box rake replaces every row */
             sampling->boxed = 1;
-#if defined(NAPA_LINUX_AARCH64) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#if defined(NAPA_LINUX_AARCH64) && defined(NAPA_NEON)
             if (level->s == 2 && base != 1) {
                 box_rake2_job job = {det->level, pimg, level->lw, level->lh, pw, ph, pstride};
                 pool_run(pool_for(det, pixels), box_rake2_part, &job, (level->lh + BOX_RAKE_ROWS - 1) / BOX_RAKE_ROWS);
@@ -17113,7 +17116,7 @@ static void gray_rows(void *arg, int k, int worker) {
     const gray_job *job = (const gray_job *)arg;
     const int y0 = (int)((long long)job->height * k / job->chunks), y1 = (int)((long long)job->height * (k + 1) / job->chunks);
     const int w = job->width, step = job->pixel_bytes;
-#if defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#ifdef NAPA_NEON
     /* Vector loads read every byte of their 16 pixels; a view's last pixel can end a byte or more early (its last
      * channel only), so the last pixel of each row is always left to the scalar loop. */
     const int vector_end = w - 1;
@@ -17123,7 +17126,7 @@ static void gray_rows(void *arg, int k, int worker) {
         uint8_t *d = job->dst + (size_t)y * job->dst_stride;
         int x = 0;
         if (!job->colour) { /* one byte of each pixel: a strided view, such as YUYV's luma */
-#if defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#ifdef NAPA_NEON
             if (step == 2)
                 for (; x + 16 <= vector_end; x += 16) vst1q_u8(d + x, vld2q_u8(s + 2 * x).val[0]);
             else if (step == 3)
@@ -17134,7 +17137,7 @@ static void gray_rows(void *arg, int k, int worker) {
             for (; x < w; x++) d[x] = s[(size_t)x * step];
             continue;
         }
-#if defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#ifdef NAPA_NEON
         for (; x + 16 <= vector_end; x += 16) {
             uint8x16_t b, g, r;
             if (step == 3) {
