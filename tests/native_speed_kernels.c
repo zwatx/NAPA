@@ -4,6 +4,9 @@
 /* Standalone exact-oracle tests for private speed kernels. The legacy threshold/median
  * below deliberately retain the pre-optimization algorithms as independent oracles.
  * Run through test_native_speed_kernels.py; no packaged library is modified. */
+#ifdef NDEBUG
+#error "Assertions required"
+#endif
 #include "../src/napa_vision/_native/napa_core.c"
 #include "native_row_pairs.h"
 #include <stdio.h>

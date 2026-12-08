@@ -3,6 +3,9 @@
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
 /* shared_lens_quad on known geometry: four straight sides drawn through the radial map F(x) = c + (x - c)(1 + k |x - c|^2
  * / s^2), pixel noise, one corner past the frame. Straight sides must never yield a lens; real ones must give the corners. */
+#ifdef NDEBUG
+#error "Assertions required"
+#endif
 #include "../src/napa_vision/_native/napa_core.c"
 #include <assert.h>
 #include <stdio.h>

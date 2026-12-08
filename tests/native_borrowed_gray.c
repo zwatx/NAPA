@@ -1,5 +1,11 @@
+/* NAPA. Copyright (c) 2026 Zachary Wilson.
+ * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
+ * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
 /* Public detection on exact-size read-only inputs must match padded owned input.
  * Vertical contrast forces the final threshold bands through their word loads. */
+#ifdef NDEBUG
+#error "Assertions required"
+#endif
 #define _GNU_SOURCE
 #include <assert.h>
 #include <stdio.h>
@@ -13,10 +19,7 @@
 #endif
 #define HAVE_GUARD_PAGES 1
 #endif
-#ifndef NAPA_TEST_SOURCE
-#define NAPA_TEST_SOURCE "../src/napa_vision/_native/napa_core.c"
-#endif
-#include NAPA_TEST_SOURCE
+#include "../src/napa_vision/_native/napa_core.c"
 
 int main(void) {
     const int widths[] = {16, 17, 21, 31, 33, 63, 64, 65, 191, 192, 193, 30000};

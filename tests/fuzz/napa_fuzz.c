@@ -107,8 +107,12 @@ static int detect(napa_detector *det, const uint8_t *img, int w, int h, int stri
     default: {
         double corners[8], bias = 0, edge = 0;
         for (int k = 0; k < 8; k++) corners[k] = (double)byte_at(data, size, 21 + k) * (k & 1 ? h : w) / 255.0;
+        if (data[21] & 1) {
+            for (int k = 0; k < 8; k++) corners[k] = (corners[k] - 0.5 * (k & 1 ? h : w)) * 1e6;
+        }
         int status = napa_border_bias_cells(det, img, w, h, stride, p, corners, &bias, &edge);
         check(status >= -1 && status <= 1, "border bias status");
+        if (status == 0) check(isfinite(bias) && (isnan(edge) || isfinite(edge)), "finite border bias");
         return 0;
     }
     }

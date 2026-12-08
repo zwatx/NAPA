@@ -2,10 +2,10 @@
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
 /* Independent scalar oracle for paired samples and their unclamped coordinates. */
-#ifndef NAPA_BORDER_BATCH_SOURCE
-#define NAPA_BORDER_BATCH_SOURCE "../src/napa_vision/_native/napa_core.c"
+#ifdef NDEBUG
+#error "Assertions required"
 #endif
-#include NAPA_BORDER_BATCH_SOURCE
+#include "../src/napa_vision/_native/napa_core.c"
 #include <assert.h>
 #include <float.h>
 #include <stdio.h>
