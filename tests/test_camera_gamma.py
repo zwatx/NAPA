@@ -101,43 +101,54 @@ def test_undersized_tag_reads_exactly_with_gamma_and_at_a_cut_edge() -> None:
     assert [o.tag_id for o in plain] == [42]
     assert [o.tag_id for o in gamma] == [42]
     assert gamma[0].hamming == 0
+    assert not np.array_equal(gamma[0].corners, plain[0].corners)
     assert _worst_corner_error(gamma[0].corners, expected) < 0.2  # measured 0.145 px
 
     # Crop flush along one edge so cut-side extension runs under camera_gamma too.
     x0 = int(np.floor(expected[:, 0].min())) + 1
     cropped = image[:, x0:].copy()
+    cut_plain = NapaDetector(min_tag_px=22).detect(cropped)
     cut_obs = NapaDetector(min_tag_px=22, camera_gamma=2.2).detect(cropped)
     assert [obs.tag_id for obs in cut_obs] == [42]
+    assert not np.array_equal(cut_obs[0].corners, cut_plain[0].corners)
     assert _worst_corner_error(cut_obs[0].corners, expected - [x0, 0]) < 0.4  # measured 0.311 px
 
 
 @pytest.mark.parametrize("tag_id", [374, 416])
 def test_gamma_encoded_compact_tags(tag_id: int) -> None:
-    # Nine-pixel tags from a dense board encoded with gamma 2.2. Skipping the integrated cell read on the
-    # linearized copy as well as on the encoded frame lost both.
+    # Nine-pixel tags from a dense board encoded with gamma 2.2: integrated cell reading runs in linear light.
     frame = cv2.imread(str(Path(__file__).with_name("fixtures") / f"gamma-compact-{tag_id}.png"), cv2.IMREAD_GRAYSCALE)
+    plain = NapaDetector(min_tag_px=8, max_hamming=3).detect(frame)
     hits = NapaDetector(min_tag_px=8, max_hamming=3, camera_gamma=2.2).detect(frame)
     assert [(hit.tag_id, hit.hamming) for hit in hits] == [(tag_id, 0)]
+    if plain:
+        assert not np.array_equal(hits[0].corners, plain[0].corners)
+        assert hits[0].decision_margin > plain[0].decision_margin
 
 
 def test_gamma_encoded_compact_corners() -> None:
-    # A nine-pixel tag with one-pixel cells, gamma 2.2. Its rim is measured on the linearized copy that decoded it;
-    # the plain fit there lands on the inner edge of the one-pixel border.
+    # A nine-pixel tag with one-pixel cells, gamma 2.2: rim measurement runs on the linearized copy.
     frame = cv2.imread(str(Path(__file__).with_name("fixtures") / "gamma-compact-283.png"), cv2.IMREAD_GRAYSCALE)
     expected = np.array([[6.1667, 3.5], [15.1667, 3.5], [15.1667, 12.5], [6.1667, 12.5]])
+    plain = NapaDetector(min_tag_px=8, max_hamming=3).detect(frame)
     hits = NapaDetector(min_tag_px=8, max_hamming=3, camera_gamma=2.2).detect(frame)
     assert [hit.tag_id for hit in hits] == [283]
-    assert _worst_corner_error(np.asarray(hits[0].corners, float).reshape(4, 2), expected) < 0.25
+    gamma_err = _worst_corner_error(np.asarray(hits[0].corners, float).reshape(4, 2), expected)
+    plain_err = _worst_corner_error(np.asarray(plain[0].corners, float).reshape(4, 2), expected)
+    assert gamma_err < 0.12  # measured 0.058 px with gamma 2.2, 0.202 px plain
+    assert gamma_err < plain_err / 2
 
 
 def test_gamma_encoded_preliminary_keeps_linear_light_only() -> None:
-    # A ten-pixel gamma-2.2-encoded tag. Applying linear-optics compact unmixing directly to the gamma-encoded
-    # preliminary view lowered the decision threshold and lost the rough decode.
+    # A ten-pixel gamma-2.2-encoded tag: compact unmixing applies only in linear light, not on the encoded view.
     frame = cv2.imread(str(Path(__file__).with_name("fixtures") / "gamma-encoded-276.png"), cv2.IMREAD_GRAYSCALE)
+    plain = [hit for hit in NapaDetector(min_tag_px=8, max_hamming=3).detect(frame) if hit.tag_id == 276]
     hits = [
         hit for hit in NapaDetector(min_tag_px=8, max_hamming=3, camera_gamma=2.2).detect(frame) if hit.tag_id == 276
     ]
     assert [(h.tag_id, h.hamming) for h in hits] == [(276, 0)]
+    assert not np.array_equal(hits[0].corners, plain[0].corners)
+    assert hits[0].decision_margin > plain[0].decision_margin
 
 
 def test_gamma_warped_compact_calibration_rejects_poor_fit() -> None:

@@ -97,6 +97,8 @@ def test_shadow_sampling_preserves_ordinary(minimum, split):
     assert all(o.tag_id in (5, 137) for o in result)
     if minimum in (None, 16, 24, 32):
         assert [o.tag_id for o in result] == [5, 137]
+    else:
+        assert [o.tag_id for o in result] == [5]
     full = NapaDetector(min_tag_px=16, recover_shadows=True, split_touching=split).detect(image)
     if minimum in (None, 16):
         for a, b in zip(full, result, strict=True):
@@ -158,6 +160,7 @@ def test_default_runs_no_shadow_pass_and_coarse_pass_is_opt_in():
     assert NapaDetector().detect(image) == []
     assert NapaDetector(recover_shadows=False).detect(image) == []
     assert [o.tag_id for o in NapaDetector(recover_shadows=True, shadow_min_tag_px=64).detect(image)] == [137]
+    assert NapaDetector(recover_shadows=True, shadow_min_tag_px=200).detect(image) == []
 
 
 def test_shadow_recovery_is_off_by_default():

@@ -48,6 +48,40 @@ def test_native_null_output_is_valid_only_at_zero_capacity(entry, capacity, tagg
         detector.close()
 
 
+@pytest.mark.xfail(strict=True, reason="native detect_pass returns 0 instead of -1 on zero or negative dimensions")
+@pytest.mark.parametrize(
+    "entry",
+    ["napa_detect", "napa_detect_shadows", "napa_detect_shadows_configured", "napa_detect_soft", "napa_detect_options"],
+)
+@pytest.mark.parametrize("dims", [(-10, -10, -10), (0, 0, 0), (0, 100, 0), (100, -5, 100), (-5, 100, 0)])
+def test_native_rejects_non_positive_dimensions(entry, dims):
+    image = np.zeros((32, 32), np.uint8)
+    width, height, stride = dims
+    detector = NapaDetector()
+    extra = {
+        "napa_detect": (),
+        "napa_detect_shadows": (),
+        "napa_detect_shadows_configured": (0,),
+        "napa_detect_soft": (0, 0),
+        "napa_detect_options": (0, 0, 0),
+    }[entry]
+    try:
+        status = getattr(detector._library, entry)(
+            detector._handle,
+            image.ctypes.data,
+            width,
+            height,
+            stride,
+            ctypes.byref(detector._params),
+            detector._results,
+            len(detector._results),
+            *extra,
+        )
+        assert status == -1
+    finally:
+        detector.close()
+
+
 @pytest.fixture(scope="module")
 def fault_library(tmp_path_factory):
     compiler = shutil.which("cc")
