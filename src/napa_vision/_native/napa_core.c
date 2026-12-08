@@ -39,9 +39,6 @@
 #include <emmintrin.h>
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
 #include <tmmintrin.h>
-#if !defined(_MSC_VER)
-#include <smmintrin.h>
-#endif
 #define NAPA_SSSE3_DISPATCH 1 /* SSSE3 isn't baseline x86-64: compiled per function, chosen at runtime */
 #ifdef _MSC_VER
 #include <intrin.h> /* clang-cl: __cpuid (see cpu_features) */
@@ -4447,53 +4444,8 @@ static NAPA_PROFILE_INLINE void profile_fixed(const uint8_t *img, int stride, in
 }
 
 #if defined(NAPA_SSE2) || (defined(NAPA_LINUX_AARCH64) && defined(__GNUC__) && !defined(__clang__))
-/* Keep both lengths specialized without spilling the surrounding fit state. */
-#if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER) && defined(__x86_64__)
-__attribute__((target("sse4.1")))
-static NAPA_FORCE_INLINE void profile_fixed_sse41_impl(const uint8_t *img, int stride, int32_t fxp, int32_t fyp,
-                                                       int32_t ixp, int32_t iyp, int K, uint32_t *prof) {
-    const __m128i zero = _mm_setzero_si128(), one = _mm_set1_epi32(4096);
-    const uint8_t *ptrs[16];
-    int32_t cx = fxp, cy = fyp;
-    for (int j = 0; j < K; j++, cx += ixp, cy += iyp)
-        ptrs[j] = img + (size_t)(cy >> 16) * stride + (cx >> 16);
-    __m128i px = _mm_add_epi32(_mm_set1_epi32(fxp), _mm_setr_epi32(0, ixp, 2 * ixp, 3 * ixp));
-    __m128i py = _mm_add_epi32(_mm_set1_epi32(fyp), _mm_setr_epi32(0, iyp, 2 * iyp, 3 * iyp));
-    const __m128i px4 = _mm_set1_epi32(4 * ixp), py4 = _mm_set1_epi32(4 * iyp);
-    for (int g = 0; g < K; g += 4, px = _mm_add_epi32(px, px4), py = _mm_add_epi32(py, py4)) {
-        uint16_t a0 = 0, a1 = 0, a2 = 0, a3 = 0, b0 = 0, b1 = 0, b2 = 0, b3 = 0;
-        if (g + 4 <= K) {
-            memcpy(&a0, ptrs[g], 2), memcpy(&b0, ptrs[g] + stride, 2);
-            memcpy(&a1, ptrs[g + 1], 2), memcpy(&b1, ptrs[g + 1] + stride, 2);
-            memcpy(&a2, ptrs[g + 2], 2), memcpy(&b2, ptrs[g + 2] + stride, 2);
-            memcpy(&a3, ptrs[g + 3], 2), memcpy(&b3, ptrs[g + 3] + stride, 2);
-        } else {
-            memcpy(&a0, ptrs[g], 2), memcpy(&b0, ptrs[g] + stride, 2);
-            if (g + 1 < K) memcpy(&a1, ptrs[g + 1], 2), memcpy(&b1, ptrs[g + 1] + stride, 2);
-            if (g + 2 < K) memcpy(&a2, ptrs[g + 2], 2), memcpy(&b2, ptrs[g + 2] + stride, 2);
-        }
-        uint64_t u = ((uint64_t)a0 | ((uint64_t)a1 << 16)) | (((uint64_t)a2 | ((uint64_t)a3 << 16)) << 32);
-        uint64_t d = ((uint64_t)b0 | ((uint64_t)b1 << 16)) | (((uint64_t)b2 | ((uint64_t)b3 << 16)) << 32);
-        __m128i fx = _mm_srli_epi32(_mm_slli_epi32(px, 16), 20), fy = _mm_srli_epi32(_mm_slli_epi32(py, 16), 20);
-        __m128i wx = _mm_or_si128(_mm_sub_epi32(one, fx), _mm_slli_epi32(fx, 16));
-        __m128i top = _mm_madd_epi16(_mm_unpacklo_epi8(_mm_cvtsi64_si128((int64_t)u), zero), wx);
-        __m128i bot = _mm_madd_epi16(_mm_unpacklo_epi8(_mm_cvtsi64_si128((int64_t)d), zero), wx);
-        /* Modulo-2^32 sum equals top*(4096-fy) + bot*fy, which lies in [0, 255*2^24] < 2^32. */
-        __m128i v = _mm_add_epi32(_mm_slli_epi32(top, 12), _mm_mullo_epi32(_mm_sub_epi32(bot, top), fy));
-        _mm_storeu_si128((__m128i *)(prof + g), v);
-    }
-}
-__attribute__((target("sse4.1")))
-static NAPA_NOINLINE void profile_fixed_sse41(const uint8_t *img, int stride, int32_t x, int32_t y,
-                                              int32_t dx, int32_t dy, int count, uint32_t *prof) {
-    if (count == INITIAL_PROFILE_POINTS)
-        profile_fixed_sse41_impl(img, stride, x, y, dx, dy, INITIAL_PROFILE_POINTS, prof);
-    else if (count == REFINEMENT_PROFILE_POINTS)
-        profile_fixed_sse41_impl(img, stride, x, y, dx, dy, REFINEMENT_PROFILE_POINTS, prof);
-    else profile_fixed(img, stride, x, y, dx, dy, count, prof);
-}
-#endif
-/* count is fit_sides_impl's K: INITIAL_PROFILE_POINTS or REFINEMENT_PROFILE_POINTS. */
+/* count is fit_sides_impl's K: INITIAL_PROFILE_POINTS or REFINEMENT_PROFILE_POINTS. Each gets its own copy of
+ * profile_fixed, kept out of line so the surrounding fit state isn't spilled. */
 static NAPA_NOINLINE void profile_fixed_at_edge(const uint8_t *img, int stride, int32_t x, int32_t y,
                                                 int32_t dx, int32_t dy, int count, uint32_t *prof) {
     if (count == INITIAL_PROFILE_POINTS) profile_fixed(img, stride, x, y, dx, dy, INITIAL_PROFILE_POINTS, prof);
@@ -5566,25 +5518,6 @@ static NAPA_NOINLINE void space_visible_profiles(const image_view *im, vec2 a, v
     *step = (hi - lo) / count;
 }
 
-#if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER) && defined(__x86_64__)
-__attribute__((target("sse4.1")))
-static NAPA_NOINLINE uint32_t profile_grad_sse41(const uint32_t *prof, uint32_t *g, int K) {
-    __m128i max_g = _mm_setzero_si128();
-    for (int j = 1;; j += 4) {
-        if (j > K - 5) j = K - 5;
-        const __m128i before = _mm_loadu_si128((const __m128i *)(prof + j - 1));
-        const __m128i after = _mm_loadu_si128((const __m128i *)(prof + j + 1));
-        const __m128i gradient = _mm_sub_epi32(_mm_max_epu32(before, after), after);
-        _mm_storeu_si128((__m128i *)(g + j), gradient);
-        max_g = _mm_max_epu32(max_g, gradient);
-        if (j == K - 5) break;
-    }
-    max_g = _mm_max_epu32(max_g, _mm_shuffle_epi32(max_g, _MM_SHUFFLE(1, 0, 3, 2)));
-    max_g = _mm_max_epu32(max_g, _mm_shuffle_epi32(max_g, _MM_SHUFFLE(2, 3, 0, 1)));
-    return (uint32_t)_mm_cvtsi128_si32(max_g);
-}
-#endif
-
 /* A gradient lobe ends where the gradient falls to 1/NAPA_LOBE_FLOOR_DIV of its peak. */
 enum { NAPA_LOBE_FLOOR_DIV = 20 };
 #define NAPA_MIN_SIDE_PX 6.0 /* the shortest side, in pixels, the side fit takes */
@@ -5754,9 +5687,6 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
     const family_layout *partial_family = track_lens && levels != NULL &&
         (levels->model_pending || levels->has_model) ? levels->model_family : NULL;
     int partial_levels_ready = 0;
-#if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER) && defined(__x86_64__)
-    const int use_sse41 = __builtin_cpu_supports("sse4.1") != 0;
-#endif
     double side_width[4] = {0, 0, 0, 0};
     int side_widths[4] = {0, 0, 0, 0};
     for (int k = 0; k < 4; k++) {
@@ -5867,10 +5797,6 @@ retake:
                 }
             }
             if (inside) {
-#if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER) && defined(__x86_64__)
-                if (use_sse41) profile_fixed_sse41(img, stride, fxp, fyp, pixp, piyp, K, prof);
-                else
-#endif
                 profile_fixed_at_edge(img, stride, fxp, fyp, pixp, piyp, K, prof);
                 if (im->invert)
                     for (int j = 0; j < K; j++) prof[j] = (255u << 24) - prof[j];
@@ -5906,11 +5832,6 @@ retake:
                 vst1q_u32(g + K - 5, tail_g);
                 best = vmaxvq_u32(vmaxq_u32(max_g, tail_g));
 #elif defined(NAPA_SSE2)
-#if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER) && defined(__x86_64__)
-                if (use_sse41) best = profile_grad_sse41(prof, g, K);
-                else
-#endif
-                {
                 /* The NEON block's twin. Flip the sign bits for unsigned
                  * comparisons; a lane's difference is kept only when positive. */
                 const __m128i sign = _mm_set1_epi32(INT32_MIN);
@@ -5931,7 +5852,6 @@ retake:
                 other = _mm_shuffle_epi32(max_g, _MM_SHUFFLE(2, 3, 0, 1));
                 max_g = sse2_select(_mm_cmpgt_epi32(other, max_g), other, max_g);
                 best = (uint32_t)_mm_cvtsi128_si32(max_g) ^ UINT32_C(0x80000000);
-                }
 #else
                 for (int j = 1; j < K - 1; j++) {
                     g[j] = prof[j - 1] > prof[j + 1] ? prof[j - 1] - prof[j + 1] : 0;
