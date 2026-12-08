@@ -6508,9 +6508,9 @@ static int initial_plateau_peak(const uint32_t *prof, int K, double min_drop) {
 static int prefer_coarse_grid(const image_view *im, const vec2 first[4], const vec2 strong[4],
                               int min_contrast);
 
-/* Where a corner off the frame leaves few of a side's scheduled profiles on the sensor, spread them over the part of the
- * side whose profiles lie wholly on observed pixels. Nothing changes when that part is under 3 px long or, on the initial
- * pass, when it holds no scheduled profile or already holds three. */
+/* Where a corner off the frame leaves few of a side's scheduled profiles on the sensor, spread them over the part of
+ * the side whose profiles lie wholly on observed pixels. Nothing changes when that part is under 3 px long or, on the
+ * initial pass, when it holds no scheduled profile or already holds three. */
 static NAPA_NOINLINE void space_visible_profiles(const image_view *im, vec2 a, vec2 b, double nx, double ny,
                                                  double outer, double inner, double length, int initial,
                                                  int count, double *margin, double *step) {
@@ -6716,9 +6716,9 @@ retake:
             uint32_t *prof = profiles[previous ^ 1]; /* grey levels in 8.24 fixed point */
             double sx0 = bx - pnx * r_out, sy0 = by - pny * r_out;
             /* Whole profile inside the image: skip per-sample clamping, and step in 16.16 fixed point with 12-bit
-             * interpolation weights (1/8192 px); the profile and its gradient stay in fixed point, with no conversion per
-             * sample. The fixed-point walk is checked end to end, since its rounded step can drift past a profile that
-             * ends right at the border (the floating-point test comes first and also rejects NaN). */
+             * interpolation weights (1/8192 px); the profile and its gradient stay in fixed point, with no conversion
+             * per sample. The fixed-point walk is checked end to end, since its rounded step can drift past a profile
+             * that ends right at the border (the floating-point test comes first and also rejects NaN). */
             int32_t fxp = 0, fyp = 0;
             int complete = interior, inside = interior;
             if (interior) {
@@ -6991,7 +6991,8 @@ retake:
         if (margin < NAPA_SIDE_MARGIN && !retaken && got[0] >= 4) {
             /* An end of the side joins the fit only where the border runs through it unbroken: every profile found an
              * edge, each about as strong as the middle of the side's and close to the line through the middle. Anything
-             * lying across the border near a corner breaks one of the three, and the side is sampled again with the plain margin. */
+             * lying across the border near a corner breaks one of the three, and the side is sampled again with the
+             * plain margin. */
             double sw = 0, su = 0, sv = 0, suu = 0, suv = 0;
             for (int i = 0; i < good; i++) {
                 if (zone[i]) continue;
@@ -7270,7 +7271,8 @@ static int fit_sides(const image_view *im, const vec2 in[4], vec2 out[4], double
 static int fit_initial_sides(const image_view *im, const vec2 in[4], vec2 out[4],
                              double r_out, double r_in, int min_edge, double *width,
                              double cells, int *frame_sides, int coarse, int clipped_seed) {
-    /* The fitter rejects any side under NAPA_MIN_SIDE_PX, but only once it reaches it: check sides 1-3 before sampling. */
+    /* The fitter rejects any side under NAPA_MIN_SIDE_PX, but only once it reaches it: check sides 1-3 before
+     * sampling. */
     for (int k = 1; k < 4; k++) {
         double x = in[(k + 1) & 3].x - in[k].x, y = in[(k + 1) & 3].y - in[k].y;
         if (!(x * x + y * y >= NAPA_MIN_SIDE_PX * NAPA_MIN_SIDE_PX)) return 0;
@@ -7715,9 +7717,10 @@ static int border_bias(const family_layout *L, const image_view *im, const vec2 
     return n;
 }
 
-/* One line of the square, across fixed and x running along it in cells: (u, v) = (x, across) / cells, or swapped. Through a
- * lens it is the cubic through four projected points. Over six cells of a 200 px tag its error measures 2.5e-3 px at the
- * edge of a 4K fisheye (k1 = -0.05) and 0.09 px in the corner of a VGA Brown-Conrady lens (k1 = -0.32). */
+/* One line of the square, across fixed and x running along it in cells: (u, v) = (x, across) / cells, or swapped.
+ * Through a lens it is the cubic through four projected points. Over six cells of a 200 px tag its error measures
+ * 2.5e-3 px at the edge of a 4K fisheye (k1 = -0.05) and 0.09 px in the corner of a VGA Brown-Conrady lens
+ * (k1 = -0.32). */
 typedef struct {
     const quad_map *m;
     int axis;
@@ -8139,9 +8142,9 @@ static int read_border(const family_layout *L, const image_view *im, const doubl
     return dark;
 }
 
-/* Of two outlines fitted from the same coarse profiles with different weights, whether the second reads more like an
- * 8-cell tag: a more complete, higher-contrast black rim and fewer payload cells near mid-grey. It needs no code lookup.
- * The coarse fit runs only for families 8 cells wide. */
+/* Of two outlines fitted from the same coarse profiles with different weights, whether the second reads more like
+ * an 8-cell tag: a more complete, higher-contrast black rim and fewer payload cells near mid-grey. It needs no code
+ * lookup. The coarse fit runs only for families 8 cells wide. */
 static int prefer_coarse_grid(const image_view *im, const vec2 first[4], const vec2 strong[4],
                               int min_contrast) {
     double H[2][9], contrast[2], midpoint[2];
