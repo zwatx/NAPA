@@ -5761,6 +5761,12 @@ static void curve_value(const curve_side *s, double lx, double ly, double dx, do
     *gy = s->ny - slope * s->ey;
 }
 
+/* How far a fitted corner may move from its seed (pixels, |dx| + |dy|), given the side-sampling reach in pixels. */
+static inline double corner_reach(double reach) { return 4.0 * reach + 2.0; }
+/* Adjacent sides meeting at a smaller sine (about 11.5 degrees) give no stable corner. */
+#define NAPA_CORNER_MIN_SIN 0.2
+#define NAPA_CORNER_MIN_SIN2 0.04 /* NAPA_CORNER_MIN_SIN squared, written out: 0.2 * 0.2 is not exactly 0.04 */
+
 static int intersect_curves(const curve_side sides[4], const vec2 in[4], const vec2 tls[4],
                             const double lx[4], const double ly[4], const double dx[4], const double dy[4],
                             double reach, vec2 result[4]) {
@@ -5779,7 +5785,7 @@ static int intersect_curves(const curve_side sides[4], const vec2 in[4], const v
                 !isfinite(gy[0]) || !isfinite(gy[1])) return 0;
             double cross = gx[0] * gy[1] - gy[0] * gx[1];
             double norms = (gx[0] * gx[0] + gy[0] * gy[0]) * (gx[1] * gx[1] + gy[1] * gy[1]);
-            if (!(norms > 0) || !isfinite(norms) || cross * cross < 0.04 * norms) return 0;
+            if (!(norms > 0) || !isfinite(norms) || cross * cross < NAPA_CORNER_MIN_SIN2 * norms) return 0;
             if (fabs(f[0]) <= 1e-5 && fabs(f[1]) <= 1e-5) {
                 settled = 1;
                 break;
@@ -5787,9 +5793,9 @@ static int intersect_curves(const curve_side sides[4], const vec2 in[4], const v
             x.x -= (f[0] * gy[1] - f[1] * gy[0]) / cross;
             x.y -= (gx[0] * f[1] - gx[1] * f[0]) / cross;
             if (!isfinite(x.x) || !isfinite(x.y) ||
-                fabs(x.x - in[k].x) + fabs(x.y - in[k].y) > 4 * reach + 2) return 0;
+                fabs(x.x - in[k].x) + fabs(x.y - in[k].y) > corner_reach(reach)) return 0;
         }
-        if (!settled || fabs(x.x - in[k].x) + fabs(x.y - in[k].y) > 4 * reach + 2) return 0;
+        if (!settled || fabs(x.x - in[k].x) + fabs(x.y - in[k].y) > corner_reach(reach)) return 0;
         result[k] = x;
     }
     double sign = 0;
@@ -5956,7 +5962,7 @@ static int shared_lens_quad(const image_view *im, side_samples *s, const int sid
     for (int k = 0; k < 4; k++) {
         const int p = (k + 3) & 3;
         const double cross = dx[p] * dy[k] - dy[p] * dx[k];
-        if (fabs(cross) < 0.2) return 0;
+        if (fabs(cross) < NAPA_CORNER_MIN_SIN) return 0;
         const double t = ((mx[k] - mx[p]) * dy[k] - (my[k] - my[p]) * dx[k]) / cross;
         /* Back through the lens: Newton on r (1 + kappa r^2 / scale^2) = |q| from r = |q| approaches the root from one
          * side while the map stays one to one; a corner past the fold has no preimage. */
@@ -5970,7 +5976,7 @@ static int shared_lens_quad(const image_view *im, side_samples *s, const int sid
         if (!(fabs(step) <= 1e-9 * (1 + rq)) || !(1 + 3 * kappa * r * r / (scale * scale) > 0)) return 0;
         const double ratio = rq > 0 ? r / rq : 1;
         out[k].x = cx + qx * ratio, out[k].y = cy + qy * ratio;
-        if (!(fabs(out[k].x - in[k].x) + fabs(out[k].y - in[k].y) <= 4.0 * reach + 2.0)) return 0;
+        if (!(fabs(out[k].x - in[k].x) + fabs(out[k].y - in[k].y) <= corner_reach(reach))) return 0;
     }
     return 1;
 }
@@ -6638,7 +6644,7 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
     for (int k = 0; k < 4; k++)
         partial_possible |= in[k].x < profile_reach || in[k].y < profile_reach ||
             in[k].x > w - 1 - profile_reach || in[k].y > h - 1 - profile_reach;
-    /* Both the straight and curved fits bound each corner's movement from in by 4*reach+2.
+    /* Both the straight and curved fits bound each corner's movement from in by corner_reach(reach).
      * A corner farther inside cannot trigger the shared-lens fit, which only runs at the frame. */
     if (est_lens != NULL && !use_lens) {
         double pad = 4 * reach + 4;
@@ -7167,7 +7173,7 @@ retake:
     for (int k = 0; k < 4; k++) {
         int p = (k + 3) & 3; /* corner k joins side k-1 and side k */
         double cross = dx[p] * dy[k] - dy[p] * dx[k];
-        if (fabs(cross) < 0.2) return 0;
+        if (fabs(cross) < NAPA_CORNER_MIN_SIN) return 0;
         double ddx = lx[k] - lx[p], ddy = ly[k] - ly[p];
         double t = (ddx * dy[k] - ddy * dx[k]) / cross;
         out[k].x = lx[p] + t * dx[p];
@@ -7177,7 +7183,7 @@ retake:
             if (!lens_from_plane(&lens_view, out[k].x, out[k].y, &out[k])) return 0;
         }
         double mv = fabs(out[k].x - in[k].x) + fabs(out[k].y - in[k].y);
-        if (mv > 4.0 * reach + 2.0) {
+        if (mv > corner_reach(reach)) {
             /* At a clipped edge the last pixel centre stands in for the
              * boundary halfway to the next pixel. Include that half-pixel
              * allowance only along a cut axis on the initial fit. */
@@ -7186,7 +7192,7 @@ retake:
                     mv -= fmin(0.5, fabs(out[k].x - in[k].x));
                 if ((in[k].y == 0 && out[k].y < 0) || (in[k].y == h - 1 && out[k].y > h - 1))
                     mv -= fmin(0.5, fabs(out[k].y - in[k].y));
-                if (mv <= 4.0 * reach + 2.0) continue;
+                if (mv <= corner_reach(reach)) continue;
             }
             if (!outermost || !clipped_seed || sample_is_observed(im, in[k].x, in[k].y)) return 0;
             /* Extrapolating a short visible span can move the intersection far
@@ -7201,13 +7207,13 @@ retake:
         for (int k = 0; k < 4; k++) {
             int j = (k + 3) & 3;
             double cross = sdx[j] * sdy[k] - sdy[j] * sdx[k];
-            if (fabs(cross) < 0.2) {
+            if (fabs(cross) < NAPA_CORNER_MIN_SIN) {
                 complete = 0;
                 break;
             }
             double t = ((slx[k] - slx[j]) * sdy[k] - (sly[k] - sly[j]) * sdx[k]) / cross;
             strong[k] = (vec2){slx[j] + t * sdx[j], sly[j] + t * sdy[j]};
-            if (fabs(strong[k].x - in[k].x) + fabs(strong[k].y - in[k].y) > 4 * reach + 2) {
+            if (fabs(strong[k].x - in[k].x) + fabs(strong[k].y - in[k].y) > corner_reach(reach)) {
                 complete = 0;
                 break;
             }
@@ -7222,13 +7228,13 @@ retake:
         for (int k = 0; k < 4 && valid; k++) {
             int p = (k + 3) & 3;
             double cross = cdx[p] * cdy[k] - cdy[p] * cdx[k];
-            if (!(fabs(cross) >= 0.2)) { valid = 0; break; }
+            if (!(fabs(cross) >= NAPA_CORNER_MIN_SIN)) { valid = 0; break; }
             double ddx = clx[k] - clx[p], ddy = cly[k] - cly[p];
             double t = (ddx * cdy[k] - ddy * cdx[k]) / cross;
             centred[k].x = clx[p] + t * cdx[p];
             centred[k].y = cly[p] + t * cdy[p];
             double mv = fabs(centred[k].x - in[k].x) + fabs(centred[k].y - in[k].y);
-            if (!(mv <= 4.0 * reach + 2.0)) valid = 0;
+            if (!(mv <= corner_reach(reach))) valid = 0;
         }
         if (!valid) memcpy(centred, out, 4 * sizeof(vec2));
     }
@@ -7238,14 +7244,14 @@ retake:
         for (int k = 0; k < 4; k++) {
             int p = (k + 3) & 3;
             double cross = adx[p] * ady[k] - ady[p] * adx[k];
-            if (fabs(cross) < 0.2) { valid = 0; break; }
+            if (fabs(cross) < NAPA_CORNER_MIN_SIN) { valid = 0; break; }
             double ddx = alx[k] - alx[p], ddy = aly[k] - aly[p];
             double t = (ddx * ady[k] - ddy * adx[k]) / cross;
             alternate[k].x = alx[p] + t * adx[p];
             alternate[k].y = aly[p] + t * ady[p];
             if (use_lens && !lens_from_plane(&lens_view, alternate[k].x, alternate[k].y, &alternate[k])) { valid = 0; break; }
             double mv = fabs(alternate[k].x - in[k].x) + fabs(alternate[k].y - in[k].y);
-            if (!(mv <= 4.0 * reach + 2.0)) { valid = 0; break; }
+            if (!(mv <= corner_reach(reach))) { valid = 0; break; }
         }
         if (!valid) memcpy(alternate, out, 4 * sizeof(vec2));
     }
@@ -10345,7 +10351,7 @@ static int extend_cut_sides(const family_layout *L, const image_view *im, const 
         for (int k = 0; k < 4; k++) {
             int p = (k + 3) & 3;
             double cross = dx[p] * dy[k] - dy[p] * dx[k];
-            if (fabs(cross) < 0.2) return 0;
+            if (fabs(cross) < NAPA_CORNER_MIN_SIN) return 0;
             double t = ((lx[k] - lx[p]) * dy[k] - (ly[k] - ly[p]) * dx[k]) / cross;
             in[k].x = lx[p] + t * dx[p], in[k].y = ly[p] + t * dy[p];
         }
@@ -11799,7 +11805,7 @@ static int tone_corrected_quad(const napa_detection *d, const tone_measure *m, v
     for (int k = 0; k < 4; k++) {
         const int p = (k + 3) & 3;
         const double cross = m->tx[p] * m->ty[k] - m->ty[p] * m->tx[k];
-        if (fabs(cross) < 0.2) return 0;
+        if (fabs(cross) < NAPA_CORNER_MIN_SIN) return 0;
         const double t = ((lx[k] - lx[p]) * m->ty[k] - (ly[k] - ly[p]) * m->tx[k]) / cross;
         out[k].x = lx[p] + t * m->tx[p], out[k].y = ly[p] + t * m->ty[p];
     }
@@ -15756,7 +15762,7 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
         memcpy(supported_pick, pick, sizeof supported_pick);
         double supported_area, supported_perimeter;
         if (restore_rough_corner(comp, supported_pick, s * sx, s * sy,
-                                 1.5 * s * smax + 1.0, 4.0 * fit.reach + 2.0) &&
+                                 1.5 * s * smax + 1.0, corner_reach(fit.reach)) &&
             !rough_quad_too_full(&det->fam, comp, supported_pick, &supported_area, &supported_perimeter) &&
             supported_area >= 0.3 * bw * bh) {
             vec2 supported[4];
