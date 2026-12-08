@@ -9812,6 +9812,37 @@ static int corrections_uncertain(const family_layout *L, const double *grid, dou
     return clearer * denominator >= agreeing * (denominator - 1);
 }
 
+/* Hand a decode attempt to the soft decoder's capture lists. Soft scoring uses sampled intensities even when the
+ * ordinary word came directly from a measured digital raster. */
+static void capture_soft_samples(napa_detector *det, const image_view *im, const vec2 q[4], const napa_params *params,
+                                 int slack, const double H[9], const double *center, const double *grid, double black,
+                                 double white, int unresolved, int raster) {
+    const family_layout *L = &det->fam;
+    const int W = L->width, o = L->outer, G = L->grid;
+    double sampled[64];
+    const double *soft_grid = grid;
+    double soft_black = black, soft_white = white;
+    if (unresolved && !raster) {
+        /* Soft scoring needs sensor samples, without the compact grid's reconstruction. */
+        double plain_h[9], plain_border[64];
+        square_to_quad(q, plain_h);
+        const int plain_dark = read_border(L, im, plain_h, params->min_contrast, sampled, plain_border,
+                                           &soft_black, &soft_white, NULL);
+        if (plain_dark >= 0 && plain_dark >= min_border(L, params->min_border_cells) - slack) {
+            sample_inner_cells(im, plain_h, W, G, o, center, sampled);
+            soft_grid = sampled;
+        } else {
+            soft_black = black, soft_white = white;
+        }
+    } else if (raster) {
+        memcpy(sampled, grid, sizeof sampled);
+        sample_inner_cells(im, H, W, G, o, center, sampled);
+        soft_grid = sampled;
+    }
+    soft_capture(det, q, soft_black, soft_white, soft_grid);
+    blocked_capture(det, q, black, white, raster ? soft_grid : grid);
+}
+
 /* Decode the tag inside quad q (reordered in place to a consistent winding). `slack` loosens the
  * border and Hamming limits, for a cheap early decode on unrefined corners. Optionally reports each
  * side's border level (side_level), the tag's black and white levels, and its matched code in q's
@@ -9980,32 +10011,8 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         }
     }
     if (side_level != NULL) border_side_levels(L, grid, black, white, side_level);
-    if (det->soft_capturing) {
-        /* Soft scoring uses sampled intensities even when the ordinary word
-         * came directly from a measured digital raster. */
-        double sampled[64];
-        const double *soft_grid = grid;
-        double soft_black = black, soft_white = white;
-        if (unresolved && !raster) {
-            /* Soft scoring needs sensor samples, without the compact grid's reconstruction. */
-            double plain_h[9], plain_border[64];
-            square_to_quad(q, plain_h);
-            const int plain_dark = read_border(L, im, plain_h, params->min_contrast, sampled, plain_border,
-                                               &soft_black, &soft_white, NULL);
-            if (plain_dark >= 0 && plain_dark >= min_border(L, params->min_border_cells) - slack) {
-                sample_inner_cells(im, plain_h, W, G, o, center, sampled);
-                soft_grid = sampled;
-            } else {
-                soft_black = black, soft_white = white;
-            }
-        } else if (raster) {
-            memcpy(sampled, grid, sizeof sampled);
-            sample_inner_cells(im, H, W, G, o, center, sampled);
-            soft_grid = sampled;
-        }
-        soft_capture(det, q, soft_black, soft_white, soft_grid);
-        blocked_capture(det, q, black, white, raster ? soft_grid : grid);
-    }
+    if (det->soft_capturing)
+        capture_soft_samples(det, im, q, params, slack, H, center, grid, black, white, unresolved, raster);
     if (det->grid_probe != NULL) fill_soft_candidate(det->grid_probe, q, black, white, grid, 1);
     const int supported_direct = provisional &&
         supports_refined_samples(im, H, L, center, grid, calibrated, thr, params->sharpening_x100 / 100.0,
