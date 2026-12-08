@@ -10532,6 +10532,12 @@ static int bits_count_both(const uint64_t *a, const uint64_t *b, int x0, int x1)
     return count + napa_popcount64(v & (~(uint64_t)0 >> (63 - (x1 & 63))));
 }
 #endif
+/* bits_count_both for comp_add_pair_run_impl: inlined with the POPCNT instruction when hw is 1, as INDEX_POPCOUNT. */
+#ifdef NAPA_SSSE3_DISPATCH
+#define PAIR_COUNT_BOTH(hw, a, b, x0, x1) ((hw) ? bits_count_both_impl(a, b, x0, x1, 1) : bits_count_both(a, b, x0, x1))
+#else
+#define PAIR_COUNT_BOTH(hw, a, b, x0, x1) ((void)(hw), bits_count_both(a, b, x0, x1))
+#endif
 
 /* Both rows of a pair, y (x0t..x1t) and y + 1 (x0b..x1b), in one update: comp_flush_row on the top row, then on
  * the bottom row. Per direction the bottom row's value replaces the top row's only when strictly greater, so the
@@ -10578,7 +10584,8 @@ static void comp_flush_pair(component *c, const uint64_t *bits, int stride) {
  * run. One dark in both counts its samples as its length plus the columns dark in both rows, and its
  * rows' extents come from the dark bits: the top row's last only at the flush. Runs dark in the bottom
  * row arrive in two sweeps, so its extents take the outermost. */
-static NAPA_FORCE_INLINE void comp_add_pair_run(component *c, const napa_run *r, const uint64_t *bits, int stride) {
+static NAPA_FORCE_INLINE void comp_add_pair_run_impl(component *c, const napa_run *r, const uint64_t *bits, int stride,
+                                                     const int hw) {
     const int pair_y = r->y & ~1;
     if (c->count == 0 || c->work.rows.pair_y == -2) {
         const int first_y = r->y + (r->rows == 2);
@@ -10586,7 +10593,7 @@ static NAPA_FORCE_INLINE void comp_add_pair_run(component *c, const napa_run *r,
         if (first_y == expected_y && r->x0 == c->minx && r->x1 == c->maxx) {
             const int width = r->x1 - r->x0 + 1;
             const uint64_t *top = bits + (size_t)r->y * stride;
-            if (r->rows != 3 || bits_count_both(top, top + stride, r->x0, r->x1) == width) {
+            if (r->rows != 3 || PAIR_COUNT_BOTH(hw, top, top + stride, r->x0, r->x1) == width) {
                 c->count += r->rows == 3 ? 2 * width : width;
                 c->work.rows.y = first_y + (r->rows == 3);
                 c->work.rows.pair_y = -2;
@@ -10600,7 +10607,7 @@ static NAPA_FORCE_INLINE void comp_add_pair_run(component *c, const napa_run *r,
     }
     if (r->rows == 3) {
         const uint64_t *t = bits + (size_t)r->y * stride, *b = t + stride;
-        c->count += r->x1 - r->x0 + 1 + bits_count_both(t, b, r->x0, r->x1);
+        c->count += r->x1 - r->x0 + 1 + PAIR_COUNT_BOTH(hw, t, b, r->x0, r->x1);
         if (c->work.rows.top_x0 < 0) c->work.rows.top_x0 = first_bit(t, r->x0);
         c->work.rows.top_x1 = -r->x1 - 1;
         /* The first such run is the leftmost dark in the bottom row so far: only top-row runs came before. */
@@ -10619,6 +10626,10 @@ static NAPA_FORCE_INLINE void comp_add_pair_run(component *c, const napa_run *r,
         if (r->x0 < c->work.rows.bot_x0) c->work.rows.bot_x0 = r->x0;
         if (r->x1 > (c->work.rows.bot_x1 >= 0 ? c->work.rows.bot_x1 : -c->work.rows.bot_x1 - 1)) c->work.rows.bot_x1 = r->x1;
     }
+}
+/* hw is a constant 1 in the copies built for the POPCNT instruction (comp_add_pair_runs_popcnt) and 0 here. */
+static NAPA_FORCE_INLINE void comp_add_pair_run(component *c, const napa_run *r, const uint64_t *bits, int stride) {
+    comp_add_pair_run_impl(c, r, bits, stride, 0);
 }
 
 static double quad_area_pts(int p[4][2]) {
@@ -10921,98 +10932,12 @@ static int noise_like(const uint32_t hist[64], uint32_t n) {
 #ifdef NAPA_SSSE3_DISPATCH
 __attribute__((target("popcnt"))) static NAPA_NOINLINE void comp_add_pair_runs_popcnt(
     component *cands, const napa_run *R, const int32_t *list, int nl, const uint64_t *bits, int stride) {
-    for (int k = 0; k < nl; k++) {
-        component *c = &cands[list[2 * k + 1]];
-        const napa_run *r = &R[list[2 * k]];
-        const int pair_y = r->y & ~1;
-        if (c->count == 0 || c->work.rows.pair_y == -2) {
-            const int first_y = r->y + (r->rows == 2);
-            const int expected_y = c->count ? c->work.rows.y + 1 : c->miny;
-            if (first_y == expected_y && r->x0 == c->minx && r->x1 == c->maxx) {
-                const int width = r->x1 - r->x0 + 1;
-                const uint64_t *top = bits + (size_t)r->y * stride;
-                if (r->rows != 3 || bits_count_both_impl(top, top + stride, r->x0, r->x1, 1) == width) {
-                    c->count += r->rows == 3 ? 2 * width : width;
-                    c->work.rows.y = first_y + (r->rows == 3);
-                    c->work.rows.pair_y = -2;
-                    continue;
-                }
-            }
-        }
-        if (pair_y != c->work.rows.pair_y) {
-            comp_flush_pair(c, bits, stride);
-            c->work.rows.pair_y = pair_y, c->work.rows.top_x0 = c->work.rows.bot_x0 = -1;
-        }
-        if (r->rows == 3) {
-            const uint64_t *t = bits + (size_t)r->y * stride, *b = t + stride;
-            c->count += r->x1 - r->x0 + 1 + bits_count_both_impl(t, b, r->x0, r->x1, 1);
-            if (c->work.rows.top_x0 < 0) c->work.rows.top_x0 = first_bit(t, r->x0);
-            c->work.rows.top_x1 = -r->x1 - 1;
-            if (c->work.rows.bot_x0 < 0) c->work.rows.bot_x0 = first_bit(b, r->x0);
-            c->work.rows.bot_x1 = -r->x1 - 1;
-            continue;
-        }
-        c->count += r->x1 - r->x0 + 1;
-        if (!(r->y & 1) && r->rows == 1) {
-            if (c->work.rows.top_x0 < 0) c->work.rows.top_x0 = r->x0;
-            c->work.rows.top_x1 = r->x1;
-        } else if (c->work.rows.bot_x0 < 0) {
-            c->work.rows.bot_x0 = r->x0, c->work.rows.bot_x1 = r->x1;
-        } else {
-            if (r->x0 < c->work.rows.bot_x0) c->work.rows.bot_x0 = r->x0;
-            const int end = c->work.rows.bot_x1;
-            const int prev_x1 = end >= 0 ? end : -end - 1;
-            if (r->x1 > prev_x1) c->work.rows.bot_x1 = r->x1;
-        }
-    }
+    for (int k = 0; k < nl; k++) comp_add_pair_run_impl(&cands[list[2 * k + 1]], &R[list[2 * k]], bits, stride, 1);
 }
 #if !defined(_MSC_VER)
 __attribute__((target("popcnt,bmi2"))) static NAPA_NOINLINE void comp_add_pair_runs_bmi2(
     component *cands, const napa_run *R, const int32_t *list, int nl, const uint64_t *bits, int stride) {
-    for (int k = 0; k < nl; k++) {
-        component *c = &cands[list[2 * k + 1]];
-        const napa_run *r = &R[list[2 * k]];
-        const int pair_y = r->y & ~1;
-        if (c->count == 0 || c->work.rows.pair_y == -2) {
-            const int first_y = r->y + (r->rows == 2);
-            const int expected_y = c->count ? c->work.rows.y + 1 : c->miny;
-            if (first_y == expected_y && r->x0 == c->minx && r->x1 == c->maxx) {
-                const int width = r->x1 - r->x0 + 1;
-                const uint64_t *top = bits + (size_t)r->y * stride;
-                if (r->rows != 3 || bits_count_both_impl(top, top + stride, r->x0, r->x1, 1) == width) {
-                    c->count += r->rows == 3 ? 2 * width : width;
-                    c->work.rows.y = first_y + (r->rows == 3);
-                    c->work.rows.pair_y = -2;
-                    continue;
-                }
-            }
-        }
-        if (pair_y != c->work.rows.pair_y) {
-            comp_flush_pair(c, bits, stride);
-            c->work.rows.pair_y = pair_y, c->work.rows.top_x0 = c->work.rows.bot_x0 = -1;
-        }
-        if (r->rows == 3) {
-            const uint64_t *t = bits + (size_t)r->y * stride, *b = t + stride;
-            c->count += r->x1 - r->x0 + 1 + bits_count_both_impl(t, b, r->x0, r->x1, 1);
-            if (c->work.rows.top_x0 < 0) c->work.rows.top_x0 = first_bit(t, r->x0);
-            c->work.rows.top_x1 = -r->x1 - 1;
-            if (c->work.rows.bot_x0 < 0) c->work.rows.bot_x0 = first_bit(b, r->x0);
-            c->work.rows.bot_x1 = -r->x1 - 1;
-            continue;
-        }
-        c->count += r->x1 - r->x0 + 1;
-        if (!(r->y & 1) && r->rows == 1) {
-            if (c->work.rows.top_x0 < 0) c->work.rows.top_x0 = r->x0;
-            c->work.rows.top_x1 = r->x1;
-        } else if (c->work.rows.bot_x0 < 0) {
-            c->work.rows.bot_x0 = r->x0, c->work.rows.bot_x1 = r->x1;
-        } else {
-            if (r->x0 < c->work.rows.bot_x0) c->work.rows.bot_x0 = r->x0;
-            const int end = c->work.rows.bot_x1;
-            const int prev_x1 = end >= 0 ? end : -end - 1;
-            if (r->x1 > prev_x1) c->work.rows.bot_x1 = r->x1;
-        }
-    }
+    for (int k = 0; k < nl; k++) comp_add_pair_run_impl(&cands[list[2 * k + 1]], &R[list[2 * k]], bits, stride, 1);
 }
 #endif
 #endif
