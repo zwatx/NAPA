@@ -1,28 +1,18 @@
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
+import math
 from pathlib import Path
 
 import cv2
 import numpy as np
 import pytest
 
+from benchmarks import stereo_replay as replay_module
 from napa_vision.covariance import PoseWithCovariance
-from napa_vision.stereo import StereoSolveDiagnostics
+from napa_vision.geometry import transform_matrix
+from napa_vision.stereo import StereoPoseResult, StereoSolveDiagnostics
 from napa_vision.types import FiducialImageObservation
-
-
-@pytest.fixture()
-def replay_module():
-    path = Path(__file__).resolve().parents[1] / "benchmarks" / "stereo_replay.py"
-    spec = importlib.util.spec_from_file_location("stereo_replay_test_module", path)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
 
 
 def _write_manifest(tmp_path: Path, *, truth: bool = False) -> Path:
@@ -63,7 +53,7 @@ class _Calibration:
     right = _Camera()
 
 
-def _install_fakes(monkeypatch: pytest.MonkeyPatch, module: object) -> None:
+def _install_fakes(monkeypatch: pytest.MonkeyPatch) -> None:
     corners = np.array([[20.0, 10.0], [40.0, 10.0], [40.0, 30.0], [20.0, 30.0]])
 
     class FakeDetector:
@@ -91,22 +81,22 @@ def _install_fakes(monkeypatch: pytest.MonkeyPatch, module: object) -> None:
                 status = "monocular"
             transform = np.eye(4)
             transform[0, 3] = 1.0
-            return module.StereoPoseResult(
+            return StereoPoseResult(
                 1.001,
                 status,
                 (PoseWithCovariance(transform, np.eye(6)),),
                 diagnostics,
             )
 
-    monkeypatch.setattr(module, "NapaDetector", FakeDetector)
-    monkeypatch.setattr(module, "StereoPoseSolver", FakeSolver)
-    monkeypatch.setattr(module, "load_stereo_calibration", lambda path: _Calibration())
+    monkeypatch.setattr(replay_module, "NapaDetector", FakeDetector)
+    monkeypatch.setattr(replay_module, "StereoPoseSolver", FakeSolver)
+    monkeypatch.setattr(replay_module, "load_stereo_calibration", lambda path: _Calibration())
 
 
 def test_paired_replay_reports_unknown_accuracy_without_ground_truth(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replay_module: object
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _install_fakes(monkeypatch, replay_module)
+    _install_fakes(monkeypatch)
     report = replay_module.run_stereo_replay(_write_manifest(tmp_path), tmp_path / "rig.json", max_capture_skew_s=0.01)
 
     pair = report["pairs"][0]
@@ -121,9 +111,9 @@ def test_paired_replay_reports_unknown_accuracy_without_ground_truth(
 
 
 def test_paired_replay_scores_exact_synthetic_pose_only_when_truth_exists(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replay_module: object
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _install_fakes(monkeypatch, replay_module)
+    _install_fakes(monkeypatch)
     report = replay_module.run_stereo_replay(
         _write_manifest(tmp_path, truth=True), tmp_path / "rig.json", max_capture_skew_s=0.01
     )
@@ -142,9 +132,7 @@ def test_paired_replay_scores_exact_synthetic_pose_only_when_truth_exists(
         (lambda value: value["pairs"][0]["left"].update(camera_id="right"), "camera IDs must be distinct"),
     ],
 )
-def test_paired_manifest_rejects_unsafe_or_nonfinite_values(
-    tmp_path: Path, replay_module: object, change: object, message: str
-) -> None:
+def test_paired_manifest_rejects_unsafe_or_nonfinite_values(tmp_path: Path, change: object, message: str) -> None:
     path = _write_manifest(tmp_path)
     payload = json.loads(path.read_text(encoding="utf-8"))
     change(payload)
@@ -154,9 +142,7 @@ def test_paired_manifest_rejects_unsafe_or_nonfinite_values(
         replay_module.load_stereo_replay_manifest(path)
 
 
-def test_moving_rig_truth_is_scored_only_at_the_result_time(replay_module):
-    from napa_vision.stereo import StereoPoseResult
-
+def test_moving_rig_truth_is_scored_only_at_the_result_time():
     before = np.eye(4)
     after = np.eye(4)
     after[0, 3] = 0.5
@@ -171,7 +157,46 @@ def test_moving_rig_truth_is_scored_only_at_the_result_time(replay_module):
     assert not unmatched["ground_truth_time_matched"]
 
 
-def test_replay_runs_real_detector_calibration_io_and_joint_solver(tmp_path, replay_module):
+def test_scores_report_metres_degrees_and_the_covariance_weighted_error():
+    truth = np.eye(4)
+    estimated = transform_matrix([0.3, -0.4, 0.0], [0.0, 0.0, math.radians(10.0)])
+    yaw_variance = math.radians(10.0) ** 2 / 4.0
+    covariance = np.diag([0.01, 0.04, 1.0, 1.0, 1.0, yaw_variance])
+    result = StereoPoseResult(1.0, "stereo", (PoseWithCovariance(estimated, covariance),), StereoSolveDiagnostics(0.0))
+
+    row = replay_module._result(result, (replay_module.ReplayTruth(1.0, truth),))
+
+    assert row["translation_error_m"] == pytest.approx(0.5)
+    assert row["rotation_error_deg"] == pytest.approx(10.0)
+    # 0.3^2 / 0.01 + 0.4^2 / 0.04 + 4 from the yaw.
+    assert row["conditional_nees"] == pytest.approx(17.0)
+
+
+def _mono(transform: np.ndarray, variances: list[float], time: float) -> StereoPoseResult:
+    pose = PoseWithCovariance(transform, np.diag(variances))
+    return StereoPoseResult(time, "monocular", (pose,), StereoSolveDiagnostics(0.0))
+
+
+def test_independent_fusion_weights_each_camera_by_its_information():
+    # Right is three times less certain along X and equally certain in yaw.
+    left = _mono(np.eye(4), [0.01] * 6, 1.0)
+    right = _mono(transform_matrix([1.0, 0.0, 0.0], [0.0, 0.0, 0.2]), [0.03] + [0.01] * 5, 1.002)
+    stereo = StereoPoseResult(1.001, "rejected", (), StereoSolveDiagnostics(0.002))
+
+    fused = replay_module._fused(left, right, stereo)
+
+    assert fused.status == "stereo"
+    assert fused.timestamp == pytest.approx(1.001)
+    assert fused.pose.transform == pytest.approx(transform_matrix([0.25, 0.0, 0.0], [0.0, 0.0, 0.1]), abs=1e-12)
+    assert fused.pose.covariance == pytest.approx(np.diag([0.0075] + [0.005] * 5), abs=1e-12)
+
+    missing = StereoPoseResult(1.002, "rejected", (), StereoSolveDiagnostics(0.0))
+    assert replay_module._fused(left, missing, stereo).diagnostics.rejection_reason == (
+        "fusion requires two accepted monocular poses"
+    )
+
+
+def test_replay_runs_real_detector_calibration_io_and_joint_solver(tmp_path):
     from dataclasses import replace
 
     from conftest import project_field_tag
