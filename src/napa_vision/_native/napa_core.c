@@ -5105,6 +5105,7 @@ static void band_place(void *arg, int k, int worker) {
 
 static void invert_bytes(uint8_t *p, size_t n);
 enum { RAKE_CHUNK = 32 }; /* rows the raker marks done at a time */
+enum { RAKE_PREFETCH_BYTES = 6 * 64 }; /* at most six cache lines of the row after next are prefetched */
 
 /* Rows [y0, y1) of the level that contrast_floors_raked left (all but every 8th), raked and inverted as it would
  * have. */
@@ -5127,7 +5128,7 @@ static void rake_rows(napa_detector *det, int lw, int y0, int y1) {
         if (next < y1 && (next & 7)) {
             const uint8_t *ahead = det->rake_img + (size_t)next * det->rake_s * det->rake_stride;
             int n = (lw - 1) * det->rake_s + 1;
-            if (n > 6 * 64) n = 6 * 64;
+            if (n > RAKE_PREFETCH_BYTES) n = RAKE_PREFETCH_BYTES;
             for (int x = 0; x < n; x += 64) __builtin_prefetch(ahead + x, 0, 0);
         }
 #endif
