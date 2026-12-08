@@ -24,4 +24,4 @@ def test_new_shape_keeps_existing_noisy_tag_corners(tag_id, split):
     error = min(
         np.linalg.norm(observations[0].corners - np.roll(expected, shift, axis=0), axis=1).max() for shift in range(4)
     )
-    assert error < 0.5
+    assert error < 0.3  # measured 0.079-0.134 px

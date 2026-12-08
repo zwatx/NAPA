@@ -78,7 +78,8 @@ def test_shadow_preserves_noisy_low_contrast_detections(side, size, contrast):
     recovered = NapaDetector(min_tag_px=16, recover_shadows=True).detect(image)
     assert [o.tag_id for o in ordinary] == [42]
     assert [o.tag_id for o in recovered] == [42]
-    np.testing.assert_allclose(ordinary[0].corners, recovered[0].corners, atol=0.1)
+    assert (ordinary[0].hamming, ordinary[0].decision_margin) == (recovered[0].hamming, recovered[0].decision_margin)
+    np.testing.assert_array_equal(ordinary[0].corners, recovered[0].corners)
 
 
 @pytest.mark.parametrize("minimum", [None, 16, 24, 32, 30000])

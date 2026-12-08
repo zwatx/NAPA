@@ -67,7 +67,9 @@ def test_threads_give_identical_results(options: dict) -> None:
         try:
             for _ in range(2):  # the second call reuses the detector's band buffers
                 assert _results(detector, image) == expected
-            assert _results(detector, image[:300, :500]) == _results(NapaDetector(**options), image[:300, :500])
+            assert _results(detector, image[:300, :500]) == _results(
+                NapaDetector(max_detections=256, **options), image[:300, :500]
+            )
         finally:
             detector.close()  # joins its worker threads now rather than at garbage collection
 
