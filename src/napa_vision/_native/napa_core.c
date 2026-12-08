@@ -429,6 +429,7 @@ typedef struct {
     int soft_hamming;        /* families with close codes: the most bits, least certain ones only, or 0 */
     int recommended_hamming; /* the default max_hamming: soft_hamming if the family has one, else hard_hamming */
     int piece_hamming; /* split_touching: the most bits a piece may correct, or -1 if pieces aren't decoded */
+    int is_tag36h11;   /* the family the tone model is calibrated for */
     double cells;      /* width as a double */
     double border_depth[2][BORDER_PROFILE_SAMPLES]; /* profile positions measured from either side */
     double fill_limit; /* largest dark fraction a blob may have of its grown quad */
@@ -870,6 +871,7 @@ static int init_layout(family_layout *L, const napa_family *f, int8_t perm[64]) 
     L->f = f;
     L->width = f->width, L->nbits = f->nbits, L->ncodes = f->ncodes, L->nrot = 4 * f->ncodes;
     L->cells = f->width;
+    L->is_tag36h11 = strcmp(f->name, "tag36h11") == 0;
     for (int j = 0; j < BORDER_PROFILE_SAMPLES; j++) {
         double t = (-0.5 + 2.0 * j / (BORDER_PROFILE_SAMPLES - 1)) / L->cells;
         L->border_depth[0][j] = t;
@@ -11425,6 +11427,9 @@ static double convex_area(const vec2 q[4]);
 static double normal_cdf(double x);
 static inline double soft_position(int i);
 
+/* The tone model is tag36h11's: 8 cells across, 10 with the white ring (cells[10][10]), read on the soft decoder's
+ * lattice of NAPA_SOFT_SAMPLES (30) samples a side, 3 per cell; across[][32] pads 30 columns to whole NEON vectors. */
+
 /* Blur kernel b has sigma (b + 1) times this, in cells. */
 #define NAPA_TONE_SIGMA_STEP 0.06
 
@@ -11710,7 +11715,7 @@ static int tone_measure_tag(napa_detector *det, const image_view *view, const na
     for (int k = 0; k < 4; k++) q[k].x = d->corners[2 * k], q[k].y = d->corners[2 * k + 1], m->center.x += 0.25 * q[k].x, m->center.y += 0.25 * q[k].y;
     for (int k = 0; k < 4; k++) m->mean_side += 0.25 * vec_length(q[(k + 1) & 3].x - q[k].x, q[(k + 1) & 3].y - q[k].y);
     if (m->mean_side < NAPA_TONE_MIN_SIDE || edge_width < NAPA_TONE_MIN_EDGE_CELLS * m->mean_side / 8 || signed_area(q) <= 0) return 0;
-    if (strcmp(det->fam.f->name, "tag36h11") != 0) return 0;
+    if (!det->fam.is_tag36h11) return 0;
     if (!tone_prepare(det)) return -2;
     const family_layout *L = &det->fam;
     float y[NAPA_SOFT_AREA];
