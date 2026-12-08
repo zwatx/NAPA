@@ -17,7 +17,7 @@ import numpy as np
 from .types import FiducialImageObservation
 
 _LIBRARY_ENV = "NAPA_CORE_LIBRARY"
-_LIBRARY_PATTERNS = ("_napa_core*.so", "_napa_core*.pyd", "_napa_core*.dylib")
+_LIBRARY_PATTERNS = ("_napa_core*.so", "_napa_core*.pyd")
 _MAX_SIDE = 30000  # napa_core.c NAPA_MAX_SIDE
 _MAX_STRIDE = (1 << 31) - 1  # native row strides are signed C ints
 _TAG_SHAPES = {"tall": 1, "wide": 2}  # napa_core.h NAPA_TAG_SHAPE_*
@@ -133,8 +133,6 @@ def _library() -> ctypes.CDLL:
         if hasattr(library, "napa_params_size"):
             library.napa_params_size.restype = ctypes.c_int
             library.napa_params_size.argtypes = []
-        library.napa_create.restype = ctypes.c_void_p
-        library.napa_create.argtypes = []
         library.napa_destroy.restype = None
         library.napa_destroy.argtypes = [ctypes.c_void_p]
         library.napa_create_family.restype = ctypes.c_void_p
@@ -420,12 +418,12 @@ class NapaDetector:
         if recover_shadows and not hasattr(library, "napa_detect_shadows"):
             raise NativeLibraryError("recover_shadows requires an updated native library; rebuild napa-vision")
         self._detect = library.napa_detect_shadows if recover_shadows else library.napa_detect
-        self._shadow_args = ()
+        self._extra_args = ()
         if shadow_min_tag_px is not None:
             if not hasattr(library, "napa_detect_shadows_configured"):
                 raise NativeLibraryError("shadow_min_tag_px requires an updated native library; rebuild napa-vision")
             self._detect = library.napa_detect_shadows_configured
-            self._shadow_args = (shadow_min_tag_px,)
+            self._extra_args = (shadow_min_tag_px,)
         if soft_decode or align_corners or recover_small_tags:
             if not hasattr(library, "napa_detect_options"):
                 raise NativeLibraryError("detector options require an updated native library; rebuild napa-vision")
@@ -434,7 +432,7 @@ class NapaDetector:
                 | (_OPTION_ALIGN_CORNERS if align_corners else 0)
                 | (_OPTION_RECOVER_SMALL_TAGS if recover_small_tags else 0)
             )
-            self._shadow_args = (int(recover_shadows), shadow_min_tag_px or 0, options)
+            self._extra_args = (int(recover_shadows), shadow_min_tag_px or 0, options)
             self._detect = library.napa_detect_options
         if not isinstance(family, str) or family not in families():
             raise ValueError(f"family must be one of {', '.join(families())}")
@@ -544,12 +542,12 @@ class NapaDetector:
             ctypes.byref(self._params),
             self._results,
             len(self._results),
-            *self._shadow_args,
+            *self._extra_args,
         )
         if count == -2:
-            raise MemoryError("napa_detect could not allocate working buffers (status -2)")
+            raise MemoryError("the native detector could not allocate working buffers (status -2)")
         if count < 0:
-            raise RuntimeError(f"napa_detect rejected the frame or settings (status {count})")
+            raise RuntimeError(f"the native detector rejected the frame or settings (status {count})")
         if count == len(self._results):
             warnings.warn(
                 f"a frame filled all {count} results (max_detections), so any further tags in it were dropped; "
