@@ -9754,6 +9754,16 @@ static NAPA_FORCE_INLINE void sharpen_cells(const double *src, double *dst, int 
     }
 }
 
+/* sharpen_cells for one cell of an 8-cell grid away from its edge. */
+static NAPA_FORCE_INLINE double sharpened_cell(const double *g, int i, double gain) {
+    double lap = 4 * g[i];
+    lap -= g[i - 8];
+    lap -= g[i + 8];
+    lap -= g[i - 1];
+    lap -= g[i + 1];
+    return g[i] + gain * lap;
+}
+
 /* A provisional seed retains its measured bits. Trust independent fitted
  * samples if they preserve reliable cells and resolve enough preliminary
  * errors to satisfy the caller's budget. */
@@ -9772,15 +9782,7 @@ static NAPA_NOINLINE int supports_refined_samples(const image_view *im, const do
         src = linear;
     }
     uint64_t sharpened = 0;
-    for (int k = 0; k < 36; k++) {
-        const int i = L->cell[k];
-        double lap = 4 * src[i];
-        lap -= src[i - 8];
-        lap -= src[i + 8];
-        lap -= src[i - 1];
-        lap -= src[i + 1];
-        sharpened = (sharpened << 1) | (src[i] + gain * lap > threshold);
-    }
+    for (int k = 0; k < 36; k++) sharpened = (sharpened << 1) | (sharpened_cell(src, L->cell[k], gain) > threshold);
     const uint64_t errors = early->provisional_errors, changed = sharpened ^ provisional;
     const uint64_t remaining = errors ^ changed;
     const int distance = napa_popcount64(remaining);
@@ -10023,16 +10025,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         if (eight_cell(L)) {
             /* Both 36-bit families keep the entire payload inside the border. */
             for (int r = 1; r < 7; r++)
-                for (int c = 1; c < 7; c++) {
-                    const int i = r * 8 + c;
-                    const double v = unsharpened[i];
-                    double lap = 4 * v;
-                    lap -= unsharpened[i - 8];
-                    lap -= unsharpened[i + 8];
-                    lap -= unsharpened[i - 1];
-                    lap -= unsharpened[i + 1];
-                    grid[i] = v + k * lap;
-                }
+                for (int c = 1; c < 7; c++) grid[r * 8 + c] = sharpened_cell(unsharpened, r * 8 + c, k);
         } else
 #endif
         sharpen_cells(unsharpened, grid, G, k);
