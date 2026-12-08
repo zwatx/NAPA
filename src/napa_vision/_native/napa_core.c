@@ -15224,12 +15224,11 @@ static void keep_uncovered(napa_detector *det, const pass_config *config, const 
 }
 
 /* Whether a level's ordinary candidates get the threaded pre-pass (memo_candidates). */
-static int level_pre_pass_possible(const napa_detector *det, const image_view *view, const candidate_level *level) {
-    (void)view;
+static int level_pre_pass_possible(const napa_detector *det, const candidate_level *level) {
     return det->pool != NULL && !level->redo;
 }
-static int level_pre_pass(const napa_detector *det, const image_view *view, const candidate_level *level) {
-    return level_pre_pass_possible(det, view, level) && level->ncand >= 2 * MEMO_CHUNK;
+static int level_pre_pass(const napa_detector *det, const candidate_level *level) {
+    return level_pre_pass_possible(det, level) && level->ncand >= 2 * MEMO_CHUNK;
 }
 
 /* One forward link per run. Each retained tail links to itself. */
@@ -15277,7 +15276,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
      * forward list in raster order. Store the first run by root and append at the tail in the box's count.
      * Candidate selection consumes each head before replacing its slot with the candidate index. A short level adds
      * the extrema as it scans, without building and following run lists. */
-    const int listed = paired && level->nruns >= 256 && level_pre_pass_possible(det, &config->view, level) &&
+    const int listed = paired && level->nruns >= 256 && level_pre_pass_possible(det, level) &&
         reserve_run_lists(det, level->nruns);
     int32_t *next_run = det->cand_runs;
     if (listed) {
@@ -15477,7 +15476,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         }
     }
     /* With threads, each candidate's pre-pass job adds its own runs instead (memo_candidates). */
-    level->extremes_deferred = listed && level->npieces == 0 && level_pre_pass(det, &config->view, level) &&
+    level->extremes_deferred = listed && level->npieces == 0 && level_pre_pass(det, level) &&
         memo_reserve(det, level->ncand);
     if (paired && !level->extremes_deferred) {
         const uint64_t *bits = det->level_bits;
@@ -15899,7 +15898,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
     const size_t pending = terminal_level ? outputs->fine_whole_count : 0;
     if (memo_ready) {
         memo_level = 1; /* the previous level's pool worked it out (sample_next_level) */
-    } else if (level->extremes_deferred || level_pre_pass(det, &view, level) ||
+    } else if (level->extremes_deferred || level_pre_pass(det, level) ||
         (det->pool != NULL && !redo && ((next != NULL && ncand >= 1) || pending > 0))) {
         if (memo_reserve(det, ncand)) { /* always, when the extremes were deferred: assemble_level_candidates reserved it */
             int ahead = can_decode_ahead(det);
