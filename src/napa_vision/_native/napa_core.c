@@ -7993,7 +7993,10 @@ static int refit_corner(const image_view *view, const vec2 c, const corner_sides
 static int refine_x_corner(const image_view *view, double *x, double *y) {
     enum { WINDOW = 3 };
     const double start_x = *x, start_y = *y;
-    double cx = start_x, cy = start_y;
+    double cx = start_x, cy = start_y, weight[2 * WINDOW + 1][2 * WINDOW + 1];
+    for (int j = -WINDOW; j <= WINDOW; j++)
+        for (int i = -WINDOW; i <= WINDOW; i++)
+            weight[j + WINDOW][i + WINDOW] = exp(-(double)(i * i + j * j) / (WINDOW * WINDOW));
     for (int iter = 0; iter < 20; iter++) {
         double a = 0, b = 0, c = 0, b1 = 0, b2 = 0;
         for (int j = -WINDOW; j <= WINDOW; j++) {
@@ -8001,7 +8004,7 @@ static int refine_x_corner(const image_view *view, double *x, double *y) {
                 double px = cx + i, py = cy + j;
                 double tx = sample_bilinear(view, px + 1, py) - sample_bilinear(view, px - 1, py);
                 double ty = sample_bilinear(view, px, py + 1) - sample_bilinear(view, px, py - 1);
-                double m = exp(-(double)(i * i + j * j) / (WINDOW * WINDOW));
+                double m = weight[j + WINDOW][i + WINDOW];
                 double gxx = tx * tx * m, gxy = tx * ty * m, gyy = ty * ty * m;
                 a += gxx, b += gxy, c += gyy;
                 b1 += gxx * i + gxy * j;
