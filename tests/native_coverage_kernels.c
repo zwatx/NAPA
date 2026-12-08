@@ -25,7 +25,8 @@ static int near_cached(const vec2 *centres, int n, double x, double y, double ra
 static int duplicate_near_cached(const vec2 *centres, int n, const napa_detection *d) {
     vec2 point;
     double radius;
-    return duplicate_near(centres, n, d, &point, &radius) != 0;
+    duplicate_query(d, &point, &radius);
+    return first_near(centres, n, point.x, point.y, radius) != 0;
 }
 
 #define CHECK(condition) do { if (!(condition)) { \

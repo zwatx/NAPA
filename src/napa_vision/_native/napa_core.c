@@ -10845,6 +10845,15 @@ static int corners_touch(const image_view *view, const napa_detection *d, double
     return dark >= 3;
 }
 
+static vec2 detection_center(const napa_detection *d) {
+    vec2 c = {0, 0};
+    for (int k = 0; k < 4; k++) {
+        c.x += d->corners[2 * k] * 0.25;
+        c.y += d->corners[2 * k + 1] * 0.25;
+    }
+    return c;
+}
+
 /* Stores detection index's centre, growing *centers as needed: coverage tests read it for every proposal. */
 static int save_center(vec2 **centers, size_t *capacity, int index, const napa_detection *d) {
     if ((size_t)index >= *capacity) {
@@ -10854,12 +10863,7 @@ static int save_center(vec2 **centers, size_t *capacity, int index, const napa_d
         if (p == NULL) return 0;
         *centers = p;
     }
-    vec2 c = {0, 0};
-    for (int k = 0; k < 4; k++) {
-        c.x += d->corners[2 * k] * 0.25;
-        c.y += d->corners[2 * k + 1] * 0.25;
-    }
-    (*centers)[index] = c;
+    (*centers)[index] = detection_center(d);
     return 1;
 }
 
@@ -10918,23 +10922,18 @@ static NAPA_FORCE_INLINE int covered_footprint(const napa_detection *out, const 
     return first && covered_tail(out, centers, n, first - 1, x, y, radius);
 }
 
-static int duplicate_near(const vec2 *centers, int n, const napa_detection *d, vec2 *point, double *radius) {
-    double cx = 0, cy = 0;
-    for (int k = 0; k < 4; k++) {
-        cx += d->corners[2 * k] * 0.25;
-        cy += d->corners[2 * k + 1] * 0.25;
-    }
-    double size = fabs(d->corners[0] - d->corners[4]) + fabs(d->corners[1] - d->corners[5]);
-    point->x = cx, point->y = cy;
-    *radius = 0.25 * size + 2.0;
-    return first_near(centers, n, cx, cy, *radius);
+/* Where to look for an earlier copy of d: its centre, within a quarter of its diagonal's taxicab length plus two
+ * pixels. */
+static void duplicate_query(const napa_detection *d, vec2 *point, double *radius) {
+    *point = detection_center(d);
+    *radius = 0.25 * (fabs(d->corners[0] - d->corners[4]) + fabs(d->corners[1] - d->corners[5])) + 2.0;
 }
 
 static int already_found_footprint(const napa_detection *out, const vec2 *centers, int n, const napa_detection *d) {
     vec2 point;
     double radius;
-    int first = duplicate_near(centers, n, d, &point, &radius);
-    return first && covered_tail(out, centers, n, first - 1, point.x, point.y, radius);
+    duplicate_query(d, &point, &radius);
+    return covered_footprint(out, centers, n, point.x, point.y, radius);
 }
 
 /* ---------------------------------------------------------------- detect */
