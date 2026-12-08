@@ -5892,6 +5892,7 @@ static int shared_lens_quad(const image_view *im, side_samples *s, const int sid
         const double median = sorted[kept / 2];
         for (int i = 0; i < kept; i++) sorted[i] = fabs(e[i] - median);
         qsort(sorted, (size_t)kept, sizeof *sorted, compare_doubles);
+        /* 3 sigma, from the MAD (1.4826 MAD estimates a Gaussian sigma) */
         double limit = 3 * 1.4826 * sorted[kept / 2];
         if (limit < 0.35) limit = 0.35;
         int n = 0;
@@ -5901,12 +5902,14 @@ static int shared_lens_quad(const image_view *im, side_samples *s, const int sid
         s->n[k] = n;
     }
     /* A lens maps the whole frame one to one, so 1 + 3 kappa r^2 > 0 out to its corners. */
-    enum { STEPS = 41 };
+    /* kappa on a grid from kappa_min in kappa_step steps; grid point STRAIGHT is kappa 0. */
+    enum { STEPS = 41, STRAIGHT = 20 };
+    static const double kappa_min = -0.4, kappa_step = 0.02;
     const double corner2 = (cx * cx + cy * cy) / (scale * scale);
     double cost[STEPS];
     int best = 0;
     for (int g = 0; g < STEPS; g++) {
-        const double kappa = -0.4 + 0.02 * g;
+        const double kappa = kappa_min + kappa_step * g;
         cost[g] = HUGE_VAL;
         if (!(1 + 3 * kappa * corner2 > 0)) continue;
         cost[g] = 0;
@@ -5916,8 +5919,8 @@ static int shared_lens_quad(const image_view *im, side_samples *s, const int sid
     /* A least cost at the end of the range, or at the fold, locates no lens: it may lie beyond. */
     if (best == 0 || best == STEPS - 1 || !(cost[best - 1] < HUGE_VAL)) return 0;
     const double curve = cost[best - 1] - 2 * cost[best] + cost[best + 1];
-    double kappa = -0.4 + 0.02 * best;
-    if (curve > 0) kappa += 0.5 * (cost[best - 1] - cost[best + 1]) / curve * 0.02;
+    double kappa = kappa_min + kappa_step * best;
+    if (curve > 0) kappa += 0.5 * (cost[best - 1] - cost[best + 1]) / curve * kappa_step;
     double mx[4], my[4], dx[4], dy[4], sse = 0;
     for (int k = 0; k < 4; k++) sse += side_line(s->x[k], s->y[k], s->w[k], s->n[k], kappa, cx, cy, scale, &mx[k], &my[k], &dx[k], &dy[k]);
     /* Straight sides have nothing to gain, and a lens this model can't describe leaves the shared fit well behind. The
@@ -5929,8 +5932,10 @@ static int shared_lens_quad(const image_view *im, side_samples *s, const int sid
         clear_bent += side_line(s->x[k], s->y[k], s->w[k], s->n[k], kappa, cx, cy, scale, NULL, NULL, NULL, NULL);
     }
     const int samples = s->n[0] + s->n[1] + s->n[2] + s->n[3];
-    if (!(fabs(kappa) >= NAPA_LENS_MIN_KAPPA) || !(sse <= (1 - NAPA_LENS_MIN_GAIN) * cost[20]) || !(sse <= NAPA_LENS_MAX_EXCESS * sse_quadratic) ||
-        !((cost[20] - sse) * (samples - 9) >= NAPA_LENS_MIN_F * sse) || !(clear_straight > 0) ||
+    /* F-test: samples minus 9 parameters (two per line, one kappa). */
+    if (!(fabs(kappa) >= NAPA_LENS_MIN_KAPPA) || !(sse <= (1 - NAPA_LENS_MIN_GAIN) * cost[STRAIGHT]) ||
+        !(sse <= NAPA_LENS_MAX_EXCESS * sse_quadratic) ||
+        !((cost[STRAIGHT] - sse) * (samples - 9) >= NAPA_LENS_MIN_F * sse) || !(clear_straight > 0) ||
         !(clear_bent <= (1 - NAPA_LENS_MIN_GAIN) * clear_straight)) return 0;
     for (int k = 0; k < 4; k++) {
         const int p = (k + 3) & 3;
