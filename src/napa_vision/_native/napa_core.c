@@ -9905,9 +9905,13 @@ static void capture_soft_samples(napa_detector *det, const image_view *im, const
 
 /* Decode the tag inside quad q (reordered in place to a consistent winding). `slack` loosens the
  * border and Hamming limits, for a cheap early decode on unrefined corners. Optionally reports each
- * side's border level (side_level), the tag's black and white levels, and its matched code in q's
- * observed orientation (code_out). A provisional read outside the correction
- * budget supplies its measured bits as the calibration labels. */
+ * side's border level (side_level), the tag's black and white levels and what the read measured
+ * (levels), and its matched code in q's observed orientation (code_out). A provisional read outside
+ * the correction budget supplies its measured bits as the calibration labels.
+ * - prior, early_samples: the code and levels of a preliminary read of the same tag, or NULL.
+ * - support: what that preliminary read establishes for these samples.
+ * - allowance: how many bit corrections this read may claim.
+ * - compact: the rim measurement of an earlier read, reused if both select the same native pixels, or NULL. */
 static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[4],
                                const napa_params *params, int slack, napa_detection *out, double side_level[4],
                                edge_levels *levels, uint64_t *code_out, const uint64_t *prior,
