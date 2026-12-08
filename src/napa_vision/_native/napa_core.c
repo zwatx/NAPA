@@ -6089,7 +6089,7 @@ static NAPA_FORCE_INLINE int lens_project_d(const napa_lens *L, const double r[3
     } else {
         if (!(r[2] > 0)) return 0;
         const double iz = 1 / r[2], a = r[0] * iz, b = r[1] * iz;
-        if (!(a * a + b * b < 1e12)) return 0;
+        if (!(a * a + b * b < 1e12)) return 0; /* rays within 1e-6 rad of the image plane are not imaged */
         double J[2][2];
         /* Projection keeps OpenCV's value even where the rational terms' denominator isn't positive; only lens_ray,
          * inverting the lens, rejects such points. */
@@ -6150,6 +6150,7 @@ static int lens_ray(const napa_lens *L, vec2 p, double r[3]) {
     return 1;
 }
 
+/* Where the ray meets the tag view's plane; 0 for a ray more than acos(0.05), about 87 degrees, off the view axis. */
 static int lens_to_plane(const lens_frame *f, const double r[3], vec2 *q) {
     const double z = r[0] * f->e[2][0] + r[1] * f->e[2][1] + r[2] * f->e[2][2];
     if (!(z > 0.05 * sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]))) return 0;
@@ -6221,6 +6222,8 @@ static double lens_bow(const lens_frame *f, const vec2 in[4], const vec2 plane[4
 
 static int same_corners(const vec2 a[4], const vec2 b[4]) { return memcmp(a, b, 4 * sizeof(vec2)) == 0; }
 
+/* Whether corners close to the memo's key share its "straight enough" verdict: only when its sides bowed less than half
+ * the asked limit. */
 static int lens_memo_near(const lens_memo *m, const vec2 in[4], double straight) {
     if (!(m->bow < 0.5 * straight)) return 0;
     double moved = 0;
@@ -6555,6 +6558,9 @@ static NAPA_NOINLINE uint32_t profile_grad_sse41(const uint32_t *prof, uint32_t 
 }
 #endif
 
+/* A gradient lobe ends where the gradient falls to 1/NAPA_LOBE_FLOOR_DIV of its peak. */
+enum { NAPA_LOBE_FLOOR_DIV = 20 };
+
 /* Fit each side to the outer border edge searched from r_out outside to r_in inside the given quad. Sides taken
  * from the frame edge instead are added to *frame_sides (bit k: side k, from in[k] to in[k + 1]); with frame_sides
  * NULL, a side with no edge fails the fit. outermost: 0 refinement, 1 initial fit, 2 coarse initial fit. */
@@ -6810,10 +6816,10 @@ retake:
                 }
                 /* Centre of mass of the positive gradient lobe around the peak. For an area-sampled edge
                  * this is the edge for an isolated symmetric ramp; trimming or squaring the weights biases
-                 * sharp edges. The lobe ends where the gradient changes sign, and the final window is
-                 * capped below half a cell, so the next payload edge never contributes. */
+                 * sharp edges. The lobe ends where the gradient falls to 1/NAPA_LOBE_FLOOR_DIV of its peak, and the
+                 * final window is capped below half a cell, so the next payload edge never contributes. */
                 jl = jr = bj;
-                uint32_t floor_weight = best / 20;
+                uint32_t floor_weight = best / NAPA_LOBE_FLOOR_DIV;
 #ifdef NAPA_SSE2
                 {
                     /* Bit j: g[j] > floor_weight, for 1 <= j <= K - 2. The lobe is the run of
@@ -7569,7 +7575,8 @@ static int errors_connected(const family_layout *L, uint64_t diff) {
 }
 
 /* Centre of mass of the strongest falling (white to black going along the profile) or rising
- * gradient lobe in prof[from..to], the same estimator fit_sides uses. Returns -1 if there is none. */
+ * gradient lobe in prof[from..to], the same estimator fit_sides uses: the lobe ends at 0.05 of its peak, which is
+ * 1/NAPA_LOBE_FLOOR_DIV. Returns -1 if there is none. */
 static double lobe_centroid(const double *prof, int from, int to, int falling) {
     double g[64], best = 0;
     int bj = -1;
@@ -7631,7 +7638,9 @@ static int border_profile(const image_view *im, const quad_map *M, const family_
  * number of border measurements averaged into *delta. */
 static int border_bias(const family_layout *L, const image_view *im, const vec2 q[4], double black, double white,
                        double *delta, double *disagreement) {
-    enum { N = BORDER_PROFILE_SAMPLES };
+    /* border_depth runs from -0.5 to 1.5 cells: samples a quarter and three quarters along are the outline and one
+     * cell inside it. */
+    enum { N = BORDER_PROFILE_SAMPLES, AT_OUTLINE = (N - 1) / 4, AT_ONE_CELL = 3 * (N - 1) / 4 };
     double cell_d[NAPA_BORDER_CELLS_MAX], mean_cell = 0;
     unsigned char cell_side[NAPA_BORDER_CELLS_MAX];
     quad_map M;
@@ -7657,7 +7666,7 @@ static int border_bias(const family_layout *L, const image_view *im, const vec2 
             double fo = jo - (int)jo, fi = ji - (int)ji;
             double width_px = fabs((b0.x + (b1.x - b0.x) * fi - a0.x - (a1.x - a0.x) * fo) * nx +
                                    (b0.y + (b1.y - b0.y) * fi - a0.y - (a1.y - a0.y) * fo) * ny);
-            vec2 e0 = pts[8], e1 = pts[24]; /* t = 0 and t = 1 */
+            vec2 e0 = pts[AT_OUTLINE], e1 = pts[AT_ONE_CELL];
             double cell_px = fabs((e1.x - e0.x) * nx + (e1.y - e0.y) * ny);
             double d = (cell_px - width_px) / 1.75;
             if (n < NAPA_BORDER_CELLS_MAX) cell_d[n] = d, cell_side[n] = (unsigned char)side;
@@ -7851,6 +7860,7 @@ static int fit_edge_run(const double *t, const double *y, int n, double scale, d
             const double u = t[i] / scale;
             residual[i] = fabs(y[i] - (c[0] + u * (c[1] + u * c[2])));
         }
+        /* Keep samples within 2.5 x (1.5 x the median residual, at least 0.08 px) of the fit. */
         double cutoff = 1.5 * select_kth(residual, n, n / 2, sorted);
         if (cutoff < 0.08) cutoff = 0.08;
         cutoff *= 2.5;
@@ -7878,6 +7888,8 @@ static int measure_corner_sides(const vec2 q[4], int k, double cell, corner_side
     }
     double dot = f->ux[0] * f->ux[1] + f->uy[0] * f->uy[1];
     dot = dot > 1 ? 1 : dot < -1 ? -1 : dot;
+    /* Sampling starts 3.5 / wedge px from the corner, with wedge = 2 tan(half the corner's angle), at least 0.2, and
+     * at least 0.45 cell out. */
     double wedge = 2 * tan(0.5 * acos(dot));
     if (wedge < 0.2) wedge = 0.2;
     f->near_end = 3.5 / wedge;
