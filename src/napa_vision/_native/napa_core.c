@@ -9808,7 +9808,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
                                const edge_levels *early_samples, sample_support support, sampled_allowance allowance,
                                const compact_cells *compact) {
     const family_layout *L = &det->fam;
-    const int W = L->width, o = L->outer, G = L->grid;
+    const int W = L->width, o = L->outer, G = L->grid, full_border = 4 * (W - 1);
     int weak = support == SAMPLE_WEAK || support == SAMPLE_WEAK_RESOLVED;
     if (levels != NULL) {
         levels->compact_grid = 0, levels->final_raster = 0, levels->supported_word = 0;
@@ -9896,7 +9896,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         }
     }
     /* Keep provisional calibration only if the refined border also closes. */
-    if (support == SAMPLE_PROVISIONAL_SEED && dark != 4 * (W - 1)) weak = 1;
+    if (support == SAMPLE_PROVISIONAL_SEED && dark != full_border) weak = 1;
     /* Resolved cells keep the fitted grid that read their border. A quad
      * whose sides could each lie half a pixel outside an unresolved rim at
      * both ends keeps the phase-adjusted grid close to a sensor axis, as
@@ -9907,7 +9907,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         square_to_quad(sample_quad, H);
     if (levels != NULL) {
         levels->black = black; levels->white = white; levels->has_model = 0; levels->model_pending = 0;
-        levels->all_border_dark = dark == 4 * (W - 1);
+        levels->all_border_dark = dark == full_border;
         levels->weak_small_border = compact_search(params) && eight_cell(L) && !levels->all_border_dark;
     }
     double thr = 0.5 * (black + white);
@@ -10100,7 +10100,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
      * a closed border earns the family's recommended allowance here. */
     const double *border_grid = unsharpened;
     const int closed_rough = slack && eight_cell(L) && allowance == SAMPLE_CALLER_LIMIT &&
-        (dark == 4 * (W - 1) || (dark >= 3 * W && !border_has_gap(L, border_grid, 0.5 * (black + white))));
+        (dark == full_border || (dark >= 3 * W && !border_has_gap(L, border_grid, 0.5 * (black + white))));
     const int rough_limit = closed_rough && L->recommended_hamming > early ? L->recommended_hamming : early;
     const int limit = (slack ? rough_limit : hard_limit) + slack;
     const int repair = allowance == SAMPLE_PROVISIONAL_REPAIR && !guarded && L->recommended_hamming > max_hamming;
@@ -10138,7 +10138,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         }
     }
     /* A wider match may guide a border repair only after the ordinary read has had priority. */
-    if (bi < 0 && repair && hard_match >= 0 && (!slack || dark == 4 * (W - 1) ||
+    if (bi < 0 && repair && hard_match >= 0 && (!slack || dark == full_border ||
         !border_has_gap(L, border_grid, 0.5 * (black + white)))) {
         bi = hard_match;
         best = hard_distance;
@@ -10192,7 +10192,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         /* The sign of a clearly damaged cell must agree on both complete
          * rims. Blur can change other cells when the grid moves. */
         const uint64_t wrong = code ^ L->codes[bi];
-        if (raster || early_samples == NULL || prior == NULL || dark != 4 * (W - 1) ||
+        if (raster || early_samples == NULL || prior == NULL || dark != full_border ||
             napa_popcount64(*prior ^ L->codes[bi]) > L->recommended_hamming ||
             (wrong & (~early_samples->stable_cells | (early_samples->sampled_word ^ code))))
             return 0;
@@ -10249,7 +10249,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
             (L->nbits == 36 && best <= L->recommended_hamming &&
              corrections_uncertain(L, grid, thr, code ^ L->codes[bi], 2));
         if (L->nbits == 36 && best > 1 && best <= L->recommended_hamming && !raster &&
-            dark == 4 * (W - 1)) {
+            dark == full_border) {
             levels->sampled_word = sampled_word(L, unsharpened, 0.5 * (black + white));
             levels->stable_cells = ~(levels->sampled_word ^ code);
         }
