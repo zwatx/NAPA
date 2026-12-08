@@ -7217,7 +7217,7 @@ retake:
         if (!valid) memcpy(centred, out, 4 * sizeof(vec2));
     }
     if (alternate != NULL && !any_alternate) memcpy(alternate, out, 4 * sizeof(vec2));
-    if (alternate != NULL && any_alternate) {
+    else if (alternate != NULL) {
         int valid = 1;
         for (int k = 0; k < 4; k++) {
             const double cross = side_cross(adx, ady, k);
