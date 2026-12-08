@@ -107,6 +107,13 @@ class NativeLibraryError(RuntimeError):
     """Raised when the compiled Napa core library is unavailable."""
 
 
+def _accepted(status: int, setting: str) -> None:
+    """Raise unless a native call that takes values Python has already validated returned 0."""
+
+    if status != 0:
+        raise NativeLibraryError(f"the native library rejected {setting} (status {status}); rebuild napa-vision")
+
+
 @cache
 def _library() -> ctypes.CDLL:
     override = os.environ.get(_LIBRARY_ENV)
@@ -432,7 +439,7 @@ class NapaDetector:
         if not isinstance(family, str) or family not in families():
             raise ValueError(f"family must be one of {', '.join(families())}")
         layout = _FamilyLayout()
-        library.napa_family_info(family.encode(), ctypes.byref(layout))
+        _accepted(library.napa_family_info(family.encode(), ctypes.byref(layout)), "family")
         if tag_shape is not None and min_tag_px * 3 // (4 * layout.width) > 2:
             # Sampling every pixel or every other one across: coarser loses more than it saves.
             limit = (12 * layout.width - 1) // 3
@@ -461,21 +468,21 @@ class NapaDetector:
             if camera_gamma is not None:
                 if not hasattr(library, "napa_set_camera_gamma"):
                     raise NativeLibraryError("camera_gamma requires an updated native library; rebuild napa-vision")
-                library.napa_set_camera_gamma(self._handle, float(camera_gamma))
+                _accepted(library.napa_set_camera_gamma(self._handle, float(camera_gamma)), "camera_gamma")
             if tag_shape is not None:
                 if not hasattr(library, "napa_set_tag_shape"):
                     raise NativeLibraryError("tag_shape requires an updated native library; rebuild napa-vision")
-                library.napa_set_tag_shape(self._handle, _TAG_SHAPES[tag_shape])
+                _accepted(library.napa_set_tag_shape(self._handle, _TAG_SHAPES[tag_shape]), "tag_shape")
             if fast_lens_guide:
                 if not hasattr(library, "napa_set_fast_lens_guide"):
                     raise NativeLibraryError("fast_lens_guide requires an updated native library; rebuild napa-vision")
-                library.napa_set_fast_lens_guide(self._handle, 1)
+                _accepted(library.napa_set_fast_lens_guide(self._handle, 1), "fast_lens_guide")
             if regrow_small_tags:
                 if not hasattr(library, "napa_set_regrow_small_tags"):
                     raise NativeLibraryError(
                         "regrow_small_tags requires an updated native library; rebuild napa-vision"
                     )
-                library.napa_set_regrow_small_tags(self._handle, 1)
+                _accepted(library.napa_set_regrow_small_tags(self._handle, 1), "regrow_small_tags")
             if lens is not None:
                 if not hasattr(library, "napa_set_lens"):
                     raise NativeLibraryError("camera requires an updated native library; rebuild napa-vision")

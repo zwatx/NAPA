@@ -195,6 +195,34 @@ def test_border_bias_binding_does_not_require_regrowth_symbol(monkeypatch) -> No
     assert bound.napa_border_bias_cells.argtypes[:2] == [ctypes.c_void_p, ctypes.c_void_p]
 
 
+@pytest.mark.parametrize(
+    ("call", "options", "handles"),
+    [
+        ("napa_family_info", {}, 0),
+        ("napa_set_camera_gamma", {"camera_gamma": 2.2}, 1),
+        ("napa_set_tag_shape", {"tag_shape": "tall"}, 1),
+        ("napa_set_regrow_small_tags", {"regrow_small_tags": True}, 1),
+    ],
+)
+def test_a_setting_the_native_library_rejects_is_an_error(monkeypatch, call: str, options: dict, handles: int) -> None:
+    library = napa_detector._library()
+    destroyed = []
+
+    class Rejecting:
+        def __getattr__(self, name):
+            return (lambda *args: -1) if name == call else getattr(library, name)
+
+        def napa_destroy(self, handle):
+            destroyed.append(handle)
+            library.napa_destroy(handle)
+
+    monkeypatch.setattr(napa_detector, "_library", lambda: Rejecting())
+    setting = next(iter(options), "family")
+    with pytest.raises(napa_detector.NativeLibraryError, match=rf"rejected {setting} \(status -1\)"):
+        NapaDetector(**options)
+    assert len(destroyed) == handles  # a handle made before the rejection is not leaked
+
+
 def test_native_rejection_reports_invalid_frame_or_settings(monkeypatch) -> None:
     detector = NapaDetector()
     monkeypatch.setattr(detector, "_detect", lambda *args: -1)
