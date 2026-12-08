@@ -18,7 +18,7 @@ from napa_vision.geometry import (
     transform_points,
     wpilib_points_to_opencv,
 )
-from napa_vision.types import FiducialImageObservation
+from napa_vision.types import CameraPoseBounds, FiducialImageObservation
 
 
 @pytest.mark.parametrize("count", [0, 1, 4, 64])
@@ -242,11 +242,72 @@ def test_single_tag_camera_pose_keeps_both_ippe_candidates_and_suppresses_a_bad_
     assert result is not None and result.field_to_camera_1 is not None
     assert result.field_to_camera_0[:3, 3] == pytest.approx([0.0, 0.0, 1.0], abs=0.02)
 
-    # A candidate beyond the reprojection limit suppresses the single-tag camera pose.
+    # A poorly fitting mirror candidate only makes the pose less ambiguous; a poorly fitting best
+    # candidate suppresses the single-tag camera pose.
     single.error_1 = profile.max_reprojection_error_px + 1.0
+    result = CameraPoseSolver().solve([observation], [single], profile.camera, profile.tag_size_m, layout)
+    assert result is not None and result.error_1 == single.error_1
+    single.error_0 = profile.max_reprojection_error_px + 0.5
     assert CameraPoseSolver().solve([observation], [single], profile.camera, profile.tag_size_m, layout) is None
     angle = TagAngleSolver().solve(observation, profile.camera, single)
     assert angle.tag_id == 1
+
+
+def _single_tag_scene(
+    field_to_camera: np.ndarray, field_to_tag: np.ndarray
+) -> tuple[object, FiducialImageObservation, object]:
+    profile = example_profile()
+    corners = project_field_tag(
+        field_to_camera,
+        field_to_tag,
+        profile.tag_size_m,
+        profile.camera.calibration_matrix,
+        profile.camera.distortion_coefficients,
+    )
+    observation = FiducialImageObservation(1, corners)
+    single = SingleTagPoseSolver().solve(observation, profile.camera, profile.tag_size_m)
+    assert single is not None and single.error_1 is not None
+    return profile, observation, single
+
+
+def test_single_tag_camera_pose_accepts_a_close_oblique_tag_with_a_poor_mirror() -> None:
+    expected = transform_matrix([0.0, 0.0, 1.0], [0.0, 0.0, 0.0])
+    field_to_tag = transform_matrix([0.5, 0.0, 1.0], [0.0, 0.0, math.pi + math.radians(20.0)])
+    profile, observation, single = _single_tag_scene(expected, field_to_tag)
+    assert single.error_0 < 0.01 and single.error_1 > profile.max_reprojection_error_px
+
+    result = CameraPoseSolver().solve([observation], [single], profile.camera, profile.tag_size_m, {1: field_to_tag})
+
+    assert result is not None
+    assert result.field_to_camera_0[:3, 3] == pytest.approx(expected[:3, 3], abs=1e-6)
+    assert result.error_1 == single.error_1
+    assert result.ambiguity is not None and result.ambiguity < 0.01
+
+
+def test_single_tag_camera_pose_ignores_bounds_on_the_mirror_candidate() -> None:
+    expected = transform_matrix([14.54, 1.0, 1.0], [0.0, 0.0, 0.0])
+    field_to_tag = transform_matrix([16.54, 1.0, 1.0], [0.0, 0.0, math.pi + math.radians(40.0)])
+    profile, observation, single = _single_tag_scene(expected, field_to_tag)
+    bounds = CameraPoseBounds(field_length_m=16.54, field_width_m=8.21)
+    solver = CameraPoseSolver(bounds=bounds)
+
+    result = solver.solve([observation], [single], profile.camera, profile.tag_size_m, {1: field_to_tag})
+
+    assert result is not None, solver.last_diagnostics.rejection_reason
+    assert result.field_to_camera_0[:3, 3] == pytest.approx(expected[:3, 3], abs=1e-6)
+    assert result.field_to_camera_1 is not None
+    assert bounds.rejection_reason(result.field_to_camera_1[:3, 3]) is not None
+
+
+def test_single_tag_camera_pose_applies_bounds_to_the_best_candidate() -> None:
+    expected = transform_matrix([14.54, 1.0, 1.0], [0.0, 0.0, 0.0])
+    field_to_tag = transform_matrix([16.54, 1.0, 1.0], [0.0, 0.0, math.pi + math.radians(40.0)])
+    profile, observation, single = _single_tag_scene(expected, field_to_tag)
+    solver = CameraPoseSolver(bounds=CameraPoseBounds(max_camera_height_m=0.5))
+
+    assert solver.solve([observation], [single], profile.camera, profile.tag_size_m, {1: field_to_tag}) is None
+    assert solver.last_diagnostics.rejection_reason is not None
+    assert "candidate 0" in solver.last_diagnostics.rejection_reason
 
 
 @pytest.mark.parametrize("limit", [float("nan"), 0.0, -1.0, -float("inf"), True])

@@ -459,9 +459,12 @@ class CameraPoseSolver:
             return None
         diagnostics.per_tag_rms_reprojection_error_px[observation.tag_id] = single.error_0
         diagnostics.overall_rms_reprojection_error_px = single.error_0
-        if single.error_0 > self.max_reprojection_error_px or single.error_1 > self.max_reprojection_error_px:
+        # Only the best candidate is gated: a mirror that fits poorly or lands out of bounds is what makes a
+        # single tag unambiguous, and its low likelihood weight keeps it out of the covariance.
+        if single.error_0 > self.max_reprojection_error_px:
             diagnostics.rejection_reason = (
-                f"single-tag ambiguity candidate exceeds {self.max_reprojection_error_px:.3f}px reprojection limit"
+                f"single-tag reprojection error {single.error_0:.3f}px exceeds the "
+                f"{self.max_reprojection_error_px:.3f}px reprojection limit"
             )
             return None
         field_to_tag = tag_layout[observation.tag_id]
@@ -470,11 +473,10 @@ class CameraPoseSolver:
         field_to_camera_0 = field_to_tag @ invert_transform(camera_to_tag_0)
         field_to_camera_1 = field_to_tag @ invert_transform(camera_to_tag_1)
         if self.bounds is not None:
-            for index, pose in enumerate((field_to_camera_0, field_to_camera_1)):
-                rejection_reason = self.bounds.rejection_reason(pose[:3, 3])
-                if rejection_reason is not None:
-                    diagnostics.rejection_reason = f"single-tag candidate {index}: {rejection_reason}"
-                    return None
+            rejection_reason = self.bounds.rejection_reason(field_to_camera_0[:3, 3])
+            if rejection_reason is not None:
+                diagnostics.rejection_reason = f"single-tag candidate 0: {rejection_reason}"
+                return None
         diagnostics.accepted_tag_ids = [observation.tag_id]
         diagnostics.iterations = 1
         confidence = 1.0 / (1.0 + single.error_0 + 0.1 * single.distance)
