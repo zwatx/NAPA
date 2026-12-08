@@ -11388,7 +11388,8 @@ static int tone_prepare(napa_detector *det) {
 /* Whether one side shows a whole edge: a dark border, its white ring, and a rising step between them, all in frame.
  * Tags on boards, with no white ring, and tags at the frame's edge stop here. */
 static int tone_side_visible(const image_view *view, vec2 a, vec2 b, vec2 center, double *cell, double *nx, double *ny, double *tx, double *ty) {
-    enum { MAX_OFFSETS = 1024, VISIBLE_ROWS = 8 };
+    /* At most floor(2 * TONE_BAND_CELLS * 8) + 1 = 21 offsets: c / 8 apart, or 0.25 apart when c < 2; at least 11, as c >= 1. */
+    enum { MAX_OFFSETS = 21, VISIBLE_ROWS = 8 };
     const double length = vec_length(b.x - a.x, b.y - a.y);
     if (length < 8) return 0;
     const double c = length / 8;
