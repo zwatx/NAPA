@@ -6607,6 +6607,74 @@ static NAPA_FORCE_INLINE int side_ends_broken(const double *px, const double *py
     return broken;
 }
 
+/* fit_sides_impl's choice, on the initial fit, between a side's line (*lx, *ly) along (*dx, *dy) and the line its
+ * profiles give with squared weights; the squared-weight line replaces it when it fits the strong profiles better.
+ * (px0[i], py0[i]) is profile i's edge and wt0[i] its weight, whi the largest; (ex, ey) is the seed side's direction.
+ * The limits: a profile is strong at 0.3 of whi and high at 0.5; the ordinary line must miss a strong profile by over
+ * 0.35 px, and the squared-weight line must turn from it by asin(0.08), about 4.6 degrees, or more; a profile within
+ * 0.5 px of a line is tight, and an outlier within 1 + 0.1 * reach px is near; native resolution is r_out <= 2.5 px. */
+static NAPA_FORCE_INLINE void prefer_strong_line(const double *px0, const double *py0, const double *wt0, int good,
+                                                 double whi, double reach, double r_out, double r_in, double len,
+                                                 double ex, double ey, int unequal_strength, double *lx, double *ly,
+                                                 double *dx, double *dy) {
+    double l_smax = 0;
+    int nstrong = 0;
+    for (int i = 0; i < good; i++) {
+        if (wt0[i] >= 0.3 * whi) {
+            const double d_ = fabs((px0[i] - *lx) * (-*dy) + (py0[i] - *ly) * *dx);
+            if (d_ > l_smax) l_smax = d_;
+            nstrong++;
+        }
+    }
+    if (nstrong >= 3 && l_smax > 0.35) {
+        double spx[INITIAL_SIDE_POINTS], spy[INITIAL_SIDE_POINTS], swt[INITIAL_SIDE_POINTS];
+        for (int i = 0; i < good; i++) spx[i] = px0[i], spy[i] = py0[i], swt[i] = wt0[i] * wt0[i];
+        double strong_lx, strong_ly, strong_dx, strong_dy;
+        if (fit_side_line(spx, spy, swt, good, reach, &strong_lx, &strong_ly, &strong_dx, &strong_dy) &&
+            fabs(*dx * strong_dy - *dy * strong_dx) >= 0.08) {
+            int s_tight = 0, s_hi = 0, loses_inlier = 0, near_outlier = 0;
+            int outlier_sides = 0;
+            double s_sum = 0, l_sum = 0;
+            for (int i = 0; i < good; i++) {
+                if (wt0[i] >= 0.3 * whi) {
+                    const double residual = (px0[i] - strong_lx) * (-strong_dy) + (py0[i] - strong_ly) * strong_dx;
+                    const double sd_ = fabs(residual);
+                    if (sd_ > 0.5) {
+                        outlier_sides |= residual > 0 ? 1 : 2;
+                        near_outlier |= sd_ <= 1.0 + 0.1 * reach;
+                    }
+                    const double ld_ = fabs((px0[i] - *lx) * (-*dy) + (py0[i] - *ly) * *dx);
+                    /* At native resolution the threshold outline independently measures the
+                     * side direction. Keep its corroborated line if squaring discards a strong inlier. */
+                    if (r_out <= 2.5 && wt0[i] >= 0.5 * whi && ld_ <= 1.0 + 0.1 * reach && sd_ > 1.0 + 0.1 * reach &&
+                        fabs(ex * *dy - ey * *dx) < fabs(ex * strong_dy - ey * strong_dx))
+                        loses_inlier = 1;
+                    if (sd_ <= 0.5) {
+                        s_tight++;
+                        if (wt0[i] >= 0.5 * whi) s_hi++;
+                        s_sum += sd_, l_sum += ld_;
+                    }
+                }
+            }
+            const int line_majority = s_tight * 2 > good && outlier_sides != 0 && outlier_sides != 3 && !near_outlier;
+            if (!loses_inlier && s_tight >= 3 && s_hi >= 2 && l_sum >= 2.0 * s_sum &&
+                (unequal_strength || line_majority)) {
+                /* A strong neighbouring edge can pull the fit beyond the
+                 * profile window. Keep the native outline when it agrees
+                 * with the ordinary line and most of the measured points. */
+                int linear_tight = 0;
+                if (r_out <= 2.5 && fabs(ex * *dy - ey * *dx) * len <= 1 &&
+                    fabs(ex * strong_dy - ey * strong_dx) * len > r_out + r_in) {
+                    for (int i = 0; i < good; i++)
+                        linear_tight += fabs((px0[i] - *lx) * *dy - (py0[i] - *ly) * *dx) <= 0.5;
+                }
+                if (2 * linear_tight <= good)
+                    *lx = strong_lx, *ly = strong_ly, *dx = strong_dx, *dy = strong_dy;
+            }
+        }
+    }
+}
+
 enum { FIT_REFINE, FIT_INITIAL, FIT_INITIAL_COARSE }; /* fit_sides_impl's pass */
 
 /* Fit each side to the outer border edge searched from r_out outside to r_in inside the given quad. Sides taken
@@ -7080,70 +7148,11 @@ retake:
             return 0;
         /* Fit the same profiles with stronger weights when edge strengths differ substantially or
          * the profile windows overlap on a coarse level. In the latter case the stronger line
-         * must have a majority of inliers and the displaced samples all to one side.
-         * The limits: a profile is strong at 0.3 of the strongest weight (whi) and high at 0.5; the ordinary line must
-         * miss a strong profile by over 0.35 px, and the squared-weight line must turn from it by asin(0.08), about
-         * 4.6 degrees, or more; a profile within 0.5 px of a line is tight, and an outlier within 1 + 0.1 * reach px is
-         * near; native resolution is r_out <= 2.5 px. */
+         * must have a majority of inliers and the displaced samples all to one side. */
         const int unequal_strength = good >= 5 && whi >= 2 * wlo;
-        if (check_strong && (unequal_strength || (r_out > 2.5 && len <= (good - 1) * (r_out + r_in)))) {
-            double l_smax = 0;
-            int nstrong = 0;
-            for (int i = 0; i < good; i++) {
-                if (wt0[i] >= 0.3 * whi) {
-                    const double d_ = fabs((px0[i] - lx[k]) * (-dy[k]) + (py0[i] - ly[k]) * dx[k]);
-                    if (d_ > l_smax) l_smax = d_;
-                    nstrong++;
-                }
-            }
-            if (nstrong >= 3 && l_smax > 0.35) {
-                double spx[INITIAL_SIDE_POINTS], spy[INITIAL_SIDE_POINTS], swt[INITIAL_SIDE_POINTS];
-                for (int i = 0; i < good; i++) spx[i] = px0[i], spy[i] = py0[i], swt[i] = wt0[i] * wt0[i];
-                double strong_lx, strong_ly, strong_dx, strong_dy;
-                if (fit_side_line(spx, spy, swt, good, reach, &strong_lx, &strong_ly, &strong_dx, &strong_dy) &&
-                    fabs(dx[k] * strong_dy - dy[k] * strong_dx) >= 0.08) {
-                    int s_tight = 0, s_hi = 0, loses_inlier = 0, near_outlier = 0;
-                    int outlier_sides = 0;
-                    double s_sum = 0, l_sum = 0;
-                    for (int i = 0; i < good; i++) {
-                        if (wt0[i] >= 0.3 * whi) {
-                            const double residual = (px0[i] - strong_lx) * (-strong_dy) + (py0[i] - strong_ly) * strong_dx;
-                            const double sd_ = fabs(residual);
-                            if (sd_ > 0.5) {
-                                outlier_sides |= residual > 0 ? 1 : 2;
-                                near_outlier |= sd_ <= 1.0 + 0.1 * reach;
-                            }
-                            const double ld_ = fabs((px0[i] - lx[k]) * (-dy[k]) + (py0[i] - ly[k]) * dx[k]);
-                            /* At native resolution the threshold outline independently measures the
-                             * side direction. Keep its corroborated line if squaring discards a strong inlier. */
-                            if (r_out <= 2.5 && wt0[i] >= 0.5 * whi && ld_ <= 1.0 + 0.1 * reach && sd_ > 1.0 + 0.1 * reach &&
-                                fabs(ex * dy[k] - ey * dx[k]) < fabs(ex * strong_dy - ey * strong_dx))
-                                loses_inlier = 1;
-                            if (sd_ <= 0.5) {
-                                s_tight++;
-                                if (wt0[i] >= 0.5 * whi) s_hi++;
-                                s_sum += sd_, l_sum += ld_;
-                            }
-                        }
-                    }
-                    const int line_majority = s_tight * 2 > good && outlier_sides != 0 && outlier_sides != 3 && !near_outlier;
-                    if (!loses_inlier && s_tight >= 3 && s_hi >= 2 && l_sum >= 2.0 * s_sum &&
-                        (unequal_strength || line_majority)) {
-                        /* A strong neighbouring edge can pull the fit beyond the
-                         * profile window. Keep the native outline when it agrees
-                         * with the ordinary line and most of the measured points. */
-                        int linear_tight = 0;
-                        if (r_out <= 2.5 && fabs(ex * dy[k] - ey * dx[k]) * len <= 1 &&
-                            fabs(ex * strong_dy - ey * strong_dx) * len > r_out + r_in) {
-                            for (int i = 0; i < good; i++)
-                                linear_tight += fabs((px0[i] - lx[k]) * dy[k] - (py0[i] - ly[k]) * dx[k]) <= 0.5;
-                        }
-                        if (2 * linear_tight <= good)
-                            lx[k] = strong_lx, ly[k] = strong_ly, dx[k] = strong_dx, dy[k] = strong_dy;
-                    }
-                }
-            }
-        }
+        if (check_strong && (unequal_strength || (r_out > 2.5 && len <= (good - 1) * (r_out + r_in))))
+            prefer_strong_line(px0, py0, wt0, good, whi, reach, r_out, r_in, len, ex, ey, unequal_strength, &lx[k],
+                               &ly[k], &dx[k], &dy[k]);
         if (coarse) {
             /* Separated: profile windows covering over half the side, reaching over 3 px out, with some profile more
              * than 0.5 px off the ordinary line. */
