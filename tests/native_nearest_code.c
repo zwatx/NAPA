@@ -82,7 +82,7 @@ int main(void) {
         reads += c.reads, beyond += c.beyond, ties += c.ties;
         napa_destroy(det);
     }
-    /* Reads nearer no code than max_hamming, and ties, are the cases the first match used to get wrong. */
+    /* Confirm the sweep exercises both reads beyond max_hamming and distance ties. */
     assert(beyond > 0 && ties > 0);
     printf("%ld reads match the nearest rotated code at max_bits 0-5 (%ld past max_hamming, %ld ties)\n", reads, beyond, ties);
     return 0;

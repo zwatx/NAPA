@@ -6,6 +6,7 @@ import pytest
 
 from napa_vision import NapaDetector, families
 from napa_vision.tags import family_layout, tag_cells, tag_image
+from tests._helpers import rot90_corners
 
 # AprilRobotics' official images for ID 0 ("#" black; blank cells of the circle tag are white paper).
 # The three large families use code 0 and bit coordinates from AprilTag b7c0ebe9, independently of Napa's tables.
@@ -133,7 +134,7 @@ def test_detects_every_family_with_napa_corner_order(family: str) -> None:
             width = image.shape[1]
             turned = expected.copy()
             for _ in range(turns):
-                turned = np.column_stack([turned[:, 1], width - 1 - turned[:, 0]])
+                turned = rot90_corners(turned, width)
                 width = image.shape[0] if width == image.shape[1] else image.shape[1]
             np.testing.assert_allclose(observation.corners, turned, atol=0.15)
 

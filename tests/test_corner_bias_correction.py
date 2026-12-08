@@ -4,15 +4,11 @@ import pytest
 
 from napa_vision.napa_detector import NapaDetector
 from napa_vision.tags import tag_cells
-from tests.test_napa_detector import _scene
-
-
-def _worst_corner_error(actual: np.ndarray, expected: np.ndarray) -> float:
-    return min(float(np.linalg.norm(np.roll(actual, shift, axis=0) - expected, axis=1).max()) for shift in range(4))
+from tests._helpers import scene, streaked_scene, worst_corner_error
 
 
 def _blurred(side: int, angle: float) -> tuple[np.ndarray, np.ndarray]:
-    image, corners = _scene(42, side, angle_deg=angle)
+    image, corners = scene(42, side, angle_deg=angle)
     return cv2.GaussianBlur(image.astype(np.float64) / 255, (0, 0), 0.8), corners
 
 
@@ -24,7 +20,7 @@ def test_corners_stay_accurate_whatever_the_camera_encoding(side: int, angle: fl
     image = np.clip(np.rint(255 * (0.08 + 0.72 * light) ** (1 / gamma)), 0, 255).astype(np.uint8)
     found = NapaDetector(min_tag_px=16, recover_shadows=False).detect(image)
     assert [o.tag_id for o in found] == [42]
-    assert _worst_corner_error(found[0].corners, expected) < 0.2
+    assert worst_corner_error(found[0].corners, expected) < 0.2
 
 
 @pytest.mark.parametrize("border", [0.9, 1.0])
@@ -49,18 +45,18 @@ def test_sharp_printed_border_width_does_not_move_corners(border: float) -> None
     image = np.rint(image * (255 * 0.85 / 0.8)).astype(np.uint8)
     found = NapaDetector(min_tag_px=22).detect(image)
     assert [tag.tag_id for tag in found] == [tag_id]
-    assert _worst_corner_error(found[0].corners, corners) < 0.05
+    assert worst_corner_error(found[0].corners, corners) < 0.05
 
 
 def test_clipped_highlights_keep_the_outer_edge_when_payload_confirms_the_shift() -> None:
-    image, corners = _scene(42, 48, angle_deg=23.0, size=(260, 200))
+    image, corners = scene(42, 48, angle_deg=23.0, size=(260, 200))
     light = cv2.GaussianBlur(image.astype(np.float32), (0, 0), 0.25)
     clipped = np.clip(25 + 1.65 * light, 0, 255).astype(np.uint8)
 
     [tag] = NapaDetector().detect(clipped)
 
     assert tag.tag_id == 42
-    assert _worst_corner_error(tag.corners, corners) < 0.06
+    assert worst_corner_error(tag.corners, corners) < 0.06
 
 
 def _outward_shift(actual: np.ndarray, expected: np.ndarray) -> float:
@@ -73,7 +69,7 @@ def _outward_shift(actual: np.ndarray, expected: np.ndarray) -> float:
 @pytest.mark.parametrize("side,angle,sigma", [(64, 15.0, 2.2), (40, 20.0, 1.4), (80, 10.0, 2.6)])
 def test_blur_under_a_gamma_curve_does_not_shrink_the_tag(side: int, angle: float, sigma: float) -> None:
     # Blur in linear light, then encode: the fitted edges drift inward by a few percent, a direct range error.
-    image, expected = _scene(42, side, angle_deg=angle)
+    image, expected = scene(42, side, angle_deg=angle)
     light = cv2.GaussianBlur(image.astype(np.float64) / 255, (0, 0), sigma)
     encoded = np.clip(np.rint(255 * (0.08 + 0.72 * light) ** (1 / 2.2)), 0, 255).astype(np.uint8)
     found = NapaDetector(min_tag_px=16, recover_shadows=False).detect(encoded)
@@ -83,7 +79,7 @@ def test_blur_under_a_gamma_curve_does_not_shrink_the_tag(side: int, angle: floa
 
 @pytest.mark.parametrize("side,angle,blur", [(64, 15.0, 0.40), (48, 25.0, 0.42), (96, 20.0, 0.40)])
 def test_blur_on_a_straight_tone_curve_does_not_grow_the_tag(side: int, angle: float, blur: float) -> None:
-    image, expected = _scene(42, side, angle_deg=angle)
+    image, expected = scene(42, side, angle_deg=angle)
     light = cv2.GaussianBlur(image.astype(np.float64) / 255, (0, 0), blur * side / 8)
     encoded = np.clip(np.rint(255 * (0.08 + 0.72 * light)), 0, 255).astype(np.uint8)
     found = NapaDetector(min_tag_px=16, recover_shadows=False).detect(encoded)
@@ -99,38 +95,14 @@ def test_motion_blur_under_a_gamma_curve_keeps_corners_close(
 ) -> None:
     # Motion widens the edges of only some sides, so the sides disagree about the border's width for a reason
     # that has nothing to do with tone; a corner refit that trusts that disagreement pulls corners off.
-    image, expected = _scene(42, side, angle_deg=angle)
-    half = streak * side / 8
-    kernel = np.zeros((41 * 8, 41 * 8), np.float32)
-    dx, dy = np.cos(np.deg2rad(direction)) * half * 4, np.sin(np.deg2rad(direction)) * half * 4
-    cv2.line(kernel, (int(164 - dx), int(164 - dy)), (int(164 + dx), int(164 + dy)), 1.0, 1, cv2.LINE_AA)
-    kernel = cv2.resize(kernel, (41, 41), interpolation=cv2.INTER_AREA)
-    light = cv2.GaussianBlur(image.astype(np.float32) / 255, (0, 0), 0.5)
-    light = cv2.filter2D(light, -1, kernel / kernel.sum(), borderType=cv2.BORDER_REPLICATE)
-    encoded = np.clip(np.rint(255 * (0.08 + 0.72 * light) ** (1 / 2.2)), 0, 255).astype(np.uint8)
+    encoded, expected = streaked_scene(side, direction, streak, angle)
     found = NapaDetector(min_tag_px=16, recover_shadows=False).detect(encoded)
     assert [o.tag_id for o in found] == [42]
-    assert _worst_corner_error(found[0].corners, expected) < 1.6
-
-
-def _streaked(side: int, direction: float, streak: float, angle: float) -> tuple[np.ndarray, np.ndarray]:
-    image, expected = _scene(42, side, angle_deg=angle)
-    half = streak * side / 8
-    kernel = np.zeros((41 * 8, 41 * 8), np.float32)
-    dx, dy = np.cos(np.deg2rad(direction)) * half * 4, np.sin(np.deg2rad(direction)) * half * 4
-    cv2.line(kernel, (int(164 - dx), int(164 - dy)), (int(164 + dx), int(164 + dy)), 1.0, 1, cv2.LINE_AA)
-    kernel = cv2.resize(kernel, (41, 41), interpolation=cv2.INTER_AREA)
-    light = cv2.filter2D(
-        cv2.GaussianBlur(image.astype(np.float32) / 255, (0, 0), 0.5),
-        -1,
-        kernel / kernel.sum(),
-        borderType=cv2.BORDER_REPLICATE,
-    )
-    return np.clip(np.rint(255 * (0.08 + 0.72 * light) ** (1 / 2.2)), 0, 255).astype(np.uint8), expected
+    assert worst_corner_error(found[0].corners, expected) < 1.6
 
 
 def test_align_corners_is_off_unless_asked_for() -> None:
-    image, _ = _streaked(80, 20.0, 0.9, 25.0)
+    image, _ = streaked_scene(80, 20.0, 0.9, 25.0)
     a = NapaDetector(min_tag_px=16, recover_shadows=False).detect(image)
     b = NapaDetector(min_tag_px=16, recover_shadows=False, align_corners=False).detect(image)
     assert np.array_equal(a[0].corners, b[0].corners)
@@ -138,11 +110,11 @@ def test_align_corners_is_off_unless_asked_for() -> None:
 
 @pytest.mark.parametrize("side,direction,streak,angle", [(80, 20.0, 0.9, 25.0), (64, 20.0, 0.9, 25.0)])
 def test_align_corners_follows_motion_blur(side: int, direction: float, streak: float, angle: float) -> None:
-    image, expected = _streaked(side, direction, streak, angle)
+    image, expected = streaked_scene(side, direction, streak, angle)
     plain = NapaDetector(min_tag_px=16, recover_shadows=False).detect(image)
     aligned = NapaDetector(min_tag_px=16, recover_shadows=False, align_corners=True).detect(image)
     assert [o.tag_id for o in aligned] == [42]
-    assert _worst_corner_error(aligned[0].corners, expected) < _worst_corner_error(plain[0].corners, expected)
+    assert worst_corner_error(aligned[0].corners, expected) < worst_corner_error(plain[0].corners, expected)
 
 
 @pytest.mark.parametrize("family", ["tag16h5", "tag25h9", "tag36h10", "tagStandard41h12"])
@@ -159,7 +131,7 @@ def test_align_corners_must_be_a_bool() -> None:
 @pytest.mark.parametrize("side,angle,blur,limit", [(28, 0.7, 0.4, 0.56), (30, 0.7, 0.4, 0.57), (40, 0.7, 0.6, 0.42)])
 def test_sides_nearly_along_the_pixel_grid_stay_accurate(side: int, angle: float, blur: float, limit: float) -> None:
     # A side that hugs the grid keeps one pixel phase along its whole length, so phase errors don't average out.
-    image, expected = _scene(42, side, angle_deg=angle)
+    image, expected = scene(42, side, angle_deg=angle)
     found = NapaDetector(min_tag_px=16, recover_shadows=False).detect(cv2.GaussianBlur(image, (0, 0), blur))
     assert [o.tag_id for o in found] == [42]
-    assert _worst_corner_error(found[0].corners, expected) < limit
+    assert worst_corner_error(found[0].corners, expected) < limit

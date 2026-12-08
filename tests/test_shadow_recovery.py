@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from napa_vision import NapaDetector
-from tests.test_napa_detector import _scene
+from tests._helpers import scene as _scene
 
 
 def _shadow(tag_id, side, angle):

@@ -7,6 +7,7 @@ import pytest
 
 from napa_vision import NapaDetector
 from napa_vision.tags import tag_image
+from tests._helpers import rot90_corners, worst_corner_error
 
 FIXTURE = Path(__file__).parent / "fixtures" / "initial-background-2.npz"
 
@@ -16,17 +17,13 @@ def _fixture():
         return data["image"].copy(), data["corners"].copy()
 
 
-def _max_error(actual, expected):
-    return min(float(np.linalg.norm(actual - np.roll(expected, k, axis=0), axis=1).max()) for k in range(4))
-
-
 @pytest.mark.parametrize("turns", [0, 1, 2, 3])
 def test_oblique_tag_beside_weaker_background(turns):
     image, corners = _fixture()
     for _ in range(turns):
         width = image.shape[1]
         image = np.rot90(image).copy()
-        corners = np.column_stack((corners[:, 1], width - 1 - corners[:, 0]))
+        corners = rot90_corners(corners, width)
     before = image.copy()
     # The fixture targets the min_tag_px=32 grid; the default 22 misses turns 1 and 2 (the xfail below covers one).
     detector = NapaDetector(min_tag_px=32)
@@ -36,7 +33,7 @@ def test_oblique_tag_beside_weaker_background(turns):
         detector.close()
     assert [o.tag_id for o in observations] == [2]
     assert observations[0].hamming == 0
-    assert _max_error(observations[0].corners, corners) < 0.25
+    assert worst_corner_error(observations[0].corners, corners) < 0.25
     np.testing.assert_array_equal(image, before)
 
 
@@ -50,14 +47,14 @@ def test_default_grid_finds_oblique_tag_turned_twice():
     for _ in range(2):
         width = image.shape[1]
         image = np.rot90(image).copy()
-        corners = np.column_stack((corners[:, 1], width - 1 - corners[:, 0]))
+        corners = rot90_corners(corners, width)
     detector = NapaDetector()
     try:
         observations = detector.detect(image)
     finally:
         detector.close()
     assert [o.tag_id for o in observations] == [2]
-    assert _max_error(observations[0].corners, corners) < 0.25
+    assert worst_corner_error(observations[0].corners, corners) < 0.25
 
 
 def _raw(observations):

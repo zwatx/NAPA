@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from napa_vision import NapaDetector
-from tests.test_napa_detector import DICTIONARY
+from tests._helpers import DICTIONARY
 
 
 @pytest.mark.parametrize("angle", [15, 105])
@@ -71,8 +71,7 @@ def test_rotated_oblique_tags_keep_ids_and_corners(minimum, angle, ids):
     np.testing.assert_array_equal(image, before)
 
 
-# These angles exercise the new shape route. The full12-angle sweep is retained
-# separately: misses at15/75/105 also occur before the stricter border policy.
+# These angles exercise rotated foreshortened shapes; misses at 15/75/105 degrees stem from grid sampling.
 @pytest.mark.parametrize("angle", [30, 45, 60, 120, 135, 150])
 def test_rotated_short_code_with_complete_border_is_retained(angle):
     dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_16h5)
@@ -95,7 +94,7 @@ def test_rotated_short_code_with_complete_border_is_retained(angle):
 
 
 @pytest.mark.parametrize("minimum", [16, 32])
-def test_new_sparse_parent_does_not_block_existing_split_piece(minimum):
+def test_sparse_parent_keeps_split_piece(minimum):
     image = np.full((480, 640), 255, np.uint8)
     cv2.line(image, (159, 63), (319, 223), 0, 2, lineType=cv2.LINE_8)
     image[224:272, 320:368] = cv2.aruco.generateImageMarker(DICTIONARY, 137, 48, borderBits=1)

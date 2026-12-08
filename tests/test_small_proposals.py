@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from napa_vision import NapaDetector, napa_detector
+from tests._helpers import rot90_corners, worst_corner_error
 
 
 def _small_scene(shape: tuple[int, int], phase: tuple[int, int] = (0, 0)) -> tuple[np.ndarray, np.ndarray]:
@@ -37,7 +38,7 @@ def test_small_outline_with_three_sampled_corners(tag_id: int, turns: int) -> No
     height, width = image.shape
     for _ in range(turns):
         image = np.ascontiguousarray(np.rot90(image))
-        expected = np.column_stack([expected[:, 1], width - 1 - expected[:, 0]])
+        expected = rot90_corners(expected, width)
         height, width = width, height
     before = image.copy()
     detector = NapaDetector()
@@ -69,8 +70,7 @@ def test_default_reads_small_whole_outline(shape: tuple[int, int], phase: tuple[
         detector.close()
     assert [o.tag_id for o in observations] == [424]
     assert observations[0].hamming == 0
-    error = min(np.linalg.norm(observations[0].corners - np.roll(expected, k, axis=0), axis=1).max() for k in range(4))
-    assert error < 0.01
+    assert worst_corner_error(observations[0].corners, expected) < 0.01
     np.testing.assert_array_equal(repeated[0].corners, observations[0].corners)
     np.testing.assert_array_equal(image, before)
 
@@ -78,11 +78,11 @@ def test_default_reads_small_whole_outline(shape: tuple[int, int], phase: tuple[
 @pytest.mark.parametrize("split", [False, True])
 @pytest.mark.parametrize("shadows", [False, True])
 @pytest.mark.parametrize("tag_id", [424, 42, 137])
-def test_small_additions_follow_established_whole_outputs(split: bool, shadows: bool, tag_id: int) -> None:
+def test_small_additions_follow_larger_whole_outputs(split: bool, shadows: bool, tag_id: int) -> None:
     cv2 = pytest.importorskip("cv2")
     image, _ = _small_scene((480, 640)) if tag_id == 424 else _partial_small_outline(tag_id)
     dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
-    # The new small component comes first in raster order; the old 72px reading keeps priority.
+    # The small component comes first in raster order; the larger 72 px reading keeps priority.
     image[240:312, 300:372] = cv2.aruco.generateImageMarker(dictionary, 5, 72)
     # Small additions are what min_tag_px=32 adds below its grid; at the default 22 these tags are ordinary detections.
     detector = NapaDetector(min_tag_px=32, split_touching=split, recover_shadows=shadows)

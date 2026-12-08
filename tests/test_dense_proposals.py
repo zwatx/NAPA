@@ -1,4 +1,4 @@
-"""Finer outlines supplement old detections before they merge at coarser levels."""
+"""Finer outlines supplement ordinary detections before they merge at coarser levels."""
 
 from pathlib import Path
 
@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from napa_vision import NapaDetector
-from tests.test_napa_detector import _scene
+from tests._helpers import scene, worst_corner_error
 
 
 def _gray_card(
@@ -45,10 +45,6 @@ def _gray_card(
     return image, corners
 
 
-def _max_error(actual: np.ndarray, expected: np.ndarray) -> float:
-    return min(float(np.linalg.norm(actual - np.roll(expected, shift, axis=0), axis=1).max()) for shift in range(4))
-
-
 @pytest.mark.parametrize("gray", [48, 70, 96])
 @pytest.mark.parametrize("split", [False, True])
 def test_gray_card_outline_survives_coarse_merging(gray: int, split: bool) -> None:
@@ -61,14 +57,14 @@ def test_gray_card_outline_survives_coarse_merging(gray: int, split: bool) -> No
         detector.close()
     assert [o.tag_id for o in observations] == [137]
     assert observations[0].hamming == 0
-    assert _max_error(observations[0].corners, expected) < 0.01
+    assert worst_corner_error(observations[0].corners, expected) < 0.01
     np.testing.assert_array_equal(image, before)
 
 
 @pytest.mark.parametrize("minimum", [8, 16])
 @pytest.mark.parametrize("shadows", [False, True])
-def test_new_dense_parent_keeps_existing_small_piece(minimum: int, shadows: bool) -> None:
-    # 93x93 dense body/parent; its old 12px child must not inherit the new parent's rejection.
+def test_dense_parent_keeps_attached_small_tag(minimum: int, shadows: bool) -> None:
+    # A 93x93 dense parent body's rejection must not suppress an attached 12 px tag.
     with np.load(Path(__file__).parent / "fixtures" / "dense-parent-small-tag.npz") as data:
         image, expected = data["image"], data["corners"]
     before = image.copy()
@@ -79,14 +75,14 @@ def test_new_dense_parent_keeps_existing_small_piece(minimum: int, shadows: bool
         detector.close()
     assert [o.tag_id for o in observations] == [137]
     assert observations[0].hamming == 0
-    assert _max_error(observations[0].corners, expected) < 0.1
+    assert worst_corner_error(observations[0].corners, expected) < 0.1
     np.testing.assert_array_equal(image, before)
 
 
 @pytest.mark.parametrize("split", [False, True])
 def test_finer_additions_follow_existing_whole_outputs(split: bool) -> None:
     left, _ = _gray_card(70)
-    right, _ = _scene(5, 96)
+    right, _ = scene(5, 96)
     image = np.hstack([left, right])
     detector = NapaDetector(min_tag_px=16, split_touching=split)
     try:
@@ -118,7 +114,7 @@ def test_deferred_fitter_retains_stride_two_grid(split: bool, shadows: bool) -> 
         detector.close()
     assert [o.tag_id for o in observations] == [137]
     assert observations[0].hamming == 0
-    assert _max_error(observations[0].corners, expected) < 0.15
+    assert worst_corner_error(observations[0].corners, expected) < 0.15
     np.testing.assert_array_equal(image, before)
 
 
@@ -135,7 +131,7 @@ def test_sampling_band_boundary_readings(side: int, gray: int, noise: float, spl
         detector.close()
     assert [o.tag_id for o in observations] == [137]
     assert observations[0].hamming == 0
-    assert _max_error(observations[0].corners, expected) < 0.2
+    assert worst_corner_error(observations[0].corners, expected) < 0.2
     np.testing.assert_array_equal(image, before)
 
 
@@ -155,4 +151,4 @@ def test_terminal_and_sparser_grids_remain_valid(
         detector.close()
     assert [o.tag_id for o in observations] == [137]
     assert observations[0].hamming == 0
-    assert _max_error(observations[0].corners, expected) < 0.01
+    assert worst_corner_error(observations[0].corners, expected) < 0.01

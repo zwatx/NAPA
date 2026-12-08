@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from napa_vision import NapaDetector
-from tests.test_napa_detector import _scene
+from tests._helpers import scene as _scene
 
 
 def _blurred_small_tag(tag_id: int, side: int, angle: float, quality: int) -> tuple[np.ndarray, np.ndarray]:
@@ -25,7 +25,9 @@ def _blurred_small_tag(tag_id: int, side: int, angle: float, quality: int) -> tu
 @pytest.mark.parametrize(
     ("tag_id", "side", "angle", "quality"), [(7, 20, 25, 95), (137, 24, 12, 60), (300, 22, 12, 95)]
 )
-def test_small_tags_that_come_apart_are_read_in_the_same_pass(tag_id: int, side: int, angle: float, quality: int) -> None:
+def test_small_tags_that_come_apart_are_read_in_the_same_pass(
+    tag_id: int, side: int, angle: float, quality: int
+) -> None:
     image, _ = _blurred_small_tag(tag_id, side, angle, quality)
     whole = NapaDetector(min_tag_px=16).detect(image)
     results = []

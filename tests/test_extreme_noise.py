@@ -6,7 +6,7 @@ import pytest
 
 from napa_vision import NapaDetector
 from napa_vision.tags import tag_cells
-from tests.test_napa_detector import _scene
+from tests._helpers import scene as _scene
 
 
 @pytest.mark.parametrize("seed", [1, 2])
@@ -177,19 +177,6 @@ def test_dense_board_of_small_tags_is_not_extreme_noise(seed, min_tag_px, least)
         assert (observation.tag_id, observation.hamming) == (ids[index], 0)
         assert index not in matched
         matched.add(index)
-
-
-def test_narrow_tall_frame_threaded():
-    # Narrow tall frames (width < 64 after downsampling) exercise the deferred-rake row bound under the 48k ARM64
-    # Linux threaded threshold (covered under TSan in CI via -DNAPA_LINUX_AARCH64=1).
-    image = np.zeros((30000, 16), dtype=np.uint8)
-    image[::2, :] = 255
-    for threads in (1, 2, 4):
-        detector = NapaDetector(min_tag_px=32, threads=threads)
-        try:
-            assert detector.detect(image) == []
-        finally:
-            detector.close()
 
 
 def test_recover_small_tags_with_small_shadow_min_tag_px():

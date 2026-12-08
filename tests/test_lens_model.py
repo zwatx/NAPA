@@ -7,8 +7,7 @@ import pytest
 
 from napa_vision import ArtifactProvenance, CameraCalibration, NapaDetector, ProvenanceKind, VisionProcessor
 from napa_vision.napa_detector import _library
-from tests.test_corner_bias_correction import _worst_corner_error
-from tests.test_napa_detector import DICTIONARY, _scene
+from tests._helpers import DICTIONARY, scene, worst_corner_error
 
 K = np.array([[420.0, 0.0, 319.5], [0.0, 420.0, 239.5], [0.0, 0.0, 1.0]])
 BROWN_CONRADY = np.array([-0.32, 0.12, 0.0005, -0.0003, -0.02])
@@ -142,7 +141,7 @@ def test_native_setter_validates_and_clears() -> None:
 
 def test_a_lens_that_bends_nothing_leaves_results_unchanged() -> None:
     # Zero distortion keeps every side straight, so each tag is fitted in pixels exactly as without a camera.
-    image, _ = _scene(42, 120, angle_deg=23.0)
+    image, _ = scene(42, 120, angle_deg=23.0)
     plain = _detect(image)
     for camera in ((K, np.zeros(5)), _calibration(np.zeros(5)), (K, np.zeros(4))):
         other = _detect(image, camera=camera)
@@ -151,8 +150,7 @@ def test_a_lens_that_bends_nothing_leaves_results_unchanged() -> None:
 
 
 def test_a_lens_that_bends_nothing_leaves_compact_tags_unchanged() -> None:
-    # Nine-pixel tags from a generated dense board. Under a camera the compact reads and rim measurements were all
-    # switched off, which lost tags read without one and moved others' corners.
+    # Nine-pixel tags from a generated dense board: a zero-distortion camera keeps compact reads and corners identical.
     image = cv2.imread(str(Path(__file__).with_name("fixtures") / "lens-compact-board.png"), cv2.IMREAD_GRAYSCALE)
     height, width = image.shape
     camera = (np.array([[600.0, 0.0, width / 2], [0.0, 600.0, height / 2], [0.0, 0.0, 1.0]]), np.zeros(5))
@@ -185,7 +183,7 @@ def test_lens_aware_fit_finds_distorted_corners(distortion, fisheye, center, sid
     camera = (K, distortion, "fisheye") if fisheye else (K, distortion)
     plain, lens = _detect(image), _detect(image, camera=camera)
     assert [o.tag_id for o in plain] == [o.tag_id for o in lens] == [7]
-    before, after = _worst_corner_error(plain[0].corners, truth), _worst_corner_error(lens[0].corners, truth)
+    before, after = worst_corner_error(plain[0].corners, truth), worst_corner_error(lens[0].corners, truth)
     assert after < min(before, 0.05)
 
 
@@ -210,7 +208,7 @@ def test_lens_fit_holds_for_a_whole_tag_beside_the_frame_edge(gap) -> None:
     frame, truth, camera = _beside_left_edge(gap)
     [observation] = _detect(frame, camera=camera)
     assert observation.tag_id == 42
-    assert _worst_corner_error(observation.corners, truth) < 0.05
+    assert worst_corner_error(observation.corners, truth) < 0.05
 
 
 def test_lens_set_keeps_a_tag_the_frame_cuts() -> None:
@@ -219,7 +217,7 @@ def test_lens_set_keeps_a_tag_the_frame_cuts() -> None:
     frame, truth, camera = _beside_left_edge(-5)
     plain, lens = _detect(frame), _detect(frame, camera=camera)
     assert [o.tag_id for o in plain] == [o.tag_id for o in lens] == [42]
-    assert _worst_corner_error(lens[0].corners, truth) < 1.0
+    assert worst_corner_error(lens[0].corners, truth) < 1.0
 
 
 def test_a_mildly_wrong_calibration_keeps_subpixel_corners() -> None:
@@ -228,7 +226,7 @@ def test_a_mildly_wrong_calibration_keeps_subpixel_corners() -> None:
     for scale in (0.8, 1.2):
         distortion = BROWN_CONRADY.copy()
         distortion[0] *= scale
-        assert _worst_corner_error(_detect(image, camera=(K, distortion))[0].corners, truth) < 0.3
+        assert worst_corner_error(_detect(image, camera=(K, distortion))[0].corners, truth) < 0.3
 
 
 def test_accepts_a_camera_calibration_and_reports_it() -> None:

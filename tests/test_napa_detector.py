@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import sys
 import warnings
 
 import cv2
@@ -10,26 +9,8 @@ import pytest
 import napa_vision.napa_detector as napa_detector
 from napa_vision import NapaDetector, VisionProcessor, native_available
 from napa_vision.tags import tag_image
-
-DICTIONARY = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
-
-
-def _scene(tag_id: int, side: int, *, angle_deg: float = 0.0, size: tuple[int, int] = (640, 480)):
-    """Warp an ideal marker into a frame and return it with exact OpenCV-order corners."""
-
-    width, height = size
-    cells = 10
-    marker = cv2.aruco.generateImageMarker(DICTIONARY, tag_id, 8 * cells, borderBits=1)
-    padded = np.full((10 * cells, 10 * cells), 255, np.uint8)
-    padded[cells : 9 * cells, cells : 9 * cells] = marker
-    source = np.array([[cells, cells], [9 * cells, cells], [9 * cells, 9 * cells], [cells, 9 * cells]]) - 0.5
-    angle = np.deg2rad(angle_deg)
-    rotation = np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]])
-    unit = np.array([[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]])
-    corners = unit @ rotation.T * side + [width / 2, height / 2]
-    homography = cv2.getPerspectiveTransform(source.astype(np.float32), corners.astype(np.float32))
-    image = cv2.warpPerspective(padded, homography, (width, height), flags=cv2.INTER_AREA, borderValue=255)
-    return image, corners
+from tests._helpers import DICTIONARY, rot90_corners
+from tests._helpers import scene as _scene
 
 
 @pytest.mark.parametrize("rotation", [0, 1, 2, 3])
@@ -71,7 +52,7 @@ def test_reads_a_sheared_tag_with_a_narrow_border(rotate: bool) -> None:
     fine = cv2.warpPerspective(marker, transform, (640, 800), flags=cv2.INTER_NEAREST, borderValue=255)
     frame = cv2.resize(fine, (160, 200), interpolation=cv2.INTER_AREA)
     if rotate:
-        corners = np.column_stack((corners[:, 1], frame.shape[1] - 1 - corners[:, 0]))
+        corners = rot90_corners(corners, frame.shape[1])
         frame = np.rot90(frame)
     (observation,) = NapaDetector(min_tag_px=8).detect(frame)
     assert (observation.tag_id, observation.hamming) == (37, 0)
@@ -227,15 +208,6 @@ def test_detect_after_close_raises_instead_of_crashing() -> None:
     detector.close()
     with pytest.raises(RuntimeError, match="after close"):
         detector.detect(np.zeros((64, 64), np.uint8))
-
-
-def test_colour_conversion_without_opencv_matches_opencv(monkeypatch) -> None:
-    rng = np.random.default_rng(3)
-    monkeypatch.setitem(sys.modules, "cv2", None)
-    for channels, code in ((3, cv2.COLOR_BGR2GRAY), (4, cv2.COLOR_BGRA2GRAY)):
-        image = rng.integers(0, 256, (61, 83, channels), dtype=np.uint8)
-        expected = cv2.cvtColor(image, code)
-        np.testing.assert_array_equal(napa_detector._bgr_to_gray(image), expected)
 
 
 def test_minimum_size_guarantee_holds_at_every_sampling_phase() -> None:

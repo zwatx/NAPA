@@ -1,4 +1,4 @@
-"""Frozen development regression: projected truth is independent of detected corners."""
+"""Metric pose regression: projected truth is independent of detected corners."""
 
 from pathlib import Path
 from types import SimpleNamespace

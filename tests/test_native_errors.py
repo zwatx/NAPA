@@ -10,9 +10,8 @@ import numpy as np
 import pytest
 
 from napa_vision import NapaDetector, napa_detector
+from tests._helpers import scene, streaked_scene
 from tests.conftest import NATIVE_CFLAGS
-from tests.test_camera_gamma import _streaked
-from tests.test_napa_detector import _scene
 from tests.test_small_tag_regrowth import _blurred_small_tag
 
 
@@ -23,7 +22,7 @@ from tests.test_small_tag_regrowth import _blurred_small_tag
 @pytest.mark.parametrize("capacity", [-1, 0, 1])
 @pytest.mark.parametrize("tagged", [False, True])
 def test_native_null_output_is_valid_only_at_zero_capacity(entry, capacity, tagged):
-    image = _scene(42, 96)[0] if tagged else np.zeros((32, 32), np.uint8)
+    image = scene(42, 96)[0] if tagged else np.zeros((32, 32), np.uint8)
     detector = NapaDetector()
     extra = {
         "napa_detect": (),
@@ -124,7 +123,7 @@ def test_behavior_allocations_fail_explicitly_and_can_retry(fault_library, monke
         library.napa_test_allocation_hits.restype = ctypes.c_int
         gamma = case.startswith("gamma")
         image = (
-            _streaked(24 if case == "tone-table" else 80, 20, 0.9, 25, 2.2)[0]
+            streaked_scene(24 if case == "tone-table" else 80, 20, 0.9, 25, 2.2)[0]
             if gamma or case == "tone-table"
             else _blurred_small_tag(7, 20, 25, 95)[0]
         )
