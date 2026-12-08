@@ -6420,7 +6420,7 @@ static int observed_profile_edge(const image_view *im, const uint32_t *prof, int
 /* The split of an initial profile into a white then a black plateau that most reduces the squared residual,
  * n_left * n_right / K * (white - black)^2. A sharp step's central difference equals its plateau amplitude,
  * so min_drop is the caller's gradient limit; the subpixel position comes from the gradient
- * lobe's centroid, not from here. */
+ * lobe's centroid, not from here. K is INITIAL_PROFILE_POINTS: only the initial fit calls this. */
 static int initial_plateau_peak(const uint32_t *prof, int K, double min_drop) {
 #ifdef NAPA_SSE2
     if (K == 11) {
@@ -6470,34 +6470,6 @@ static int initial_plateau_peak(const uint32_t *prof, int K, double min_drop) {
         int peak = split - 1;
         if (peak < 1) peak = 1;
         if (split > 1 && peak < 9 && (int64_t)prof[peak] - prof[peak + 2] > (int64_t)prof[peak - 1] - prof[peak + 1]) peak++;
-        return peak;
-    }
-    if (K < 16) {
-        double before[17];
-        int64_t sum = 0;
-        for (int j = 0; j < K; j++) before[j] = (double)sum, sum += prof[j];
-        before[K] = (double)sum;
-        const __m128d zero = _mm_setzero_pd(), total = _mm_set1_pd((double)sum), size = _mm_set1_pd((double)K);
-        const __m128d least = _mm_set1_pd(min_drop);
-        __m128d scores[8], best = zero;
-        for (int j = 1, p = 0; j < K; j += 2, p++) {
-            const double second = j + 1 < K ? (double)((j + 1) * (K - j - 1)) : 1.0;
-            const __m128d product = _mm_set_pd(second, (double)(j * (K - j)));
-            const __m128d drop = _mm_sub_pd(_mm_mul_pd(_mm_loadu_pd(before + j), size),
-                                            _mm_mul_pd(total, _mm_set_pd(j + 1, j)));
-            const __m128d kept = _mm_andnot_pd(_mm_cmplt_pd(drop, _mm_mul_pd(least, product)), _mm_cmpgt_pd(drop, zero));
-            scores[p] = _mm_movemask_pd(kept) ? _mm_and_pd(kept, _mm_div_pd(_mm_mul_pd(drop, drop), product)) : zero;
-            best = _mm_max_pd(best, scores[p]);
-        }
-        best = _mm_max_pd(best, _mm_unpackhi_pd(best, best));
-        if (!(_mm_cvtsd_f64(best) > 0)) return -1;
-        best = _mm_unpacklo_pd(best, best);
-        unsigned first = 0;
-        for (int j = 1, p = 0; j < K; j += 2, p++) first |= (unsigned)_mm_movemask_pd(_mm_cmpeq_pd(scores[p], best)) << j;
-        const int split = napa_ctz64(first);
-        int peak = split - 1;
-        if (peak < 1) peak = 1;
-        if (split > 1 && peak < K - 2 && (int64_t)prof[peak] - prof[peak + 2] > (int64_t)prof[peak - 1] - prof[peak + 1]) peak++;
         return peak;
     }
 #endif
