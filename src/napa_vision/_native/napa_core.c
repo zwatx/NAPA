@@ -10712,10 +10712,14 @@ static int ordinary_box_in_band(int small, int big, int min_size, int max_size) 
     return small >= min_size && big <= max_size && big <= 8 * small;
 }
 
+/* Outlines on the finest grids wider and taller than this, in level samples, are large: they are not proposed as
+ * split pieces, and a whole is held back (dense_whole_needs_deferral). */
+#define NAPA_DENSE_WHOLE_PX 72
+
 /* Large outlines on the finest grids can merge into the background at coarser levels, so they are held back and
  * fitted from the fine outline with the last level's candidates. */
 static int dense_whole_needs_deferral(int base, int s, int last, int width, int height) {
-    return base == 1 && s <= 2 && !last && width > 72 && height > 72;
+    return base == 1 && s <= 2 && !last && width > NAPA_DENSE_WHOLE_PX && height > NAPA_DENSE_WHOLE_PX;
 }
 
 /* Whether the candidate loop sets an ordinary whole aside for the terminal replay (remember_fine_whole) instead of
@@ -10752,7 +10756,8 @@ static int propose_piece(napa_detector *det, int32_t r, int n, int lo, int hi, i
     int w = B[r].maxx - B[r].minx + 1, h = B[r].maxy - B[r].miny + 1;
     B[r].minx |= PIECE_SEEN;
     int small = w < h ? w : h, big = w > h ? w : h;
-    if (small < lo || big > hi || big > 8 * small || (dense && small > 72) || (double)B[r].count < 0.2 * (double)w * h)
+    if (!ordinary_box_in_band(small, big, lo, hi) || (dense && small > NAPA_DENSE_WHOLE_PX) ||
+        (double)B[r].count < 0.2 * (double)w * h)
         return n;
     if (grow_pieces(det, (size_t)n + 1) != 0) return -1;
     component *c = &det->pieces[n];
