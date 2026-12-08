@@ -14,10 +14,13 @@ from benchmarks.cpu_backends import Detection
 from benchmarks.master_inputs import Frame
 
 
-def box_matches(detections: Sequence[Detection], boxes: Sequence) -> int:
-    """Maximum one-to-one box matching with the historical 0.25 IoU gate."""
+def box_hits(detections: Sequence[Detection], boxes: Sequence) -> list[int]:
+    """Boxes a maximum one-to-one matching covers, with the historical 0.25 IoU gate.
+
+    Detections are matched in a fixed order, so the same reads always cover the same boxes.
+    """
     edges = []
-    for _, quad in detections:
+    for _, quad in sorted(detections, key=lambda found: found[1].ravel().tolist()):
         lo, hi = quad.min(axis=0), quad.max(axis=0)
         candidates = []
         for j, (x, y, w, h) in enumerate(boxes):
@@ -39,7 +42,7 @@ def box_matches(detections: Sequence[Detection], boxes: Sequence) -> int:
 
     for i in range(len(edges)):
         augment(i, set())
-    return len(matched)
+    return sorted(matched)
 
 
 def gated_corners(frame: Frame, detections: Sequence[Detection]) -> dict:
@@ -120,7 +123,7 @@ def score_frame(frame: Frame, detections: Sequence[Detection]) -> dict:
         hits = sum(i in known for i, _ in detections)
         return {"wall_id_sightings": hits, "off_wall_id_sightings": len(detections) - hits}
     if policy == "boxes":
-        hits = box_matches(detections, truth)
+        hits = len(box_hits(detections, truth))
         return {"boxes": len(truth), "boxes_matched": hits, "unadjudicated_detections": len(detections) - hits}
     if policy == "corners":
         score = ex.score(truth, detections)
@@ -148,6 +151,53 @@ def score_frame(frame: Frame, detections: Sequence[Detection]) -> dict:
             "by_side": [(tag.side_px, tag.tag_id in hits) for tag in tags],
         }
     return gated_corners(frame, detections)
+
+
+# Policies whose labels are not places in the picture, so no read can be paired with one.
+UNPLACED = frozenset({"observations", "negative", "ids", "wall-ids"})
+
+
+def truth_hits(frame: Frame, detections: Sequence[Detection]) -> dict[int, float] | None:
+    """Which labels a detector found, by position in the frame's label list.
+
+    The value is the worst-corner error in pixels of the matched detection, or NaN where the scorer measures none
+    (boxes, and the centre-gated ``bd`` labels). Labels left unmatched are absent, and so are labels the scorer
+    does not count. Returns None where the labels are not places in the picture. The matching is the scorer's
+    own, so the number of hits always equals the matched count from ``score_frame``.
+    """
+    policy, truth = frame.policy, frame.truth
+    if policy in UNPLACED:
+        return None
+    if policy == "boxes":
+        return dict.fromkeys(box_hits(detections, truth), float("nan"))
+    if policy == "corners":
+        score = ex.score(truth, detections)
+        errors = score["corner_errors_px"]
+        return {k: max(errors[4 * n : 4 * n + 4]) for n, k in enumerate(score["matched_truth"])}
+    if policy == "render":
+        tags = [t if isinstance(t, pm.TagTruth) else pm.TagTruth(t["id"], np.asarray(t["corners"])) for t in truth]
+        # The scorer keeps one label per ID: the last.
+        position = {tag.tag_id: k for k, tag in enumerate(tags)}
+        return {position[i]: hit["worst_px"] for i, hit in cc.score_detail(tags, detections)["matched"].items()}
+    result = gated_corners(frame, detections)
+    found = [k for k, (_, hit) in enumerate(result["by_side"]) if hit]
+    if policy == "bd":
+        return dict.fromkeys(found, float("nan"))
+    return dict(zip(found, result["worst_corner_px"], strict=True))
+
+
+def unmatched_ids(frame: Frame, detections: Sequence[Detection]) -> list[int]:
+    """IDs of the reads that match no label on a ``corners`` frame."""
+    return [detections[j][0] for j in ex.score(frame.truth, detections)["unmatched_detections"]]
+
+
+def evaluated_labels(frame: Frame) -> list[int] | None:
+    """Positions in the frame's label list that count toward recall, or None where ``truth_hits`` gives None."""
+    if frame.policy in UNPLACED:
+        return None
+    if frame.policy == "corners":
+        return [k for k, tag in enumerate(frame.truth) if tag["eval_complete"]]
+    return list(range(len(frame.truth)))
 
 
 def consensus_scores(outputs: dict[str, list[Detection]]) -> dict[str, dict]:

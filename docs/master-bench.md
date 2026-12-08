@@ -100,6 +100,42 @@ The comparator reports ID additions, removals and corner displacement. Timing co
 the host and its load. Compare a checkout against a released wheel by running each with its own compatible
 Python/native environment and identical input packs.
 
+## Judging a change
+
+`ab` answers one question: is the candidate build worse than the base build anywhere the labels can tell? Each side
+is a git revision or a checkout directory (a directory includes its uncommitted changes). Each side's own Python
+wrapper drives its own core, compiled here with one set of flags. Both builds take turns on every frame of a single
+replay, so they always see the same pixels and labels and their timings share the same conditions.
+
+```bash
+OPENBLAS_NUM_THREADS=1 taskset -c 2 python -m benchmarks.master ab master . \
+  --settings default,min8 --output work/master-bench/my-change
+```
+
+It takes the same dataset and timing options as `run`, needs a C compiler (`CC`, default `cc`), and writes the
+replay plus three files:
+
+- `scorecard.md` and `scorecard.json`: one section per setting, one row per dataset. `scorecard.json` records each
+  build's commit and file hashes; the `host` block of the replay's `summary.json` describes the checkout the bench
+  ran from, not either build.
+- `witnesses.jsonl`: every frame behind a count that went the wrong way, with the tag ID where the labels name one.
+
+Labels are paired one by one with the scorer's own matching, so a tag one build finds and the other misses shows as
+lost or gained even when the totals agree. The verdict for each setting is the strongest of:
+
+| Verdict | Meaning |
+| --- | --- |
+| `FAIL` | A labelled tag was lost, or a shared tag's worst corner moved more than `--corner-tolerance` (0.5 px) further from its label. `--allow-lost` and `--allow-worse` set how many are accepted. Also: a tag-free frame gained a detection, a wrong ID, duplicate, decoy hit or turned corner order appeared, a fully labelled render or ID sheet gained a read that matches no label, a detector call failed, or a dataset failed. |
+| `REVIEW` | Something changed where nothing can judge it. A read disappeared from unlabelled footage, a tag another detector reported is no longer matched, or a new read matches no label in a dataset whose labels can leave a real tag out (a board tag cut by the image edge, for one). Look at the witnesses. |
+| `PASS` | None of the above, and some detections differ. |
+| `IDENTICAL` | Every frame gives the same IDs and corners, as a refactor should. |
+
+The command exits non-zero on `FAIL`. New wrong detections count per frame, so one that appears on one frame is not
+cancelled by one that disappears on another. A dataset whose inputs are missing is skipped and listed in the
+scorecard, and `--strict` turns that into a failure. Time is the candidate's mean per frame against the base's,
+through the Python wrapper on this host. It is reported, not judged, unless `--max-slowdown PERCENT` is given: judge
+speed on the target hardware with a controlled run.
+
 ## Specialized protocols
 
 The master command also exposes the original WPILib matrix, CPU matrix, resource and throughput worker, original

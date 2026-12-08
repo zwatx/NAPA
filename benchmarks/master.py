@@ -23,6 +23,7 @@ import cv2
 import numpy as np
 
 from benchmarks import cpu_backends as cb
+from benchmarks import master_ab
 from benchmarks import performance_matrix as pm
 from benchmarks.master_inputs import (
     CATALOG,
@@ -192,10 +193,16 @@ def run_source(source: Source, args: argparse.Namespace, planned: dict, rows, rn
         if frame.family not in detectors:
             active = {}
             for name, peer in planned.items():
-                if peer is not None and frame.family != "tag36h11":
+                # A peer is one tag36h11 backend. A NAPA setting (None) or a build (a callable) is made per family.
+                if isinstance(peer, cb.Backend) and frame.family != "tag36h11":
                     unsupported[frame.family].append(name)
                     continue
-                backend = peer if peer is not None else make_napa(name, frame.family, args.threads)
+                if isinstance(peer, cb.Backend):
+                    backend = peer
+                elif peer is None:
+                    backend = make_napa(name, frame.family, args.threads)
+                else:
+                    backend = peer(frame.family, args.threads)
                 active[name] = backend.factory()
                 settings.setdefault(frame.family, {})[name] = backend.config
             detectors[frame.family] = active
@@ -360,7 +367,8 @@ def provenance(threads: int, uses_napa: bool) -> dict:
     }
 
 
-def run(args: argparse.Namespace) -> int:
+def chosen_sources(args: argparse.Namespace) -> dict[str, Source]:
+    """The datasets a replay command selects: catalog names and groups, plus custom directories and manifests."""
     chosen = (
         selected_sources(args.datasets, args.include_holdouts)
         if args.datasets or not (args.images or args.corpus)
@@ -380,11 +388,21 @@ def run(args: argparse.Namespace) -> int:
         del chosen[name]
     if not chosen:
         raise ValueError("no datasets selected")
+    return chosen
+
+
+def run(args: argparse.Namespace, plan: tuple[dict, dict] | None = None, into_existing: bool = False) -> int:
+    """Replay the selected datasets.
+
+    ``plan``, when given, replaces the backends that ``--backends`` names (see ``backend_plan``). ``into_existing``
+    lets the caller have made the output directory already.
+    """
+    chosen = chosen_sources(args)
     if len(set(args.backends)) != len(args.backends):
         raise ValueError("duplicate backend in --backends")
     host = provenance(args.threads, any(name.startswith("napa") or name == "all" for name in args.backends))
-    planned, skipped = backend_plan(args.backends, args.threads)
-    args.output.mkdir(parents=True)
+    planned, skipped = plan or backend_plan(args.backends, args.threads)
+    args.output.mkdir(parents=True, exist_ok=into_existing)
     report = {
         "schema_version": VERSION,
         "host": host,
@@ -460,6 +478,41 @@ def checkpoint(directory: Path, report: dict) -> None:
     temp.replace(directory / "summary.json")
 
 
+def replay_options(parser: argparse.ArgumentParser) -> None:
+    """The options `run` and `ab` share: which datasets to replay, where to write, and how to time."""
+    parser.add_argument("datasets", nargs="*", help="dataset names, groups or all (default)")
+    parser.add_argument("--output", required=True, type=Path, help="new directory for the run")
+    parser.add_argument("--threads", type=pm._positive_int, default=1)
+    parser.add_argument("--seed", type=pm._nonnegative_int, default=2468)
+    parser.add_argument("--repetitions", type=pm._positive_int, default=3)
+    parser.add_argument("--warmup", type=pm._nonnegative_int, default=1)
+    parser.add_argument("--generated-cases", type=pm._positive_int, default=2, help="cases per generated scenario")
+    parser.add_argument("--limit", type=pm._positive_int, help="replay first N frames per dataset for a smoke run")
+    parser.add_argument("--include-holdouts", action="store_true")
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="DATASET",
+        help="exclude a named dataset from the selected groups",
+    )
+    parser.add_argument(
+        "--images",
+        action="append",
+        default=[],
+        metavar="NAME=DIR",
+        help="include an unlabelled directory of tag36h11 images",
+    )
+    parser.add_argument(
+        "--corpus",
+        action="append",
+        default=[],
+        metavar="NAME=JSON",
+        help="include a tag36h11 napa-benchmark ID manifest",
+    )
+    parser.add_argument("--strict", action="store_true", help="fail also on missing inputs or unavailable peers")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -468,39 +521,12 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list", help="list datasets, availability, and specialized suites")
     execute = sub.add_parser("run", help="stream image packs and generated cases through selected detectors")
-    execute.add_argument("datasets", nargs="*", help="dataset names, groups or all (default)")
-    execute.add_argument("--output", required=True, type=Path, help="new directory for the run")
     execute.add_argument("--backends", default="napa,napa-min16", type=lambda value: value.split(","))
-    execute.add_argument("--threads", type=pm._positive_int, default=1)
-    execute.add_argument("--seed", type=pm._nonnegative_int, default=2468)
-    execute.add_argument("--repetitions", type=pm._positive_int, default=3)
-    execute.add_argument("--warmup", type=pm._nonnegative_int, default=1)
-    execute.add_argument("--generated-cases", type=pm._positive_int, default=2, help="cases per generated scenario")
-    execute.add_argument("--limit", type=pm._positive_int, help="replay first N frames per dataset for a smoke run")
-    execute.add_argument("--include-holdouts", action="store_true")
-    execute.add_argument(
-        "--exclude",
-        action="append",
-        default=[],
-        metavar="DATASET",
-        help="exclude a named dataset from the selected groups",
-    )
-    execute.add_argument(
-        "--images",
-        action="append",
-        default=[],
-        metavar="NAME=DIR",
-        help="include an unlabelled directory of tag36h11 images",
-    )
-    execute.add_argument(
-        "--corpus",
-        action="append",
-        default=[],
-        metavar="NAME=JSON",
-        help="include a tag36h11 napa-benchmark ID manifest",
-    )
     execute.add_argument("--stability", action="store_true", help="measure 1-level noise and 1-pixel sampling shifts")
-    execute.add_argument("--strict", action="store_true", help="fail also on missing inputs or unavailable peers")
+    replay_options(execute)
+    compare = sub.add_parser("ab", help="judge a candidate NAPA build against a base build on the same frames")
+    master_ab.options(compare)
+    replay_options(compare)
     convert = sub.add_parser("import-packs", help="convert the original local November metadata to replay JSONL")
     convert.add_argument("packs", nargs="*", choices=[*PACK_POLICIES, "all"])
     convert.add_argument("--trust-local-pickle", required=True, action="store_true")
@@ -529,6 +555,8 @@ def main(argv: list[str] | None = None) -> int:
             fetch_public(args.work_root, args.names)
         elif args.command == "prepare-apriltag-bench":
             prepare_apriltag_bench(args.work_root, args.executable)
+        elif args.command == "ab":
+            return master_ab.main(args)
         elif args.command == "suite":
             command = SUITES[args.name]
             if command[0].startswith("work/"):
