@@ -14086,6 +14086,8 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
  * light-to-dark crossing. A complete border gives equally spaced observations,
  * so the least-squares basis is the discrete orthogonal polynomial sequence. */
 enum { RASTER_SIDE_SAMPLES = 1024 };
+/* The native raster fit runs only on tags at least this many px across. */
+#define NAPA_RASTER_MIN_PX 96
 
 typedef struct {
     int vertical;
@@ -14212,7 +14214,7 @@ static int raster_side(const image_view *im, vec2 a, vec2 b, double cells,
         ay = by, by = t;
     }
     double span = bx - ax, cell = span / cells;
-    if (span < NAPA_FINAL_POINTS || cell < 4 || white - black < 1) return 0;
+    if (span < NAPA_RASTER_MIN_PX || cell < 4 || white - black < 1) return 0;
     int first = (int)ceil(ax + cell * 0.5), last = (int)floor(bx - cell * 0.5);
     /* Bound work on very large images while keeping the sample grid uniform. */
     int step = 1 + (last - first) / RASTER_SIDE_SAMPLES;
@@ -14689,7 +14691,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     if (!det->has_camera_gamma && !fit->frame_sides &&
         fit->lv.black > 4 && fit->lv.white < 250 &&
         fabs(fit->early.corners[0] - fit->early.corners[4]) +
-        fabs(fit->early.corners[1] - fit->early.corners[5]) >= NAPA_FINAL_POINTS) {
+        fabs(fit->early.corners[1] - fit->early.corners[5]) >= NAPA_RASTER_MIN_PX) {
         vec2 q[4];
         for (int k = 0; k < 4; k++)
             q[k] = (vec2){fit->early.corners[2 * k], fit->early.corners[2 * k + 1]};
