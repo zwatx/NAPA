@@ -5479,6 +5479,17 @@ static NAPA_NOINLINE void refresh_edge_light(const image_view *im, const vec2 q[
 
 enum { INITIAL_SIDE_POINTS = 6 };
 
+/* The principal axis (*ct, *st) = (cos t, sin t) of weighted second moments about the mean, with
+ * tan 2t = 2 sxy / (sxx - syy), from the half-angle identities instead of atan2, cos and sin: cos t sin t = sxy / r. */
+static NAPA_FORCE_INLINE void tls_axis(double sxx, double syy, double sxy, double *ct, double *st) {
+    const double spread = sxx - syy, r = sqrt(spread * spread + 4 * sxy * sxy);
+    *ct = 1, *st = 0;
+    if (r > 0) {
+        if (spread >= 0) *ct = sqrt(0.5 * (1 + spread / r)), *st = sxy / (r * *ct);
+        else *st = copysign(sqrt(0.5 * (1 - spread / r)), sxy), *ct = sxy / (r * *st);
+    }
+}
+
 /* Weighted total-least-squares line through good <= NAPA_SIDE_SAMPLES samples, then one pass dropping outliers. */
 static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[], int good, double reach,
                      double *lx, double *ly, double *dx, double *dy) {
@@ -5507,23 +5518,9 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
             syy += wt[i] * qy * qy;
             sxy += wt[i] * qx * qy;
         }
-        /* Principal axis (cos t, sin t) with tan 2t = 2 sxy / (sxx - syy), from the half-angle
-         * identities instead of atan2, cos and sin: cos t sin t = sxy / r. */
-        double spread = sxx - syy, r = sqrt(spread * spread + 4 * sxy * sxy);
-        double ct = 1, st = 0;
-        if (r > 0) {
-            if (spread >= 0) {
-                ct = sqrt(0.5 * (1 + spread / r));
-                st = sxy / (r * ct);
-            } else {
-                st = copysign(sqrt(0.5 * (1 - spread / r)), sxy);
-                ct = sxy / (r * st);
-            }
-        }
-        (*lx) = mx;
-        (*ly) = my;
-        (*dx) = ct;
-        (*dy) = st;
+        double ct, st;
+        tls_axis(sxx, syy, sxy, &ct, &st);
+        *lx = mx, *ly = my, *dx = ct, *dy = st;
         if (pass == 0) {
 #if defined(NAPA_SSE2)
             const double lim = 1.0 + 0.1 * reach, ndy = -(*dy), ddx = *dx;
@@ -6039,12 +6036,7 @@ static int fit_side_line_soft(const double px[], const double py[], const double
             const double qx = px[i] - mx, qy = py[i] - my;
             sxx += w[i] * qx * qx, syy += w[i] * qy * qy, sxy += w[i] * qx * qy;
         }
-        const double spread = sxx - syy, r = sqrt(spread * spread + 4 * sxy * sxy);
-        ct = 1, st = 0;
-        if (r > 0) {
-            if (spread >= 0) ct = sqrt(0.5 * (1 + spread / r)), st = sxy / (r * ct);
-            else st = copysign(sqrt(0.5 * (1 - spread / r)), sxy), ct = sxy / (r * st);
-        }
+        tls_axis(sxx, syy, sxy, &ct, &st);
     }
     *lx = mx, *ly = my, *dx = ct, *dy = st;
     return 1;
