@@ -5468,12 +5468,6 @@ typedef struct {
     compact_cells compact; /* the preliminary rim measurement, reused when the final quad selects the same pixels */
 } edge_levels;
 
-/* A whole set aside for the terminal replay, with the stride and fit policy of the level that found it. */
-struct fine_whole {
-    component shape;
-    int stride, terminal;
-};
-
 /* Not inlined: its sample arrays would enlarge every refinement's stack frame for a rarely taken path. */
 static NAPA_NOINLINE void refresh_edge_light(const image_view *im, const vec2 q[4], edge_levels *levels, int visible_only);
 
@@ -10766,6 +10760,12 @@ static int dense_whole_needs_deferral(int base, int s, int last, int width, int 
 static int whole_set_aside(int base, int lo, int s, int last, int width, int height) {
     return (base > 1 && (width < lo || height < lo)) || dense_whole_needs_deferral(base, s, last, width, height);
 }
+
+/* A whole set aside for the terminal replay, with the stride and fit policy of the level that found it. */
+struct fine_whole {
+    component shape;
+    int stride, terminal;
+};
 
 static int reserve_fine_whole(napa_detector *det, size_t index) {
     if (index >= det->fine_whole_capacity) {
