@@ -5,7 +5,7 @@ from enum import StrEnum
 
 
 class ProvenanceError(ValueError):
-    """Raised when an example or unverified artifact is used for production."""
+    """Raised when artifact provenance is invalid or does not meet production requirements."""
 
 
 class ProvenanceKind(StrEnum):
@@ -46,7 +46,7 @@ class ArtifactProvenance:
         if not self.production_ready:
             raise ProvenanceError(
                 f"{artifact_name} is marked {self.kind.value!r} from {self.source!r}; "
-                "production requires measured calibration or an official layout"
+                "production requires measured or official provenance"
             )
 
     def require_kind(self, expected_kind: ProvenanceKind, artifact_name: str) -> None:

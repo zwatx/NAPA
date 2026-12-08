@@ -278,7 +278,7 @@ def _camera_calibration_to_dict(calibration: CameraCalibration) -> dict[str, obj
 
 
 def load_calibration_data(path: str | Path) -> CameraCalibration:
-    """Load and validate a versioned or legacy Northstar calibration file."""
+    """Load and validate a versioned or unversioned calibration JSON file."""
 
     source = Path(path).expanduser()
     try:
