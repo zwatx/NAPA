@@ -1,7 +1,13 @@
+/* NAPA. Copyright (c) 2026 Zachary Wilson.
+ * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
+ * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
 /* The early read on a tag's unrefined corners (slack 2) only screens candidates. A pass that decodes at max_hamming
  * 0, such as the one for undersized outlines, must still let it through when the unrefined corners misread more
  * bits than 2: the family's soft range plus the slack. Tag 3 is drawn with every corner exact and soft range + 1
  * payload cells inverted. Run through test_native_speed_kernels.py. */
+#ifdef NDEBUG
+#error "Assertions required"
+#endif
 #include "../src/napa_vision/_native/napa_core.c"
 #include <assert.h>
 #include <stdio.h>

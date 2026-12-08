@@ -1,7 +1,13 @@
+/* NAPA. Copyright (c) 2026 Zachary Wilson.
+ * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
+ * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
 /* Recovery reuses the ordinary pass's tile extrema only where both passes sampled the same values. On a noisy frame
  * the passes box-average different levels, so each recovery level must threshold exactly as it does without the
  * saved extrema, while steps both passes sampled the same way must still be reused. Includes the core for its
  * private sampling loop. Run through test_native_speed_kernels.py. */
+#ifdef NDEBUG
+#error "Assertions required"
+#endif
 #include "../src/napa_vision/_native/napa_core.c"
 #include <assert.h>
 #include <stdio.h>

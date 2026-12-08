@@ -1,8 +1,14 @@
+/* NAPA. Copyright (c) 2026 Zachary Wilson.
+ * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
+ * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
 /* nearest_code against a brute-force search of every rotated code: the nearest code within max_bits, the first in
  * table order on a tie, at every max_bits decode_quad asks for (0-5). Short families are read with every pattern of
  * up to three wrong bits, the rest with up to one or two and some random reads of three to five. nearest_code stops
  * at a code within max_hamming, which is right only if codes are min_distance apart: that is checked where quick.
  * Run through test_native_speed_kernels.py. */
+#ifdef NDEBUG
+#error "Assertions required"
+#endif
 #include "../src/napa_vision/_native/napa_core.c"
 #include <assert.h>
 #include <stdio.h>

@@ -187,7 +187,7 @@ static void reflect_vertical(napa_detector *d, int w, int h) {
 int main(void) {
     const int rank_widths[] = {1, 2, 63, 64, 65, 127, 128, 129, 29952, 29999, 30000};
     for (int wi = 0; wi < 11; wi++) for (int pattern = 0; pattern < 6; pattern++) {
-        int w = rank_widths[wi], h = 6;
+        int w = rank_widths[wi], h = w >= 29999 ? 17 : 6;
         napa_detector *d = image(w, h, 1);
         for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
             int dark = pattern == 0 ? !(x & 1) : pattern == 1 ? !((x + y) & 1) :
