@@ -13897,6 +13897,52 @@ static int breaks_one_bit_rule(const decode_policy *p, const napa_detection *d, 
     return p->bit_limit == 1 && (d->hamming > 0 || early->hamming == 0) && d->id != early->id;
 }
 
+/* How the refined samples may use the preliminary read in fit_in. *weak_out is set when that read is past the
+ * caller's limit and does not seed the compact grid. finer: the refined quad. */
+static NAPA_FORCE_INLINE sample_support pick_sample_support(const napa_detector *det, const decode_policy *policy,
+                                                            const candidate_fit *fit_in, const vec2 finer[4],
+                                                            int *weak_out) {
+    const double cells = det->fam.cells;
+    /* A lone uncertain cell on a tilted preliminary grid should be
+     * measured anew. Axis-aligned sides share their pixel phase. */
+    int aligned_single = 1;
+    if (compact_search(policy->params) && fit_in->early.hamming == 1 &&
+        fit_in->early.hamming > policy->decode_params->max_hamming) {
+        for (int k = 0; k < 4; k++) {
+            vec2 a = fit_in->fine[k], b = fit_in->fine[(k + 1) & 3];
+            if (fmin(fabs(b.x - a.x), fabs(b.y - a.y)) >= 1) aligned_single = 0;
+        }
+    }
+    const int reliable_compact_seed = compact_search(policy->params) && det->fam.nbits == 36 && aligned_single &&
+        fit_in->early.hamming <= det->fam.recommended_hamming && fit_in->lv.all_border_dark &&
+        fit_in->lv.supported_word;
+    /* Low-certainty disagreements on a complete compact rim need not
+     * discard contrast calibration. Above the caller's bit limit, its
+     * measured word supplies the labels as the geometry is refined. */
+    int weak = fit_in->early.hamming > policy->decode_params->max_hamming &&
+        !fit_in->lv.compact_grid && !reliable_compact_seed;
+    /* An aligned preliminary read has already estimated the shared pixel
+     * mixtures without a dictionary. Its measured bits can label the refined
+     * samples. On other weak reads fit binary levels to the native pixels. */
+    sample_support support = SAMPLE_NORMAL;
+    if (weak) support = SAMPLE_WEAK;
+    else if (fit_in->early.hamming == 0) support = SAMPLE_EXACT_SEED;
+    else if (fit_in->lv.supported_word)
+        support = fit_in->early.hamming <= policy->decode_params->max_hamming ? SAMPLE_SUPPORTED_SEED
+                                                                                : SAMPLE_PROVISIONAL_SEED;
+    if (weak && policy->piece && compact_search(policy->params) && eight_cell(&det->fam)) {
+        const double rough_area = fabs(signed_area(fit_in->fine));
+        const double refined_area = fabs(signed_area(finer));
+        /* At the two-pixel area boundary a subpixel change in fitted side
+         * length can switch reconstruction models. An already resolved piece
+         * keeps direct samples within one row of payload cells of that boundary. */
+        if (rough_area >= 2 * cells * cells && refined_area >= 2 * cells * cells - cells)
+            support = SAMPLE_WEAK_RESOLVED;
+    }
+    *weak_out = weak;
+    return support;
+}
+
 /* Run the coarse-to-fine side refinement and confirming decode on one image view (either the raw frame or a
  * tone-linearized patch) without mutating the caller's fit. */
 static void refine_view_attempt(napa_detector *det, const image_view *rview, const decode_policy *policy,
@@ -13960,40 +14006,8 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
     att->q.final_lv.has_model = 0; att->q.final_lv.model_pending = 0;
     att->code = 0;
     att->second = att->q.finer[1];
-    /* A lone uncertain cell on a tilted preliminary grid should be
-     * measured anew. Axis-aligned sides share their pixel phase. */
-    int aligned_single = 1;
-    if (compact_search(policy->params) && fit_in->early.hamming == 1 &&
-        fit_in->early.hamming > policy->decode_params->max_hamming) {
-        for (int k = 0; k < 4; k++) {
-            vec2 a = fit_in->fine[k], b = fit_in->fine[(k + 1) & 3];
-            if (fmin(fabs(b.x - a.x), fabs(b.y - a.y)) >= 1) aligned_single = 0;
-        }
-    }
-    const int reliable_compact_seed = compact_search(policy->params) && det->fam.nbits == 36 && aligned_single &&
-        fit_in->early.hamming <= det->fam.recommended_hamming && fit_in->lv.all_border_dark && fit_in->lv.supported_word;
-    /* Low-certainty disagreements on a complete compact rim need not
-     * discard contrast calibration. Above the caller's bit limit, its
-     * measured word supplies the labels as the geometry is refined. */
-    int weak = fit_in->early.hamming > policy->decode_params->max_hamming &&
-        !fit_in->lv.compact_grid && !reliable_compact_seed;
-    /* An aligned preliminary read has already estimated the shared pixel
-     * mixtures without a dictionary. Its measured bits can label the refined
-     * samples. On other weak reads fit binary levels to the native pixels. */
-    sample_support support = SAMPLE_NORMAL;
-    if (weak) support = SAMPLE_WEAK;
-    else if (fit_in->early.hamming == 0) support = SAMPLE_EXACT_SEED;
-    else if (fit_in->lv.supported_word)
-        support = fit_in->early.hamming <= policy->decode_params->max_hamming ? SAMPLE_SUPPORTED_SEED : SAMPLE_PROVISIONAL_SEED;
-    if (weak && policy->piece && compact_search(policy->params) && eight_cell(&det->fam)) {
-        const double rough_area = fabs(signed_area(fit_in->fine));
-        const double refined_area = fabs(signed_area(att->q.finer));
-        /* At the two-pixel area boundary a subpixel change in fitted side
-         * length can switch reconstruction models. An already resolved piece
-         * keeps direct samples within one row of payload cells of that boundary. */
-        if (rough_area >= 2 * cells * cells && refined_area >= 2 * cells * cells - cells)
-            support = SAMPLE_WEAK_RESOLVED;
-    }
+    int weak;
+    const sample_support support = pick_sample_support(det, policy, fit_in, att->q.finer, &weak);
     const uint64_t *prior = &fit_in->early_code;
     if (fit_in->early.hamming >= det->fam.max_hamming) prior = NULL;
     const int repair = policy->bit_limit < 0 && !policy->shadow && !policy->piece &&
