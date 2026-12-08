@@ -1,0 +1,46 @@
+{
+  "apriltag-swarmathon": {
+    "33369213973_9d9bb4cc96_c.jpg": {
+      "url": "https://raw.githubusercontent.com/AprilRobotics/apriltag/b7c0ebe9aa20f82ec7a828579004f9e706bfecd9/test/data/33369213973_9d9bb4cc96_c.jpg",
+      "sha256": "6f2888334e65440576a6424928a230b82461b1a0a42d87d3b8835d6385901481"
+    },
+    "33369213973_9d9bb4cc96_c.txt": {
+      "url": "https://raw.githubusercontent.com/AprilRobotics/apriltag/b7c0ebe9aa20f82ec7a828579004f9e706bfecd9/test/data/33369213973_9d9bb4cc96_c.txt",
+      "sha256": "0237b369c1873bd1e603d185573266030e59945cbe7f55ddf958337eaaefd002"
+    },
+    "34085369442_304b6bafd9_c.jpg": {
+      "url": "https://raw.githubusercontent.com/AprilRobotics/apriltag/b7c0ebe9aa20f82ec7a828579004f9e706bfecd9/test/data/34085369442_304b6bafd9_c.jpg",
+      "sha256": "386c70bbd4d98dc0954d053240e73824fa8e07bdf8dc7f99ea50cac872b9b065"
+    },
+    "34085369442_304b6bafd9_c.txt": {
+      "url": "https://raw.githubusercontent.com/AprilRobotics/apriltag/b7c0ebe9aa20f82ec7a828579004f9e706bfecd9/test/data/34085369442_304b6bafd9_c.txt",
+      "sha256": "521300049f229c66f98ac35b9354b1a638ed8dd5724d20a96f17e21625905eb6"
+    },
+    "34139872896_defdb2f8d9_c.jpg": {
+      "url": "https://raw.githubusercontent.com/AprilRobotics/apriltag/b7c0ebe9aa20f82ec7a828579004f9e706bfecd9/test/data/34139872896_defdb2f8d9_c.jpg",
+      "sha256": "435a619d642e2d50fb32224dc8e12992b08c2a596b02deee3fba497d3bff672a"
+    },
+    "34139872896_defdb2f8d9_c.txt": {
+      "url": "https://raw.githubusercontent.com/AprilRobotics/apriltag/b7c0ebe9aa20f82ec7a828579004f9e706bfecd9/test/data/34139872896_defdb2f8d9_c.txt",
+      "sha256": "2361b3340286253eb67e8cfa467a6e9bb02e49b11d1ee8ee117aae9614bbf9bb"
+    }
+  },
+  "ftc-print": {
+    "tag583_nemo.png": {
+      "url": "https://raw.githubusercontent.com/FIRST-Tech-Challenge/ftcdocs/2543498e463d44a09ccfed49cc362c31ff36f186/docs/source/apriltag/opmode_test_images/images/tag583_nemo.png",
+      "sha256": "19a7dacf537621d9982270cd70aff952a31a45a803fb8fff772d87eb45e15b41"
+    },
+    "tag584_jonah.png": {
+      "url": "https://raw.githubusercontent.com/FIRST-Tech-Challenge/ftcdocs/2543498e463d44a09ccfed49cc362c31ff36f186/docs/source/apriltag/opmode_test_images/images/tag584_jonah.png",
+      "sha256": "257a80b702b1cdf5cad47d420ecc9671f5845e002fece20d57e6edcd4e733ce4"
+    },
+    "tag585_cousteau.png": {
+      "url": "https://raw.githubusercontent.com/FIRST-Tech-Challenge/ftcdocs/2543498e463d44a09ccfed49cc362c31ff36f186/docs/source/apriltag/opmode_test_images/images/tag585_cousteau.png",
+      "sha256": "e46f21bb58a6a5941f3eb59ffa8df23fe9d4fac44abfc5c608c5f745332f7fc6"
+    },
+    "tag586_ariel.png": {
+      "url": "https://raw.githubusercontent.com/FIRST-Tech-Challenge/ftcdocs/2543498e463d44a09ccfed49cc362c31ff36f186/docs/source/apriltag/opmode_test_images/images/tag586_ariel.png",
+      "sha256": "9d0031c0cdd0e0527f67f1b2141e30d0d9555a963d08a35f624178f4fe0e14b7"
+    }
+  }
+}

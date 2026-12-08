@@ -21,7 +21,8 @@ import cv2
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+if __package__ in {None, ""}:
+    sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 
 from benchmarks import cpu_backends as cb  # noqa: E402
 from napa_vision.napa_detector import NapaDetector, _library  # noqa: E402

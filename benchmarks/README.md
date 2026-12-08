@@ -1,5 +1,8 @@
 # Benchmarks
 
+Start with the [master test bench](../docs/master-bench.md) to replay the archived benchmark packs, Basler and
+Insta360 footage, synthetic controls, and additional public datasets together.
+
 Two scripts compare NAPA with other detectors on the same generated frames:
 
 - `performance_matrix.py` compares NAPA with AprilTag 3 as WPILib builds and configures it (`robotpy-apriltag`, at
