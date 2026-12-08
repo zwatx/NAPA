@@ -6563,8 +6563,8 @@ enum { NAPA_LOBE_FLOOR_DIV = 20 };
 #define NAPA_MIN_SIDE_PX 6.0 /* the shortest side, in pixels, the side fit takes */
 
 /* Corner k of a quad whose side k passes (lx[k], ly[k]) along the unit direction (dx[k], dy[k]): where sides k - 1
- * and k meet. side_cross is the sine of the angle between them; side_corner divides by it, so the caller checks it
- * against NAPA_CORNER_MIN_SIN first. */
+ * and k meet. side_cross is the sine of the angle between them; side_corner divides by it, so a caller that can be
+ * handed nearly parallel sides checks it against NAPA_CORNER_MIN_SIN first. */
 static NAPA_FORCE_INLINE double side_cross(const double dx[4], const double dy[4], int k) {
     const int p = (k + 3) & 3;
     return dx[p] * dy[k] - dy[p] * dx[k];
@@ -7354,6 +7354,18 @@ static double signed_area(const vec2 q[4]) {
         s += q[k].x * q[(k + 1) & 3].y - q[k].y * q[(k + 1) & 3].x;
     }
     return 0.5 * s;
+}
+
+/* Reorders q to wind positively (clockwise with y down), keeping corner 0. */
+static void wind_positive(vec2 q[4]) {
+    if (signed_area(q) < 0) { vec2 swap = q[1]; q[1] = q[3]; q[3] = swap; }
+}
+
+/* The mean length of q's four sides. */
+static double mean_side(const vec2 q[4]) {
+    double side = 0;
+    for (int k = 0; k < 4; k++) side += 0.25 * vec_length(q[(k + 1) & 3].x - q[k].x, q[(k + 1) & 3].y - q[k].y);
+    return side;
 }
 
 /* Projective map of the unit square (0..1) onto quad q (Heckbert). A degenerate quad gets the parallelogram on q0, q1
@@ -8362,8 +8374,7 @@ static void push_soft_candidate(soft_candidate **items, size_t *count, size_t *c
 static void soft_capture(napa_detector *det, const vec2 q[4], double black, double white, const double *grid) {
     const double contrast = white - black;
     if (contrast < NAPA_SOFT_MIN_CONTRAST || contrast > NAPA_SOFT_MAX_CONTRAST) return;
-    double side = 0;
-    for (int k = 0; k < 4; k++) side += 0.25 * vec_length(q[(k + 1) & 3].x - q[k].x, q[(k + 1) & 3].y - q[k].y);
+    const double side = mean_side(q);
     if (!(side >= NAPA_SOFT_MIN_SIDE && side <= NAPA_SOFT_MAX_SIDE)) return;
     if (!soft_border_dark(grid, black, white)) return;
     const double mid = 0.5 * (black + white), half = 0.5 * contrast;
@@ -9937,11 +9948,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         levels->uncertain_cells = levels->provisional_errors = 0;
         levels->compact.rim = 0;
     }
-    if (signed_area(q) < 0) {
-        vec2 t = q[1];
-        q[1] = q[3];
-        q[3] = t;
-    }
+    wind_positive(q);
     const double *center = L->cell_center + o + 1;
     double H[9];
     vec2 sample_quad[4];
@@ -10407,11 +10414,9 @@ static int extend_cut_sides(const family_layout *L, const image_view *im, const 
         /* The four lines bound the square inset by a cell on each cut side; map the whole square through it. */
         vec2 in[4];
         for (int k = 0; k < 4; k++) {
-            int p = (k + 3) & 3;
-            double cross = dx[p] * dy[k] - dy[p] * dx[k];
+            const double cross = side_cross(dx, dy, k);
             if (fabs(cross) < NAPA_CORNER_MIN_SIN) return 0;
-            double t = ((lx[k] - lx[p]) * dy[k] - (ly[k] - ly[p]) * dx[k]) / cross;
-            in[k].x = lx[p] + t * dx[p], in[k].y = ly[p] + t * dy[p];
+            in[k] = side_corner(lx, ly, dx, dy, k, cross);
         }
         double u0 = inset[3], u1 = 1 - inset[1], v0 = inset[0], v1 = 1 - inset[2], Hi[9];
         square_to_quad(in, Hi);
@@ -11709,9 +11714,9 @@ static int tone_sides_visible(const image_view *view, const vec2 q[4], tone_meas
  * Size correction alone needs every side's whole edge, which is cheaper to check before the search; alignment doesn't. */
 static int tone_measure_tag(napa_detector *det, const image_view *view, const napa_detection *d, double edge_width, int aligning, tone_measure *m) {
     vec2 q[4];
-    m->center.x = m->center.y = m->mean_side = 0;
+    m->center.x = m->center.y = 0;
     for (int k = 0; k < 4; k++) q[k].x = d->corners[2 * k], q[k].y = d->corners[2 * k + 1], m->center.x += 0.25 * q[k].x, m->center.y += 0.25 * q[k].y;
-    for (int k = 0; k < 4; k++) m->mean_side += 0.25 * vec_length(q[(k + 1) & 3].x - q[k].x, q[(k + 1) & 3].y - q[k].y);
+    m->mean_side = mean_side(q);
     if (m->mean_side < NAPA_TONE_MIN_SIDE || edge_width < NAPA_TONE_MIN_EDGE_CELLS * m->mean_side / 8 || signed_area(q) <= 0) return 0;
     if (!det->fam.is_tag36h11) return 0;
     if (!tone_prepare(det)) return -2;
@@ -13473,11 +13478,6 @@ typedef struct {
 /* Half-width of the window a repaired side is refitted in: 1.25 edge widths, at least 1.5 pixels. */
 static double refit_reach(double edge_w) { return 1.25 * edge_w > 1.5 ? 1.25 * edge_w : 1.5; }
 
-/* Reorders q to wind positively (clockwise with y down), keeping corner 0. */
-static void wind_positive(vec2 q[4]) {
-    if (signed_area(q) < 0) { vec2 swap = q[1]; q[1] = q[3]; q[3] = swap; }
-}
-
 /* Each side's two border cells at each end (the corner cell and its neighbour along the side) as a fraction of the way
  * from the tag's black to its white: about 0 where the side runs along the border, about 1 where it runs out on the quiet
  * zone. levels[side][end], sides top, right, bottom, left of q's square; end 0 at the side's first corner. 0 if the
@@ -13562,7 +13562,7 @@ static NAPA_FORCE_INLINE int shift_white_sides(napa_detector *det, const image_v
             }
             const double lo = end_levels[k][0] < end_levels[k][1] ? end_levels[k][0] : end_levels[k][1];
             const double hi = end_levels[k][0] < end_levels[k][1] ? end_levels[k][1] : end_levels[k][0];
-            if (lo < 0.15 && hi > 0.6) bad &= ~(1 << k);
+            if (lo < 0.15 && hi > NAPA_END_WHITE) bad &= ~(1 << k);
         }
     c->accepted_border_level = level_before;
     if (bad && bad != 15 && !q->cut) {
@@ -13944,13 +13944,6 @@ typedef struct {
     int provisional;
 } refine_attempt;
 
-/* The mean length of q's four sides. */
-static double mean_side(const vec2 q[4]) {
-    double side = 0;
-    for (int k = 0; k < 4; k++) side += 0.25 * vec_length(q[(k + 1) & 3].x - q[k].x, q[(k + 1) & 3].y - q[k].y);
-    return side;
-}
-
 /* With a one-bit limit, a read may change the early ID only when it is exact and the early read was not. */
 static int breaks_one_bit_rule(const decode_policy *p, const napa_detection *d, const napa_detection *early) {
     return p->bit_limit == 1 && (d->hamming > 0 || early->hamming == 0) && d->id != early->id;
@@ -14099,7 +14092,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
             double alt_side[4];
             edge_levels alt_lv = att->q.final_lv;
             uint64_t alt_code = 0;
-            if (move > 0.02 &&
+            if (move > NAPA_MOVED_PX &&
                 decode_sampled_quad(det, rview, alt_q, policy->decode_params, 0, &alt_d, alt_side, &alt_lv,
                                     &alt_code, prior, &fit_in->lv, support, SAMPLE_CALLER_LIMIT,
                                     &fit_in->lv.compact) &&
@@ -14770,7 +14763,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     /* Confirm the word on the initial reading grid. Its canonical order identifies
      * which two measured ink borders meet at each reported vertex. */
     if (!det->has_camera_gamma && !fit->frame_sides &&
-        fit->lv.black > 4 && fit->lv.white < 250 &&
+        fit->lv.black > NAPA_CLIP_BLACK && fit->lv.white < NAPA_CLIP_WHITE &&
         fabs(fit->early.corners[0] - fit->early.corners[4]) +
         fabs(fit->early.corners[1] - fit->early.corners[5]) >= NAPA_RASTER_MIN_PX) {
         vec2 q[4];
@@ -17322,7 +17315,7 @@ int napa_set_regrow_small_tags(napa_detector *det, int on) {
 }
 
 int napa_set_camera_gamma(napa_detector *det, double gamma) {
-    if (det == NULL || !isfinite(gamma) || gamma < 1 || gamma > 4 || strcmp(det->fam.f->name, "tag36h11") != 0) return -1;
+    if (det == NULL || !isfinite(gamma) || gamma < 1 || gamma > 4 || !det->fam.is_tag36h11) return -1;
     det->has_camera_gamma = gamma > 1;
     for (int v = 0; v < 256; v++) det->linearize[v] = (uint8_t)(255.0 * pow(v / 255.0, gamma) + 0.5);
     return 0;
@@ -17442,7 +17435,7 @@ int napa_detect_options(napa_detector *det, const uint8_t *img, int width, int h
                         int shadow_min_tag_px, unsigned options) {
     const unsigned known = NAPA_OPTION_SOFT_DECODE | NAPA_OPTION_ALIGN_CORNERS | NAPA_OPTION_RECOVER_SMALL_TAGS;
     if (det == NULL || (recover_shadows != 0 && recover_shadows != 1) || (options & ~known) != 0 ||
-        strcmp(det->fam.f->name, "tag36h11") != 0) return -1;
+        !det->fam.is_tag36h11) return -1;
     const int soft = (options & NAPA_OPTION_SOFT_DECODE) != 0;
     const int recover_small = (options & NAPA_OPTION_RECOVER_SMALL_TAGS) != 0 &&
         params != NULL && params->max_hamming >= 2 && max_out > 0;
