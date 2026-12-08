@@ -79,13 +79,12 @@ static int recovery_levels(napa_detector *det, const uint8_t *image, const napa_
                                 .pw = W, .ph = H, .pstride = W, .base = base, .shadow = 1};
     pass_outputs outputs = {0};
     level_sampling sampling = {NULL, 0, base, recovery->min_contrast, 0};
-    pass_timer timer;
     int n = 0;
     for (int s = base;; s *= 2) {
         candidate_level level = {0};
         level.s = s, level.lw = (W + s - 1) / s, level.lh = (H + s - 1) / s;
         level.last = level.lw < NAPA_LAST * cells / 8 || level.lh < NAPA_LAST * cells / 8;
-        assert(n < MAX_LEVELS && sample_threshold_level(det, &config, &outputs, &sampling, &level, &timer, NULL) == 0);
+        assert(n < MAX_LEVELS && sample_threshold_level(det, &config, &outputs, &sampling, &level, NULL) == 0);
         uint64_t hash = 1469598103934665603u;
         for (int i = 0; i < level.nruns; i++) {
             const napa_run *r = &det->runs[i];
