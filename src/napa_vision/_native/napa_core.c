@@ -9812,6 +9812,39 @@ static int corrections_uncertain(const family_layout *L, const double *grid, dou
     return clearer * denominator >= agreeing * (denominator - 1);
 }
 
+/* Whether a 36-bit read with more than one corrected bit (code, `best` bits from code bi) has the evidence it needs.
+ * Multiple corrections on estimated cells or centred sides need it; an earlier independent read of the same word
+ * with its own support also supplies it. `whole_border` is whether every border cell read dark. */
+static int corrections_corroborated(const family_layout *L, const double *grid, const double *unsharpened, double thr,
+                                    double black, double white, uint64_t code, int bi, int best, int raster,
+                                    int unresolved, int whole_border, sample_support support,
+                                    sampled_allowance allowance, const uint64_t *prior,
+                                    const edge_levels *early_samples) {
+    const int corroborated = support == SAMPLE_EXACT_SEED ||
+        (support == SAMPLE_SUPPORTED_SEED && allowance != SAMPLE_CENTRED);
+    if (!(raster == COMPACT_GRID_INTEGRATED || (!raster && (unresolved || allowance == SAMPLE_CENTRED))) ||
+        (corroborated && prior != NULL && *prior == L->codes[bi]) ||
+        corrections_uncertain(L, grid, thr, code ^ L->codes[bi], allowance == SAMPLE_CENTRED ? 3 : 2))
+        return 1;
+    /* The sign of a clearly damaged cell must agree on both complete
+     * rims. Blur can change other cells when the grid moves. */
+    const uint64_t wrong = code ^ L->codes[bi];
+    if (raster || early_samples == NULL || prior == NULL || !whole_border ||
+        napa_popcount64(*prior ^ L->codes[bi]) > L->recommended_hamming ||
+        (wrong & (~early_samples->stable_cells | (early_samples->sampled_word ^ code))))
+        return 0;
+    const uint64_t unsharpened_word = sampled_word(L, unsharpened, 0.5 * (black + white));
+    /* Calibration must preserve other errors measured on both grids. */
+    const uint64_t stable_errors = early_samples->stable_cells &
+        ~(early_samples->sampled_word ^ unsharpened_word) & (unsharpened_word ^ L->codes[bi]);
+    if (stable_errors & ~wrong) return 0;
+    const uint64_t unsupported = wrong & (unsharpened_word ^ code);
+    /* One of two corrections can cross the threshold on the refined
+     * grid if the whole word was stable before refinement. */
+    return !(unsupported && !(best == 2 && early_samples->sampled_word == code &&
+                              early_samples->stable_cells == UINT64_MAX && unsupported != wrong));
+}
+
 /* Hand a decode attempt to the soft decoder's capture lists. Soft scoring uses sampled intensities even when the
  * ordinary word came directly from a measured digital raster. */
 static void capture_soft_samples(napa_detector *det, const image_view *im, const vec2 q[4], const napa_params *params,
@@ -10179,34 +10212,10 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         bi = agreed, best = agreed_bits;
     }
     if (bi < 0) return 0;
-    /* Require more evidence for multiple corrections on estimated cells
-     * or centred sides. An earlier independent read of the same word with
-     * its own support also supplies that evidence. */
-    const int corroborated = support == SAMPLE_EXACT_SEED ||
-        (support == SAMPLE_SUPPORTED_SEED && allowance != SAMPLE_CENTRED);
     if (slack == 0 && L->nbits == 36 && best > 1 &&
-        (raster == COMPACT_GRID_INTEGRATED || (!raster && (unresolved || allowance == SAMPLE_CENTRED))) &&
-        !(corroborated && prior != NULL && *prior == L->codes[bi]) &&
-        !corrections_uncertain(L, grid, thr, code ^ L->codes[bi], allowance == SAMPLE_CENTRED ? 3 : 2)) {
-        /* The sign of a clearly damaged cell must agree on both complete
-         * rims. Blur can change other cells when the grid moves. */
-        const uint64_t wrong = code ^ L->codes[bi];
-        if (raster || early_samples == NULL || prior == NULL || dark != full_border ||
-            napa_popcount64(*prior ^ L->codes[bi]) > L->recommended_hamming ||
-            (wrong & (~early_samples->stable_cells | (early_samples->sampled_word ^ code))))
-            return 0;
-        const uint64_t unsharpened_word = sampled_word(L, unsharpened, 0.5 * (black + white));
-        /* Calibration must preserve other errors measured on both grids. */
-        const uint64_t stable_errors = early_samples->stable_cells &
-            ~(early_samples->sampled_word ^ unsharpened_word) & (unsharpened_word ^ L->codes[bi]);
-        if (stable_errors & ~wrong) return 0;
-        const uint64_t unsupported = wrong & (unsharpened_word ^ code);
-        /* One of two corrections can cross the threshold on the refined
-         * grid if the whole word was stable before refinement. */
-        if (unsupported && !(best == 2 && early_samples->sampled_word == code &&
-                             early_samples->stable_cells == UINT64_MAX && unsupported != wrong))
-            return 0;
-    }
+        !corrections_corroborated(L, grid, unsharpened, thr, black, white, code, bi, best, raster, unresolved,
+                                  dark == full_border, support, allowance, prior, early_samples))
+        return 0;
     /* Three corrected bits are accepted only when the wrong cells touch (8-connected): real damage,
      * a finger, cable, or glare spot, is spatially coherent, while a random pattern that happens to
      * fall within three bits of a code has its errors scattered: for tag36h11, only 420 of the 7,140
