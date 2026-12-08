@@ -287,15 +287,15 @@ def calibrate_stereo_points(
     except cv2.error as exc:
         raise CalibrationError(f"OpenCV stereo calibration failed: {exc}") from exc
 
-    left_to_right_opencv = np.eye(4, dtype=np.float64)
-    left_to_right_opencv[:3, :3] = rotation
-    left_to_right_opencv[:3, 3] = np.asarray(translation, dtype=np.float64).reshape(3)
-    left_to_right_wpilib = OPENCV_TO_WPILIB_BASIS @ left_to_right_opencv @ OPENCV_TO_WPILIB_BASIS.T
+    right_from_left_opencv = np.eye(4, dtype=np.float64)
+    right_from_left_opencv[:3, :3] = rotation
+    right_from_left_opencv[:3, 3] = np.asarray(translation, dtype=np.float64).reshape(3)
+    right_from_left_wpilib = OPENCV_TO_WPILIB_BASIS @ right_from_left_opencv @ OPENCV_TO_WPILIB_BASIS.T
     return StereoCalibration(
         left=left,
         right=right,
         rig_to_left=np.eye(4, dtype=np.float64),
-        rig_to_right=invert_transform(left_to_right_wpilib),
+        rig_to_right=invert_transform(right_from_left_wpilib),
         provenance=ArtifactProvenance(ProvenanceKind.MEASURED, source),
         rms_reprojection_error_px=float(rms),
         views_used=len(objects),
