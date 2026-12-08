@@ -9739,6 +9739,21 @@ static uint64_t sampled_word(const family_layout *L, const double *grid, double 
     return word;
 }
 
+/* Five-point sharpening: each cell plus gain times (four times itself less its four neighbours). A neighbour off
+ * the grid counts as the cell itself. */
+static NAPA_FORCE_INLINE void sharpen_cells(const double *src, double *dst, int G, double gain) {
+    for (int r = 0; r < G; r++) {
+        for (int c = 0; c < G; c++) {
+            double v = src[r * G + c], lap = 4 * v;
+            lap -= r > 0 ? src[(r - 1) * G + c] : v;
+            lap -= r < G - 1 ? src[(r + 1) * G + c] : v;
+            lap -= c > 0 ? src[r * G + c - 1] : v;
+            lap -= c < G - 1 ? src[r * G + c + 1] : v;
+            dst[r * G + c] = v + gain * lap;
+        }
+    }
+}
+
 /* A provisional seed retains its measured bits. Trust independent fitted
  * samples if they preserve reliable cells and resolve enough preliminary
  * errors to satisfy the caller's budget. */
@@ -10020,16 +10035,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
                 }
         } else
 #endif
-        for (int r = 0; r < G; r++) {
-            for (int c = 0; c < G; c++) {
-                double v = unsharpened[r * G + c], lap = 4 * v;
-                lap -= r > 0 ? unsharpened[(r - 1) * G + c] : v;
-                lap -= r < G - 1 ? unsharpened[(r + 1) * G + c] : v;
-                lap -= c > 0 ? unsharpened[r * G + c - 1] : v;
-                lap -= c < G - 1 ? unsharpened[r * G + c + 1] : v;
-                grid[r * G + c] = v + k * lap;
-            }
-        }
+        sharpen_cells(unsharpened, grid, G, k);
     }
 
     /* Both fits measured the same exact word. Keep the independently read
