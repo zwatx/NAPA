@@ -446,6 +446,9 @@ typedef struct {
     double cell_center[18]; /* normalized grid coordinates plus one extra cell at each end */
 } family_layout;
 
+/* tag36h11 and tag36h10: eight cells across, with no data outside the border. */
+static inline int eight_cell(const family_layout *L) { return L->width == 8 && L->grid == 8; }
+
 typedef struct {
     double x, y;
 } vec2;
@@ -1432,6 +1435,9 @@ static void sample_at(const image_view *im, const double *x, const double *y, in
 #define NAPA_FINEST_CONTRAST_DEN 5
 /* Cells below this sampling width retain the pre-crossing side estimate during refinement. */
 #define NAPA_SMALL_CELL_PX 1.8
+/* A min_tag_px (pixels) below this turns on the compact search for tiny 8-cell tags. */
+#define NAPA_COMPACT_TAG_PX 16
+static inline int compact_search(const napa_params *p) { return p->min_tag_px < NAPA_COMPACT_TAG_PX; }
 /* X-corners are refined only on tags whose edges curve at least this far from straight lines. */
 #define NAPA_CURVED_TAG_MIN 0.3
 /* Short edge runs beside a corner: most samples in a run, the least contrast worth trusting, how far an edge must
@@ -8096,7 +8102,7 @@ static int read_border(const family_layout *L, const image_view *im, const doubl
     const double *center = L->cell_center + o + 1;
     double ring[4 * 16 + 4], u[4 * 16 + 4], v[4 * 16 + 4];
 #ifdef NAPA_LINUX_AARCH64
-    if (W == 8 && G == 8 && L->cells == 8.0) {
+    if (eight_cell(L)) {
         double values[64];
         sample_points(im, H, grid8_border_u, grid8_border_v, 64, values);
         const double black = median_even(values, 28), white = median_even(values + 28, 36);
@@ -9787,7 +9793,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     double H[9];
     vec2 sample_quad[4];
     int oblique = 0, independent = 0, measured_oblique = 0;
-    int tiny = params->min_tag_px < 16 && W == 8 && G == 8 && tiny_sampling_quad(q, sample_quad, &oblique, slack, 1);
+    int tiny = compact_search(params) && eight_cell(L) && tiny_sampling_quad(q, sample_quad, &oblique, slack, 1);
     /* The compact tools read native sensor pixels through the plain
      * homography and model blur in linear light. They belong to the first
      * pass (no probe or recovery) over a tag the lens leaves straight; with
@@ -9871,7 +9877,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     if (levels != NULL) {
         levels->black = black; levels->white = white; levels->has_model = 0; levels->model_pending = 0;
         levels->all_border_dark = dark == 4 * (W - 1);
-        levels->weak_small_border = params->min_tag_px < 16 && W == 8 && !levels->all_border_dark;
+        levels->weak_small_border = compact_search(params) && eight_cell(L) && !levels->all_border_dark;
     }
     double thr = 0.5 * (black + white);
     if (dark < min_border(L, params->min_border_cells) - slack) return 0;
@@ -9910,7 +9916,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
                 grid[8 * r + c] = sample_tiny_cell(im, project(H, center[c], center[r]), gain);
     } else if (!raster) {
 #ifdef NAPA_LINUX_AARCH64
-        if (W == 8 && G == 8 && L->cells == 8.0) {
+        if (eight_cell(L)) {
             double val[36];
             sample_points(im, H, grid8_payload_u, grid8_payload_v, 36, val);
             for (int k = 0; k < 36; k++) grid[grid8_payload_index[k]] = val[k];
@@ -9975,7 +9981,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     if (!raster && params->sharpening_x100 > 0 && binary_threshold < 0) {
         double k = params->sharpening_x100 / 100.0;
 #ifdef NAPA_LINUX_AARCH64
-        if (W == 8 && G == 8) {
+        if (eight_cell(L)) {
             /* Both 36-bit families keep the entire payload inside the border. */
             for (int r = 1; r < 7; r++)
                 for (int c = 1; c < 7; c++) {
@@ -10045,7 +10051,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     int early = max_hamming > L->soft_hamming ? max_hamming : L->soft_hamming;
     /* Internally exact-only candidates retain the ordinary caller's rough
      * allowance. Their measured word must still pass the internal bit limit. */
-    if (allowance == SAMPLE_INTERNAL_ROUGH && params->min_tag_px >= 16 && early < L->recommended_hamming &&
+    if (allowance == SAMPLE_INTERNAL_ROUGH && !compact_search(params) && early < L->recommended_hamming &&
         signed_area(q) >= 4.0 * W * W)
         early = L->recommended_hamming;
     /* The raster proves a complete dark border and a unique word. Apply
@@ -10062,7 +10068,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
      * enforces the caller's bit budget after refinement, at any tag size:
      * a closed border earns the family's recommended allowance here. */
     const double *border_grid = unsharpened;
-    const int closed_rough = slack && W == 8 && G == 8 && allowance == SAMPLE_CALLER_LIMIT &&
+    const int closed_rough = slack && eight_cell(L) && allowance == SAMPLE_CALLER_LIMIT &&
         (dark == 4 * (W - 1) || (dark >= 3 * W && !border_has_gap(L, border_grid, 0.5 * (black + white))));
     const int rough_limit = closed_rough && L->recommended_hamming > early ? L->recommended_hamming : early;
     const int limit = (slack ? rough_limit : hard_limit) + slack;
@@ -10197,7 +10203,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     double wm = white_n ? white_sum / white_n : 0, bm = black_n ? black_sum / black_n : 0;
     out->decision_margin = (float)(wm < bm ? wm : bm);
     if (levels != NULL && slack) {
-        if (best > 0 && L->nbits == 36 && params->min_tag_px < 16) {
+        if (best > 0 && L->nbits == 36 && compact_search(params)) {
             if (best > max_hamming) levels->provisional_errors = code ^ L->codes[bi];
             for (int k = 0; k < 36; k++) {
                 int j = L->cell[k];
@@ -13271,7 +13277,7 @@ static void decode_ahead(const memo_job *j, napa_detector *wd, cand_memo *m, con
                          double best_area, double perim_q, const vec2 rough[4]) {
     const int s = j->s;
     const int extended_shape = whole_is_extended(j->base, s, j->last, 0, comp, bw, bh, best_area);
-    if (extended_shape && extended_shape_rejected(comp, m->pick, best_area, perim_q, j->params->min_tag_px < 16 && j->det->fam.width == 8)) return; /* the loop stops before decoding */
+    if (extended_shape && extended_shape_rejected(comp, m->pick, best_area, perim_q, compact_search(j->params) && eight_cell(&j->det->fam))) return; /* the loop stops before decoding */
     napa_params strict_border;
     const napa_params *decode_params = candidate_decode_params(wd, j->params, extended_shape, 0, &strict_border);
     candidate_fit fit;
@@ -13298,8 +13304,8 @@ static void memo_first_fit(const memo_job *j, cand_memo *m, const vec2 rough[4],
     m->edge_w = 0;
     m->fit = (signed char)fit_initial_memo(j->fits, j->view, rough, m->fine, j->s, j->smax,
                                            j->params->min_contrast, &m->edge_w, j->cells, &m->frame_sides,
-                                           j->params->min_tag_px < 16 && j->cells == 8,
-                                           j->base >= 3 && j->cells == 8 && !piece && !j->shadow);
+                                           compact_search(j->params) && eight_cell(&j->det->fam),
+                                           j->base >= 3 && eight_cell(&j->det->fam) && !piece && !j->shadow);
 }
 
 static void finish_candidate_extrema(component *c, const napa_run *runs, const int32_t *next_run, int head,
@@ -13365,7 +13371,7 @@ static void memo_candidates(void *ctx, int index, int worker) {
         m->area = best_area, m->perimeter = perim_q;
         if (m->outline < 0) continue;
         if (whole_is_extended(j->base, j->s, j->last, 0, comp, bw, bh, best_area) &&
-            extended_shape_rejected(comp, m->pick, best_area, perim_q, j->params->min_tag_px < 16 && j->det->fam.width == 8)) continue;
+            extended_shape_rejected(comp, m->pick, best_area, perim_q, compact_search(j->params) && eight_cell(&j->det->fam))) continue;
         vec2 rough[4];
         rough_corners(m->pick, j->s, j->sx, j->sy, j->offx, j->offy, rough);
         memo_first_fit(j, m, rough, 0, undersized_whole);
@@ -13951,14 +13957,14 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
     /* A lone uncertain cell on a tilted preliminary grid should be
      * measured anew. Axis-aligned sides share their pixel phase. */
     int aligned_single = 1;
-    if (policy->params->min_tag_px < 16 && fit_in->early.hamming == 1 &&
+    if (compact_search(policy->params) && fit_in->early.hamming == 1 &&
         fit_in->early.hamming > policy->decode_params->max_hamming) {
         for (int k = 0; k < 4; k++) {
             vec2 a = fit_in->fine[k], b = fit_in->fine[(k + 1) & 3];
             if (fmin(fabs(b.x - a.x), fabs(b.y - a.y)) >= 1) aligned_single = 0;
         }
     }
-    const int reliable_compact_seed = policy->params->min_tag_px < 16 && det->fam.nbits == 36 && aligned_single &&
+    const int reliable_compact_seed = compact_search(policy->params) && det->fam.nbits == 36 && aligned_single &&
         fit_in->early.hamming <= det->fam.recommended_hamming && fit_in->lv.all_border_dark && fit_in->lv.supported_word;
     /* Low-certainty disagreements on a complete compact rim need not
      * discard contrast calibration. Above the caller's bit limit, its
@@ -13970,7 +13976,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
     else if (fit_in->early.hamming == 0) support = SAMPLE_EXACT_SEED;
     else if (fit_in->lv.supported_word)
         support = fit_in->early.hamming <= policy->decode_params->max_hamming ? SAMPLE_SUPPORTED_SEED : SAMPLE_PROVISIONAL_SEED;
-    if (weak && policy->piece && policy->params->min_tag_px < 16 && cells == 8) {
+    if (weak && policy->piece && compact_search(policy->params) && eight_cell(&det->fam)) {
         const double rough_area = fabs(signed_area(fit_in->fine));
         const double refined_area = fabs(signed_area(att->q.finer));
         /* At the two-pixel area boundary a subpixel change in fitted side
@@ -13983,7 +13989,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
     if (fit_in->early.hamming >= det->fam.max_hamming) prior = NULL;
     const int repair = policy->bit_limit < 0 && !policy->shadow && !policy->piece &&
         !fit_in->lv.all_border_dark && weak && att->q.cell >= 2 &&
-        (policy->params->min_tag_px >= 16 || (!det->has_camera_gamma && !lens_bends(rview, att->q.finer))) &&
+        (!compact_search(policy->params) || (!det->has_camera_gamma && !lens_bends(rview, att->q.finer))) &&
         policy->decode_params->max_hamming < det->fam.recommended_hamming;
     int decoded_ = decode_sampled_quad(det, rview, att->q.finer, policy->decode_params, 0, &att->q.d,
                                        att->q.side_level, &att->q.final_lv, &att->code, prior,
@@ -14657,7 +14663,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     const int W = det->fam.width, width = view->w, height = view->h, stride = view->stride;
     const uint8_t *img = view->p;
     vec2 measured_rim[4];
-    const rim_use rim = W == CLIP_GRID && det->fam.grid == CLIP_GRID && policy->params->min_tag_px < 16 &&
+    const rim_use rim = eight_cell(&det->fam) && compact_search(policy->params) &&
         !det->has_camera_gamma && policy->bit_limit < 0 && !lens_bends(view, fit->fine) &&
         measure_clipped_rim(view, &det->fam, fit, measured_rim)
         ? clipped_rim_use(view, &det->fam, fit, policy->decode_params, measured_rim) : RIM_UNSUPPORTED;
@@ -14807,7 +14813,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
         return REFINE_DECODE_FAILED;
     *result_view = *rview;
     *result = q.d;
-    if (!q.cut && (policy->params->min_tag_px < 16 || q.cell < NAPA_SMALL_CELL_PX) && W == 8 && det->fam.grid == 8) {
+    if (!q.cut && (compact_search(policy->params) || q.cell < NAPA_SMALL_CELL_PX) && eight_cell(&det->fam)) {
         vec2 prior[4], sample[4], measured[4];
         for (int k = 0; k < 4; k++) prior[k] = (vec2){result->corners[2*k], result->corners[2*k+1]};
         int oblique = 0;
@@ -14821,18 +14827,18 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
         /* Rim measurements assume linear light: with a camera gamma that is
          * the linearized view only. */
         const int linear_light = !det->has_camera_gamma || rview == &lin_view;
-        const int bent = policy->params->min_tag_px < 16 && lens_bends(rview, prior);
-        const int raster_eligible = policy->params->min_tag_px >= 16 ||
+        const int bent = compact_search(policy->params) && lens_bends(rview, prior);
+        const int raster_eligible = !compact_search(policy->params) ||
             (!bent && linear_light && warp_x * warp_x + warp_y * warp_y > 0.25);
         int raster = raster_eligible && q.cell < NAPA_SMALL_CELL_PX && !outside &&
                      compact_raster_quad(rview, prior, measured, q.final_lv.black, q.final_lv.white);
-        const int compact = policy->params->min_tag_px < 16 && tiny_sampling_quad(prior, sample, &oblique, 0, 0);
+        const int compact = compact_search(policy->params) && tiny_sampling_quad(prior, sample, &oblique, 0, 0);
         /* Wider cells already have resolved crossings on the linearized
          * image. A clipped corner alone does not call for the compact fit. */
         const int clipped_compact = outside == 1 && (rview != &lin_view || compact);
         const int native = !raster && compact && !oblique && !outside && !bent && linear_light &&
             native_compact_corners(rview, prior, q.d.hamming > 0, policy->params->min_contrast, measured);
-        if (raster || native || (policy->params->min_tag_px < 16 && ((compact && oblique) || clipped_compact) &&
+        if (raster || native || (compact_search(policy->params) && ((compact && oblique) || clipped_compact) &&
             measured_tiny_rim(rview, prior, measured, 1))) {
             for (int k = 0; k < 4; k++) {
                 result->corners[2*k] = measured[k].x;
@@ -14993,7 +14999,7 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
     det->level_half = !shadow && base == 2 && level->s == base;
     det->contour_width = 0;
     if (det->level_half && !sampling->boxed && !view.invert && !config->shaped &&
-        pw == view.w && ph == view.h && !config->offx && !config->offy && det->fam.width == 8 && det->fam.grid == 8 && det->fam.cells == 8) {
+        pw == view.w && ph == view.h && !config->offx && !config->offy && eight_cell(&det->fam)) {
         det->contour_bit_stride = split ? 0 : (level->lw + 63) / 64 + 1;
         /* Split labelling stores inline runs and leaves the paired-row bitmap
          * idle. Its bytes hold the split contours' half-tile thresholds. */
@@ -15401,7 +15407,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         int big = bw > bh ? bw : bh, small = bw < bh ? bw : bh;
         /* At native resolution the short dimension can still carry one sample
          * per cell when the long side is well outside this scale band. */
-        int slender = config->params->min_tag_px < 16 && W == 8 && s == 1 && !shadow &&
+        int slender = compact_search(config->params) && eight_cell(&det->fam) && s == 1 && !shadow &&
                       small >= W - 2 && big >= 2 * small;
         int outside_band = slender ? (big > max_size && small > hi) || big > 16 * small
                                    : !ordinary_box_in_band(small, big, min_size, max_size);
@@ -15422,7 +15428,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         c->count = 0;
         c->has_extrema = 0;
         c->work.rows.aspect = 0;
-        if (config->params->min_tag_px < 16 && W == 8 && !shadow && big >= NAPA_SLENDER_ASPECT * small) {
+        if (compact_search(config->params) && eight_cell(&det->fam) && !shadow && big >= NAPA_SLENDER_ASPECT * small) {
             /* A truncated box cannot measure the tag's aspect. Keep the
              * directions for the least elongated qualifying outline at an edge. */
             int interior = t_minx > 0 && t_miny > 0 && t_maxx < level->lw - 1 && t_maxy < level->lh - 1;
@@ -15573,7 +15579,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
         (policy->bit_limit >= 0 || params->max_hamming >= det->fam.recommended_hamming);
     const int lookahead = !internal && !policy->piece && !policy->shadow && policy->bit_limit < 0 &&
         ordinary < det->fam.recommended_hamming && fabs(signed_area(probe)) >= 4.0 * W * W &&
-        (params->min_tag_px >= 16 || (!det->has_camera_gamma && !lens_bends(view, probe)));
+        (!compact_search(params) || (!det->has_camera_gamma && !lens_bends(view, probe)));
     const sampled_allowance rough_allowance = internal ? SAMPLE_INTERNAL_ROUGH : SAMPLE_CALLER_LIMIT;
     candidate_fit reserve;
     /* Preserve the ordinary geometry selection before considering a provisional rough fit. */
@@ -15693,7 +15699,7 @@ static int decode_and_refine(napa_detector *det, const image_view *view, const d
         ? policy->decode_params->max_hamming : det->fam.soft_hamming;
     if (out->refined == REFINE_ACCEPTED && policy->bit_limit < 0 && !policy->piece && !policy->shadow &&
         fit->early.hamming > ordinary + 2 && !fit->lv.all_border_dark &&
-        policy->params->min_tag_px >= 16 && policy->decode_params->max_hamming < det->fam.recommended_hamming &&
+        !compact_search(policy->params) && policy->decode_params->max_hamming < det->fam.recommended_hamming &&
         (out->d.hamming > policy->decode_params->max_hamming || out->d.id != fit->early.id))
         out->refined = REFINE_DECODE_FAILED;
     out->confirmed_one_bit = out->refined == REFINE_ACCEPTED &&
@@ -15742,8 +15748,8 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
         }
     } else {
         first_fit = fit_initial_memo(config->fits, &view, rough, fit.fine, s, smax,
-            params->min_contrast, &fit.edge_w, cells, &fit.frame_sides, params->min_tag_px < 16 && cells == 8,
-            base >= 3 && cells == 8 && !piece && !shadow);
+            params->min_contrast, &fit.edge_w, cells, &fit.frame_sides, compact_search(params) && eight_cell(&det->fam),
+            base >= 3 && eight_cell(&det->fam) && !piece && !shadow);
     }
     if (!first_fit && !piece && !shadow && !extended_shape) {
         int supported_pick[4][2];
@@ -15758,8 +15764,8 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
             if (quiet_zone_passes(&view, supported, 0.5 * s * smax, cells, params->min_contrast, 1, 0)) {
                 fit.edge_w = 0, fit.frame_sides = 0;
                 first_fit = fit_initial_memo(config->fits, &view, supported, fit.fine, s, smax,
-                    params->min_contrast, &fit.edge_w, cells, &fit.frame_sides, params->min_tag_px < 16 && cells == 8,
-                    base >= 3 && cells == 8);
+                    params->min_contrast, &fit.edge_w, cells, &fit.frame_sides, compact_search(params) && eight_cell(&det->fam),
+                    base >= 3 && eight_cell(&det->fam));
                 if (first_fit) memcpy(rough, supported, sizeof supported);
             }
         }
@@ -15796,7 +15802,7 @@ static void decode_shape_ahead(const memo_job *j, napa_detector *wd, const compo
     double best_area, perim_q;
     if (rough_quad_too_full(&wd->fam, comp, pick, &best_area, &perim_q)) return;
     const int extended_shape = whole_is_extended(base, s, last, undersized_whole, comp, bw, bh, best_area);
-    if (extended_shape && extended_shape_rejected(comp, pick, best_area, perim_q, config->params->min_tag_px < 16 && wd->fam.width == 8)) return;
+    if (extended_shape && extended_shape_rejected(comp, pick, best_area, perim_q, compact_search(config->params) && eight_cell(&wd->fam))) return;
     napa_params strict_border;
     const napa_params *decode_params = candidate_decode_params(wd, config->params, extended_shape, undersized_whole,
                                                                &strict_border);
@@ -16104,7 +16110,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
          * proposals use quad-relative fill and compactness; pieces use box-relative area. */
         int low_box_fill = !piece_ready && best_area < 0.3 * bw * bh;
         extended_shape = !piece && whole_is_extended(base, s, last, undersized_whole, self, bw, bh, best_area);
-        if ((piece && low_box_fill) || (extended_shape && extended_shape_rejected(self, pick, best_area, perim_q, params->min_tag_px < 16 && det->fam.width == 8))) {
+        if ((piece && low_box_fill) || (extended_shape && extended_shape_rejected(self, pick, best_area, perim_q, compact_search(params) && eight_cell(&det->fam)))) {
             *candidate_fate = CANDIDATE_ROUGH_REJECTED;
             continue;
         }
