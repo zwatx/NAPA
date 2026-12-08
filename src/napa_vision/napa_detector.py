@@ -20,8 +20,8 @@ _LIBRARY_ENV = "NAPA_CORE_LIBRARY"
 _LIBRARY_PATTERNS = ("_napa_core*.so", "_napa_core*.pyd")
 _MAX_STRIDE = (1 << 31) - 1  # native row strides are signed C ints
 # Copies of the C core's constants. tests/test_native_constants.py compares them with the C definitions.
-_MAX_SIDE = 30000  # napa_core.c NAPA_MAX_SIDE
-_MAX_THREADS = 16  # napa_core.c NAPA_MAX_THREADS
+_MAX_SIDE = 30000  # napa_core.h NAPA_MAX_SIDE
+_MAX_THREADS = 16  # napa_core.h NAPA_MAX_THREADS
 _BORDER_CELLS = 28  # napa_core.h NAPA_BORDER_CELLS
 _TAG_SHAPES = {"tall": 1, "wide": 2}  # napa_core.h NAPA_TAG_SHAPE_*
 _OPTION_SOFT_DECODE = 1  # napa_core.h NAPA_OPTION_*
