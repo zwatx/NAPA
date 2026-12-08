@@ -32,4 +32,5 @@ benchmarks/notes/
 !README.md
 !benchmarks/README.md
 !docs/*.md
+!examples/README.md
 !benchmarks/results/**/*.md
