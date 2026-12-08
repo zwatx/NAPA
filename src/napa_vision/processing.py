@@ -102,15 +102,15 @@ class _ShutterCorrector:
     def correct(
         self, observations: list[FiducialImageObservation], timestamp: float, height: int, width: int
     ) -> tuple[list[FiducialImageObservation], tuple[int, ...]]:
-        """Return the observations with corrected corners, and the IDs of those with no usable velocity."""
+        """Return the observations with corrected corners, and the positions of those with no usable velocity."""
 
         lines = height if self._axis == 1 else width
         corrected, uncorrected = [], []
         velocities = self.velocities(observations, timestamp)
-        for observation, velocity in zip(observations, velocities, strict=True):
+        for index, (observation, velocity) in enumerate(zip(observations, velocities, strict=True)):
             if velocity is None:
                 corrected.append(observation)
-                uncorrected.append(observation.tag_id)
+                uncorrected.append(index)
                 continue
             corners = _unsheared(
                 np.asarray(observation.corners, dtype=np.float64),
@@ -461,10 +461,11 @@ class VisionProcessor:
         )
         if self._camera is not None and self.tag_size_m is not None:
             solving = observations
+            uncorrected: set[int] = set()
             if self._shutter is not None:
-                solving, result.uncorrected_tag_ids = self._shutter.correct(
-                    observations, timestamp, image.shape[0], image.shape[1]
-                )
+                solving, skipped = self._shutter.correct(observations, timestamp, image.shape[0], image.shape[1])
+                result.uncorrected_tag_ids = tuple(observations[index].tag_id for index in skipped)
+                uncorrected = set(skipped)
             solved_observations = []
             singles = self._single_solver.solve_many(solving, self._camera, self.tag_size_m)
             for observation, single in zip(solving, singles, strict=True):
@@ -475,11 +476,14 @@ class VisionProcessor:
                 solved_observations, self._camera, result.single_tag_poses
             )
             joining, joined_singles = solving, result.single_tag_poses
-            if result.uncorrected_tag_ids and len(result.uncorrected_tag_ids) < len(solving):
+            if uncorrected and any(
+                index not in uncorrected and observation.tag_id in self.tag_layout
+                for index, observation in enumerate(solving)
+            ):
                 # An uncorrected tag describes a different instant from the corrected ones, so it would bend their pose.
-                skip = set(result.uncorrected_tag_ids)
-                joining = [observation for observation in solving if observation.tag_id not in skip]
-                joined_singles = [single for single in result.single_tag_poses if single.tag_id not in skip]
+                kept = [index for index in range(len(solving)) if index not in uncorrected]
+                joining = [solving[index] for index in kept]
+                joined_singles = [singles[index] for index in kept if singles[index] is not None]
             result.camera_pose = self._camera_solver.solve(
                 joining, joined_singles, self._camera, self.tag_size_m, self.tag_layout
             )
