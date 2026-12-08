@@ -6,7 +6,7 @@ import pytest
 
 from napa_vision import NapaDetector
 from napa_vision import tags as tag_art
-from tests.test_napa_detector import _scene
+from tests._helpers import scene, worst_corner_error
 
 
 @pytest.mark.parametrize(
@@ -46,14 +46,13 @@ def test_radially_warped_tag_corners(minimum: int, recovery: bool, radial: float
         detector.close()
     assert [observation.tag_id for observation in observations] == [tag_id]
     # Compare physical vertices independently of the artwork's canonical starting corner.
-    error = min(
-        np.linalg.norm(observations[0].corners - np.roll(expected, shift, axis=0), axis=1).max() for shift in range(4)
-    )
-    assert error < (0.02 if radial == 0 else 0.5)  # measured 0.0033 px (0.0) and 0.254 px (0.2)
+    assert worst_corner_error(observations[0].corners, expected) < (
+        0.02 if radial == 0 else 0.5
+    )  # measured 0.0033 px (0.0) and 0.254 px (0.2)
 
 
 def _warped(side: int, angle: float, k: float) -> tuple[np.ndarray, np.ndarray]:
-    image, corners = _scene(42, side, angle_deg=angle)
+    image, corners = scene(42, side, angle_deg=angle)
     height, width = image.shape[:2]
     center, scale = np.array([width / 2, height / 2]), max(width, height) / 2
     ys, xs = np.mgrid[0:height, 0:width].astype(np.float32)
@@ -99,10 +98,7 @@ def test_bowed_gamma_tag_corners_follow_their_edges(angle: float, k: float, limi
     finally:
         detector.close()
     assert [observation.tag_id for observation in observations] == [42]
-    error = min(
-        np.linalg.norm(observations[0].corners - np.roll(expected, shift, axis=0), axis=1).max() for shift in range(4)
-    )
-    assert error < limit
+    assert worst_corner_error(observations[0].corners, expected) < limit
 
 
 def _frame_corners(rng: np.random.Generator, side: int, overhang: float, edge: int) -> np.ndarray:
@@ -156,10 +152,7 @@ def test_straight_tags_cut_by_the_frame_do_not_extrapolate_a_curve(side: int, ov
             image, expected = _crossing_frame(rng, side, overhang, trial % 4)
             found = [observation for observation in detector.detect(image) if observation.tag_id == 57]
             assert len(found) == 1, (side, overhang, trial)
-            errors = min(
-                np.linalg.norm(found[0].corners - np.roll(expected, shift, axis=0), axis=1).max() for shift in range(4)
-            )
-            worst = max(worst, float(errors))
+            worst = max(worst, worst_corner_error(found[0].corners, expected))
     finally:
         detector.close()
     assert worst < limit
@@ -178,10 +171,7 @@ def test_small_straight_tags_at_the_frame_take_no_lens_from_noise(noise: float) 
             image, expected = _crossing_frame(rng, rng.uniform(24, 40), -1.0, trial % 4, noise)
             found = [observation for observation in detector.detect(image) if observation.tag_id == 57]
             assert len(found) == 1, (noise, trial)
-            errors = min(
-                np.linalg.norm(found[0].corners - np.roll(expected, shift, axis=0), axis=1).max() for shift in range(4)
-            )
-            worst = max(worst, float(errors))
+            worst = max(worst, worst_corner_error(found[0].corners, expected))
     finally:
         detector.close()
     assert worst < 0.5
@@ -198,10 +188,7 @@ def test_straight_tag_nearly_parallel_to_frame_keeps_its_corners() -> None:
     finally:
         detector.close()
     assert [observation.tag_id for observation in observations] == [tag_id]
-    error = min(
-        np.linalg.norm(observations[0].corners - np.roll(expected, shift, axis=0), axis=1).max() for shift in range(4)
-    )
-    assert error < 0.1
+    assert worst_corner_error(observations[0].corners, expected) < 0.1
 
 
 def _bowed_crossing_frame(
@@ -251,12 +238,7 @@ def test_a_side_cut_by_the_frame_takes_its_bow_from_the_others() -> None:
             image, expected = _bowed_crossing_frame(rng, 128, 2.0, trial % 4, 0.1)
             found = [observation for observation in detector.detect(image) if observation.tag_id == 57]
             if found:
-                errors.append(
-                    min(
-                        np.linalg.norm(found[0].corners - np.roll(expected, shift, axis=0), axis=1).max()
-                        for shift in range(4)
-                    )
-                )
+                errors.append(worst_corner_error(found[0].corners, expected))
     finally:
         detector.close()
     assert len(errors) == 16
@@ -285,10 +267,9 @@ def test_lens_distorted_tag_cut_by_frame_keeps_subpixel_corners(fixture_name: st
     finally:
         detector.close()
     assert [observation.tag_id for observation in observations] == [57]
-    error = min(
-        np.linalg.norm(observations[0].corners - np.roll(expected, shift, axis=0), axis=1).max() for shift in range(4)
-    )
-    assert error < limit  # measured 0.017-0.066 px (pincushion) and 0.339 px (barrel)
+    assert (
+        worst_corner_error(observations[0].corners, expected) < limit
+    )  # measured 0.017-0.066 px (pincushion) and 0.339 px (barrel)
 
 
 def test_large_uncalibrated_tag_with_bowed_sides() -> None:

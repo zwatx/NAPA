@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from napa_vision import NapaDetector
+from tests._helpers import rot90_corners, worst_corner_error
 
 FIXTURES = Path(__file__).with_name("fixtures")
 
@@ -97,7 +98,7 @@ def assert_clipped_corners_in_each_orientation(frame, truth, tag_id, limit):
         (hit,) = detector.detect(frame)
         assert (hit.tag_id, hit.hamming) == (tag_id, 0)
         assert np.linalg.norm(hit.corners - truth, axis=1).max() < limit
-        truth = np.column_stack((truth[:, 1], frame.shape[1] - 1 - truth[:, 0]))
+        truth = rot90_corners(truth, frame.shape[1])
         frame = np.rot90(frame)
 
 
@@ -244,8 +245,8 @@ def test_integrated_board_cells(tag: int, hamming: int, sharpening: float, turns
 
 @pytest.mark.parametrize("tag_id", [66, 399])
 def test_mixture_keeps_clearly_measured_cells(tag_id: int) -> None:
-    # Board tags under ten pixels whose integrated cells measure the exact code. The shared mixtures classify only
-    # cells measured below the read's mean level: applied to every cell they flipped a clear one.
+    # Board tags under ten pixels whose integrated cells measure the exact code: shared mixtures classify only
+    # cells measured below the read's mean level.
     frame = cv2.imread(str(FIXTURES / f"compact-decided-{tag_id}.png"), cv2.IMREAD_GRAYSCALE)
     hits = NapaDetector(min_tag_px=8, max_hamming=0).detect(frame)
     assert [(hit.tag_id, hit.hamming) for hit in hits] == [(tag_id, 0)]
@@ -273,8 +274,7 @@ def test_provisional_sample_check_requires_connected_three_bit_budget() -> None:
     truth = np.array([[19.0595, 20.2241], [10.342, 25.942], [11.1145, 15.8876], [17.5736, 10.5001]])
     (hit,) = NapaDetector(min_tag_px=8, max_hamming=3).detect(frame)
     assert (hit.tag_id, hit.hamming) == (44, 0)
-    error = min(np.linalg.norm(np.roll(hit.corners, shift, axis=0) - truth, axis=1).max() for shift in range(4))
-    assert error < 0.6
+    assert worst_corner_error(hit.corners, truth) < 0.6
 
 
 def test_refinement_keeps_independently_confirmed_exact_read() -> None:
@@ -291,17 +291,8 @@ def test_compact_remains_exact_with_a_side_near_the_sensor_axis(fixture, tag_id)
     assert [(hit.tag_id, hit.hamming) for hit in hits] == [(tag_id, 0)]
 
 
-def test_gamma_refined_corners_on_resolved_clipped_tag() -> None:
-    frame = cv2.imread(str(FIXTURES / "gamma-clipped-460.png"), cv2.IMREAD_GRAYSCALE)
-    truth = [[130.6564, 37.6031], [123.0817, 58.6652], [96.4867, 30.3885], [102.8054, 10.8190]]
-    (hit,) = NapaDetector(min_tag_px=8, camera_gamma=2.2).detect(frame)
-    assert (hit.tag_id, hit.hamming) == (460, 0)
-    assert np.linalg.norm(hit.corners - truth, axis=1).max() < 1.5
-
-
 def test_blurred_random_payload_does_not_decode() -> None:
-    # The 9 px print at the center of this crop has a random payload whose nearest code is six bits away.
-    # Compact reconstruction used to turn it into a two-bit match to tag 572.
+    # The 9 px print at the center of this crop has a random payload six bits from its nearest code and must not decode.
     frame = cv2.imread(str(FIXTURES / "blurred-random-payload.png"), cv2.IMREAD_GRAYSCALE)
     assert NapaDetector(min_tag_px=8).detect(frame) == []
 

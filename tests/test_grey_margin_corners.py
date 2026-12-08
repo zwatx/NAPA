@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from napa_vision import NapaDetector
+from tests._helpers import worst_corner_error
 
 
 @pytest.mark.parametrize("seed", [32, 69, 241, 324, 379, 470, 800])
@@ -26,9 +27,7 @@ def test_grey_margin_side_ends(seed: int, options: dict) -> None:
     finally:
         detector.close()
     assert [observation.tag_id for observation in observations] == [tag_id]
-    corners = observations[0].corners
-    error = min(np.linalg.norm(np.roll(corners, shift, axis=0) - expected, axis=1).max() for shift in range(4))
-    assert error < 0.45  # measured 0.040-0.228 px across all 7 seeds
+    assert worst_corner_error(observations[0].corners, expected) < 0.45  # measured 0.040-0.228 px across all 7 seeds
 
 
 def test_steep_trapezoid_projection_is_bounded() -> None:
@@ -54,5 +53,4 @@ def test_steep_trapezoid_projection_is_bounded() -> None:
     assert [obs.tag_id for obs in observations] == [3]
     corners = observations[0].corners
     assert np.all(np.isfinite(corners))
-    error = min(np.linalg.norm(np.roll(corners, shift, axis=0) - dst, axis=1).max() for shift in range(4))
-    assert error < 0.6  # measured 0.278 px
+    assert worst_corner_error(corners, dst) < 0.6  # measured 0.278 px

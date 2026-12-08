@@ -10,7 +10,7 @@ import pytest
 from napa_vision import NapaDetector
 from napa_vision import tags as tag_art
 from napa_vision.napa_detector import _Detection, _library, _Params
-from tests.test_napa_detector import _scene
+from tests._helpers import scene as _scene
 
 RECOVERY = {"min_tag_px": 16, "split_touching": True, "recover_shadows": True}
 
