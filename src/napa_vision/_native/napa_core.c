@@ -887,7 +887,8 @@ static int init_layout(family_layout *L, const napa_family *f, int8_t perm[64]) 
         hi = f->x[k] > hi ? f->x[k] : hi, hi = f->y[k] > hi ? f->y[k] : hi;
     }
     L->outer = -lo, L->grid = hi - lo + 1;
-    if (L->outer != hi - (f->width - 1) || L->grid > 16 || f->nbits > 64) return -1; /* asymmetric, or over 16 cells or 64 bits */
+    /* Asymmetric, or over 16 cells or 64 bits. */
+    if (L->outer != hi - (f->width - 1) || L->grid > 16 || f->nbits > 64) return -1;
     for (int i = 0; i < L->grid + 2; i++)
         L->cell_center[i] = (i - L->outer - 0.5) / L->cells;
     for (int k = 0; k < f->nbits; k++) {
@@ -6617,7 +6618,7 @@ static NAPA_FORCE_INLINE int side_ends_broken(const double *px, const double *py
 /* fit_sides_impl's choice, on the initial fit, between a side's line (*lx, *ly) along (*dx, *dy) and the line its
  * profiles give with squared weights; the squared-weight line replaces it when it fits the strong profiles better.
  * (px0[i], py0[i]) is profile i's edge and wt0[i] its weight, whi the largest; (ex, ey) is the seed side's direction.
- * A profile is high at 0.5 of whi, and an outlier within 1 + 0.1 * reach px of the ordinary line is near. */
+ * A profile is high at 0.5 of whi, and an outlier within 1 + 0.1 * reach px of the squared-weight line is near. */
 static NAPA_FORCE_INLINE void prefer_strong_line(const double *px0, const double *py0, const double *wt0, int good,
                                                  double whi, double reach, double r_out, double r_in, double len,
                                                  double ex, double ey, int unequal_strength, double *lx, double *ly,
@@ -7316,8 +7317,9 @@ static int fit_initial_sides(const image_view *im, const vec2 in[4], vec2 out[4]
 
 /* fit_sides with the alternatives the final fit weighs. est_lens / est_ok: near the frame and without a calibrated
  * lens, the corners a radial lens estimated from the tag's own bowed sides would give (shared_lens_quad), and whether
- * one was found; a non-NULL est_lens needs est_ok and curved too. Ordinary tags keep centred compile-time NULL so its stack arrays stay off the hot pass; small and
- * undersized tags call fit_sides_alternate_centred to also capture each profile's pre-crossing centre-of-mass sides. */
+ * one was found; a non-NULL est_lens needs est_ok and curved too. Ordinary tags keep centred compile-time NULL so its
+ * stack arrays stay off the hot pass; small and undersized tags call fit_sides_alternate_centred to also capture each
+ * profile's pre-crossing centre-of-mass sides. */
 static int fit_sides_alternate(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in,
                                int min_edge, int max_points, double *edge_width, edge_levels *levels, double cells,
                                vec2 alternate[4], vec2 curved[4], vec2 est_lens[4], int *est_ok, double *width_ratio,
@@ -11159,8 +11161,9 @@ static void gather_rest(void *arg, int k, int worker) {
     for (int y = k * GATHER_ROWS; y < y1; y++) {
         uint8_t *row = job->det->level + (size_t)y * job->lw;
 #if defined(NAPA_LINUX_AARCH64) && defined(NAPA_NEON64)
-        /* Stream wide frames (source width times level rows of at least 500000, about a 1 MP frame) with the
-         * next row prefetched. gather2 reads 2 * lw source samples, so only rows with lw <= width / 2. */
+        /* Stream wide frames (source width times level rows of at least 500000, about a 1 MP frame), prefetching
+         * the level row two ahead, or three when that one is a floor row. gather2 reads 2 * lw source samples, so
+         * only rows with lw <= width / 2. */
         if ((y & 7) && job->s == 2 && (size_t)job->width * (size_t)job->lh >= 500000 && job->lw <= job->width / 2) {
             const int nxt = ((y + 2) & 7) ? y + 2 : y + 3;
             const uint8_t *src = job->img + (size_t)y * 2 * job->stride;
@@ -11464,7 +11467,8 @@ static int tone_prepare(napa_detector *det) {
 /* Whether one side shows a whole edge: a dark border, its white ring, and a rising step between them, all in frame.
  * Tags on boards, with no white ring, and tags at the frame's edge stop here. */
 static int tone_side_visible(const image_view *view, vec2 a, vec2 b, vec2 center, double *cell, double *nx, double *ny, double *tx, double *ty) {
-    /* At most floor(2 * TONE_BAND_CELLS * 8) + 1 = 21 offsets: c / 8 apart, or 0.25 apart when c < 2; at least 11, as c >= 1. */
+    /* At most floor(2 * TONE_BAND_CELLS * 8) + 1 = 21 offsets: c / 8 apart, or 0.25 apart when c < 2; at least 11,
+     * as c >= 1. */
     enum { MAX_OFFSETS = 21, VISIBLE_ROWS = 8 };
     const double length = vec_length(b.x - a.x, b.y - a.y);
     if (length < 8) return 0;
@@ -11945,7 +11949,8 @@ static int dark_path_to_edge(const uint8_t *seed, int step, int length, int flip
     return 1;
 }
 
-#define NAPA_REGROW_MAX_PX 28.0 /* the largest candidate regrown, in pixels: bigger tags keep their border at the finest level */
+/* The largest candidate regrown, in pixels: bigger tags keep their border at the finest level. */
+#define NAPA_REGROW_MAX_PX 28.0
 #define NAPA_REGROW_WINDOW 128  /* the largest window side */
 /* Regrowths a pass may make. A frame needs a few to a few dozen; a 4K frame of tiny unreadable shapes can raise
  * thousands, at a few microseconds each, and the budget keeps that from multiplying its time. */
@@ -14421,7 +14426,7 @@ static vec2 rim_position(const clipped_rim *rim, int axis, double line, double a
  * perpendicular. Keep the nearest native level crossing with the expected
  * polarity and a gradient consistent with the direction of this segment.
  * Limits: segments 1.5-256 px long on tags 3-300 px across (scale); a search half-width of scale / 15 px (about half
- * a cell), 2 to CLIP_REACH; at most 25 rows or columns per segment; gradients above 3 grey levels; a gradient
+ * a cell), 2 to CLIP_REACH; at most 24 rows or columns per segment; gradients above 3 grey levels; a gradient
  * direction within 0.55 (slope) of the segment's, its weight falling to 0 there. */
 static void collect_rim_segment(clipped_rim *rim, int axis, double line, double from, double to, int light_before) {
     const image_view *view = rim->view;
@@ -14546,8 +14551,8 @@ static void rim_direction_prior(const clipped_rim *rim, int axis, double prior[2
     }
 }
 
-/* Needs 12 crossings. Passes 1-3 down-weight crossings whose residual exceeds 0.80, 0.48 and then 0.30 px; a measured
- * corner must stay within half the rim radius of its seed. */
+/* Needs 12 crossings. Five passes: the four after the first down-weight crossings whose residual exceeds 0.80, 0.48,
+ * 0.30 and 0.30 px. A measured corner must stay within half the rim radius of its seed. */
 static int fit_rim_crossings(const clipped_rim *rim, const vec2 seed[4], vec2 measured[4]) {
     if (rim->count < 12) return 0;
     double prior[2][2] = {{0}}, coeff[8] = {0};
@@ -15476,8 +15481,8 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
      * tilted by t looks about 1 / cos(t) times longer than it is wide, more with perspective: an 8:1
      * box admits tilts to about 80 degrees. Clean tags stay readable past 75 degrees whenever their
      * narrow side is still min_tag_px or more, and decoding rejects thin blobs that aren't tags. Only the finest
-     * grid tries smaller wholes (from 5/8 of the band's lower edge); coarser bands already overlap the finer levels'
-     * candidates. */
+     * grid tries smaller wholes (from 5/8 of a sample per cell, where the band starts at 7/8); coarser bands already
+     * overlap the finer levels' candidates. */
     int min_size = base > 1 && s == base ? (5 * W + 4) / 8 : lo;
     /* Size bands overlap so a tilted tag falls in at least one. */
     int max_size = level->last ? 1 << 30 : hi;
@@ -15651,7 +15656,7 @@ static int regrow_and_fit(napa_detector *det, const image_view *view, const napa
                              det->fam.cells, NULL, 0, 0);
 }
 
-/* The bit errors an ordinary read may carry: the caller's limit, or the family's soft-decision limit if higher. */
+/* The bit errors a preliminary read may carry: the caller's limit, or the family's soft-decision limit if higher. */
 static int ordinary_limit(const napa_detector *det, const napa_params *decode_params) {
     return decode_params->max_hamming > det->fam.soft_hamming ? decode_params->max_hamming : det->fam.soft_hamming;
 }
