@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import zlib
 
 import cv2
@@ -66,6 +67,12 @@ def test_svg_prints_the_black_square_at_the_requested_size() -> None:
     assert 'height="110.0000mm"' in labelled and "ID 7" in labelled
     with pytest.raises(ValueError, match="size_mm must be a positive number"):
         tag_svg(7, size_mm=0)
+
+
+@pytest.mark.parametrize("size_mm", [0.0, math.nan, math.inf, True, np.bool_(True), "80"])
+def test_svg_rejects_an_invalid_size(size_mm: float) -> None:
+    with pytest.raises(ValueError, match="size_mm"):
+        tag_svg(0, size_mm=size_mm)
 
 
 def test_png_round_trips() -> None:

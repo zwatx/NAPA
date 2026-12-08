@@ -387,6 +387,14 @@ def test_a_minimum_at_the_end_of_the_search_is_not_an_answer() -> None:
     assert estimate.rolling_shutter is None and estimate.readout_s is None
 
 
+@pytest.mark.parametrize("size", [0.0, -SIZE, float("nan"), True])
+@pytest.mark.parametrize("with_layout", [False, True])
+def test_readout_estimation_rejects_an_invalid_tag_size(size: float, with_layout: bool) -> None:
+    layout = _wall(3, 3) if with_layout else None
+    with pytest.raises(ValueError, match="tag_size_m"):
+        estimate_rolling_shutter([], calibration=CALIBRATION, tag_size_m=size, tag_layout=layout)
+
+
 def test_too_few_sightings_say_nothing() -> None:
     assert _estimate("top_to_bottom", 0.015, 2.0, 0.0, min_sightings=1000).readout_s is None
     with pytest.raises(ValueError, match="min_sightings"):

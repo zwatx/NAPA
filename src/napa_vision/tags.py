@@ -7,6 +7,7 @@ import struct
 import zlib
 from dataclasses import dataclass
 from functools import cache
+from numbers import Real
 
 import numpy as np
 
@@ -136,7 +137,7 @@ def tag_svg(
     ``label`` adds the family, ID, and size in small grey text below the tag, outside its quiet zone.
     """
 
-    if not np.isfinite(size_mm) or size_mm <= 0:
+    if isinstance(size_mm, bool) or not isinstance(size_mm, Real) or not np.isfinite(size_mm) or size_mm <= 0:
         raise ValueError("size_mm must be a positive number")
     cells = tag_cells(tag_id, family=family, quiet_zone_cells=quiet_zone_cells)
     side = cells.shape[0]

@@ -29,6 +29,7 @@ from .covariance import (
 )
 from .geometry import (
     WPILIB_TO_OPENCV_ROTATION,
+    _check_tag_size,
     invert_transform,
     opencv_pose_to_wpilib_transform,
     opencv_translation_to_wpilib,
@@ -295,9 +296,9 @@ class SingleTagPoseSolver:
         Covariances are deferred: the first one read computes every tag's in one batch.
         """
 
+        object_points = tag_object_points(tag_size_m)
         if not observations:
             return []
-        object_points = tag_object_points(tag_size_m)
         solved = [self._ippe_solutions(observation, camera, object_points) for observation in observations]
         covariances = _SingleTagCovariances(
             [[(np.array(rvec), np.array(tvec)) for rvec, tvec, _ in solutions] for solutions in solved],
@@ -376,12 +377,22 @@ class CameraPoseSolver:
         ransac_iterations: int = 100,
         corner_noise_px: float = DEFAULT_CORNER_NOISE_PX,
     ) -> None:
-        if not np.isfinite(max_reprojection_error_px) or max_reprojection_error_px <= 0.0:
+        if (
+            isinstance(max_reprojection_error_px, bool)
+            or not isinstance(max_reprojection_error_px, Real)
+            or not np.isfinite(max_reprojection_error_px)
+            or max_reprojection_error_px <= 0.0
+        ):
             raise ValueError("max_reprojection_error_px must be finite and greater than zero")
         tag_limit = (
             max_reprojection_error_px if max_tag_reprojection_error_px is None else max_tag_reprojection_error_px
         )
-        if not np.isfinite(tag_limit) or tag_limit <= 0.0:
+        if (
+            isinstance(tag_limit, bool)
+            or not isinstance(tag_limit, Real)
+            or not np.isfinite(tag_limit)
+            or tag_limit <= 0.0
+        ):
             raise ValueError("max_tag_reprojection_error_px must be finite and greater than zero")
         if (
             isinstance(max_outlier_iterations, bool)
@@ -408,6 +419,7 @@ class CameraPoseSolver:
         tag_size_m: float,
         tag_layout: dict[int, np.ndarray],
     ) -> CameraPoseObservation | None:
+        _check_tag_size(tag_size_m)
         diagnostics = PoseSolveDiagnostics(attempted_tag_ids=[observation.tag_id for observation in observations])
         self.last_diagnostics = diagnostics
         known: list[FiducialImageObservation] = []

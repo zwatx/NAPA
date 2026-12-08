@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from functools import lru_cache
+from numbers import Real
 
 import numpy as np
 
@@ -97,10 +98,21 @@ def transform_points(transform: np.ndarray, points: np.ndarray) -> np.ndarray:
     return (transform[:3, :3] @ points.T).T + transform[:3, 3]
 
 
-@lru_cache(maxsize=16)
+def _check_tag_size(tag_size_m: float) -> None:
+    if (
+        isinstance(tag_size_m, bool)
+        or not isinstance(tag_size_m, Real)
+        or not math.isfinite(tag_size_m)
+        or tag_size_m <= 0.0
+    ):
+        raise ValueError("tag_size_m must be finite and greater than zero")
+
+
+@lru_cache(maxsize=16, typed=True)  # typed, so True is checked rather than served from the entry for 1.0
 def tag_object_points(tag_size_m: float) -> np.ndarray:
     """Return cached IPPE square corners in OpenCV's tag-local convention."""
 
+    _check_tag_size(tag_size_m)
     half = tag_size_m / 2.0
     points = np.array(
         [
@@ -154,6 +166,7 @@ def tag_field_corners(field_to_tag: np.ndarray, tag_size_m: float) -> np.ndarray
     like the physical artwork also requires remapping destination corners.
     """
 
+    _check_tag_size(tag_size_m)
     half = tag_size_m / 2.0
     local_corners = np.array(
         [

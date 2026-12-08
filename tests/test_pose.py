@@ -260,6 +260,40 @@ def test_single_tag_solver_allows_an_unlimited_seed_search() -> None:
     assert SingleTagPoseSolver(max_reprojection_error_px=math.inf).max_reprojection_error_px == math.inf
 
 
+@pytest.mark.parametrize("name", ["max_reprojection_error_px", "max_tag_reprojection_error_px"])
+@pytest.mark.parametrize("limit", [True, np.bool_(True), "5"])
+def test_camera_pose_solver_rejects_a_non_numeric_error_limit(name: str, limit: object) -> None:
+    with pytest.raises(ValueError, match=name):
+        CameraPoseSolver(**{name: limit})
+
+
+@pytest.mark.parametrize("size", [0.0, -0.1651, math.nan, math.inf, True])
+def test_pose_solvers_reject_an_invalid_tag_size(size: float) -> None:
+    profile = example_profile()
+    corners = project_field_tag(
+        transform_matrix([0.0, 0.0, 1.0], [0.0, 0.0, 0.0]),
+        transform_matrix([2.0, 0.0, 1.0], [0.0, 0.0, math.pi]),
+        profile.tag_size_m,
+        profile.camera.calibration_matrix,
+        profile.camera.distortion_coefficients,
+    )
+    observation = FiducialImageObservation(1, corners)
+    with pytest.raises(ValueError, match="tag_size_m"):
+        SingleTagPoseSolver().solve(observation, profile.camera, size)
+    with pytest.raises(ValueError, match="tag_size_m"):
+        CameraPoseSolver().solve([observation], [], profile.camera, size, {})
+    with pytest.raises(ValueError, match="tag_size_m"):
+        SingleTagPoseSolver().solve_many([], profile.camera, size)
+    with pytest.raises(ValueError, match="tag_size_m"):
+        tag_object_points(size)
+
+
+def test_tag_object_points_checks_true_after_one_is_cached() -> None:
+    tag_object_points(1.0)  # True == 1.0, so an untyped cache would answer True from this entry
+    with pytest.raises(ValueError, match="tag_size_m"):
+        tag_object_points(True)
+
+
 @pytest.mark.parametrize("name", ["max_outlier_iterations", "ransac_iterations"])
 @pytest.mark.parametrize("value", [0.5, 1.0, float("nan"), float("inf"), True])
 def test_camera_pose_solver_requires_integer_iteration_counts(name: str, value: float) -> None:
