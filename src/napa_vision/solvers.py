@@ -168,7 +168,10 @@ def _single_tag_camera_distributions(
     camera: CameraGeometry,
     corner_noise_px: float,
 ) -> Distributions:
-    """The camera's two poses in the field, each covering the other; solutions are inverted exactly before mixing."""
+    """The camera's two poses in the field, each covering the other; solutions are inverted exactly before mixing.
+
+    When only the first solution's covariance is defined, it stands alone, as for a tag's own pose.
+    """
 
     field_to_camera = np.stack(field_to_cameras)
     camera_to_field = _invert_transforms(field_to_camera)
@@ -181,8 +184,11 @@ def _single_tag_camera_distributions(
         corner_noise_px,
         WPILIB_TO_OPENCV_ROTATION,
     )
-    if not valid.all():
+    if not valid[0]:
         return None, None
+    if not valid[1]:
+        covariance = _propagate(_inverse_jacobians(camera_to_field[:1]), covariances[:1])
+        return _mixtures(field_to_camera[None, :1], covariance[None], np.ones((1, 1)))[0], None
     covariances = _propagate(_inverse_jacobians(camera_to_field), covariances)
     ((first, second),) = _pair_mixtures(
         field_to_camera[None], covariances[None], squared_residuals[None], corner_noise_px
