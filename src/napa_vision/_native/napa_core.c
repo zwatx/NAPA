@@ -13880,6 +13880,11 @@ typedef struct {
     int provisional;
 } refine_attempt;
 
+/* With a one-bit limit, a read may change the early ID only when it is exact and the early read was not. */
+static int breaks_one_bit_rule(const decode_policy *p, const napa_detection *d, const napa_detection *early) {
+    return p->bit_limit == 1 && (d->hamming > 0 || early->hamming == 0) && d->id != early->id;
+}
+
 /* Run the coarse-to-fine side refinement and confirming decode on one image view (either the raw frame or a
  * tone-linearized patch) without mutating the caller's fit. */
 static void refine_view_attempt(napa_detector *det, const image_view *rview, const decode_policy *policy,
@@ -13988,8 +13993,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
                                        &fit_in->lv, support,
                                        repair ? SAMPLE_PROVISIONAL_REPAIR : SAMPLE_CALLER_LIMIT, &fit_in->lv.compact);
     if (decoded && (!within_bit_limit(policy, att->q.d.hamming) ||
-                     (policy->bit_limit == 1 && (att->q.d.hamming > 0 || att->fit.early.hamming == 0) &&
-                      att->q.d.id != att->fit.early.id)))
+                    breaks_one_bit_rule(policy, &att->q.d, &att->fit.early)))
         decoded = 0;
     const int pending = decoded && repair && att->q.d.hamming > policy->decode_params->max_hamming;
     if (pending) decoded = 0;
@@ -14042,10 +14046,8 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
         memcpy(rep, centred, sizeof rep);
         int cok = decode_sampled_quad(det, rview, rep, policy->decode_params, 0, &cd, cside, &clv,
                                       &ccode, prior, NULL, support, SAMPLE_CENTRED, &fit_in->lv.compact);
-        if (cok && (!within_bit_limit(policy, cd.hamming) ||
-                    (!undersized && cd.id != att->fit.early.id) ||
-                    (policy->bit_limit == 1 && (cd.hamming > 0 || att->fit.early.hamming == 0) &&
-                     cd.id != att->fit.early.id)))
+        if (cok && (!within_bit_limit(policy, cd.hamming) || (!undersized && cd.id != att->fit.early.id) ||
+                    breaks_one_bit_rule(policy, &cd, &att->fit.early)))
             cok = 0;
         if (cok && (!decoded || cd.hamming < att->q.d.hamming)) {
             att->q.d = cd;
@@ -15557,6 +15559,11 @@ static int regrow_and_fit(napa_detector *det, const image_view *view, const napa
                              det->fam.cells, NULL, 0, 0);
 }
 
+/* The bit errors an ordinary read may carry: the caller's limit, or the family's soft-decision limit if higher. */
+static int ordinary_limit(const napa_detector *det, const napa_params *decode_params) {
+    return decode_params->max_hamming > det->fam.soft_hamming ? decode_params->max_hamming : det->fam.soft_hamming;
+}
+
 static int decode_initial_candidate(napa_detector *det, const image_view *view, const decode_policy *policy,
                                     candidate_fit *fit, const vec2 rough[4], double regrow_extent) {
     const napa_params *params = policy->params, *decode_params = policy->decode_params;
@@ -15566,8 +15573,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
     vec2 probe[4];
     fit->lv.weak_small_border = 0; fit->lv.black = 255; fit->lv.white = 0; fit->lv.has_model = 0; fit->lv.model_pending = 0;
     memcpy(probe, fit->fine, sizeof probe);
-    const int ordinary = decode_params->max_hamming > det->fam.soft_hamming
-        ? decode_params->max_hamming : det->fam.soft_hamming;
+    const int ordinary = ordinary_limit(det, decode_params);
     const int internal = ordinary < det->fam.recommended_hamming &&
         (policy->bit_limit >= 0 || params->max_hamming >= det->fam.recommended_hamming);
     const int lookahead = !internal && !policy->piece && !policy->shadow && policy->bit_limit < 0 &&
@@ -15687,9 +15693,9 @@ static int decode_and_refine(napa_detector *det, const image_view *view, const d
     }
     out->refined = refine_decoded_candidate(det, view, policy, fit, &out->d, &out->view);
     /* A preliminary read past the ordinary limit plus slack was admitted provisionally: only the same ID confirmed
-     * within the requested limit escapes. An ordinary rough read may still resolve to another ID after refinement. */
-    const int ordinary = policy->decode_params->max_hamming > det->fam.soft_hamming
-        ? policy->decode_params->max_hamming : det->fam.soft_hamming;
+     * within the requested limit escapes. An ordinary rough read may still resolve to another ID after refinement.
+     * Compact search confirms such reads in refine_decoded_candidate (chosen.provisional) instead. */
+    const int ordinary = ordinary_limit(det, policy->decode_params);
     if (out->refined == REFINE_ACCEPTED && policy->bit_limit < 0 && !policy->piece && !policy->shadow &&
         fit->early.hamming > ordinary + 2 && !fit->lv.all_border_dark &&
         !compact_search(policy->params) && policy->decode_params->max_hamming < det->fam.recommended_hamming &&
