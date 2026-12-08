@@ -12384,6 +12384,10 @@ static int bowed_crossings(const image_view *view, vec2 a, vec2 b, double nx, do
     return fabs(offset[1] - 0.5 * (offset[0] + offset[2])) > 1.0;
 }
 
+/* Plateau levels at or past these are clipped by the exposure (grey levels). */
+#define NAPA_CLIP_WHITE 250
+#define NAPA_CLIP_BLACK 4
+
 /* The proposal vertices come from dark pixels. On a bowed side their chord
  * can run entirely in the quiet zone before reaching the black border. Widen
  * the first profiles only if all four sides bracket the same two plateaus and
@@ -12401,7 +12405,7 @@ static NAPA_NOINLINE double rough_border_reach(const image_view *view, const vec
         double light = sample_bilinear(view, x - reach * nx, y - reach * ny);
         double dark = sample_bilinear(view, x + reach * nx, y + reach * ny);
         /* Clipped plateaus cannot distinguish coverage from exposure or blur. */
-        if (light >= 250 || dark <= 4 || light - dark < min_contrast) return 0;
+        if (light >= NAPA_CLIP_WHITE || dark <= NAPA_CLIP_BLACK || light - dark < min_contrast) return 0;
         lo_white = fmin(lo_white, light), hi_white = fmax(hi_white, light);
         lo_black = fmin(lo_black, dark), hi_black = fmax(hi_black, dark);
         double mid = (light + dark) * 0.5;
@@ -13452,6 +13456,16 @@ typedef struct {
     double edge_shift, measured_bias, whole_share, bias_estimate, payload_agreement, accepted_border_level, curve_span;
 } border_correction;
 
+/* A side end whose border cells lie more than this of the way from the tag's black to its white reads as quiet zone. */
+#define NAPA_END_WHITE 0.6
+/* Corner sets that differ by less than this (pixels, summed over the four corners' x and y) are the same fit. */
+#define NAPA_MOVED_PX 0.02
+/* Border-bias estimates (pixels) at or past this are not used. */
+#define NAPA_MAX_BORDER_BIAS 1.5
+
+/* Half-width of the window a repaired side is refitted in: 1.25 edge widths, at least 1.5 pixels. */
+static double refit_reach(double edge_w) { return 1.25 * edge_w > 1.5 ? 1.25 * edge_w : 1.5; }
+
 /* Reorders q to wind positively (clockwise with y down), keeping corner 0. */
 static void wind_positive(vec2 q[4]) {
     if (signed_area(q) < 0) { vec2 swap = q[1]; q[1] = q[3]; q[3] = swap; }
@@ -13575,7 +13589,7 @@ static void correct_border_geometry(napa_detector *det, const image_view *rview,
         edge_levels lv = q->lv, final_lv2 = q->final_lv;
         /* The moved side starts tilted (it came from a skewed quad): fit, then refit once re-centred
          * in a window just wide enough for the edge, as the main refinement converges. */
-        double r2 = 1.25 * edge_w > 1.5 ? 1.25 * edge_w : 1.5;
+        double r2 = refit_reach(edge_w);
         vec2 first[4];
         int refit = moved_ok && fit_sides(rview, moved, first, r, r, policy->params->min_contrast, 0, NAPA_FINAL_POINTS, &edge_w, &lv, cells, NULL);
         if (refit && r2 < r) refit = fit_sides(rview, first, fixed, r2, r2, policy->params->min_contrast, 0, NAPA_FINAL_POINTS, &edge_w, &lv, cells, NULL);
@@ -13605,9 +13619,9 @@ static void correct_border_geometry(napa_detector *det, const image_view *rview,
     const border_correction before_c = *c;
     /* Each pass repairs the whitest corner end; a pass that keeps nothing ends the repair. */
     for (int rep = 0; rep < 3 && !q->cut && bad != 15; rep++) {
-        double levels[4][2], end_white = 0.6;
+        double levels[4][2], end_white = NAPA_END_WHITE;
         int corner = -1;
-        /* If every decoded border cell was below the midpoint, no pair of end cells can exceed 0.6. */
+        /* If every decoded border cell was below the midpoint, no pair of end cells can exceed NAPA_END_WHITE. */
         if (q->final_lv.all_border_dark) break;
         if (side_end_levels(&det->fam, rview, q->finer, policy->params->min_contrast, levels))
             for (int k = 0; k < 4; k++)
@@ -13618,11 +13632,11 @@ static void correct_border_geometry(napa_detector *det, const image_view *rview,
         /* Step the corner in square to each side whose end there reads white: one side when only that side pivoted
          * out, both when the corner itself sits out on the margin. */
         int across[2];
-        for (int j = 0; j < 2; j++) across[j] = levels[corner_ends[corner][j][0]][corner_ends[corner][j][1]] > 0.6;
+        for (int j = 0; j < 2; j++) across[j] = levels[corner_ends[corner][j][0]][corner_ends[corner][j][1]] > NAPA_END_WHITE;
         vec2 trial[4];
         memcpy(trial, q->finer, sizeof trial);
         double level = end_white;
-        for (int step = 0; step < 3 && level > 0.6; step++) {
+        for (int step = 0; step < 3 && level > NAPA_END_WHITE; step++) {
             double Hs[9], cu = (corner == 1 || corner == 2) ? 1.0 : 0.0, cv = corner >= 2 ? 1.0 : 0.0;
             for (int j = 0; j < 2; j++) {
                 if (!across[j]) continue;
@@ -13635,7 +13649,7 @@ static void correct_border_geometry(napa_detector *det, const image_view *rview,
             level = corner_end_level(levels, corner, across);
         }
         if (level >= end_white - 0.3) break;
-        const double reach = 1.25 * q->edge_w > 1.5 ? 1.25 * q->edge_w : 1.5;
+        const double reach = refit_reach(q->edge_w);
         vec2 fixed[4];
         napa_detection d2;
         double side2[4], level_after = 0, edge_w = q->edge_w;
@@ -13671,15 +13685,15 @@ static void correct_border_geometry(napa_detector *det, const image_view *rview,
         double disagreement = 0;
         const int samples = border_bias(&det->fam, rview, q->finer, q->final_lv.black, q->final_lv.white, &c->bias_estimate, &disagreement);
         const double delta = c->bias_estimate;
-        const int clipped = q->final_lv.white >= 250 || q->final_lv.black <= 4;
-        const double enough_bias = samples >= 4 && fabs(delta) < 1.5
+        const int clipped = q->final_lv.white >= NAPA_CLIP_WHITE || q->final_lv.black <= NAPA_CLIP_BLACK;
+        const double enough_bias = samples >= 4 && fabs(delta) < NAPA_MAX_BORDER_BIAS
             ? (clipped ? fade(fabs(delta), 0.02 - NAPA_FADE_CLIPPED_BIAS, 0.02 + NAPA_FADE_CLIPPED_BIAS)
                        : fade(delta, 0.1 - NAPA_FADE_BIAS_STEP, 0.1 + NAPA_FADE_BIAS_STEP))
             : 0;
         double share = enough_bias * (1 - fade(disagreement, 1 - NAPA_FADE_AGREEMENT, 1 + NAPA_FADE_AGREEMENT));
         /* Bright clipping can shrink black regions by different amounts on different pixel phases.
          * Independent payload edges can corroborate the outward correction even when the sides disagree. */
-        const int check_clipped_payload = q->final_lv.white >= 250 && q->final_lv.black > 4 && delta > 0 && enough_bias > 0;
+        const int check_clipped_payload = q->final_lv.white >= NAPA_CLIP_WHITE && q->final_lv.black > NAPA_CLIP_BLACK && delta > 0 && enough_bias > 0;
         /* The border also looks narrow when the artwork's border simply is not one cell wide. A real tone bias
          * shows up at the payload's edges by the same amount; keep the correction only as far as they agree. */
         double payload_delta = 0;
@@ -13721,7 +13735,7 @@ static void correct_border_geometry(napa_detector *det, const image_view *rview,
     wind_positive(q->alternative);
     double alternate_move = 0;
     for (int k = 0; k < 4; k++) alternate_move += fabs(q->alternative[k].x - q->finer[k].x) + fabs(q->alternative[k].y - q->finer[k].y);
-    if (!q->cut && alternate_move > 0.02 && q->final_lv.white < 250 && q->final_lv.black > 4) {
+    if (!q->cut && alternate_move > NAPA_MOVED_PX && q->final_lv.white < NAPA_CLIP_WHITE && q->final_lv.black > NAPA_CLIP_BLACK) {
         napa_detection refined;
         double alternative_border[4];
         /* The fits share the same biased edge location, so they share its correction. */
@@ -13774,7 +13788,7 @@ static void select_curve_geometry(napa_detector *det, const image_view *rview, c
     if (!q->cut && q->lens_ok) {
         napa_detection proposal;
         double lens_bias = c->measured_bias;
-        if (lens_bias == 0 && q->final_lv.white < 250 && c->bias_estimate >= NAPA_LOCAL_BIAS_MIN && c->bias_estimate < 1.5) lens_bias = c->bias_estimate;
+        if (lens_bias == 0 && q->final_lv.white < NAPA_CLIP_WHITE && c->bias_estimate >= NAPA_LOCAL_BIAS_MIN && c->bias_estimate < NAPA_MAX_BORDER_BIAS) lens_bias = c->bias_estimate;
         wind_positive(q->lens_quad);
         if (lens_bias != 0) grow_quad(q->lens_quad, lens_bias, q->lens_quad);
         if (decode_quad(det, rview, q->lens_quad, policy->decode_params, 0, &proposal, NULL, NULL, NULL) &&
@@ -13789,7 +13803,7 @@ static void select_curve_geometry(napa_detector *det, const image_view *rview, c
         double curve_move = 0;
         for (int k = 0; k < 4; k++)
             curve_move += fabs(q->curved[k].x - q->finer[k].x) + fabs(q->curved[k].y - q->finer[k].y);
-        if (curve_move > 0.02 && !c->near_frame) {
+        if (curve_move > NAPA_MOVED_PX && !c->near_frame) {
             napa_detection proposal;
             if (c->edge_shift != 0) grow_quad(q->curved, c->edge_shift, q->curved);
             if (decode_quad(det, rview, q->curved, policy->decode_params, 0, &proposal, NULL, NULL, NULL) &&
@@ -13819,10 +13833,10 @@ static int polish_decoded_corners(napa_detector *det, const image_view *rview, c
          * bowed one. A large narrowing still says how far the half level sits from the edge; widening is blur. */
         /* How much each reason to refit applies, from 0 to 1, so a tag near a limit moves part of the way. */
         double straight_weight = 0;
-        if (c->whole_share < 1 && q->final_lv.white < 250 && c->bias_estimate < 1.5) {
+        if (c->whole_share < 1 && q->final_lv.white < NAPA_CLIP_WHITE && c->bias_estimate < NAPA_MAX_BORDER_BIAS) {
             /* An actual narrow border can make the unshifted edges look wrong if the rejected bias
              * is added back here. Carry the payload's evidence into the local refit too. */
-            straight_weight = c->payload_agreement * (1 - c->whole_share) * fade(c->bias_estimate, NAPA_LOCAL_BIAS_MIN - NAPA_FADE_BIAS, NAPA_LOCAL_BIAS_MIN + NAPA_FADE_BIAS) * fade(1.5 - c->bias_estimate, 0, 0.2) *
+            straight_weight = c->payload_agreement * (1 - c->whole_share) * fade(c->bias_estimate, NAPA_LOCAL_BIAS_MIN - NAPA_FADE_BIAS, NAPA_LOCAL_BIAS_MIN + NAPA_FADE_BIAS) * fade(NAPA_MAX_BORDER_BIAS - c->bias_estimate, 0, 0.2) *
                               (1 - fade(q->side_widths_seen[0], NAPA_LOCAL_MAX_WIDTH_RATIO - NAPA_FADE_WIDTH_RATIO, NAPA_LOCAL_MAX_WIDTH_RATIO + NAPA_FADE_WIDTH_RATIO));
             if (straight_weight > 0 && c->measured_bias == 0) c->measured_bias = c->bias_estimate;
         }
