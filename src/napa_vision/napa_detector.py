@@ -265,7 +265,7 @@ class NapaDetector:
     extra tags come after the others, which are unchanged. The default, ``"auto"``, splits only frames where a tag it
     finds has dark squares off its corners, so other frames cost what they do with it off; a board whose tags all
     merge, so that none is found, isn't split. ``True`` splits every frame, finding those boards and tags touching
-    other dark shapes too, for about 15-30% more time on frames without touching tags. ``False`` never splits.
+    other dark shapes too, at a cost on every frame; see the detection guide. ``False`` never splits.
 
     ``recover_shadows=True`` (experimental, off by default) adds a lower-threshold proposal pass for tags whose
     border merges into a dim background, as in shade or against a bright window. Ordinary results stay first,
@@ -281,6 +281,10 @@ class NapaDetector:
     results, which are unchanged, and have ``soft_decoded=True`` and ``hamming=None``. Structured non-tags can pass,
     so treat them as weaker evidence; see the detection guide. It only helps at about ``min_tag_px=16``, apart from
     tags with a flat patch blocking part of the payload, which it can also read at any size.
+
+    ``align_corners=True`` (experimental, tag36h11 only, off by default) moves the corners of blurred tags onto
+    their own picture after decoding. It mainly helps motion blur, costs time on every blurred tag, and has no check
+    on a real camera; see the detection guide.
 
     ``camera_gamma`` (experimental, tag36h11 only, unset by default) is the gamma of a camera that outputs
     gamma-encoded video, such as most USB and sRGB cameras. Corners are then refined in linear light, which removes
@@ -311,10 +315,6 @@ class NapaDetector:
     ``recover_small_tags=True`` (experimental, tag36h11 only, off by default) retries undersized candidates that
     reached a first fit and appends reads with up to two corrected bits. It has no effect below ``max_hamming=2`` and
     can add wrong IDs; see the detection guide.
-
-    ``align_corners=True`` (experimental, tag36h11 only, off by default) moves the corners of blurred tags onto
-    their own picture after decoding. It mainly helps motion blur, costs time on every blurred tag, and has no check
-    on a real camera; see the detection guide.
 
     ``threads`` (1 by default, up to 16) lets one call use that many threads, the caller's included, for lower latency
     on a frame. Results are identical at every count. With several cameras already keeping the cores busy, leave it
