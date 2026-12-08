@@ -60,7 +60,4 @@ def test_recovery_preserves_ordinary_board_prefix(minimum, angle, capacity):
                 after.hamming,
                 after.decision_margin,
             )
-            if shadow:  # recovery may find a tag from a coarser level, shifting its corners slightly
-                np.testing.assert_allclose(before.corners, after.corners, atol=0.1)
-            else:
-                np.testing.assert_array_equal(before.corners, after.corners)
+            np.testing.assert_array_equal(before.corners, after.corners)

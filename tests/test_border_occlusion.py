@@ -43,5 +43,5 @@ def test_a_bar_across_the_border_leaves_the_corners_in_place(level: float) -> No
                         errors.append(min(shifts))
     finally:
         detector.close()
-    assert len(errors) >= 8
-    assert max(errors) < 0.15
+    assert len(errors) == 16
+    assert max(errors) < 0.08  # measured 0.019-0.035 px across bar levels

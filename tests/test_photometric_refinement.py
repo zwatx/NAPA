@@ -28,7 +28,7 @@ def test_blurred_oblique_tag_preserves_camera_pose() -> None:
     finally:
         detector.close()
     assert [o.tag_id for o in observations] == [tag_id]
-    assert np.linalg.norm(observations[0].corners - projected, axis=1).max() < 1.0
+    assert np.linalg.norm(observations[0].corners - projected, axis=1).max() < 0.6  # measured 0.293 px
     singles = SingleTagPoseSolver(max_reprojection_error_px=5.0).solve_many(observations, camera, size)
     result = CameraPoseSolver(max_reprojection_error_px=5.0).solve(
         observations, [s for s in singles if s is not None], camera, size, layout

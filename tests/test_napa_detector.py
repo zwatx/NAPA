@@ -48,7 +48,7 @@ def test_sub_pixel_corners_across_sizes_and_angles(side: int, angle: float) -> N
     image, corners = _scene(42, side, angle_deg=angle)
     observations = NapaDetector().detect(image)
     assert [observation.tag_id for observation in observations] == [42]
-    assert np.abs(observations[0].corners - corners).max() < 0.6
+    assert np.abs(observations[0].corners - corners).max() < 0.25  # measured 0.107 px
 
 
 @pytest.mark.parametrize(("tag_id", "angle", "tolerance"), [(42, 32, 0.5), (83, 0, 0.6)])
@@ -75,7 +75,7 @@ def test_reads_a_sheared_tag_with_a_narrow_border(rotate: bool) -> None:
         frame = np.rot90(frame)
     (observation,) = NapaDetector(min_tag_px=8).detect(frame)
     assert (observation.tag_id, observation.hamming) == (37, 0)
-    np.testing.assert_allclose(observation.corners, corners, atol=0.75)
+    np.testing.assert_allclose(observation.corners, corners, atol=0.35)  # measured 0.177 px
 
 
 def test_accepts_colour_and_strided_frames() -> None:
@@ -613,8 +613,7 @@ def _barrel_lens(shape: tuple[int, ...]) -> tuple[np.ndarray, np.ndarray]:
 
 @pytest.mark.parametrize("edges", ["left", "top", "right", "bottom", "top-left", "bottom-right"])
 @pytest.mark.parametrize("cut", [4, 10])
-@pytest.mark.parametrize("threads", [1, 4])
-def test_measures_tags_whose_border_runs_off_the_frame(edges: str, cut: int, threads: int) -> None:
+def test_measures_tags_whose_border_runs_off_the_frame(edges: str, cut: int) -> None:
     """A close tag can fill the frame: its white margin and part of its black border fall outside the image.
 
     The corners outside the frame are measured from the border's inner edge, as accurately as any others.
@@ -625,14 +624,18 @@ def test_measures_tags_whose_border_runs_off_the_frame(edges: str, cut: int, thr
     x1, y1 = (401 - cut if "right" in edges else 640), (321 - cut if "bottom" in edges else 480)
     frame = np.ascontiguousarray(image[y0:y1, x0:x1])
     lens = _barrel_lens(frame.shape)
-    for detector in (
-        NapaDetector(threads=threads),
-        NapaDetector(min_tag_px=16, threads=threads),
-        NapaDetector(threads=threads, camera=lens),
-    ):
-        [observation] = detector.detect(frame)
-        assert observation.tag_id == 42
-        assert np.abs(observation.corners - (corners - [x0, y0])).max() < 0.1
+    for kwargs in ({}, {"min_tag_px": 16}, {"camera": lens}):
+        results = []
+        for threads in (1, 4):
+            detector = NapaDetector(threads=threads, **kwargs)
+            try:
+                [observation] = detector.detect(frame)
+            finally:
+                detector.close()
+            assert observation.tag_id == 42
+            assert np.abs(observation.corners - (corners - [x0, y0])).max() < 0.1
+            results.append((observation.hamming, observation.decision_margin, observation.corners.tobytes()))
+        assert results[0] == results[1]
 
 
 def test_measures_a_tilted_tag_cut_at_a_frame_corner() -> None:

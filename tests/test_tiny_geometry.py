@@ -104,7 +104,7 @@ def assert_clipped_corners_in_each_orientation(frame, truth, tag_id, limit):
 def test_projected_corner_of_clipped_tag() -> None:
     frame = cv2.imread(str(FIXTURES / "blur-558.png"), cv2.IMREAD_GRAYSCALE)
     truth = [[94.3719, 50.7798], [145.6824, 66.0992], [81.3121, 72.0437], [29.7917, 55.7817]]
-    assert_clipped_corners_in_each_orientation(frame, truth, 558, 4.5)
+    assert_clipped_corners_in_each_orientation(frame, truth, 558, 0.25)  # measured 0.090-0.092 px
 
 
 @pytest.mark.parametrize("tag_id", [33, 40, 132])
@@ -273,11 +273,7 @@ def test_provisional_sample_check_requires_connected_three_bit_budget() -> None:
     truth = np.array([[19.0595, 20.2241], [10.342, 25.942], [11.1145, 15.8876], [17.5736, 10.5001]])
     (hit,) = NapaDetector(min_tag_px=8, max_hamming=3).detect(frame)
     assert (hit.tag_id, hit.hamming) == (44, 0)
-    error = min(
-        np.linalg.norm(np.roll(corners, shift, axis=0) - truth, axis=1).max()
-        for corners in (hit.corners, hit.corners[::-1])
-        for shift in range(4)
-    )
+    error = min(np.linalg.norm(np.roll(hit.corners, shift, axis=0) - truth, axis=1).max() for shift in range(4))
     assert error < 0.6
 
 
@@ -382,19 +378,30 @@ def test_rim_majority_side_kept_when_fit_keeps_rim(min_tag_px: int) -> None:
     assert np.linalg.norm(hits[0].corners - truth, axis=1).max() < 0.25
 
 
+def _threaded_digest(frame: np.ndarray, **options) -> list[tuple[int, int | None, float | None, bytes]]:
+    results = []
+    for threads in (1, 4):
+        detector = NapaDetector(threads=threads, **options)
+        try:
+            hits = detector.detect(frame)
+        finally:
+            detector.close()
+        results.append([(h.tag_id, h.hamming, h.decision_margin, h.corners.tobytes()) for h in hits])
+    assert results[0] == results[1]
+    return results[0]
+
+
 def test_coarse_profiles_on_oblique_board_tag() -> None:
     frame = cv2.imread(str(FIXTURES / "coarse-oblique.png"), cv2.IMREAD_GRAYSCALE)
-    for threads in (1, 4):
-        hits = NapaDetector(min_tag_px=32, threads=threads).detect(frame)
-        assert (53, 0) in [(hit.tag_id, hit.hamming) for hit in hits]
+    hits = _threaded_digest(frame, min_tag_px=32)
+    assert (53, 0) in [(tag_id, hamming) for tag_id, hamming, _, _ in hits]
 
 
-@pytest.mark.parametrize("threads", [1, 4])
-def test_oblique_rim_split_between_overlapping_fragments(threads) -> None:
+def test_oblique_rim_split_between_overlapping_fragments() -> None:
     # Penn Tango Bottom frame 00432. The two narrow strips overlap in projection.
     frame = cv2.imread(str(FIXTURES / "oblique-fragment-pair.png"), cv2.IMREAD_GRAYSCALE)
-    hits = NapaDetector(threads=threads).detect(frame)
-    assert (45, 2) in [(hit.tag_id, hit.hamming) for hit in hits]
+    hits = _threaded_digest(frame)
+    assert (45, 2) in [(tag_id, hamming) for tag_id, hamming, _, _ in hits]
 
 
 def render_clipped_print(tag_id, corners, blur):
@@ -421,43 +428,47 @@ def test_clipped_elongated_component_preserves_projected_tip() -> None:
             20,
             [[108.13177, 39.61885], [146.34170, 61.89076], [25.78416, 60.29807], [-12.52506, 38.02111]],
             0.85494,
-            3.18,
+            0.15,  # measured 0.058 px
         ),
         (
             228,
             [[68.15905, 65.79051], [105.02175, 78.14600], [21.61096, 103.78589], [-12.69704, 91.63937]],
             0.76691,
-            3.736,
+            0.15,  # measured 0.040 px
         ),
         (
             458,
             [[47.80233, -8.00041], [62.54094, 12.05359], [74.21763, 114.49787], [58.52037, 95.26284]],
             0.66364,
-            9.139,
+            0.5,  # measured 0.237 px
         ),
         (
             407,
             [[16.98342, 77.56835], [39.27457, 7.03561], [131.76965, -43.62623], [111.92962, 27.25818]],
             0.774408,
-            0.5,
+            0.15,  # measured 0.033 px
         ),
         (
             77,
             [[32.45033, 100.62443], [49.49674, 123.67175], [-3.48815, 120.30646], [2.22749, 102.19218]],
             1.296384,
-            3.175,
+            3.175,  # measured 2.675 px
         ),
-        (72, [[44.22250, -1.29985], [71.25716, 35.30092], [30.92854, 40.12748], [4.85492, 3.38330]], 1.20876, 2.201),
+        (
+            72,
+            [[44.22250, -1.29985], [71.25716, 35.30092], [30.92854, 40.12748], [4.85492, 3.38330]],
+            1.20876,
+            0.15,  # measured 0.049 px
+        ),
         (
             419,
             [[135.07415, 98.69548], [81.14057, 95.81592], [10.22121, 0.34677], [63.47955, 2.76972]],
             0.42288,
-            0.571,
+            0.15,  # measured 0.031 px
         ),
     ],
 )
 def test_clipped_rim_preserves_corner_accuracy(tag_id, corners, blur, limit) -> None:
-    # Each limit allows half a native pixel beyond the reference detector's worst corner.
     frame = render_clipped_print(tag_id, corners, blur)
     (hit,) = NapaDetector(min_tag_px=8).detect(frame)
     assert hit.tag_id == tag_id
@@ -486,11 +497,10 @@ def test_large_clipped_print_uses_resolved_outer_edges(side) -> None:
         ("stride-two-stable-angle.png", 93, 0, 0),
     ],
 )
-@pytest.mark.parametrize("threads", [1, 4])
-def test_stride_two_contour_selection(fixture, tag_id, limit, hamming, threads) -> None:
+def test_stride_two_contour_selection(fixture, tag_id, limit, hamming) -> None:
     frame = cv2.imread(str(FIXTURES / fixture), cv2.IMREAD_GRAYSCALE)
-    hits = NapaDetector(max_hamming=limit, threads=threads).detect(frame)
-    assert (tag_id, hamming) in [(hit.tag_id, hit.hamming) for hit in hits]
+    hits = _threaded_digest(frame, max_hamming=limit)
+    assert (tag_id, hamming) in [(tid, h) for tid, h, _, _ in hits]
 
 
 @pytest.mark.parametrize(("tag_id", "limit", "bits"), [(516, 0, 0), (516, 1, 0), (32, 1, 1)])
@@ -551,12 +561,11 @@ def test_compact_payload_on_tilted_field_rims(row, tag_id, hamming) -> None:
     assert (hit.tag_id, hit.hamming) == (tag_id, hamming)
 
 
-@pytest.mark.parametrize("threads", [1, 4])
-def test_touching_strip_keeps_its_split_tags(threads: int) -> None:
+def test_touching_strip_keeps_its_split_tags() -> None:
     # A connected row from raw ICRA 00066 qualifies as one elongated candidate.
     frame = cv2.imread(str(FIXTURES / "touching-strip.png"), cv2.IMREAD_GRAYSCALE)
-    hits = NapaDetector(min_tag_px=8, threads=threads).detect(frame)
-    assert {0, 4, 6, 7, 8, 12, 14, 15, 16, 17, 18, 20, 21, 24, 29, 36} <= {hit.tag_id for hit in hits}
+    hits = _threaded_digest(frame, min_tag_px=8)
+    assert {0, 4, 6, 7, 8, 12, 14, 15, 16, 17, 18, 20, 21, 24, 29, 36} <= {tid for tid, _, _, _ in hits}
 
 
 @pytest.mark.parametrize(

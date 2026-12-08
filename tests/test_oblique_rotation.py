@@ -65,15 +65,9 @@ def test_rotated_oblique_tags_keep_ids_and_corners(minimum, angle, ids):
         finally:
             detector.close()
         assert len(recovered) == 2
-        if shadow:  # recovery searches coarser levels first, so tags can come back in another order
-            centres = [o.corners.mean(0) for o in ordinary]
-            recovered.sort(key=lambda d: int(np.argmin([np.linalg.norm(d.corners.mean(0) - c) for c in centres])))
         for old, new in zip(ordinary, recovered, strict=True):
             assert (old.tag_id, old.hamming, old.decision_margin) == (new.tag_id, new.hamming, new.decision_margin)
-            if shadow:  # recovery may find a tag from a coarser level, shifting its corners slightly
-                np.testing.assert_allclose(old.corners, new.corners, atol=0.1)
-            else:
-                np.testing.assert_array_equal(old.corners, new.corners)
+            np.testing.assert_array_equal(old.corners, new.corners)
     np.testing.assert_array_equal(image, before)
 
 

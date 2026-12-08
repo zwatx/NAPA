@@ -12,10 +12,6 @@ from napa_vision import NapaDetector
 from napa_vision.napa_detector import _grayscale, _library
 from napa_vision.tags import tag_image
 
-pytestmark = pytest.mark.skipif(
-    not hasattr(_library(), "napa_gray_from_pixels"), reason="requires a native library with napa_gray_from_pixels"
-)
-
 
 def _frame(channels: int, seed: int = 3, size=(203, 517)) -> np.ndarray:
     return np.random.default_rng(seed).integers(0, 256, (*size, channels), dtype=np.uint8)
