@@ -13066,10 +13066,15 @@ static int small_tag_one_bit(const napa_detector *det, const napa_params *params
 }
 
 /* Whether a re-decode of an accepted tag (an alternative fit or a repair) corrects few enough bits to replace it: within
- * policy p, the caller's and the family's limits, none in shadow recovery, and the piece limit for a piece. */
+ * policy p, and the piece limit for a piece. The decode itself already keeps to the caller's and the family's limits,
+ * which allow none in shadow recovery. */
 static int redecode_within_limits(const napa_detector *det, const decode_policy *p, int hamming) {
-    return within_bit_limit(p, hamming) && hamming <= p->params->max_hamming && hamming <= det->fam.max_hamming &&
-        (!p->shadow || hamming == 0) && (!p->piece || hamming <= det->fam.piece_hamming);
+    return within_bit_limit(p, hamming) && (!p->piece || hamming <= det->fam.piece_hamming);
+}
+
+/* Whether re-decode d reads the same tag as now with no more corrected bits. */
+static int same_tag_no_worse(const napa_detection *now, const napa_detection *d) {
+    return d->id == now->id && d->hamming <= now->hamming;
 }
 
 typedef enum {
@@ -13763,8 +13768,7 @@ static void select_curve_geometry(napa_detector *det, const image_view *rview, c
         if (signed_area(q->lens_quad) < 0) { vec2 swap = q->lens_quad[1]; q->lens_quad[1] = q->lens_quad[3]; q->lens_quad[3] = swap; }
         if (lens_bias != 0) grow_quad(q->lens_quad, lens_bias, q->lens_quad);
         if (decode_quad(det, rview, q->lens_quad, policy->decode_params, 0, &proposal, NULL, NULL, NULL) &&
-            within_bit_limit(policy, proposal.hamming) && proposal.id == q->d.id && proposal.hamming <= q->d.hamming &&
-            (!policy->shadow || proposal.hamming == 0) && (!policy->piece || proposal.hamming <= det->fam.piece_hamming)) {
+            same_tag_no_worse(&q->d, &proposal) && redecode_within_limits(det, policy, proposal.hamming)) {
             q->d = proposal;
             c->near_frame = 1, c->curve_span = 0; /* no later step should move these corners */
         }
@@ -13781,8 +13785,7 @@ static void select_curve_geometry(napa_detector *det, const image_view *rview, c
             napa_detection proposal;
             if (c->edge_shift != 0) grow_quad(q->curved, c->edge_shift, q->curved);
             if (decode_quad(det, rview, q->curved, policy->decode_params, 0, &proposal, NULL, NULL, NULL) &&
-                proposal.id == q->d.id && proposal.hamming <= q->d.hamming &&
-                redecode_within_limits(det, policy, proposal.hamming))
+                same_tag_no_worse(&q->d, &proposal) && redecode_within_limits(det, policy, proposal.hamming))
                 q->d = proposal;
         }
     }
@@ -13856,7 +13859,7 @@ static int polish_decoded_corners(napa_detector *det, const image_view *rview, c
         napa_detection polished;
         if (moved && q->edge_w <= NAPA_POLISH_MAX_EDGE_CELLS * one_cell &&
             decode_quad(det, rview, local, policy->decode_params, 0, &polished, NULL, NULL, NULL) &&
-            polished.id == q->d.id && polished.hamming <= q->d.hamming) q->d = polished;
+            same_tag_no_worse(&q->d, &polished)) q->d = polished;
     }
     if (!q->cut) {
         tone_measure tone;
@@ -13867,10 +13870,10 @@ static int polish_decoded_corners(napa_detector *det, const image_view *rview, c
             napa_detection redone;
             if (tone_corrected_quad(&q->d, &tone, sized) &&
                 decode_quad(det, rview, sized, policy->decode_params, 0, &redone, NULL, NULL, NULL) &&
-                redone.id == q->d.id && redone.hamming <= q->d.hamming) q->d = redone;
+                same_tag_no_worse(&q->d, &redone)) q->d = redone;
             if (det->align_corners && tone_aligned_quad(rview, &q->d, &tone, aligned) &&
                 decode_quad(det, rview, aligned, policy->decode_params, 0, &redone, NULL, NULL, NULL) &&
-                redone.id == q->d.id && redone.hamming <= q->d.hamming) q->d = redone;
+                same_tag_no_worse(&q->d, &redone)) q->d = redone;
         }
     }
     return 0;
