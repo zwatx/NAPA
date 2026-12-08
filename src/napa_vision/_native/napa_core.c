@@ -15030,7 +15030,7 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
     }
     image_view boxed_source = {pimg, pw, ph, pstride, 0, NULL};
     det->boxed_source = sampling->boxed && det->level_half && sampling->contrast > det->rescue_floor ? &boxed_source : NULL;
-    /* Where at least one region has an ordinary floor, retain the existing boxed calm-tile test. */
+    /* The native samples serve only frames where every region's floor is above the rescue floor. */
     if (det->boxed_source && !det->floor_uniform) {
         for (int i = 0; i < det->floor_cols * det->floor_rows; i++)
             if (det->floors[i] <= det->rescue_floor) {
@@ -15223,8 +15223,7 @@ static void keep_uncovered(napa_detector *det, const pass_config *config, const 
     }
 }
 
-/* Whether a level's ordinary candidates get the threaded pre-pass (memo_candidates). (A camera's lens memo isn't
- * shared safely.) */
+/* Whether a level's ordinary candidates get the threaded pre-pass (memo_candidates). */
 static int level_pre_pass_possible(const napa_detector *det, const image_view *view, const candidate_level *level) {
     (void)view;
     return det->pool != NULL && !level->redo;
@@ -15276,8 +15275,8 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     const int paired = !split && !shadow; /* row-pair runs (label_row_pair) */
     /* With threads, the candidates' extremes may be left to the pre-pass: thread each component's runs into a
      * forward list in raster order. Store the first run by root and append at the tail in the box's count.
-     * Candidate selection consumes each head before replacing its slot with the candidate index. */
-    /* A short level can add the extrema as it scans, without building and following run lists. */
+     * Candidate selection consumes each head before replacing its slot with the candidate index. A short level adds
+     * the extrema as it scans, without building and following run lists. */
     const int listed = paired && level->nruns >= 256 && level_pre_pass_possible(det, &config->view, level) &&
         reserve_run_lists(det, level->nruns);
     int32_t *next_run = det->cand_runs;
@@ -15382,10 +15381,9 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     /* Keep tag-sized, tag-shaped blobs as candidates, in raster order of their first sample. A tag
      * tilted by t looks about 1 / cos(t) times longer than it is wide, more with perspective: an 8:1
      * box admits tilts to about 80 degrees. Clean tags stay readable past 75 degrees whenever their
-     * narrow side is still min_tag_px or more, and decoding rejects thin blobs that aren't tags. */
-    /* Only the finest grid tries smaller wholes; coarser bands already overlap the
-     * established finer candidates. Defer these additions and hold them to stricter decodes
-     * (an exact payload, or one bit under small_tag_one_bit). */
+     * narrow side is still min_tag_px or more, and decoding rejects thin blobs that aren't tags. Only the finest
+     * grid tries smaller wholes (from 5/8 of the band's lower edge); coarser bands already overlap the finer levels'
+     * candidates. */
     int min_size = base > 1 && s == base ? (5 * W + 4) / 8 : lo;
     /* Size bands overlap so a tilted tag falls in at least one. */
     int max_size = level->last ? 1 << 30 : hi;
@@ -15516,14 +15514,14 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
             if (c >= 0) comp_add_run(&det->cands[c], &R[i]);
         }
         for (int k = 0; k < level->npieces; k++)
-            if (det->pieces[k].work.rows.y >= 0) comp_flush_row(&det->pieces[k]); /* not: pieces given no runs */
+            if (det->pieces[k].work.rows.y >= 0) comp_flush_row(&det->pieces[k]); /* no row without runs */
     }
     if (!paired) for (int ci = 0; ci < level->ncand; ci++) comp_flush_row(&det->cands[ci]);
     level->contours_deferred = det->contour_width && level->extremes_deferred && !config->view.lens;
     if (det->contour_width && !level->contours_deferred) {
         contour_job job = { det, &config->view, level->ncand, config->params->min_contrast,
                             (level->lw + 63) / 64 + 1, level->extremes_deferred, contour_level_for(det) };
-        /* The lens fit shares a memo. Keep its existing raster evaluation order. */
+        /* The lens memo is shared: with a lens, contours are chosen serially, in raster order. */
         pool_run(config->view.lens || level->ncand < 32 ? NULL : det->pool, choose_contours, &job,
                  (level->ncand + 7) / 8);
     } else if (!level->extremes_deferred) for (int ci = 0; ci < level->ncand; ci++) {
@@ -15893,8 +15891,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
     const int covered_prefix = level->covered_prefix;
     const int ordinary_count = ncand + npieces;
     /* With threads, work out every candidate's rough quad, screen and first fit in parallel first, and where it can,
-     * its decode and refinement too; the loop below takes them in order as it would have computed them. (A camera's
-     * lens memo isn't shared safely.) */
+     * its decode and refinement too; the loop below takes them in order as it would have computed them. */
     int memo_level = 0;
     det->dmemo_n = terminal_level ? det->dmemo_ready : 0;
     /* A level with a next level to label alongside, or the terminal level with deferred wholes to work out ahead, runs
@@ -16033,6 +16030,8 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             (self->maxx - self->minx + 1 < lo || self->maxy - self->miny + 1 < lo);
         const int bit_limit = undersized_whole ? 0 : -1;
         int extended_shape = 0;
+        /* Wholes below the size band wait for the terminal level, where they are held to stricter decodes (an exact
+         * payload, or one bit under small_tag_one_bit). */
         if (!delayed && !piece && whole_set_aside(base, lo, s, last, self->maxx - self->minx + 1, self->maxy - self->miny + 1)) {
             if (!remember_fine_whole(det, outputs->fine_whole_count, self, s, last)) return -2;
             outputs->fine_whole_count++;
@@ -16136,16 +16135,17 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             *candidate_fate = extended_shape ? CANDIDATE_ROUGH_REJECTED : CANDIDATE_FIT_FAILED;
             continue;
         }
-        /* The first fit is already within a fraction of a cell: decode now, with two bits of
-         * slack, and spend the refinement passes only on quads that are tags. A random quad
-         * passes this only about 1.5% of the time. */
         /* Levels overlap, so a blob that failed to decode at a finer level often comes back at this one.
          * Cached early failures use the caller's thresholds: a fitted quad within 0.3 px fails
-         * again, including when the new proposal requires a stricter border. (The rough quads can match while the fits differ: the window grows with s.) */
+         * again, including when the new proposal requires a stricter border. (The rough quads can match while the
+         * fits differ: the window grows with s.) */
         if (failed_before(det, fit.fine, s, 0.3)) {
             *candidate_fate = extended_shape ? CANDIDATE_ROUGH_REJECTED : CANDIDATE_DECODE_FAILED;
             continue;
         }
+        /* The first fit is already within a fraction of a cell: decode now, with two bits of
+         * slack, and spend the refinement passes only on quads that are tags. A random quad
+         * passes this only about 1.5% of the time. */
         decode_policy policy = {params, decode_params, shadow, piece, bit_limit};
         /* Capture in the ordered loop, including worker-prepared candidates,
          * after the ordinary coverage and failure-cache checks. */
@@ -16166,9 +16166,9 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             remember_recovery_fit(det, &initial);
         if (!outcome->decoded) {
             *candidate_fate = extended_shape ? CANDIDATE_ROUGH_REJECTED : CANDIDATE_DECODE_FAILED;
-            /* Pieces only read the list. A stricter border failure also cannot prove
-             * that an ordinary proposal at another level will fail the caller's check. */
-            /* A failed initial decode leaves the first-fit corners intact. */
+            /* A failed initial decode leaves the first-fit corners intact. Pieces only read the list. A stricter
+             * border failure also cannot prove that an ordinary proposal at another level will fail the caller's
+             * check. */
             if (!piece && !extended_shape && decode_params == params) remember_failure(det, fit.fine, s);
             continue;
         }
@@ -16462,7 +16462,7 @@ int napa_detect_shadows_configured(napa_detector *det, const uint8_t *img, int w
     det->extrema_ready = 0;
     det->extrema_wanted = det->fam.piece_hamming >= 0;
     int n = detect_ordinary(det, img, width, height, stride, params, out, max_out);
-    /* A shaped ordinary pass sampled other places than the recovery levels will: nothing of its can be reused. */
+    /* A shaped ordinary pass sampled other positions than the recovery levels will: none of its extrema are reused. */
     det->extrema_ready = det->extrema_wanted && !det->tag_shape, det->extrema_wanted = 0;
     if (n < 0 || n == max_out || width < 16 || height < 16) return n;
     /* Extra proposals must decode exactly. Families whose exact-code chance-match rate exceeds
