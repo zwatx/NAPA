@@ -14270,7 +14270,8 @@ static int raster_side(const image_view *im, vec2 a, vec2 b, double cells,
         yy -= sum[k] * s->coeff[k];
     }
     if (yy > 0.25 * n) return 0; /* deviations exceed native-pixel quantization */
-    /* Keep higher orders only when their energy exceeds digitization noise. */
+    /* Keep higher orders only when their energy exceeds digitization noise: more than 3 log n times the residual
+     * variance per order, a BIC-like penalty. */
     for (int k = 4; k >= 2; k--) {
         if (sum[k] * s->coeff[k] > 3.0 * log(n) * fmax(yy / n, 1e-4)) break;
         s->coeff[k] = 0;
@@ -14330,7 +14331,9 @@ static int raster_quad(const image_view *im, vec2 q[4], double cells, const edge
 }
 
 /* Each visible crossing of a printed ink edge constrains one coordinate of
- * the inverse homography. Collect the crossings once, in native pixels. */
+ * the inverse homography. Collect the crossings once, in native pixels.
+ * CLIP_GRID: cells across the tag; CLIP_STEPS: crossings kept; CLIP_REACH: the widest search either side of an
+ * edge, in px. */
 enum { CLIP_GRID = 8, CLIP_STEPS = 320, CLIP_REACH = 8 };
 typedef struct {
     double x, y, strength, line, scale;
@@ -14350,7 +14353,10 @@ static vec2 rim_position(const clipped_rim *rim, int axis, double line, double a
 
 /* Scan across the edge at integer rows or columns, whichever is closer to
  * perpendicular. Keep the nearest native level crossing with the expected
- * polarity and a gradient consistent with the direction of this segment. */
+ * polarity and a gradient consistent with the direction of this segment.
+ * Limits: segments 1.5-256 px long on tags 3-300 px across (scale); a search half-width of scale / 15 px (about half
+ * a cell), 2 to CLIP_REACH; at most 25 rows or columns per segment; gradients above 3 grey levels; a gradient
+ * direction within 0.55 (slope) of the segment's, its weight falling to 0 there. */
 static void collect_rim_segment(clipped_rim *rim, int axis, double line, double from, double to, int light_before) {
     const image_view *view = rim->view;
     vec2 a = rim_position(rim, axis, line, from), b = rim_position(rim, axis, line, to);
@@ -14474,6 +14480,8 @@ static void rim_direction_prior(const clipped_rim *rim, int axis, double prior[2
     }
 }
 
+/* Needs 12 crossings. Passes 1-3 down-weight crossings whose residual exceeds 0.80, 0.48 and then 0.30 px; a measured
+ * corner must stay within half the rim radius of its seed. */
 static int fit_rim_crossings(const clipped_rim *rim, const vec2 seed[4], vec2 measured[4]) {
     if (rim->count < 12) return 0;
     double prior[2][2] = {{0}}, coeff[8] = {0};
@@ -14538,6 +14546,7 @@ static NAPA_NOINLINE int measure_clipped_rim(const image_view *view, const famil
         longest2 = fmax(longest2, (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y));
     }
     double black = fit->lv.black, white = fit->lv.white;
+    /* Tags 8-256 px across (twice the radius), with at least 20 grey levels between border and margin. */
     if (!(rim.radius > 4 && rim.radius < 128 && white - black >= 20)) return 0;
     /* If even the narrow dimension spans a full profile per cell, the ordinary
      * side estimator resolves the rim directly. Interior cell rounding on a
