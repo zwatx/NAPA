@@ -1344,17 +1344,10 @@ typedef struct {
 
 static inline bilinear_pair prepare_bilinear_pair(const image_view *im, float64x2_t x, float64x2_t y) {
     const float64x2_t zero = vdupq_n_f64(0), xmax = vdupq_n_f64(im->w - 1.001), ymax = vdupq_n_f64(im->h - 1.001);
-#ifdef NAPA_LINUX_AARCH64
     x = vmaxnmq_f64(x, zero); /* numeric maximum also clamps NaNs to zero */
     y = vmaxnmq_f64(y, zero);
     x = vminq_f64(x, xmax);
     y = vminq_f64(y, ymax);
-#else
-    x = vbslq_f64(vcgeq_f64(x, zero), x, zero); /* !(x >= 0): 0 */
-    y = vbslq_f64(vcgeq_f64(y, zero), y, zero);
-    x = vbslq_f64(vcleq_f64(x, xmax), x, xmax); /* !(x <= w - 1.001): w - 1.001 */
-    y = vbslq_f64(vcleq_f64(y, ymax), y, ymax);
-#endif
     const int64x2_t xi = vcvtq_s64_f64(x), yi = vcvtq_s64_f64(y);
     /* Integer image dimensions bound each row index to 32 bits. The byte offset
      * can be larger, so multiply the row by the stride with a widening multiply. */
@@ -1370,7 +1363,7 @@ static inline float64x2_t read_bilinear_pair(const image_view *im, bilinear_pair
     const int stride = im->stride;
     const uint8_t *pa = im->p + vgetq_lane_s64(pair.offset, 0);
     const uint8_t *pb = im->p + vgetq_lane_s64(pair.offset, 1);
-#if defined(NAPA_LINUX_AARCH64) && defined(NAPA_NEON64_LE)
+#ifdef NAPA_NEON64_LE
     uint16_t u0, u1, l0, l1;
     memcpy(&u0, pa, 2), memcpy(&u1, pb, 2);
     memcpy(&l0, pa + stride, 2), memcpy(&l1, pb + stride, 2);
@@ -1722,7 +1715,7 @@ static void gather_row(uint8_t *dst, const uint8_t *src, int n, int s, int ssse3
 /* Full-width source rows, including the last row, have exactly width valid bytes.
  * When the last stride-two sample has a following byte, use the full vectors. */
 static inline void gather_image_row(uint8_t *dst, const uint8_t *src, int n, int s, int width, int ssse3) {
-#if defined(NAPA_LINUX_AARCH64) || defined(NAPA_SSE2)
+#if defined(NAPA_NEON64) || defined(NAPA_SSE2)
     if (s == 2 && n <= width / 2) {
         gather2(dst, src, n);
         return;
