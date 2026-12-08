@@ -13462,18 +13462,14 @@ static double corner_end_level(double levels[4][2], int corner, const int across
     return level;
 }
 
-static void correct_border_geometry(napa_detector *det, const image_view *rview, const decode_policy *policy,
-                                    refined_quad *q, border_correction *c) {
+/* A side whose border cells read white was fitted one cell out, on the quiet zone's outer edge (the payload still
+ * decodes through error correction). Move it in by a cell, refit, and keep the result if it decodes the same tag with a
+ * darker border. Returns the white sides (bit k for side k), less those left to the corner repair. */
+static NAPA_FORCE_INLINE int shift_white_sides(napa_detector *det, const image_view *rview, const decode_policy *policy,
+                                               refined_quad *q, border_correction *c) {
     const int W = det->fam.width;
     const double cells = det->fam.cells;
-    /* A side whose border cells read white was fitted one cell out, on the quiet zone's outer
-     * edge (the payload still decodes through error correction). Move it in by a cell, refit,
-     * and keep the result if it decodes the same tag with a darker border. */
     int bad = 0;
-    c->corrected_border = 0;
-    c->accepted_clip = 0;
-    c->edge_shift = 0; /* the measured bias moved every side by this, without visible clipping */
-    c->measured_bias = 0; c->whole_share = 0; c->payload_agreement = 1;
     double level_before = 0;
     for (int k = 0; k < 4; k++) {
         bad |= (q->side_level[k] > 0.3) << k;
@@ -13544,6 +13540,18 @@ static void correct_border_geometry(napa_detector *det, const image_view *rview,
             }
         }
     }
+    return bad;
+}
+
+static void correct_border_geometry(napa_detector *det, const image_view *rview, const decode_policy *policy,
+                                    refined_quad *q, border_correction *c) {
+    const int W = det->fam.width;
+    const double cells = det->fam.cells;
+    c->corrected_border = 0;
+    c->accepted_clip = 0;
+    c->edge_shift = 0; /* the measured bias moved every side by this, without visible clipping */
+    c->measured_bias = 0; c->whole_share = 0; c->payload_agreement = 1;
+    const int bad = shift_white_sides(det, rview, policy, q, c);
     /* A corner fitted out on the quiet zone (a speck of the margin joined the blob there): one side pivots out at that
      * end, or both sides meeting there do. The sides as a whole needn't read white, but their border cells next to that
      * corner do. Step the corner in a cell at a time, square to each side whose end there reads white, until those
