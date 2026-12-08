@@ -13807,6 +13807,7 @@ static int polish_decoded_corners(napa_detector *det, const image_view *rview, c
         for (int k = 0; k < 4; k++) {
             vec2 fitted;
             corner_sides sides;
+            /* corner_out follows q->finer's order and start the decoded order; they differ when the decode rotated. */
             if (c->corner_out[k]) continue;
             if (refittable && measure_corner_sides(start, k, one_cell, &sides)) {
                 double weight = bowed_weight;
