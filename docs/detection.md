@@ -126,9 +126,10 @@ Split tags come after ordinary ones. tag16h5 and tagCircle21h7 never split (thei
 often). With `True`, cost is +15-30% on frames with no touching tags and 2.5-3x on boards at `min_tag_px=16`.
 Auto keeps the ordinary results when no cue is found; `False` disables splitting.
 
-On the [Locus AprilGrid renders](../benchmarks/results/2026-10-31_split_touching/report.md) this found 96.9% of tags
-(AprilTag full resolution: 98.0%), 96.2% vs 96.1% under distortion at a fifth of the time, and 80% vs 94% on fisheye.
-Use `True` when auto misses a board; otherwise leave the default.
+On the [Locus AprilGrid renders](../benchmarks/results/2026-10-31_split_touching/report.md) (single-threaded on a
+12th-generation laptop CPU, `min_tag_px=16`, `split_touching=True`), this found 96.9% of tags (AprilTag full
+resolution: 98.0%), 96.2% vs 96.1% under Brown-Conrady distortion at a fifth of the time (15.2 vs 76 ms median), and
+80.5% vs 94.1% on fisheye. Use `True` when auto misses a board; otherwise leave the default.
 
 ## Lens distortion
 
@@ -167,8 +168,9 @@ A level followed by another also works out ahead the blobs it sets aside to try 
 level is sampled and labelled, and when that is the coarsest level, its candidates are found and fitted too; once this
 level's tags are known, the candidates they cover are dropped and the rest are decoded across the threads.
 
-On a Raspberry Pi 5 with 1920x1080 FRC frames (`frc-more`), four threads took the default (`min_tag_px=22`) from
-1.43 to 0.71 ms per frame and `min_tag_px=8` from 2.85 to 1.48 ms. Labelling runs on one thread in the `split_touching` pass.
+On a Raspberry Pi 5 across 500 mixed-resolution FRC frames (mostly 1920x1080, with 640x360 to 1280x720 clips), four
+threads took the default (`min_tag_px=22`) from 1.43 to 0.71 ms per frame (mean) and `min_tag_px=8` from 2.86 to
+1.49 ms. Labelling runs on one thread in the `split_touching` pass.
 It also runs on one thread below about 50,000 samples on 64-bit ARM Linux and 100,000 samples on other builds.
 Decoding ahead is off with `camera_gamma` or `soft_decode`, and with `regrow_small_tags` until the frame's regrowth
 budget is spent. With several cameras already keeping the cores busy, leave it at 1 and run one detector per camera instead.
@@ -201,8 +203,12 @@ vs 100% at plain `min_tag_px=16`.
 
 ## Experimental options
 
-All four are off by default, tag36h11-oriented, and leave ordinary detections first and unchanged. Each can also go
-wrong in ways ordinary detection cannot. Test on your footage before relying on one.
+All six are off by default. `soft_decode`, `recover_small_tags`, `align_corners`, and `camera_gamma` are calibrated
+for tag36h11 only; `recover_shadows` runs on all families except tag16h5 and tagCircle21h7, and `fast_lens_guide` runs
+on any family. The three recovery options (`recover_shadows`, `soft_decode`, `recover_small_tags`) append detections
+after ordinary ones, leaving ordinary detections first and unchanged; `align_corners` refits blurred tags' corners,
+`camera_gamma` fits corners in linear light, and `fast_lens_guide` crops the ordinary scan so it can miss or change
+detections. Each can also go wrong in ways ordinary detection cannot. Test on your footage before relying on one.
 
 ### Shadow recovery
 
@@ -291,7 +297,7 @@ detections = detector.detect(gray, estimate_tag_pose=True, camera_params=(fx, fy
 ```
 
 Same constructor, same `Detection` attributes, upstream conventions (corner order, +0.5 px origin, `pose_R/t/err`).
-`decode_sharpening` works, and `nthreads` sets the worker count (1–16). `quad_decimate`, `quad_sigma`, `refine_edges`,
+`decode_sharpening` works, and `nthreads` sets the worker count (1 to 16). `quad_decimate`, `quad_sigma`, `refine_edges`,
 `debug`, and `searchpath` are accepted and ignored. Extra keyword arguments go to `NapaDetector`; an explicit `threads`
 overrides `nthreads`. Poses need OpenCV and ignore lens distortion, as upstream does.
 
