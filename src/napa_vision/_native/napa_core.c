@@ -10886,6 +10886,9 @@ static int already_found_footprint(const napa_detection *out, const vec2 *center
 
 /* ---------------------------------------------------------------- detect */
 
+/* The median absolute difference of two samples of N(0, sigma^2) noise, in sigmas: sqrt(2) * Phi^-1(0.75). */
+#define NOISE_MEDIAN_SIGMAS 0.954
+
 static int hist_median(const uint32_t hist[64], uint32_t n) {
     uint32_t seen = 0;
     int median = 0;
@@ -10899,7 +10902,7 @@ static int hist_median(const uint32_t hist[64], uint32_t n) {
  * keeps noise from forming dark networks. The caller supplies the cap for this grid. */
 static int floor_from(const uint32_t hist[64], uint32_t n, int min_contrast, double sigmas, int cap) {
     const int median = hist_median(hist, n);
-    int floor = (int)(sigmas * median / 0.954 + 0.5);
+    int floor = (int)(sigmas * median / NOISE_MEDIAN_SIGMAS + 0.5);
     if (floor > cap) floor = cap;
     return floor > min_contrast ? floor : min_contrast;
 }
@@ -11234,7 +11237,7 @@ static int minimum_frame_floor(const uint8_t *level, int lw, int lh, int minimum
     if (minimum >= cap) return 1;
     /* floor_from rounds to nearest before applying the minimum. */
     int limit = 0;
-    while (limit < 63 && (int)(sigmas * (limit + 1) / 0.954 + 0.5) <= minimum) limit++;
+    while (limit < 63 && (int)(sigmas * (limit + 1) / NOISE_MEDIAN_SIGMAS + 0.5) <= minimum) limit++;
     const int pairs = lw / 2, rows = (lh + 7) / 8;
     int need = (pairs * rows + 1) / 2;
     for (int r = 0; r < rows; r++) {
@@ -11422,12 +11425,15 @@ static double convex_area(const vec2 q[4]);
 static double normal_cdf(double x);
 static inline double soft_position(int i);
 
+/* Blur kernel b has sigma (b + 1) times this, in cells. */
+#define NAPA_TONE_SIGMA_STEP 0.06
+
 static int tone_prepare(napa_detector *det) {
     if (det->tone_blur != NULL) return 1;
     tone_kernel *t = (tone_kernel *)malloc(NAPA_TONE_SIGMAS * sizeof *t);
     if (t == NULL) return 0;
     for (int b = 0; b < NAPA_TONE_SIGMAS; b++) {
-        const double sigma = 0.06 * (b + 1);
+        const double sigma = NAPA_TONE_SIGMA_STEP * (b + 1);
         for (int r = 0; r < 30; r++)
             for (int c = 0; c < 10; c++)
                 t[b].weights[r][c] = (float)(normal_cdf((soft_position(r) - (c - 1.0)) / sigma) - normal_cdf((soft_position(r) - c) / sigma));
@@ -11444,13 +11450,14 @@ static int tone_prepare(napa_detector *det) {
     return 1;
 }
 
-#ifndef NAPA_TONE_VISIBLE_ROWS
-#define NAPA_TONE_VISIBLE_ROWS 8
-#endif
+/* The measured band: profiles from TONE_BAND_CELLS cells outside the edge to as far inside, on rows TONE_ROW_GAP_PX
+ * pixels apart from 0.2 to 0.8 of the way along the side. */
+#define TONE_BAND_CELLS 1.3
+#define TONE_ROW_GAP_PX 4.5
 /* Whether one side shows a whole edge: a dark border, its white ring, and a rising step between them, all in frame.
  * Tags on boards, with no white ring, and tags at the frame's edge stop here. */
 static int tone_side_visible(const image_view *view, vec2 a, vec2 b, vec2 center, double *cell, double *nx, double *ny, double *tx, double *ty) {
-    enum { MAX_OFFSETS = 1024 };
+    enum { MAX_OFFSETS = 1024, VISIBLE_ROWS = 8 };
     const double length = vec_length(b.x - a.x, b.y - a.y);
     if (length < 8) return 0;
     const double c = length / 8;
@@ -11460,14 +11467,14 @@ static int tone_side_visible(const image_view *view, vec2 a, vec2 b, vec2 center
     if (px * (0.5 * (a.x + b.x) - center.x) + py * (0.5 * (a.y + b.y) - center.y) < 0) px = -px, py = -py;
     /* Every pixel of a long edge says the same thing: a fixed number of samples per cell and a few rows are enough. */
     const double dp = c / 8 > 0.25 ? c / 8 : 0.25;
-    const int offsets = (int)floor(2 * 1.3 * c / dp + 1e-6) + 1, full_rows = (int)floor(0.6 * length / 4.5 + 1e-6) + 1;
-    const int rows = full_rows < NAPA_TONE_VISIBLE_ROWS ? full_rows : NAPA_TONE_VISIBLE_ROWS;
-    const double row_gap = rows == full_rows ? 4.5 : 4.5 * (full_rows - 1) / (rows - 1);
+    const int offsets = (int)floor(2 * TONE_BAND_CELLS * c / dp + 1e-6) + 1, full_rows = (int)floor(0.6 * length / TONE_ROW_GAP_PX + 1e-6) + 1;
+    const int rows = full_rows < VISIBLE_ROWS ? full_rows : VISIBLE_ROWS;
+    const double row_gap = rows == full_rows ? TONE_ROW_GAP_PX : TONE_ROW_GAP_PX * (full_rows - 1) / (rows - 1);
     if (rows < 3 || offsets < 8 || offsets > MAX_OFFSETS) return 0;
     /* The whole measured band must lie inside the frame, whichever samples are read. The band is a rectangle, so its corners decide. */
-    const double far_offset = -1.3 * c + 0.25 * floor(2 * 1.3 * c / 0.25 + 1e-6), far_row = 0.2 * length + 4.5 * (full_rows - 1);
+    const double far_offset = -TONE_BAND_CELLS * c + 0.25 * floor(2 * TONE_BAND_CELLS * c / 0.25 + 1e-6), far_row = 0.2 * length + TONE_ROW_GAP_PX * (full_rows - 1);
     for (int corner = 0; corner < 4; corner++) {
-        const double o = corner & 1 ? far_offset : -1.3 * c, d = corner & 2 ? far_row : 0.2 * length, x = a.x + ex * d + px * o, y = a.y + ey * d + py * o;
+        const double o = corner & 1 ? far_offset : -TONE_BAND_CELLS * c, d = corner & 2 ? far_row : 0.2 * length, x = a.x + ex * d + px * o, y = a.y + ey * d + py * o;
         if (x < 1 || y < 1 || x > view->w - 2 || y > view->h - 2) return 0;
     }
     double profile[MAX_OFFSETS], xs[MAX_OFFSETS], ys[MAX_OFFSETS], row[MAX_OFFSETS];
@@ -11475,7 +11482,7 @@ static int tone_side_visible(const image_view *view, vec2 a, vec2 b, vec2 center
     for (int i = 0; i < rows; i++) {
         const double d = 0.2 * length + row_gap * i;
         for (int j = 0; j < offsets; j++) {
-            const double o = -1.3 * c + dp * j, x = a.x + ex * d + px * o, y = a.y + ey * d + py * o;
+            const double o = -TONE_BAND_CELLS * c + dp * j, x = a.x + ex * d + px * o, y = a.y + ey * d + py * o;
             if (x < 1 || y < 1 || x > view->w - 2 || y > view->h - 2) return 0;
             xs[j] = x, ys[j] = y;
         }
@@ -11487,7 +11494,7 @@ static int tone_side_visible(const image_view *view, vec2 a, vec2 b, vec2 center
     double best = 0;
     for (int j = 0; j < offsets; j++) {
         profile[j] /= rows;
-        const double o = -1.3 * c + dp * j;
+        const double o = -TONE_BAND_CELLS * c + dp * j;
         if (o > 0.35 * c && o < 0.9 * c) white += profile[j], white_n++;
         if (o > -0.9 * c && o < -0.35 * c) black += profile[j], black_n++;
     }
@@ -11495,7 +11502,7 @@ static int tone_side_visible(const image_view *view, vec2 a, vec2 b, vec2 center
     white /= white_n, black /= black_n;
     if (!(white - black > 12)) return 0;
     for (int j = 0; j + 1 < offsets; j++) {
-        const double gradient = (profile[j + 1] - profile[j]) / dp, middle = -1.3 * c + dp * (j + 0.5);
+        const double gradient = (profile[j + 1] - profile[j]) / dp, middle = -TONE_BAND_CELLS * c + dp * (j + 0.5);
         if (fabs(middle) < 0.6 * c && gradient > best) best = gradient, peak = j;
     }
     if (peak < 0) return 0;
@@ -11749,7 +11756,7 @@ static int tone_measure_tag(napa_detector *det, const image_view *view, const na
     m->fit = 1 - best / NAPA_SOFT_AREA;
     const double slope = tone[1] + tone[2];
     m->curvature = fabs(slope) > 1e-9 ? tone[2] / slope : 0;
-    m->blur_u = 0.06 * (u + 1), m->blur_v = 0.06 * (v + 1);
+    m->blur_u = NAPA_TONE_SIGMA_STEP * (u + 1), m->blur_v = NAPA_TONE_SIGMA_STEP * (v + 1);
     if (aligning) {
         m->sides_visible = tone_sides_visible(view, q, m);
         memcpy(m->seen, y, sizeof m->seen), memcpy(m->seen_at, d->corners, sizeof m->seen_at);
