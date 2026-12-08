@@ -13676,15 +13676,11 @@ static NAPA_FORCE_INLINE void undo_border_bias(napa_detector *det, const image_v
     }
 }
 
-static void correct_border_geometry(napa_detector *det, const image_view *rview, const decode_policy *policy,
-                                    refined_quad *q, border_correction *c) {
-    c->corrected_border = 0;
-    c->accepted_clip = 0;
-    c->edge_shift = 0; /* the measured bias moved every side by this, without visible clipping */
-    c->measured_bias = 0; c->whole_share = 0; c->payload_agreement = 1;
-    const int bad = shift_white_sides(det, rview, policy, q, c);
-    repair_white_corners(det, rview, policy, q, c, bad);
-    undo_border_bias(det, rview, policy, q, c);
+/* The fits' alternative corners, which read the edges under blur (q->alternative), moved by the same bias correction:
+ * keep their decode (q->accepted_blur) if it reads the same tag within the limits and, after a border repair, the
+ * border no lighter. */
+static NAPA_FORCE_INLINE void accept_alternative_fit(napa_detector *det, const image_view *rview, const decode_policy *policy,
+                                                    refined_quad *q, const border_correction *c) {
     wind_positive(q->alternative);
     double alternate_move = 0;
     for (int k = 0; k < 4; k++) alternate_move += fabs(q->alternative[k].x - q->finer[k].x) + fabs(q->alternative[k].y - q->finer[k].y);
@@ -13701,6 +13697,18 @@ static void correct_border_geometry(napa_detector *det, const image_view *rview,
             if (!c->corrected_border || border_sum <= c->accepted_border_level) { q->d = refined; q->accepted_blur = 1; }
         }
     }
+}
+
+static void correct_border_geometry(napa_detector *det, const image_view *rview, const decode_policy *policy,
+                                    refined_quad *q, border_correction *c) {
+    c->corrected_border = 0;
+    c->accepted_clip = 0;
+    c->edge_shift = 0; /* the measured bias moved every side by this, without visible clipping */
+    c->measured_bias = 0; c->whole_share = 0; c->payload_agreement = 1;
+    const int bad = shift_white_sides(det, rview, policy, q, c);
+    repair_white_corners(det, rview, policy, q, c, bad);
+    undo_border_bias(det, rview, policy, q, c);
+    accept_alternative_fit(det, rview, policy, q, c);
 }
 
 static void select_curve_geometry(napa_detector *det, const image_view *rview, const decode_policy *policy,
