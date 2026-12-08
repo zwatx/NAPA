@@ -499,8 +499,9 @@ struct lens_memo {
     lens_frame f;
 };
 
-/* A worker starts this candidate with an empty lens memo. If it would miss the preceding
- * serial memo on its first query, the two memo histories coincide from then on. */
+/* A lens decode worked out ahead on a worker, which starts from an empty memo: its first memo query and the memo it
+ * left. The serial pass adopts `after` only if its own memo would also have missed that query; from then on both
+ * histories are the same. */
 struct lens_replay {
     lens_query query;
     lens_memo after;
@@ -887,7 +888,7 @@ static int init_layout(family_layout *L, const napa_family *f, int8_t perm[64]) 
         hi = f->x[k] > hi ? f->x[k] : hi, hi = f->y[k] > hi ? f->y[k] : hi;
     }
     L->outer = -lo, L->grid = hi - lo + 1;
-    if (L->outer != hi - (f->width - 1) || L->grid > 16 || f->nbits > 64) return -1; /* not symmetric */
+    if (L->outer != hi - (f->width - 1) || L->grid > 16 || f->nbits > 64) return -1; /* asymmetric, or over 16 cells or 64 bits */
     for (int i = 0; i < L->grid + 2; i++)
         L->cell_center[i] = (i - L->outer - 0.5) / L->cells;
     for (int k = 0; k < f->nbits; k++) {
@@ -926,7 +927,7 @@ static int init_layout(family_layout *L, const napa_family *f, int8_t perm[64]) 
         if (h == 0 || chance <= 1e-4) L->hard_hamming = h;
         /* split_touching proposes many more blobs, mostly not tags: its pieces may correct only as many
          * bits as keep chance matches no likelier than tag36h11's at 2 (2.3e-5). Short codes (tag16h5,
-         * the 21h7 families) match random pieces too often even exactly, and aren't split. */
+         * tagCircle21h7) match random pieces too often even exactly, and aren't split. */
         if (h <= 2 && chance <= 2.5e-5) L->piece_hamming = h;
         if (chance > 1e-4) break;
     }
@@ -1159,13 +1160,14 @@ static void *grown(void *p, size_t *cap, size_t need, size_t elem) {
     return q;
 }
 
+enum { TILE = 4 }; /* samples per tile side */
 /* Half-tile scratch rows: eight of minima and eight of maxima (a ring over half rows) and two of thresholds. */
-enum { TILE = 4, HALF_ROWS = 18 };
+enum { HALF_ROWS = 18 };
 /* Grows s for level rows of up to `row` samples and up to `tiles` tiles. */
 static int scratch_reserve(label_scratch *s, size_t row, size_t tiles) {
     if (row > s->row_capacity) {
-        /* Row buffers run 128 bytes past the row: whole tiles plus whole 64-sample mask words. Tile rows:
-         * row / 4 + 1 tiles plus one padding tile at each end. */
+        /* Row buffers run 128 bytes past the row: whole tiles plus whole 64-sample mask words. Tile rows hold up to
+         * row / 4 + 1 tiles; the rest is room for vector loads past the last tile. */
         uint8_t **bytes[3] = {&s->row_min, &s->row_max, &s->row_thr}, **tile_rows[4] = {&s->nb_lo, &s->nb_hi, &s->nb_t, &s->nb_f};
         for (int k = 0; k < 3; k++) {
             uint8_t *p = (uint8_t *)realloc(*bytes[k], row + 128);
@@ -1180,7 +1182,7 @@ static int scratch_reserve(label_scratch *s, size_t row, size_t tiles) {
         uint64_t *bits = (uint64_t *)realloc(s->row_bits, (row / 64 + 2) * sizeof(uint64_t));
         if (bits == NULL) return -1;
         s->row_bits = bits;
-        /* Every edge of a row (row + 1 at most) plus decode_edges' eight spare entries. */
+        /* Every edge of a row (row + 1 at most), plus room for index_pair, which stores edges four at a time. */
         uint16_t *edges = (uint16_t *)realloc(s->row_edges, (row + 16) * sizeof(uint16_t));
         if (edges == NULL) return -1;
         s->row_edges = edges;
@@ -1500,17 +1502,18 @@ static inline int compact_search(const napa_params *p) { return p->min_tag_px < 
 #define NAPA_LENS_BIAS_STRAIGHT_PX 0.05
 #define NAPA_LENS_MEMO_NEAR_PX 1.0 /* corners that moved less keep a far-straighter-than-asked verdict */
 /* Blur shifts a tag's apparent edges by an amount set by the tone curve. After decoding, the tag's own picture gives its
- * blur and tone, and these limits say when to trust that: smallest tag side in pixels, fit quality, how clearly curved
+ * blur and tone, and these limits say when to trust that: smallest tag side in pixels, fit quality (the share of
+ * the standardized samples' variance the tone model explains), how clearly curved
  * the tone must be, the least blur (in cells) on a side, and the edge width below which a tag is too sharp to bother. */
 #define NAPA_TONE_MIN_SIDE 16.0
 #define NAPA_TONE_MIN_FIT 0.94719
 #define NAPA_TONE_MAX_CURVATURE (-0.1)
-#define NAPA_TONE_SCREEN_CURVATURE 0.1
+#define NAPA_TONE_SCREEN_CURVATURE 0.1 /* a quick screen reading above this curvature means a straight tone */
 #define NAPA_TONE_MIN_BLUR 0.2
 #define NAPA_TONE_MIN_EDGE_CELLS 0.7
-#define NAPA_TONE_MAX_CELL 98.0
-#define NAPA_TONE_SIGMAS 11
-#define NAPA_TONE_START 4
+#define NAPA_TONE_MAX_CELL 98.0 /* the widest cell, in pixels, whose sides are read for tone */
+#define NAPA_TONE_SIGMAS 11 /* blur kernels, 0.06 cells apart from 0.06 */
+#define NAPA_TONE_START 4 /* the kernel the search starts from (0.3 cells) */
 /* Straight tones: the widest edge, in cells, worth a search past the screen, and the curvature range the straight model covers. */
 #define NAPA_TONE_STRAIGHT_EDGE_CELLS 0.8
 #define NAPA_TONE_STRAIGHT_MIN_CURVATURE 0.0
@@ -1540,12 +1543,12 @@ static inline int compact_search(const napa_params *p) { return p->min_tag_px < 
 #define NAPA_SOFT_MIN_LEAD 0.626128
 #define NAPA_SOFT_MIN_SEPARATION 0.606306
 #define NAPA_SOFT_MIN_NONTAG_LEAD 0.058770
-#define NAPA_SOFT_SAMPLES 30
+#define NAPA_SOFT_SAMPLES 30 /* samples across the tag, each way */
 #define NAPA_SOFT_AREA (NAPA_SOFT_SAMPLES * NAPA_SOFT_SAMPLES)
 /* Blur bins, in steps of 0.02 cells: only those the side limits above can reach. */
 #define NAPA_SOFT_FIRST_BIN 15
 #define NAPA_SOFT_BINS 20
-#define NAPA_SOFT_NONTAGS 8
+#define NAPA_SOFT_NONTAGS 8 /* non-tag payload patterns (nontag_payload) */
 #define NAPA_SOFT_IDS 587
 #define NAPA_SOFT_CODES (4 * NAPA_SOFT_IDS)
 /* A blocked payload: a code explains a failed read if every wrong cell lies in one rectangle of at most this many cells
@@ -1555,9 +1558,9 @@ static inline int compact_search(const napa_params *p) { return p->min_tag_px < 
 #define NAPA_BLOCKED_MIN_WRONG 4
 #define NAPA_BLOCKED_MAX_WRONG 16
 /* Fit the payload cells freely: how much of their amplitude may contradict the winning code. */
-#define NAPA_SOFT_FIT 38
+#define NAPA_SOFT_FIT 38 /* unknowns: a constant, the base and the 36 payload cells */
 #define NAPA_SOFT_MAX_DISAGREEMENT 0.0406
-/* Tuning. A level keeps blobs whose bounding box spans up to NAPA_HI samples: a tag stays isolated
+/* A level keeps blobs whose bounding box spans up to NAPA_HI samples: a tag stays isolated
  * from its background only where its one-cell white margin spans about two samples (a side of 16+
  * samples), and its border stays solid under the tile threshold up to a side of about 64 samples,
  * which a rotated or tilted tag stretches to a box of about 96. Keep an overlapping band up to 192
@@ -1570,7 +1573,7 @@ static inline int compact_search(const napa_params *p) { return p->min_tag_px < 
 #define NAPA_CROSSING_CELLS 0.6
 /* The final fit takes a profile every 1.5 px along each side, up to this many. */
 #define NAPA_FINAL_POINTS 96
-#define NAPA_SLENDER_ASPECT 4
+#define NAPA_SLENDER_ASPECT 4 /* a box at least this many times longer than wide is a stroke, not a tag */
 /* The final fit leaves out each end of a side: half a search window (which follows the edge's width), at least 3 px
  * and 2% of the side, at most the coarse passes' 12%. Next to a corner the neighbouring side bends the profile. */
 #define NAPA_SIDE_MARGIN 0.12
@@ -1587,7 +1590,7 @@ static inline int compact_search(const napa_params *p) { return p->min_tag_px < 
 #define NAPA_POLISH_MAX_EDGE_CELLS 0.6
 /* Border cells whose width estimate is further than this share of a cell from the middle one are left out. */
 #define NAPA_BORDER_CELL_REACH 0.07
-#define NAPA_BORDER_CELLS_MAX 64
+#define NAPA_BORDER_CELLS_MAX 64 /* border-cell width readings kept per tag */
 /* A balanced crossing is used on cells at least this wide, and only if it stays this close, in pixels, to the plain one. */
 #define NAPA_BALANCE_MIN_CELL 2.4
 #define NAPA_BALANCE_MAX_MOVE 0.12
@@ -2438,8 +2441,9 @@ static NAPA_FORCE_INLINE int corner_contact_at(const label_context *ctx, int lw,
     return filled_corner_contact(ctx->level, lw, lh, y, x, left, floor);
 }
 
-/* Both paths must omit the same edges, including across regional noise-floor boundaries. Run a lies in
- * the row above run b, and they touch only diagonally. */
+/* Run a lies in the row above run b, and they touch only diagonally. corner_contact_at decides, as it does for
+ * separate_bit_contact (dark bits), so both labellers drop the same corner contacts, including where the regional
+ * noise floor changes. */
 static NAPA_NOINLINE int separate_corner_contact(const label_context *ctx, int lw, int lh, int factor, int a, int b) {
     const napa_run *R = ctx->runs;
     if (R[a].x1 <= R[a].x0 || R[b].x1 <= R[b].x0) return 0;
@@ -3005,11 +3009,10 @@ static inline uint8x16_t capped_half_threshold(uint8x16_t lo, uint8x16_t hi, uin
 }
 #endif
 
-/* Dense printed structure can put mixed edge pixels just below the large
- * tile's midpoint. Preserve these when the local window also sees paper
- * clearly above that midpoint. The 1/8 range tolerates near-grey endpoints,
- * where the original cap still keeps a grey margin light. The SIMD paths
- * implement hi - ((hi - lo) >> 3) with three rounded averages. */
+/* The half-tile cap: hi - NAPA_HALF_CAP/16 of the small window's range, never above the tile threshold, and none when
+ * the range is under the floor or the minimum contrast. With limit_half_cap (dense printed structure) the cap is also
+ * skipped wherever the window's brightest value sits more than range/8 above the tile threshold, so mixed edge pixels
+ * just under the tile's midpoint stay dark. The SIMD paths compute hi - (range >> 3) with three rounded averages. */
 static inline uint8_t half_threshold(uint8_t lo, uint8_t hi, uint8_t tile, uint8_t floor,
                                      uint8_t contrast_min, int limit_half_cap) {
     const int range = hi - lo;
