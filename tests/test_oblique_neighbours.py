@@ -28,7 +28,7 @@ def test_nearby_oblique_tags_keep_both_physical_detections(minimum, ids, turns):
         singles = [np.rot90(single).copy() for single in singles]
         corners = [np.column_stack((q[:, 1], width - 1 - q[:, 0])) for q in corners]
     before = image.copy()
-    detector = NapaDetector(min_tag_px=minimum)
+    detector = NapaDetector(min_tag_px=minimum, split_touching=False)
     try:
         for single, tag_id, q in zip(singles, ids, corners, strict=True):
             observations = detector.detect(single)

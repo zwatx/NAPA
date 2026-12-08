@@ -75,7 +75,7 @@ def test_capacity_keeps_the_leading_detections(capacity, split, shadows):
     image[:, :320] = left
     marker = tag_image(5, cell_px=8)
     image[72 : 72 + marker.shape[0], 432 : 432 + marker.shape[1]] = marker
-    ordinary = NapaDetector(min_tag_px=32)
+    ordinary = NapaDetector(min_tag_px=32, split_touching=False)
     try:
         expected = _raw(ordinary.detect(image))
     finally:
