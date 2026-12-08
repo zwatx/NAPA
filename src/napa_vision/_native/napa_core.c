@@ -7310,7 +7310,7 @@ static int fit_initial_sides(const image_view *im, const vec2 in[4], vec2 out[4]
 
 /* fit_sides with the alternatives the final fit weighs. est_lens / est_ok: near the frame and without a calibrated
  * lens, the corners a radial lens estimated from the tag's own bowed sides would give (shared_lens_quad), and whether
- * one was found. Ordinary tags keep centred compile-time NULL so its stack arrays stay off the hot pass; small and
+ * one was found; a non-NULL est_lens needs est_ok and curved too. Ordinary tags keep centred compile-time NULL so its stack arrays stay off the hot pass; small and
  * undersized tags call fit_sides_alternate_centred to also capture each profile's pre-crossing centre-of-mass sides. */
 static int fit_sides_alternate(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in,
                                int min_edge, int max_points, double *edge_width, edge_levels *levels, double cells,
