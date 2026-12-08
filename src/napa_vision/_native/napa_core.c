@@ -5739,6 +5739,21 @@ static inline double corner_reach(double reach) { return 4.0 * reach + 2.0; }
 #define NAPA_CORNER_MIN_SIN 0.2
 #define NAPA_CORNER_MIN_SIN2 0.04 /* NAPA_CORNER_MIN_SIN squared, written out: 0.2 * 0.2 is not exactly 0.04 */
 
+/* Corner k of a quad whose side k passes (lx[k], ly[k]) along the unit direction (dx[k], dy[k]): where sides k - 1
+ * and k meet. side_cross is the sine of the angle between them; side_corner divides by it, so a caller that can be
+ * handed nearly parallel sides checks it against NAPA_CORNER_MIN_SIN first. */
+static NAPA_FORCE_INLINE double side_cross(const double dx[4], const double dy[4], int k) {
+    const int p = (k + 3) & 3;
+    return dx[p] * dy[k] - dy[p] * dx[k];
+}
+
+static NAPA_FORCE_INLINE vec2 side_corner(const double lx[4], const double ly[4], const double dx[4],
+                                          const double dy[4], int k, double cross) {
+    const int p = (k + 3) & 3;
+    const double t = ((lx[k] - lx[p]) * dy[k] - (ly[k] - ly[p]) * dx[k]) / cross;
+    return (vec2){lx[p] + t * dx[p], ly[p] + t * dy[p]};
+}
+
 static int intersect_curves(const curve_side sides[4], const vec2 in[4], const vec2 tls[4],
                             const double lx[4], const double ly[4], const double dx[4], const double dy[4],
                             double reach, vec2 result[4]) {
@@ -5938,13 +5953,12 @@ static int shared_lens_quad(const image_view *im, side_samples *s, const int sid
         !((cost[STRAIGHT] - sse) * (samples - 9) >= NAPA_LENS_MIN_F * sse) || !(clear_straight > 0) ||
         !(clear_bent <= (1 - NAPA_LENS_MIN_GAIN) * clear_straight)) return 0;
     for (int k = 0; k < 4; k++) {
-        const int p = (k + 3) & 3;
-        const double cross = dx[p] * dy[k] - dy[p] * dx[k];
+        const double cross = side_cross(dx, dy, k);
         if (fabs(cross) < NAPA_CORNER_MIN_SIN) return 0;
-        const double t = ((mx[k] - mx[p]) * dy[k] - (my[k] - my[p]) * dx[k]) / cross;
+        const vec2 corner = side_corner(mx, my, dx, dy, k, cross);
         /* Back through the lens: Newton on r (1 + kappa r^2 / scale^2) = |q| from r = |q| approaches the root from one
          * side while the map stays one to one; a corner past the fold has no preimage. */
-        const double qx = mx[p] + t * dx[p] - cx, qy = my[p] + t * dy[p] - cy, rq = vec_length(qx, qy);
+        const double qx = corner.x - cx, qy = corner.y - cy, rq = vec_length(qx, qy);
         double r = rq, step = HUGE_VAL;
         for (int iter = 0; iter < 30 && !(fabs(step) <= 1e-9 * (1 + rq)); iter++) {
             const double slope = 1 + 3 * kappa * r * r / (scale * scale);
@@ -6552,21 +6566,6 @@ static NAPA_NOINLINE uint32_t profile_grad_sse41(const uint32_t *prof, uint32_t 
 /* A gradient lobe ends where the gradient falls to 1/NAPA_LOBE_FLOOR_DIV of its peak. */
 enum { NAPA_LOBE_FLOOR_DIV = 20 };
 #define NAPA_MIN_SIDE_PX 6.0 /* the shortest side, in pixels, the side fit takes */
-
-/* Corner k of a quad whose side k passes (lx[k], ly[k]) along the unit direction (dx[k], dy[k]): where sides k - 1
- * and k meet. side_cross is the sine of the angle between them; side_corner divides by it, so a caller that can be
- * handed nearly parallel sides checks it against NAPA_CORNER_MIN_SIN first. */
-static NAPA_FORCE_INLINE double side_cross(const double dx[4], const double dy[4], int k) {
-    const int p = (k + 3) & 3;
-    return dx[p] * dy[k] - dy[p] * dx[k];
-}
-
-static NAPA_FORCE_INLINE vec2 side_corner(const double lx[4], const double ly[4], const double dx[4],
-                                          const double dy[4], int k, double cross) {
-    const int p = (k + 3) & 3;
-    const double t = ((lx[k] - lx[p]) * dy[k] - (ly[k] - ly[p]) * dx[k]) / cross;
-    return (vec2){lx[p] + t * dx[p], ly[p] + t * dy[p]};
-}
 
 /* fit_sides_impl's end-zone test for one side: whether an end of it (zone 1 or 2) breaks the border the middle
  * (zone 0) sets. Sample i lies at (px[i], py[i]) with weight wt[i]; (ex, ey) runs along the side from o and (nx, ny)
