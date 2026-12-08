@@ -13880,6 +13880,18 @@ typedef struct {
     int provisional;
 } refine_attempt;
 
+/* Reorder q so that its signed area is not negative, keeping corner 0. */
+static void wind_positive(vec2 q[4]) {
+    if (signed_area(q) < 0) { vec2 t = q[1]; q[1] = q[3]; q[3] = t; }
+}
+
+/* The mean length of q's four sides. */
+static double mean_side(const vec2 q[4]) {
+    double side = 0;
+    for (int k = 0; k < 4; k++) side += 0.25 * vec_length(q[(k + 1) & 3].x - q[k].x, q[(k + 1) & 3].y - q[k].y);
+    return side;
+}
+
 /* With a one-bit limit, a read may change the early ID only when it is exact and the early read was not. */
 static int breaks_one_bit_rule(const decode_policy *p, const napa_detection *d, const napa_detection *early) {
     return p->bit_limit == 1 && (d->hamming > 0 || early->hamming == 0) && d->id != early->id;
@@ -14006,9 +14018,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
         int alternative_ok = rview->invert || fit_independent_alternate(rview, att->fit.fine, alt_q,
                                     att->fit.reach, policy->params->min_contrast, cells, &att->q.lv);
         if (alternative_ok) {
-            if (signed_area(alt_q) < 0) {
-                vec2 t = alt_q[1]; alt_q[1] = alt_q[3]; alt_q[3] = t;
-            }
+            wind_positive(alt_q);
             double move = 0;
             for (int k = 0; k < 4; k++)
                 move += fabs(alt_q[k].x - att->q.finer[k].x) + fabs(alt_q[k].y - att->q.finer[k].y);
@@ -14876,6 +14886,16 @@ typedef struct {
     int necks, redone, touching;
 } pass_outputs;
 
+/* The detections written to out so far: found keeps counting past max_out. */
+static int kept_found(const pass_outputs *o) { return o->found < o->max_out ? o->found : o->max_out; }
+
+/* A detection whose centre lies within this L1 distance (px) of a candidate's centre is tested for covering it:
+ * 0.3 of the candidate's larger box side, plus 2 px. */
+static double coverage_radius(double big_px) { return 0.3 * big_px + 2.0; }
+
+/* Words in one row of a level's dark bits: one per 64 samples, plus one. */
+static int bit_row_words(int lw) { return (lw + 63) / 64 + 1; }
+
 typedef struct {
     const uint8_t *gray;
     int prev_lw, floor_stride, contrast;
@@ -14995,7 +15015,7 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
     det->contour_width = 0;
     if (det->level_half && !sampling->boxed && !view.invert && !config->shaped &&
         pw == view.w && ph == view.h && !config->offx && !config->offy && eight_cell(&det->fam)) {
-        det->contour_bit_stride = split ? 0 : (level->lw + 63) / 64 + 1;
+        det->contour_bit_stride = split ? 0 : bit_row_words(level->lw);
         /* Split labelling stores inline runs and leaves the paired-row bitmap
          * idle. Its bytes hold the split contours' half-tile thresholds. */
         if (split) {
@@ -15101,7 +15121,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
  * so a coarser blob there is the same tag). Assembly and keep_uncovered must drop the same candidates. */
 static int box_covered(const napa_detector *det, const pass_config *config, const pass_outputs *outputs, int s,
                        int minx, int maxx, int miny, int maxy) {
-    const int found = outputs->found < outputs->max_out ? outputs->found : outputs->max_out;
+    const int found = kept_found(outputs);
     const double sx = config->sx, sy = config->sy;
     const int bw = maxx - minx + 1, bh = maxy - miny + 1;
     return covered_footprint(outputs->out, det->out_centers, found, 0.5 * (minx + maxx) * s * sx + config->offx,
@@ -15159,7 +15179,7 @@ static void sample_next_level(next_level_job *job, int worker) {
             *c = memo_job_for(det, config, level, ncand);
             c->order = det->memo_order, c->fit_only = 1, c->ordinary_jobs = ncand;
             if (level->extremes_deferred) c->runs = det->runs;
-            c->bits = det->level_bits, c->bit_stride = (level->lw + 63) / 64 + 1;
+            c->bits = det->level_bits, c->bit_stride = bit_row_words(level->lw);
             job->memo_ready = 1;
             if (!pool_extend(det->pool, job->pool_ctx, ncand))
                 for (int k = 0; k < ncand; k++) memo_candidates(&job->coarse, k, worker);
@@ -15204,7 +15224,7 @@ static void keep_uncovered(napa_detector *det, const pass_config *config, const 
         n++;
     }
     level->ncand = n;
-    level->covered_prefix = outputs->found < outputs->max_out ? outputs->found : outputs->max_out;
+    level->covered_prefix = kept_found(outputs);
     level->extremes_deferred = 0; /* complete: the pre-pass added them */
     /* Two or more left to decode: decode them ahead on the pool, as the pre-pass would have. */
     int nk = 0;
@@ -15388,7 +15408,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     int max_size = level->last ? 1 << 30 : hi;
     level->ncand = 0;
     /* Unsplit candidate boxes are checked against this stable prefix before extrema. */
-    level->covered_prefix = !split ? (outputs->found < outputs->max_out ? outputs->found : outputs->max_out) : 0;
+    level->covered_prefix = !split ? kept_found(outputs) : 0;
     const int check_solid = paired && nroots > level->lw && det->fam.fill_limit < 1.0;
     for (int i = 0; i < nroots; i++) {
         int first_run = listed ? det->slot[i] : 0;
@@ -15404,7 +15424,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         int outside_band = slender ? (big > max_size && small > hi) || big > 16 * small
                                    : !ordinary_box_in_band(small, big, min_size, max_size);
         if (outside_band) continue;
-        if (check_solid && solid_word_box(det->level_bits, (level->lw + 63) / 64 + 1,
+        if (check_solid && solid_word_box(det->level_bits, bit_row_words(level->lw),
                                           t_minx, t_miny, bw, bh)) continue;
         /* Without split-piece dependencies, a candidate covered by an earlier level
          * will still be covered when decoded outputs grow later in this level. */
@@ -15480,7 +15500,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         memo_reserve(det, level->ncand);
     if (paired && !level->extremes_deferred) {
         const uint64_t *bits = det->level_bits;
-        const int stride = (level->lw + 63) / 64 + 1;
+        const int stride = bit_row_words(level->lw);
         /* The candidates' runs, gathered without a branch per run into the blob boxes' storage (no longer read
          * without splitting), then added in the same order. */
         int32_t *list = (int32_t *)(void *)B;
@@ -15519,7 +15539,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     level->contours_deferred = det->contour_width && level->extremes_deferred && !config->view.lens;
     if (det->contour_width && !level->contours_deferred) {
         contour_job job = { det, &config->view, level->ncand, config->params->min_contrast,
-                            (level->lw + 63) / 64 + 1, level->extremes_deferred, contour_level_for(det) };
+                            bit_row_words(level->lw), level->extremes_deferred, contour_level_for(det) };
         /* The lens memo is shared: with a lens, contours are chosen serially, in raster order. */
         pool_run(config->view.lens || level->ncand < 32 ? NULL : det->pool, choose_contours, &job,
                  (level->ncand + 7) / 8);
@@ -15849,7 +15869,7 @@ static void memo_pieces(void *ctx, int index, int worker) {
         const double px = 0.5 * (p->minx + p->maxx) * j->s * j->sx + j->offx;
         const double py = 0.5 * (p->miny + p->maxy) * j->s * j->sy + j->offy;
         const double big = j->s * (bw * j->sx > bh * j->sy ? bw * j->sx : bh * j->sy);
-        if (covered_footprint(det->piece_out, det->piece_centers, job->piece_found, px, py, 0.3 * big + 2.0)) {
+        if (covered_footprint(det->piece_out, det->piece_centers, job->piece_found, px, py, coverage_radius(big))) {
             m->fit = PIECE_COVERED;
             continue;
         }
@@ -15938,7 +15958,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             }
             memo_job job = memo_job_for(det, config, level, ncand);
             job.known_out = outputs->out, job.known_centers = det->out_centers;
-            job.known_count = outputs->found < outputs->max_out ? outputs->found : outputs->max_out;
+            job.known_count = kept_found(outputs);
             job.coverage_start = level->covered_prefix;
             if (ahead) {
                 prepare_workers(det);
@@ -15948,7 +15968,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
                 job.ahead = 1, job.order = det->memo_order;
             }
             if (level->extremes_deferred) job.runs = det->runs;
-            job.bits = det->level_bits, job.bit_stride = (level->lw + 63) / 64 + 1;
+            job.bits = det->level_bits, job.bit_stride = bit_row_words(level->lw);
             job.next = next, job.wholes_now = wholes_now, job.whole_base = det->dmemo_ready;
             job.ordinary_jobs = ahead ? ncand : (ncand + MEMO_CHUNK - 1) / MEMO_CHUNK;
             const int jobs = (next != NULL) + job.ordinary_jobs + (terminal_level ? det->dmemo_n - job.whole_base : 0);
@@ -15992,7 +16012,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             job.prep = memo_job_for(det, config, level, npieces);
             job.prep.known_out = outputs->out;
             job.prep.known_centers = det->out_centers;
-            job.prep.known_count = outputs->found < outputs->max_out ? outputs->found : outputs->max_out;
+            job.prep.known_count = kept_found(outputs);
             job.prep.coverage_start = covered_prefix;
             job.npieces = npieces, job.ncand = ncand, job.fine = fine;
             job.redo = redo, job.piece_found = prior_piece_count = outputs->piece_found;
@@ -16074,17 +16094,17 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         double ccx = 0.5 * (self->minx + self->maxx) * s * sx + offx, ccy = 0.5 * (self->miny + self->maxy) * s * sy + offy;
         const double big_px = s * (bw * sx > bh * sy ? bw * sx : bh * sy);
         /* Detections found before this level were checked when its candidates were collected; test the newer ones. */
-        int covered_count = outputs->found < outputs->max_out ? outputs->found : outputs->max_out;
+        int covered_count = kept_found(outputs);
         const cand_memo *pm = piece && pieces_prepared ? &det->memo[k] : NULL;
         const int piece_ready = pm && (pm->fit != -1 || pm->screen >= 0);
         const int pstart = piece_ready ? prior_piece_count : 0;
         const int covered = piece_ready ? pm->fit == PIECE_COVERED :
             covered_count > coverage_start &&
             covered_footprint(outputs->out + coverage_start, det->out_centers + coverage_start,
-                              covered_count - coverage_start, ccx, ccy, 0.3 * big_px + 2.0);
+                              covered_count - coverage_start, ccx, ccy, coverage_radius(big_px));
         if (covered || (piece && outputs->piece_found > pstart &&
             covered_footprint(det->piece_out + pstart, det->piece_centers + pstart,
-                              outputs->piece_found - pstart, ccx, ccy, 0.3 * big_px + 2.0))) {
+                              outputs->piece_found - pstart, ccx, ccy, coverage_radius(big_px)))) {
             *candidate_fate = CANDIDATE_SKIPPED;
             continue;
         }
@@ -16117,7 +16137,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             /* Still rough-rejected as far as split pieces are concerned, whatever the extra fit finds. */
             *candidate_fate = CANDIDATE_ROUGH_REJECTED;
             if (covered_footprint(det->shape_out, det->shape_centers, outputs->shape_found,
-                                  ccx, ccy, 0.3 * big_px + 2.0)) continue;
+                                  ccx, ccy, coverage_radius(big_px))) continue;
         }
         decode_params = candidate_decode_params(det, params, extended_shape, undersized_whole, &strict_border);
         int regrown = 0, fitted;
@@ -16199,7 +16219,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             det->piece_out[outputs->piece_found++] = d;
             continue;
         }
-        if (already_found_footprint(outputs->out, det->out_centers, outputs->found < outputs->max_out ? outputs->found : outputs->max_out, &d)) {
+        if (already_found_footprint(outputs->out, det->out_centers, kept_found(outputs), &d)) {
             *candidate_fate = extended_shape ? CANDIDATE_ROUGH_REJECTED : CANDIDATE_DUPLICATE;
             continue;
         }
@@ -16263,7 +16283,7 @@ static int append_deferred_outputs(napa_detector *det, pass_outputs *outputs) {
             outputs->out[outputs->found++] = det->piece_out[k];
         }
     }
-    return outputs->found < outputs->max_out ? outputs->found : outputs->max_out;
+    return kept_found(outputs);
 }
 
 /* Bound the proposal pyramid on large stride-two frames. Compare adjacent samples along
@@ -16771,7 +16791,7 @@ static double quad_overlap(const vec2 a[4], const vec2 b[4]) {
 /* A detection's corners, wound positively, or 0 if they aren't a convex quad. */
 static int detection_quad(const napa_detection *d, vec2 q[4]) {
     for (int k = 0; k < 4; k++) q[k].x = d->corners[2 * k], q[k].y = d->corners[2 * k + 1];
-    if (signed_area(q) < 0) { vec2 t = q[1]; q[1] = q[3]; q[3] = t; }
+    wind_positive(q);
     return convex_area(q) > 0;
 }
 
@@ -16873,6 +16893,13 @@ static int compare_soft_lead(const void *a, const void *b) {
     return (x->lead < y->lead) - (x->lead > y->lead);
 }
 
+/* Whether two kept attempts round to the same corners. */
+static int same_rounded_quad(const soft_candidate *a, const soft_candidate *b) {
+    int same = 1;
+    for (int k = 0; k < 8 && same; k++) same = lrintf(a->quad[k]) == lrintf(b->quad[k]);
+    return same;
+}
+
 static int soft_pass(napa_detector *det, const image_view *view, napa_detection *out, int n, int max_out) {
     if (det->soft_count == 0 || n >= max_out) return n;
     if (!soft_prepare(det)) return -2;
@@ -16886,14 +16913,11 @@ static int soft_pass(napa_detector *det, const image_view *view, napa_detection 
         const soft_candidate *e = &det->soft_candidates[index];
         if (index > 0) {
             const soft_candidate *before = &det->soft_candidates[index - 1];
-            int same = 1;
-            for (int k = 0; k < 8 && same; k++) same = lrintf(e->quad[k]) == lrintf(before->quad[k]);
-            if (same) continue;
+            if (same_rounded_quad(e, before)) continue;
         }
         vec2 q[4];
-        double side = 0;
         for (int k = 0; k < 4; k++) q[k].x = e->quad[2 * k], q[k].y = e->quad[2 * k + 1];
-        for (int k = 0; k < 4; k++) side += 0.25 * vec_length(q[(k + 1) & 3].x - q[k].x, q[(k + 1) & 3].y - q[k].y);
+        const double side = mean_side(q);
         if (convex_area(q) <= 0 || overlaps_found(out, n, q)) continue;
         /* Many attempts land on one tag: one good reading is enough. */
         int known = 0;
@@ -17042,14 +17066,12 @@ static int blocked_pass(napa_detector *det, const image_view *view, const napa_p
         const soft_candidate *e = &det->blocked_candidates[index];
         if (index > 0) {
             const soft_candidate *before = &det->blocked_candidates[index - 1];
-            int same = 1;
-            for (int k = 0; k < 8 && same; k++) same = lrintf(e->quad[k]) == lrintf(before->quad[k]);
-            if (same) continue;
+            if (same_rounded_quad(e, before)) continue;
         }
         vec2 q[4], fine[4], refined[4];
-        double side = 0, edge = 0;
+        double edge = 0;
         for (int k = 0; k < 4; k++) q[k].x = e->quad[2 * k], q[k].y = e->quad[2 * k + 1];
-        for (int k = 0; k < 4; k++) side += 0.25 * vec_length(q[(k + 1) & 3].x - q[k].x, q[(k + 1) & 3].y - q[k].y);
+        const double side = mean_side(q);
         if (convex_area(q) <= 0 || overlaps_found(out, n, q)) continue;
         int x0, x1, y0, y1;
         const int code = blocked_code(det, e, &x0, &x1, &y0, &y1);
@@ -17057,7 +17079,7 @@ static int blocked_pass(napa_detector *det, const image_view *view, const napa_p
         const double cell = side / 8, reach = 0.45 * cell >= 1.5 ? 0.45 * cell : 1.5;
         if (!fit_sides(view, q, fine, reach, reach, params->min_contrast, 0, 8, &edge, NULL, 8, NULL)) continue;
         if (!fit_sides(view, fine, refined, reach, reach, params->min_contrast, 0, NAPA_FINAL_POINTS, &edge, NULL, 8, NULL)) continue;
-        if (signed_area(refined) < 0) { vec2 t = refined[1]; refined[1] = refined[3]; refined[3] = t; }
+        wind_positive(refined);
         if (convex_area(refined) <= 0) continue;
         /* Read the fitted quad the way the decoder would, and ask the same question of what it sees. */
         soft_candidate probe;
@@ -17251,10 +17273,10 @@ int napa_border_bias_cells(napa_detector *det, const uint8_t *img, int width, in
         if (!isfinite(corners[k])) return -1;
     const image_view view = {img, width, height, stride, det->fam.f->reversed, NULL}; /* measured in pixels, as given */
     vec2 q[4];
-    double side = 0, delta = NAN, disagreement = 0;
+    double delta = NAN, disagreement = 0;
     for (int k = 0; k < 4; k++) q[k].x = corners[2 * k], q[k].y = corners[2 * k + 1];
-    if (signed_area(q) < 0) { vec2 t = q[1]; q[1] = q[3]; q[3] = t; }
-    for (int k = 0; k < 4; k++) side += 0.25 * vec_length(q[(k + 1) & 3].x - q[k].x, q[(k + 1) & 3].y - q[k].y);
+    wind_positive(q);
+    const double side = mean_side(q);
     edge_levels levels;
     napa_detection unused;
     levels.black = 255, levels.white = 0;
