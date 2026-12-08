@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import cv2
 import numpy as np
 import pytest
@@ -135,3 +137,35 @@ def test_sides_nearly_along_the_pixel_grid_stay_accurate(side: int, angle: float
     found = NapaDetector(min_tag_px=16, recover_shadows=False).detect(cv2.GaussianBlur(image, (0, 0), blur))
     assert [o.tag_id for o in found] == [42]
     assert worst_corner_error(found[0].corners, expected) < limit
+
+
+def test_foreshortened_tag_is_not_shrunk_by_its_thick_sides() -> None:
+    # A 9 x 37 px tag on a board seen at a steep angle, white clipped. Along its short sides the cells are 1.1 px wide:
+    # the payload there is grey, those sides' borders read about 1.5 px wider than a cell, and undoing that as a tone
+    # bias moved every side in by 0.85 px, most of a cell on the long sides (1.44 px corner error).
+    with np.load(Path(__file__).parent / "fixtures" / "oblique-thin-border-85.npz") as fixture:
+        image, expected, tag_id = fixture["image"], fixture["corners"], int(fixture["tag_id"])
+    detector = NapaDetector(min_tag_px=8)
+    try:
+        observations = [o for o in detector.detect(image) if o.tag_id == tag_id]
+    finally:
+        detector.close()
+    assert len(observations) == 1
+    assert worst_corner_error(observations[0].corners, expected) < 0.3  # measured 0.138 px
+
+
+@pytest.mark.parametrize("side,angle,blur,gain,limit", [(16, 0.0, 0.25, 2.2, 0.3), (20, 11.0, 0.5, 1.65, 0.15)])
+def test_small_clipped_tags_keep_their_correction(
+    side: int, angle: float, blur: float, gain: float, limit: float
+) -> None:
+    # Cells of 2 and 2.5 px, where the correction is a real share of a cell: left out, these read 0.71 and 0.32 px.
+    image, corners = scene(42, side, angle_deg=angle, size=(120, 100))
+    light = cv2.GaussianBlur(image.astype(np.float32), (0, 0), blur)
+    clipped = np.clip(25 + gain * light, 0, 255).astype(np.uint8)
+    detector = NapaDetector(min_tag_px=8)
+    try:
+        [tag] = detector.detect(clipped)
+    finally:
+        detector.close()
+    assert tag.tag_id == 42
+    assert worst_corner_error(tag.corners, corners) < limit  # measured 0.197 and 0.082 px

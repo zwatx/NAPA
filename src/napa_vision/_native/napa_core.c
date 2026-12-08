@@ -7367,9 +7367,10 @@ typedef char napa_border_cells_fit[NAPA_BORDER_CELLS_MAX >= 4 * (16 - 2) ? 1 : -
 /* Clipping (or any symmetric edge bias) shrinks every black region by delta: the outline by delta
  * per side and the one-cell border by 2 * delta. Measuring the border's width where a white payload
  * cell lies inside it gives delta = (cell - width) / 1.75 against the measured outline. Returns the
- * number of border measurements averaged into *delta. */
+ * number of border measurements averaged into *delta. *thin_cell is the thinnest border cell it could have measured,
+ * in pixels along its side's normal. */
 static int border_bias(const family_layout *L, const image_view *im, const vec2 q[4], double black, double white,
-                       double *delta, double *disagreement) {
+                       double *delta, double *disagreement, double *thin_cell) {
     /* border_depth runs from -0.5 to 1.5 cells: samples a quarter and three quarters along are the outline and one
      * cell inside it. */
     enum { N = BORDER_PROFILE_SAMPLES, AT_OUTLINE = (N - 1) / 4, AT_ONE_CELL = 3 * (N - 1) / 4 };
@@ -7380,6 +7381,7 @@ static int border_bias(const family_layout *L, const image_view *im, const vec2 
     int n = 0, side_n[4] = {0, 0, 0, 0};
     quad_map_init(im, q, &M);
     double mid = 0.5 * (black + white);
+    *thin_cell = HUGE_VAL;
     for (int side = 0; side < 4; side++) {
         /* grow_quad moves sides along their normals; measure border widths in those same units.
          * A projected cell's direction is generally oblique to its edge under perspective. */
@@ -7387,6 +7389,17 @@ static int border_bias(const family_layout *L, const image_view *im, const vec2 
         double ny = q[(side + 1) & 3].x - q[side].x;
         double side_len = vec_length(nx, ny);
         nx /= side_len; ny /= side_len;
+        /* Perspective thins a border steadily along its side, so the thinnest cell is at one end. A lens can thin the
+         * middle instead. */
+        for (int c = 1; c < L->width - 1; c += M.lens || L->width < 5 ? 1 : L->width - 3) {
+            const double *depth = L->border_depth[side == 1 || side == 2];
+            const double along = L->cell_center[L->outer + c + 1];
+            const int horizontal = side == 0 || side == 2;
+            const vec2 e0 = horizontal ? quad_point(&M, along, depth[AT_OUTLINE]) : quad_point(&M, depth[AT_OUTLINE], along);
+            const vec2 e1 = horizontal ? quad_point(&M, along, depth[AT_ONE_CELL]) : quad_point(&M, depth[AT_ONE_CELL], along);
+            const double cell_px = fabs((e1.x - e0.x) * nx + (e1.y - e0.y) * ny);
+            if (cell_px < *thin_cell) *thin_cell = cell_px;
+        }
         for (int c = 1; c < L->width - 1; c++) {
             double prof[N];
             vec2 pts[N];
@@ -13375,8 +13388,14 @@ static NAPA_FORCE_INLINE void undo_border_bias(napa_detector *det, const image_v
                                               refined_quad *q, border_correction *c) {
     c->bias_estimate = 0; /* set even when the sides disagree and the correction is set aside */
     if (!q->cut) {
-        double disagreement = 0;
-        const int samples = border_bias(&det->fam, rview, q->finer, q->final_lv.black, q->final_lv.white, &c->bias_estimate, &disagreement);
+        double disagreement = 0, thin_cell = 0;
+        const int samples = border_bias(&det->fam, rview, q->finer, q->final_lv.black, q->final_lv.white, &c->bias_estimate, &disagreement, &thin_cell);
+        /* border_bias looks for each edge of the border within 7/16 of a cell of its place, so it reads at most half a
+         * cell of the border it measured, and the correction moves every side by the same pixels. On a foreshortened
+         * tag the estimate comes from the thick borders, whose cells are too narrow along the side to resolve and read
+         * wide, and can be most of a thin border. A bias the thinnest border could not have shown is not a tone bias,
+         * here or in the later corner fits. */
+        if (2 * fabs(c->bias_estimate) >= thin_cell) c->bias_estimate = 0;
         const double delta = c->bias_estimate;
         const int clipped = q->final_lv.white >= NAPA_CLIP_WHITE || q->final_lv.black <= NAPA_CLIP_BLACK;
         const double enough_bias = samples >= 4 && fabs(delta) < NAPA_MAX_BORDER_BIAS
@@ -17035,7 +17054,7 @@ int napa_border_bias_cells(napa_detector *det, const uint8_t *img, int width, in
         if (!isfinite(corners[k])) return -1;
     const image_view view = {img, width, height, stride, det->fam.f->reversed, NULL}; /* measured in pixels, as given */
     vec2 q[4];
-    double delta = NAN, disagreement = 0;
+    double delta = NAN, disagreement = 0, thin_cell;
     for (int k = 0; k < 4; k++) q[k].x = corners[2 * k], q[k].y = corners[2 * k + 1];
     wind_positive(q);
     const double side = mean_side(q);
@@ -17044,7 +17063,7 @@ int napa_border_bias_cells(napa_detector *det, const uint8_t *img, int width, in
     levels.black = 255, levels.white = 0;
     decode_quad(det, &view, q, params, 0, &unused, NULL, &levels, NULL);
     if (!(levels.black < levels.white)) return 1;
-    border_bias(&det->fam, &view, q, levels.black, levels.white, &delta, &disagreement);
+    border_bias(&det->fam, &view, q, levels.black, levels.white, &delta, &disagreement, &thin_cell);
     if (!isfinite(delta)) return 1;
     const double cell = side / det->fam.width;
     *bias_cells = delta / cell;
