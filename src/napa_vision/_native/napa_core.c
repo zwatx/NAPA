@@ -1432,6 +1432,9 @@ static void sample_at(const image_view *im, const double *x, const double *y, in
  * neighbourhood is flat the wide threshold stands alone, so wide borders stay solid, and a threshold is only ever
  * lowered: dark samples are a subset of what the tiles alone would give. */
 #define NAPA_HALF_CAP 6
+#if NAPA_HALF_CAP != 6
+#error "the SIMD half-tile caps compute 6/16 of the range as three rounded averages"
+#endif
 /* The finest level, and the next unless that one is every pixel, only search neighbourhoods at least this many
  * times the minimum contrast. A tag's border against its quiet zone clears it easily; flat, noisy texture doesn't.
  * With every pixel sampled, tiny tags need the next level's weak signal to be searched at all. */
@@ -2763,14 +2766,7 @@ static inline __m128i sse2_tile_threshold(__m128i l, __m128i h, __m128i floor) {
 static inline __m128i sse2_half_threshold(__m128i lo, __m128i hi, __m128i floor,
                                           const __m128i *tile, int limit_half_cap) {
     const __m128i range = _mm_sub_epi8(hi, lo);
-#if NAPA_HALF_CAP == 6
     const __m128i cap = _mm_avg_epu8(hi, _mm_avg_epu8(lo, _mm_avg_epu8(hi, lo)));
-#else
-    const __m128i zero = _mm_setzero_si128(), weight = _mm_set1_epi16(NAPA_HALF_CAP);
-    const __m128i low = _mm_srli_epi16(_mm_mullo_epi16(_mm_unpacklo_epi8(range, zero), weight), 4);
-    const __m128i high = _mm_srli_epi16(_mm_mullo_epi16(_mm_unpackhi_epi8(range, zero), weight), 4);
-    const __m128i cap = _mm_sub_epi8(hi, _mm_packus_epi16(low, high));
-#endif
     __m128i use_cap = sse2_ge_u8(range, floor);
     if (limit_half_cap) {
         const __m128i bright = _mm_avg_epu8(hi, _mm_avg_epu8(hi, _mm_avg_epu8(hi, lo)));
@@ -2989,16 +2985,9 @@ static NAPA_NOINLINE unsigned tile_row_threshold_plain(const uint8_t *NAPA_RESTR
 static inline uint8x16_t capped_half_threshold(uint8x16_t lo, uint8x16_t hi, uint8x16_t tile,
                                                uint8x16_t floor, int limit_half_cap) {
     uint8x16_t range = vsubq_u8(hi, lo);
-#if NAPA_HALF_CAP == 6
     /* hi - floor(6 * (hi - lo) / 16) = ceil((5 * hi + 3 * lo) / 8).
      * Nest the rounded half-additions entirely in byte lanes. */
     uint8x16_t cap = vrhaddq_u8(hi, vrhaddq_u8(lo, vrhaddq_u8(hi, lo)));
-#else
-    uint8x16_t weight = vdupq_n_u8(NAPA_HALF_CAP);
-    uint8x8_t low = vshrn_n_u16(vmull_u8(vget_low_u8(range), vget_low_u8(weight)), 4);
-    uint8x8_t high = vshrn_n_u16(vmull_high_u8(range, weight), 4);
-    uint8x16_t cap = vsubq_u8(hi, vcombine_u8(low, high));
-#endif
     uint8x16_t use_cap = vcgeq_u8(range, floor);
     if (limit_half_cap) {
         uint8x16_t bright = vrhaddq_u8(hi, vrhaddq_u8(hi, vrhaddq_u8(hi, lo)));
