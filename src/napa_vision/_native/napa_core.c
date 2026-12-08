@@ -10886,10 +10886,6 @@ static int already_found_footprint(const napa_detection *out, const vec2 *center
 
 /* ---------------------------------------------------------------- detect */
 
-/* Tile contrast floor from a histogram of neighbouring-sample differences (clamped to 63): `sigmas`
- * times the noise. The median absolute difference of neighbouring samples is about 0.95 sigma for
- * Gaussian noise, and a flat noisy tile neighbourhood spans about 5.5 sigma, so a floor of 6 sigma
- * keeps noise from forming dark networks. The caller supplies the cap for this grid. */
 static int hist_median(const uint32_t hist[64], uint32_t n) {
     uint32_t seen = 0;
     int median = 0;
@@ -10897,6 +10893,10 @@ static int hist_median(const uint32_t hist[64], uint32_t n) {
     return median;
 }
 
+/* Tile contrast floor from a histogram of neighbouring-sample differences (clamped to 63): `sigmas`
+ * times the noise. The median absolute difference of neighbouring samples is about 0.95 sigma for
+ * Gaussian noise, and a flat noisy tile neighbourhood spans about 5.5 sigma, so a floor of 6 sigma
+ * keeps noise from forming dark networks. The caller supplies the cap for this grid. */
 static int floor_from(const uint32_t hist[64], uint32_t n, int min_contrast, double sigmas, int cap) {
     const int median = hist_median(hist, n);
     int floor = (int)(sigmas * median / 0.954 + 0.5);
@@ -11135,7 +11135,6 @@ typedef struct gather_job {
     int width, stride, lw, lh, s, invert;
 } gather_job;
 
-/* Chunk k (64 rows) of the rows the noise floors skipped (all but every 8th); inverted for reversed families. */
 /* On ARM, ask for the next source row while this one is gathered: on a wide frame each row is a fresh stretch of
  * memory. A prefetch is only a hint; it reads nothing and never faults. */
 #if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(NAPA_NO_SIMD)
@@ -11146,6 +11145,7 @@ typedef struct gather_job {
 
 enum { GATHER_ROWS = 64 };
 
+/* Chunk k (64 rows) of the rows the noise floors skipped (all but every 8th); inverted for reversed families. */
 static void gather_rest(void *arg, int k, int worker) {
     (void)worker;
     gather_job *job = (gather_job *)arg;
@@ -11153,6 +11153,8 @@ static void gather_rest(void *arg, int k, int worker) {
     for (int y = k * GATHER_ROWS; y < y1; y++) {
         uint8_t *row = job->det->level + (size_t)y * job->lw;
 #if defined(NAPA_LINUX_AARCH64) && defined(NAPA_NEON64)
+        /* Stream wide frames (source width times level rows of at least 500000, about a 1 MP frame) with the
+         * next row prefetched. gather2 reads 2 * lw source samples, so only rows with lw <= width / 2. */
         if ((y & 7) && job->s == 2 && (size_t)job->width * (size_t)job->lh >= 500000 && job->lw <= job->width / 2) {
             const int nxt = ((y + 2) & 7) ? y + 2 : y + 3;
             const uint8_t *src = job->img + (size_t)y * 2 * job->stride;
@@ -11442,11 +11444,11 @@ static int tone_prepare(napa_detector *det) {
     return 1;
 }
 
-/* Whether one side shows a whole edge: a dark border, its white ring, and a rising step between them, all in frame.
- * Tags on boards, with no white ring, and tags at the frame's edge stop here. */
 #ifndef NAPA_TONE_VISIBLE_ROWS
 #define NAPA_TONE_VISIBLE_ROWS 8
 #endif
+/* Whether one side shows a whole edge: a dark border, its white ring, and a rising step between them, all in frame.
+ * Tags on boards, with no white ring, and tags at the frame's edge stop here. */
 static int tone_side_visible(const image_view *view, vec2 a, vec2 b, vec2 center, double *cell, double *nx, double *ny, double *tx, double *ty) {
     enum { MAX_OFFSETS = 1024 };
     const double length = vec_length(b.x - a.x, b.y - a.y);
@@ -11887,7 +11889,7 @@ static int tone_aligned_quad(const image_view *view, const napa_detection *d, co
     return signed_area(out) > 0 && convex_area(out) > 0;
 }
 
-/* Decoding in linear light needs the tag's contrast to survive the table, or the attempt only costs a second pass. */
+/* Whether the linearized patch is worth reading: the tag's contrast must survive the table. */
 static int linear_contrast_enough(const napa_detector *det, const edge_levels *lv, const napa_params *params) {
     const int black = lv->black < 0 ? 0 : lv->black > 255 ? 255 : (int)(lv->black + 0.5), white = lv->white < 0 ? 0 : lv->white > 255 ? 255 : (int)(lv->white + 0.5);
     return (double)det->linearize[white] - det->linearize[black] >= NAPA_LINEAR_MIN_CONTRAST * params->min_contrast;
@@ -11928,6 +11930,12 @@ static int dark_path_to_edge(const uint8_t *seed, int step, int length, int flip
     return 1;
 }
 
+#define NAPA_REGROW_MAX_PX 28.0 /* the largest candidate regrown, in pixels: bigger tags keep their border at the finest level */
+#define NAPA_REGROW_WINDOW 128  /* the largest window side */
+/* Regrowths a pass may make. A frame needs a few to a few dozen; a 4K frame of tiny unreadable shapes can raise
+ * thousands, at a few microseconds each, and the budget keeps that from multiplying its time. */
+#define NAPA_REGROW_BUDGET 32
+
 /* A tag only a little bigger than the finest level's sampling can come apart there: its thin black border falls
  * between samples, and the candidate is a fragment of the tag, whose quad fits nothing that reads. Sampling every
  * pixel keeps the border whole. So when a small candidate's code doesn't read, regrow it at full resolution: threshold
@@ -11935,12 +11943,6 @@ static int dark_path_to_edge(const uint8_t *seed, int step, int length, int flip
  * component's extremes along the 16 directions. Returns 0 when it can't: no contrast, no dark pixel at the fragment,
  * or a component reaching the window's edge (merged with its surroundings, which a tag's quiet zone prevents).
  * Returns -2 on allocation failure. */
-#define NAPA_REGROW_MAX_PX 28.0 /* the largest candidate regrown, in pixels: bigger tags keep their border at the finest level */
-#define NAPA_REGROW_WINDOW 128  /* the largest window side */
-/* Regrowths a pass may make. A frame needs a few to a few dozen; a 4K frame of tiny unreadable shapes can raise
- * thousands, at a few microseconds each, and the budget keeps that from multiplying its time. */
-#define NAPA_REGROW_BUDGET 32
-
 static int regrow_small(napa_detector *det, const image_view *view, const vec2 rough[4], double side, int min_contrast,
                         component *c, int *ox, int *oy) {
     if (det->regrow_left <= 0) return 0;
@@ -12315,7 +12317,6 @@ static NAPA_NOINLINE int quiet_zone_passes(const image_view *view, const vec2 ro
     return !(good_sides < 3 || (strict && all_sides < (shadow ? 6.0 : 4.8) * min_contrast));
 }
 
-/* These decisions are shared by serial candidates and the parallel pre-pass. */
 static double rough_perimeter(int pick[4][2]) {
     double perimeter = 0;
     for (int k = 0; k < 4; k++) {
@@ -12468,7 +12469,7 @@ static int supported_affine_corner(const image_view *view, const vec2 q[4], doub
         unsigned fixed = (1u << next) | (1u << opp);
         if ((supported & fixed) != fixed) continue;
         vec2 pt = {q[prev].x + q[next].x - q[opp].x, q[prev].y + q[next].y - q[opp].y};
-        /* Leave a clipped corner to the existing frame-side fit. */
+        /* Leave a clipped corner to fit_initial_sides' frame-side fit. */
         if (pt.x < 0 || pt.y < 0 || pt.x > view->w - 1 || pt.y > view->h - 1) continue;
         if (!brackets_rough_side(view, q[prev], pt, inner, outer, contrast, slender) ||
             !brackets_rough_side(view, pt, q[next], inner, outer, contrast, slender)) continue;
@@ -13236,7 +13237,7 @@ static int decode_lens_ahead(napa_detector *det, napa_detector *wd, const image_
     *handle = 0;
     if (result == 0 && query.queried) {
         memo.f.L = view->lens;
-        if (!push_lens_replay(arena, &query, &memo)) return -2; /* let the serial consumer retry */
+        if (!push_lens_replay(arena, &query, &memo)) return -2; /* the serial loop then decodes it itself */
         const size_t worker = wd == det ? 0 : (size_t)(wd - det->workers) + 1;
         *handle = (uint32_t)(arena->count * NAPA_MAX_THREADS + worker);
     }
@@ -13281,7 +13282,7 @@ static void decode_ahead(const memo_job *j, napa_detector *wd, cand_memo *m, con
                                  &m->outcome, &wd->lens_candidates, &m->replay) == 0;
 }
 
-/* The pixel-space fit has no lens memo or parent-fate side effects. */
+/* The candidate loop's quiet-zone screen and first fit for one candidate, recorded in m. */
 static void memo_first_fit(const memo_job *j, cand_memo *m, const vec2 rough[4],
                            int piece, int undersized_whole) {
     const int screen = rough_screen_mode(j->s, j->last, j->shadow, piece, undersized_whole, j->params->min_border_cells);
@@ -13378,7 +13379,7 @@ static int can_decode_ahead(napa_detector *det) {
         !det->soft_capturing && det->grid_probe == NULL && tone_prepare(det);
 }
 
-/* Camera gamma disables decode-ahead. The remaining per-frame settings are scalar. */
+/* Copy the per-frame settings decode-ahead reads (align_corners, the tone tables) into each worker. */
 static void prepare_workers(napa_detector *det) {
     for (int w = 0; w < det->worker_count; w++) {
         napa_detector *wd = &det->workers[w];
