@@ -188,6 +188,35 @@ def test_coordinate_basis_conversion() -> None:
     assert opencv_translation_to_wpilib(opencv) == pytest.approx(point)
 
 
+@pytest.mark.parametrize(
+    "axis, angle",
+    [
+        ([0.3, -0.2, 0.5], 0.6),  # positive trace
+        ([1.0, 0.3, -0.2], 2.8),  # near half turns, each about a different dominant axis
+        ([0.2, 1.0, 0.4], 2.8),
+        ([-0.3, 0.2, 1.0], 2.8),
+        ([0.0, 0.0, 1.0], math.pi),
+    ],
+)
+def test_quaternion_reproduces_the_rotation(axis: list[float], angle: float) -> None:
+    rotation_vector = np.asarray(axis) / np.linalg.norm(axis) * angle
+    transform = np.eye(4)
+    transform[:3, :3] = cv2.Rodrigues(rotation_vector)[0]
+
+    w, x, y, z = geometry.rotation_matrix_to_quaternion_wxyz(transform)
+
+    # The unit quaternion's rotation matrix, written out independently of the conversion.
+    rebuilt = np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ]
+    )
+    assert math.hypot(w, x, y, z) == pytest.approx(1.0, abs=1e-12)
+    np.testing.assert_allclose(rebuilt, transform[:3, :3], atol=1e-12)
+
+
 def test_single_known_tag_preserves_two_global_camera_poses() -> None:
     profile = example_profile()
     # An oblique view, so the two planar candidates are different poses.
