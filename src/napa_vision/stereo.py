@@ -8,9 +8,9 @@ from dataclasses import dataclass, field, replace
 from numbers import Real
 from typing import Literal
 
-import cv2
 import numpy as np
 
+from . import _import_cv2
 from .covariance import (
     DEFAULT_CORNER_NOISE_PX,
     PoseWithCovariance,
@@ -128,6 +128,7 @@ def _joint_terms(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
     """Whitened pixel residuals/Jacobian and raw group RMS; perturbations use rig-frame translation/rotation."""
 
+    cv2 = _import_cv2()
     residuals, jacobians, errors = [], [], []
     for view in views:
         if not view.observations:

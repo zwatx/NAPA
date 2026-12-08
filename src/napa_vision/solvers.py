@@ -7,9 +7,9 @@ from functools import partial
 from numbers import Real
 from typing import Protocol
 
-import cv2
 import numpy as np
 
+from . import _import_cv2
 from .calibration import undistorted_corner_angles
 from .covariance import (
     DEFAULT_CORNER_NOISE_PX,
@@ -232,6 +232,7 @@ def _solution_error(
     tvec: np.ndarray,
     camera: CameraGeometry,
 ) -> float:
+    cv2 = _import_cv2()
     if errors is not None and index < len(errors):
         value = float(np.asarray(errors[index]).reshape(-1)[0])
         if np.isfinite(value):
@@ -334,6 +335,7 @@ class SingleTagPoseSolver:
     ) -> list[tuple[np.ndarray, np.ndarray, float]]:
         """Up to two valid IPPE solutions, best first; empty when the tag can't be solved."""
 
+        cv2 = _import_cv2()
         corners = np.asarray(observation.corners, dtype=np.float64)
         if corners.shape != (4, 2) or not np.all(np.isfinite(corners)):
             return []
@@ -517,6 +519,7 @@ class CameraPoseSolver:
         points.
         """
 
+        cv2 = _import_cv2()
         centroid = object_points.mean(axis=0)
         _, singular_values, plane = np.linalg.svd(object_points - centroid, full_matrices=False)
         if singular_values[2] > 0.25 * singular_values[0]:
@@ -578,6 +581,7 @@ class CameraPoseSolver:
 
     @staticmethod
     def _points_in_front(object_points: np.ndarray, rvec: np.ndarray, tvec: np.ndarray) -> bool:
+        cv2 = _import_cv2()
         rotation, _ = cv2.Rodrigues(rvec)
         camera_points = (rotation @ object_points.T).T + np.asarray(tvec).reshape(1, 3)
         return bool(np.all(camera_points[:, 2] > 0.0))
@@ -591,6 +595,7 @@ class CameraPoseSolver:
         tvec: np.ndarray,
         camera: CameraGeometry,
     ) -> tuple[dict[int, float], float]:
+        cv2 = _import_cv2()
         projected, _ = cv2.projectPoints(
             object_points,
             rvec,
@@ -613,6 +618,7 @@ class CameraPoseSolver:
         image_points: np.ndarray,
         camera: CameraGeometry,
     ) -> tuple[np.ndarray, np.ndarray] | None:
+        cv2 = _import_cv2()
         flags = cv2.SOLVEPNP_SQPNP if hasattr(cv2, "SOLVEPNP_SQPNP") else cv2.SOLVEPNP_ITERATIVE
         try:
             ok, rvecs, tvecs, errors = cv2.solvePnPGeneric(
@@ -653,6 +659,7 @@ class CameraPoseSolver:
         image_points: np.ndarray,
         camera: CameraGeometry,
     ) -> tuple[np.ndarray, np.ndarray] | None:
+        cv2 = _import_cv2()
         if len(observations) < 3:
             return None
         try:

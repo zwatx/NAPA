@@ -60,6 +60,19 @@ def test_detector_works_without_opencv() -> None:
     )
 
 
+def test_detection_only_processing_works_without_opencv() -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.modules['cv2'] = None; import numpy as np; "
+            "import napa_vision.benchmark, napa_vision.stereo; from napa_vision import VisionProcessor; "
+            "assert VisionProcessor().process(np.zeros((64, 64), np.uint8), timestamp=0.0).image_observations == []",
+        ],
+        check=True,
+    )
+
+
 @pytest.mark.parametrize("channels", [1, 3, 4])
 def test_detection_only_accepts_strided_images_without_profile_or_calibration(channels: int) -> None:
     marker = cv2.aruco.generateImageMarker(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11), 9, 160)

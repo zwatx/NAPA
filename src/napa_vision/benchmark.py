@@ -16,9 +16,9 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any
 
-import cv2
 import numpy as np
 
+from . import _import_cv2
 from .napa_detector import NapaDetector
 from .types import FiducialDetector
 
@@ -214,6 +214,7 @@ def _run_replay_benchmark(
     *,
     corpus_sha256: str | None,
 ) -> dict[str, Any]:
+    cv2 = _import_cv2()
     for _ in range(options.warmup_passes):
         for frame in manifest.frames:
             detector.detect(_decode_image(frame))
@@ -404,6 +405,7 @@ def _verify_corpus(manifest: CorpusManifest) -> str:
 
 
 def _decode_image(frame: CorpusFrame) -> np.ndarray:
+    cv2 = _import_cv2()
     image = cv2.imread(str(frame.path), cv2.IMREAD_COLOR)
     if image is None:
         raise CorpusManifestError(f"Could not decode corpus frame {frame.relative_path}")
