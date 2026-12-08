@@ -5170,11 +5170,14 @@ static void rake_band_job(void *arg, int i, int worker) {
     band_label(arg, i - 1, worker);
 }
 
+/* A few bands per thread even out uneven rows, each at least MIN_BAND_TILE_ROWS tile rows. Below
+ * PARALLEL_PLACE_RUNS runs, copying the bands' runs into place costs less than handing them back to the workers. */
+enum { BANDS_PER_THREAD = 3, MIN_BAND_TILE_ROWS = 4, PARALLEL_PLACE_RUNS = 16384 };
+
 static int threshold_banded(napa_detector *det, int lw, int lh, int factor, int shadow) {
     const int tw = (lw + TILE - 1) / TILE, th = (lh + TILE - 1) / TILE;
-    /* A few bands per thread even out uneven rows; each keeps at least four tile rows. */
-    int bands = det->threads * 3;
-    if (bands > th / 4) bands = th / 4;
+    int bands = det->threads * BANDS_PER_THREAD;
+    if (bands > th / MIN_BAND_TILE_ROWS) bands = th / MIN_BAND_TILE_ROWS;
     if (bands < 2) {
         finish_rake(det, lw, lh);
         return threshold_rows(det, lw, lh, factor, 0, shadow, 0, th, 0);
@@ -5185,17 +5188,19 @@ static int threshold_banded(napa_detector *det, int lw, int lh, int factor, int 
         memset(p + det->band_count, 0, (size_t)(bands - det->band_count) * sizeof(napa_band));
         det->bands = p, det->band_count = bands;
     }
-    /* Guided heights: band k gets (1.8 - 1.6 k / (bands - 1)) even shares, in whole tile rows, and at least four. */
-    int edge[NAPA_MAX_THREADS * 3 + 1];
+    /* Guided heights: band k gets (1.8 - 1.6 k / (bands - 1)) even shares, in whole tile rows and at least
+     * MIN_BAND_TILE_ROWS. The pool takes the bands in order, so the small ones go last and the threads finish
+     * together. */
+    int edge[NAPA_MAX_THREADS * BANDS_PER_THREAD + 1];
     edge[0] = 0, edge[bands] = th;
     for (int k = 1; k < bands; k++) {
         /* shares before band k: 1.8 k - 0.8 k (k - 1) / (bands - 1), of bands in all */
         const double before = 1.8 * k - 0.8 * k * (k - 1) / (bands - 1);
         edge[k] = (int)(th * before / bands + 0.5);
-        if (edge[k] < edge[k - 1] + 4) edge[k] = edge[k - 1] + 4;
+        if (edge[k] < edge[k - 1] + MIN_BAND_TILE_ROWS) edge[k] = edge[k - 1] + MIN_BAND_TILE_ROWS;
     }
     for (int k = bands - 1; k > 0; k--)
-        if (edge[k] > edge[k + 1] - 4) edge[k] = edge[k + 1] - 4;
+        if (edge[k] > edge[k + 1] - MIN_BAND_TILE_ROWS) edge[k] = edge[k + 1] - MIN_BAND_TILE_ROWS;
     for (int k = 0; k < bands; k++) {
         napa_band *b = &det->bands[k];
         b->ty0 = edge[k], b->ty1 = edge[k + 1];
@@ -5207,7 +5212,7 @@ static int threshold_banded(napa_detector *det, int lw, int lh, int factor, int 
     band_job job = {det, lw, lh, factor, shadow, NULL, NULL};
     if (det->rake_deferred) {
         const int chunks = (lh + RAKE_CHUNK - 1) / RAKE_CHUNK;
-        int first[NAPA_MAX_THREADS * 3], need[NAPA_MAX_THREADS * 3];
+        int first[NAPA_MAX_THREADS * BANDS_PER_THREAD], need[NAPA_MAX_THREADS * BANDS_PER_THREAD];
         for (int k = 0; k < bands; k++) {
             /* The rows a band reads: its tile rows and one either side (tile extrema), a tile row more, and for
              * narrow levels (lw < 64) any following rows touched by dark_bits' rounded 64-byte load at the last row. */
@@ -5230,15 +5235,16 @@ static int threshold_banded(napa_detector *det, int lw, int lh, int factor, int 
         det->bands[k].offset = n;
         n += det->bands[k].n;
     }
-    /* Copying small batches costs less than handing them back to the workers. */
-    pool_run(n >= 16384 ? det->pool : NULL, band_place, &job, bands - 1);
+    pool_run(n >= PARALLEL_PLACE_RUNS ? det->pool : NULL, band_place, &job, bands - 1);
     n = 0;
     label_context ctx = label_context_for(det);
     for (int k = 0; k < bands; k++) {
         const napa_band *b = &det->bands[k];
         const int y = b->ty0 * TILE;
-        if (k > 0 && !shadow) join_band_pairs(&ctx, lw, lh, factor, y, n, n + b->n);
-        else if (k > 0) join_band_rows(&ctx, y, n, n + b->n);
+        if (k > 0) {
+            if (shadow) join_band_rows(&ctx, y, n, n + b->n);
+            else join_band_pairs(&ctx, lw, lh, factor, y, n, n + b->n);
+        }
         n += b->n;
     }
     return n;
