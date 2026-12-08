@@ -4887,14 +4887,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
 
         int y0 = ty * TILE;
         int y1 = y0 + TILE < lh ? y0 + TILE : lh;
-        if (!any) {
-            if (fl_dirty) {
-                if (ctx->floor_uniform) memset(fl, ctx->floors[0], (size_t)tw);
-                else floor_row = -1;
-            }
-            continue;
-        }
-        if (half) {
+        if (any && half) {
             const int r0 = 2 * ty, has_two = r0 + 1 < hh2;
             const int u = (r0 > 0 ? r0 - 1 : r0) & 7;
             const int m0 = r0 & 7;
@@ -4910,14 +4903,15 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
             half_rows_threshold(hmin + u * hs, hmin + m0 * hs, hmin + m1 * hs, hmin + d * hs,
                                 hmax + u * hs, hmax + m0 * hs, hmax + m1 * hs, hmax + d * hs,
                                 tt, half_floors, hthr, hthr + hs, hw2, has_two, contrast_min, ctx->limit_half_cap);
-        } else {
+        } else if (any) {
             expand4(trow, tt, tw);
             memset(trow + lw, 0, (size_t)(4 * tw + 64 - lw)); /* nothing past the row is dark */
         }
-        if (fl_dirty) {
+        if (fl_dirty) { /* the rescue lowered some floors for this tile row only */
             if (ctx->floor_uniform) memset(fl, ctx->floors[0], (size_t)tw);
             else floor_row = -1;
         }
+        if (!any) continue;
         if (paired) {
             const int words = (lw + 63) / 64, stride = words + 1;
             for (int y = y0; y < y1; y += 2) {
