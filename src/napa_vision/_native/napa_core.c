@@ -8214,7 +8214,8 @@ static int min_border(const family_layout *L, int min_border_cells) {
 
 /* A plane through the light levels of one colour's samples: a least-squares fit, then three reweighted passes.
  * Samples mixed with the other colour pull toward it, so after the first pass dark white-ring samples and bright
- * black-border samples are down-weighted. */
+ * black-border samples are down-weighted: an expectile fit (tau 0.9) in which a sample on the other colour's
+ * side of the plane counts one ninth as much. */
 static int light_plane(double points[][3], int n, int white, double out[3]) {
     out[0] = out[1] = out[2] = 0;
     for (int pass = 0; pass < 4; pass++) {
@@ -8549,6 +8550,7 @@ static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 meas
         double z0 = vertical ? a.x : a.y, z1 = vertical ? b.x : b.y;
         double span = t1 - t0;
         int along_limit = vertical ? im->h : im->w, across_limit = vertical ? im->w : im->h;
+        /* The side's length along its major axis, in pixels: 4 to 256. */
         if (!(fabs(span) >= 4 && fabs(span) <= 256 &&
               (reporting || (t0 >= 0 && t1 >= 0 && t0 < along_limit && t1 < along_limit)))) return 0;
         int direction = ((span > 0) != vertical) ? 1 : -1;
@@ -8585,7 +8587,7 @@ static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 meas
             int v[7];
             for (int k = 0; k < 7; k++) v[k] = p[(int64_t)(k - 3) * step] ^ (im->invert ? 255 : 0);
             double white = fmax(v[0], fmax(v[1], v[2])), black = fmin(v[3], fmin(v[4], v[5]));
-            if (white - black < 20) continue;
+            if (white - black < 20) continue; /* grey levels: too flat a step to locate */
             double mid = 0.5 * (white + black);
             int k = 1;
             while (k < 5 && v[k + 1] > mid) k++;
@@ -8616,11 +8618,13 @@ static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 meas
     for (int i = 0; i < 4; i++) {
         int j = (i + 3) & 3;
         double det = nx[i] * ny[j] - nx[j] * ny[i];
+        /* det is the sine of the angle between the two lines times the lengths of their normals (each 1 or more). */
         if (fabs(det) < 0.1) return 0;
         measured[i].x = (intercept[i] * ny[j] - intercept[j] * ny[i]) / det;
         measured[i].y = (nx[i] * intercept[j] - nx[j] * intercept[i]) / det;
         /* At a projected corner the two lines extrapolate from inside the
-         * frame; allow the full profile width in the normal direction. */
+         * frame; allow the full profile width in the normal direction: the
+         * profile reaches 3 pixels either side of the rim. */
         double reach = reporting && !sample_is_observed(im, quad[i].x, quad[i].y) ? 3.0 : 1.5;
         if (!(hypot(measured[i].x - quad[i].x, measured[i].y - quad[i].y) * fabs(det) <= reach)) return 0;
         if (reporting) {
@@ -8641,7 +8645,7 @@ static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 meas
 static int compact_raster_quad(const image_view *im, const vec2 prior[4], vec2 out[4],
                                double black, double white) {
     const double contrast = white - black;
-    if (contrast < 20) return 0;
+    if (contrast < 20) return 0; /* grey levels */
     memcpy(out, prior, 4 * sizeof *out);
     int axes = 0;
     for (int k = 0; k < 4; k++) {
@@ -8674,6 +8678,8 @@ static int compact_raster_quad(const image_view *im, const vec2 prior[4], vec2 o
                 if (o < outside) outside = o;
                 if (n < inside) inside = n;
             }
+            /* As fractions of the contrast: the exterior within 0.1 of white, the row uniform within 0.1 with its
+             * darkest pixel at least 0.1 below white, and the interior within 0.2 of black. */
             if (outside < white - 0.1 * contrast || hi - lo > 0.1 * contrast ||
                 lo > white - 0.1 * contrast || inside > black + 0.2 * contrast) continue;
             side = pos + dir * (fmin(1, fmax(0, (lo - black) / contrast)) - 0.5);
@@ -8697,6 +8703,7 @@ static NAPA_NOINLINE void unmix_tiny_payload(const image_view *im, const double 
     vec2 c = project(H, 0, 0.5), d = project(H, 1, 0.5);
     double dv = (b.x-a.x)*(b.x-a.x) + (b.y-a.y)*(b.y-a.y);
     double du = (d.x-c.x)*(d.x-c.x) + (d.y-c.y)*(d.y-c.y);
+    /* du and dv are squared: unless compact, one cell axis must be at least twice the other. */
     if (!compact && fmax(du, dv) < 4 * fmin(du, dv)) return;
     double x0 = im->w, y0 = im->h, x1 = 0, y1 = 0;
     for (int k = 0; k < 4; k++) {
@@ -8704,6 +8711,7 @@ static NAPA_NOINLINE void unmix_tiny_payload(const image_view *im, const double 
         x0 = fmin(x0, p.x), x1 = fmax(x1, p.x);
         y0 = fmin(y0, p.y), y1 = fmax(y1, p.y);
     }
+    /* The bounding box must be inside the image and under 8192 pixels. */
     if (!(x0 >= 0 && x1 < im->w && y0 >= 0 && y1 < im->h &&
           (x1 - x0 + 1) * (y1 - y0 + 1) < 8192)) return;
     double normal[64][9] = {{0}}, observations[64] = {0};
@@ -8748,6 +8756,8 @@ static NAPA_NOINLINE void unmix_tiny_payload(const image_view *im, const double 
     for (int pass = 0; pass < 4; pass++) {
         for (int n = 0; n < 64; n++) {
             int cell = (pass & 1) ? 63 - n : n;
+            /* The diagonal sums the squared weights of this cell's pixels, plus any filled rim: below 0.01 the
+             * cell has almost no support. */
             if (normal[cell][4] < 0.01) continue;
             double rhs = observations[cell];
             for (int k = 0; k < 9; k++)
@@ -10119,6 +10129,8 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
             const vec2 p = project(H, center[cell & 7], center[cell >> 3]);
             if (!sample_is_observed(im, p.x, p.y)) continue;
             const int x = (int)(p.x + 0.5), y = (int)(p.y + 0.5);
+            /* tap is the nearest pixel's bilinear weight, 0.25 to 1. From 0.5 the cell leaves compact_threshold's
+             * fit; its own level counts from 2/3, fully at 1. */
             const double tap = (1 - fabs(x - p.x)) * (1 - fabs(y - p.y));
             if (tap < 0.5) continue;
             uncertain |= UINT64_C(1) << bit;
