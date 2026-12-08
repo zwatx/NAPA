@@ -5414,7 +5414,7 @@ static NAPA_NOINLINE int frame_side(const image_view *im, vec2 a, vec2 b, double
  * that select the same pixels measure the same rim and the same cells. */
 typedef struct {
     const uint8_t *pixels;
-    int width, height, stride, order, contrast, sharpening;
+    int width, height, stride, order, min_contrast, sharpening;
     int centre[4], first[2], last[2], box[4];
 } compact_frame;
 
@@ -8952,8 +8952,8 @@ typedef struct {
     double pixels[COMPACT_SAMPLES][COMPACT_SAMPLES], black, white, upper_midpoint;
 } aligned_mixture;
 
-static int aligned_mixture_samples(const image_view *im, const vec2 q[4], double rim_ink, double white, int contrast,
-                                   aligned_mixture *m) {
+static int aligned_mixture_samples(const image_view *im, const vec2 q[4], double rim_ink, double white,
+                                   int min_contrast, aligned_mixture *m) {
     int vertical = q[0].x == q[1].x;
     if (vertical ? (q[0].y != q[3].y || q[2].x != q[3].x || q[1].y != q[2].y)
                  : (q[0].y != q[1].y || q[0].x != q[3].x || q[2].y != q[3].y || q[1].x != q[2].x)) return 0;
@@ -8978,7 +8978,7 @@ static int aligned_mixture_samples(const image_view *im, const vec2 q[4], double
     white = fmax(white, paper);
     /* Shared-fraction estimation needs actual mixed pixels. A digital crop
      * with ambiguous rim geometry cannot supply subpixel fractions. */
-    const double band = fmin(contrast, 0.25 * (paper - black));
+    const double band = fmin(min_contrast, 0.25 * (paper - black));
     int mixed = 0;
     for (int y = 0; y < rows->count; y++) {
         for (int x = 0; x < cols->count; x++) {
@@ -9064,9 +9064,10 @@ static uint64_t solve_aligned_mixture(aligned_mixture *m, double bits[64], doubl
 /* First-pass payload bits only, on compact axis-aligned grids with mixed pixels.
  * Corners stay fixed. */
 static NAPA_NOINLINE int aligned_payload(const image_view *im, const vec2 q[4], const vec2 measured[4],
-                                         double grid[64], double threshold, double rim_ink, double white, int contrast) {
+                                         double grid[64], double threshold, double rim_ink, double white,
+                                         int min_contrast) {
     aligned_mixture m;
-    if (!aligned_mixture_samples(im, q, rim_ink, white, contrast, &m) ||
+    if (!aligned_mixture_samples(im, q, rim_ink, white, min_contrast, &m) ||
         aligned_mixture_refused(m.upper_midpoint, threshold, measured)) return 0;
     double bits[64] = {0}, level[64]; /* the eight-cell print has a one-cell black border */
     for (int y = 1; y < 7; y++)
@@ -9287,7 +9288,7 @@ static int translated_binary_raster(const image_view *im, const compact_step rim
  * in the three pixels around its rounded midpoint, with two more strips
  * outside: both ends of a side must lie within a pixel of the midpoint, and
  * the midpoint two pixels inside the frame. */
-static int select_compact_frame(const image_view *im, const vec2 q[4], int contrast, int sharpening,
+static int select_compact_frame(const image_view *im, const vec2 q[4], int min_contrast, int sharpening,
                                 compact_frame *frame) {
     double x[2] = {im->w, 0}, y[2] = {im->h, 0};
     for (int i = 0; i < 4; i++) {
@@ -9309,7 +9310,7 @@ static int select_compact_frame(const image_view *im, const vec2 q[4], int contr
         order |= (q[i].x < .5 * (x[0] + x[1])) << (4 + 2 * i) | (q[i].y < .5 * (y[0] + y[1])) << (5 + 2 * i);
     frame->pixels = im->p;
     frame->width = im->w, frame->height = im->h, frame->stride = im->stride;
-    frame->order = order, frame->contrast = contrast, frame->sharpening = sharpening;
+    frame->order = order, frame->min_contrast = min_contrast, frame->sharpening = sharpening;
     frame->centre[0] = (int)floor(x[0] + .5), frame->centre[1] = (int)floor(x[1] + .5);
     frame->centre[2] = (int)floor(y[0] + .5), frame->centre[3] = (int)floor(y[1] + .5);
     frame->first[0] = (int)ceil(y[0] + 1.5), frame->last[0] = (int)floor(y[1] - 1.5);
@@ -9334,7 +9335,7 @@ static int measure_compact_rim(const image_view *im, const compact_frame *frame,
     }
     const int ink = darkest, paper = lightest;
     const double span = paper - ink;
-    if (span < frame->contrast || span == 0) return 0;
+    if (span < frame->min_contrast || span == 0) return 0;
     if (!measure_compact_step(im, 1, frame->centre[0], frame->first[0], frame->last[0], 1, ink, span, &rim[0]) ||
         !measure_compact_step(im, 1, frame->centre[1], frame->first[0], frame->last[0], -1, ink, span, &rim[1]) ||
         !measure_compact_step(im, 0, frame->centre[2], frame->first[1], frame->last[1], 1, ink, span, &rim[2]) ||
@@ -9463,12 +9464,12 @@ static NAPA_NOINLINE void measure_compact_cells(const image_view *im, compact_ce
      * caller's contrast floor, its bound on a level's noise, at each of the
      * two levels. A narrow quiet strip may also attenuate the estimate of
      * paper. */
-    if (deviation / 36 > 2 * frame->contrast / span + fmax(0, 1 - exterior)) return;
+    if (deviation / 36 > 2 * frame->min_contrast / span + fmax(0, 1 - exterior)) return;
     m->cells = 2;
     vec2 corner[4];
     compact_rim_corners(m, corner);
     aligned_mixture mixture;
-    if (!aligned_mixture_samples(im, corner, ink, m->paper, frame->contrast, &mixture)) return;
+    if (!aligned_mixture_samples(im, corner, ink, m->paper, frame->min_contrast, &mixture)) return;
     m->upper_midpoint = mixture.upper_midpoint;
     m->mixture = 1;
     if (aligned_mixture_refused(m->upper_midpoint, threshold, measured)) return;
@@ -9492,10 +9493,10 @@ static int on_compact_rim(const compact_cells *m, const vec2 q[4]) {
  * same print is reused: one that selected the same native pixels, or whose
  * rim the final quad lies on in the same reading order. */
 static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 q[4], double grid[64],
-                                               double threshold, int contrast, int sharpening, int rough,
+                                               double threshold, int min_contrast, int sharpening, int rough,
                                                int cells, const compact_cells *early, compact_cells *measurement) {
     compact_frame frame;
-    if (!select_compact_frame(im, q, contrast, sharpening, &frame)) return 0;
+    if (!select_compact_frame(im, q, min_contrast, sharpening, &frame)) return 0;
     compact_cells local;
     compact_cells *fresh = measurement != NULL ? measurement : &local;
     const compact_cells *m = early;
@@ -9529,7 +9530,7 @@ static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 
         if (m->mixture != 2) {
             /* The preliminary threshold did not admit the shared mixtures. */
             aligned_mixture mixture;
-            if (aligned_mixture_samples(im, corner, m->ink, m->paper, contrast, &mixture)) {
+            if (aligned_mixture_samples(im, corner, m->ink, m->paper, min_contrast, &mixture)) {
                 refine_compact_cells(&mixture, m->measured, refined);
                 above = refined;
             } else {
@@ -9570,7 +9571,7 @@ static int raster_centres(int size, uint32_t changes, int centres[8]) {
 }
 
 static NAPA_NOINLINE int read_compact_raster(const image_view *im, const vec2 q[4], double grid[64],
-                                             double threshold, vec2 bounds[4], int contrast) {
+                                             double threshold, vec2 bounds[4], int min_contrast) {
     int x0 = im->w, y0 = im->h, x1 = -1, y1 = -1;
     for (int i = 0; i < 4; i++) {
         vec2 a = q[i], b = q[(i + 1) & 3];
@@ -9599,7 +9600,7 @@ static NAPA_NOINLINE int read_compact_raster(const image_view *im, const vec2 q[
         int left = p[-1] ^ mask, right = p[w] ^ mask;
         if (left < quiet_min) quiet_min = left;
         if (right < quiet_min) quiet_min = right;
-        if (quiet_min - (p[0] ^ mask) < contrast) return 0;
+        if (quiet_min - (p[0] ^ mask) < min_contrast) return 0;
         uint32_t row = 0;
         for (int x = 0; x < w; x++) {
             int v = p[x] ^ mask;
@@ -9616,20 +9617,20 @@ static NAPA_NOINLINE int read_compact_raster(const image_view *im, const vec2 q[
         if (y && row != rows[y - 1]) rows_changed |= 1u << y;
         columns_changed |= row ^ (row << 1);
     }
-    if (rows[0] || rows[h - 1] || paper_min > 255 || quiet_min - ink_max < contrast) return 0;
+    if (rows[0] || rows[h - 1] || paper_min > 255 || quiet_min - ink_max < min_contrast) return 0;
     const int ink_spread = ink_max - ink_min, paper_spread = paper_max - paper_min;
     const int gap = paper_min - ink_max;
-    const int flat = ink_spread <= contrast && paper_spread <= contrast && gap > ink_spread + paper_spread;
+    const int flat = ink_spread <= min_contrast && paper_spread <= min_contrast && gap > ink_spread + paper_spread;
     /* Filtering can broaden both levels while preserving all transitions. Require the
      * native ink/paper midpoint and the rim threshold to fall in the same empty gap.
      * The gap must exceed the contrast floor and the radius of each observed class. */
     const int twice_midpoint = ink_min + paper_max;
     if (!flat && (twice_midpoint <= 2 * ink_max || twice_midpoint >= 2 * paper_min ||
-                  gap <= contrast || 2 * gap <= ink_spread || 2 * gap <= paper_spread)) return 0;
+                  gap <= min_contrast || 2 * gap <= ink_spread || 2 * gap <= paper_spread)) return 0;
     const uint8_t *top = im->p + (size_t)(y0 - 1) * im->stride + x0;
     const uint8_t *bottom = im->p + (size_t)(y1 + 1) * im->stride + x0;
     for (int x = 0; x < w; x++)
-        if ((top[x] ^ mask) - ink_max < contrast || (bottom[x] ^ mask) - ink_max < contrast) return 0;
+        if ((top[x] ^ mask) - ink_max < min_contrast || (bottom[x] ^ mask) - ink_max < min_contrast) return 0;
     for (int i = 0; i < 4; i++) {
         bounds[i].x = q[i].x < 0.5 * (x0 + x1) ? x0 - 0.5 : x1 + 0.5;
         bounds[i].y = q[i].y < 0.5 * (y0 + y1) ? y0 - 0.5 : y1 + 0.5;
@@ -10735,10 +10736,10 @@ static int reserve_fine_whole(napa_detector *det, size_t index) {
     return 1;
 }
 
-static int remember_fine_whole(napa_detector *det, size_t index, const component *shape, int stride, int terminal) {
+static int remember_fine_whole(napa_detector *det, size_t index, const component *shape, int step, int terminal) {
     if (!reserve_fine_whole(det, index)) return 0;
     det->fine_wholes[index].shape = *shape;
-    det->fine_wholes[index].stride = stride;
+    det->fine_wholes[index].stride = step;
     det->fine_wholes[index].terminal = terminal;
     return 1;
 }
