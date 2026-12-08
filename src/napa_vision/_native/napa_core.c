@@ -4410,7 +4410,7 @@ static inline __m128i sse2_close_bytes(__m128i a, __m128i b, __m128i limit) {
 /* Count disjoint horizontal and vertical pairs with |delta| <= delta_lim in each 4x4 tile of tile row ty (at most 16
  * per tile), and total pair counts in tot[tx]. Called only when a boxed level has region floor > rescue_floor to tell
  * locally calm tags apart from extreme background noise or fine checkerboards. */
-static NAPA_NOINLINE void tile_row_calm(const uint8_t *L, int lw, int lh, int ty, int tw, unsigned delta_lim,
+static NAPA_NOINLINE void tile_row_calm(const uint8_t *L, int lw, int lh, int ty, int tw, uint8_t delta_lim,
                                         uint8_t *calm, uint8_t *tot) {
     const int y0 = ty * TILE;
     const int y1 = y0 + TILE < lh ? y0 + TILE : lh;
@@ -4418,11 +4418,11 @@ static NAPA_NOINLINE void tile_row_calm(const uint8_t *L, int lw, int lh, int ty
     const unsigned span = 2u * delta_lim;
     int tx = 0;
 #ifdef NAPA_NEON64_LE
-    if (h == 4 && delta_lim <= 255) {
+    if (h == 4) {
         const uint8_t *row0 = L + (size_t)y0 * lw, *row1 = row0 + lw, *row2 = row1 + lw, *row3 = row2 + lw;
-        const uint8x16_t vlim = vdupq_n_u8((uint8_t)delta_lim), vone = vdupq_n_u8(1);
+        const uint8x16_t vlim = vdupq_n_u8(delta_lim), vone = vdupq_n_u8(1);
         static const uint8_t tot4[4] = {16, 16, 16, 16};
-        for (; tx + 4 <= tw && 4 * tx + 16 <= lw; tx += 4) {
+        for (; 4 * tx + 16 <= lw; tx += 4) {
             const int x = 4 * tx;
             uint8x16_t r0 = vld1q_u8(row0 + x), r1 = vld1q_u8(row1 + x);
             uint8x16_t r2 = vld1q_u8(row2 + x), r3 = vld1q_u8(row3 + x);
@@ -4441,7 +4441,7 @@ static NAPA_NOINLINE void tile_row_calm(const uint8_t *L, int lw, int lh, int ty
         }
     }
 #elif defined(NAPA_SSE2)
-    if (h == 4 && delta_lim <= 255) {
+    if (h == 4) {
         const __m128i limit = _mm_set1_epi8((char)delta_lim);
         const __m128i low_byte = _mm_set1_epi16(255), one = _mm_set1_epi16(1);
         const __m128i zero = _mm_setzero_si128();
@@ -4497,8 +4497,9 @@ static NAPA_NOINLINE void tile_row_calm(const uint8_t *L, int lw, int lh, int ty
  * is locally calm (at least a quarter of its disjoint H+V pairs have |delta| <= delta_lim, corresponding to Q1 <= delta_lim
  * and local floor <= 64). Pure Gaussian noise at sigma >= 30 and fine checkerboards fail this test; clean tags pass it. */
 static NAPA_NOINLINE int rescue_calm_tiles(const uint8_t *L, int lw, int lh, int ty, int tw, int th,
-                                           int shadow, int half, uint8_t contrast_min, uint8_t rescue_floor, unsigned delta_lim,
-                                           const uint8_t *nlo, const uint8_t *nhi, uint8_t *fl, uint8_t *tt,
+                                           int shadow, int half, uint8_t contrast_min, uint8_t rescue_floor,
+                                           uint8_t delta_lim, const uint8_t *nlo, const uint8_t *nhi,
+                                           uint8_t *fl, uint8_t *tt,
                                            uint8_t *calm_ring, uint8_t *tot_ring, int *calm_valid) {
     const int r_lo = ty > 0 ? ty - 1 : 0;
     const int r_hi = ty + 1 < th ? ty + 1 : th - 1;
@@ -5378,18 +5379,14 @@ static NAPA_NOINLINE void profile_fixed_sse41(const uint8_t *img, int stride, in
                                               int32_t dx, int32_t dy, int count, uint32_t *prof) {
     if (count == INITIAL_PROFILE_POINTS)
         profile_fixed_sse41_impl(img, stride, x, y, dx, dy, INITIAL_PROFILE_POINTS, prof);
-    else if (count == REFINEMENT_PROFILE_POINTS)
-        profile_fixed_sse41_impl(img, stride, x, y, dx, dy, REFINEMENT_PROFILE_POINTS, prof);
-    else profile_fixed(img, stride, x, y, dx, dy, count, prof);
+    else profile_fixed_sse41_impl(img, stride, x, y, dx, dy, REFINEMENT_PROFILE_POINTS, prof);
 }
 #endif
+/* count is fit_sides_impl's K: INITIAL_PROFILE_POINTS or REFINEMENT_PROFILE_POINTS. */
 static NAPA_NOINLINE void profile_fixed_at_edge(const uint8_t *img, int stride, int32_t x, int32_t y,
                                                 int32_t dx, int32_t dy, int count, uint32_t *prof) {
-    if (count == INITIAL_PROFILE_POINTS)
-        profile_fixed(img, stride, x, y, dx, dy, INITIAL_PROFILE_POINTS, prof);
-    else if (count == REFINEMENT_PROFILE_POINTS)
-        profile_fixed(img, stride, x, y, dx, dy, REFINEMENT_PROFILE_POINTS, prof);
-    else profile_fixed(img, stride, x, y, dx, dy, count, prof);
+    if (count == INITIAL_PROFILE_POINTS) profile_fixed(img, stride, x, y, dx, dy, INITIAL_PROFILE_POINTS, prof);
+    else profile_fixed(img, stride, x, y, dx, dy, REFINEMENT_PROFILE_POINTS, prof);
 }
 #else
 #define profile_fixed_at_edge profile_fixed
