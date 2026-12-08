@@ -45,7 +45,7 @@ from napa_vision.compat import Detector  # was: from pupil_apriltags import Dete
 
 ## How it compares
 
-Single-core performance on an Intel i7-12700H, across 3,000 labelled synthetic images:
+Single-core performance on a 12th-generation laptop CPU (2026-11-15 snapshot), across 3,000 labelled synthetic images:
 
 | Detector | Median ms | p95 ms | Tags found | Wrong IDs |
 | --- | --- | --- | --- | --- |
@@ -95,7 +95,7 @@ quiet zone, and motion blur longer than one cell.
 | --- | --- |
 | `napa-tag` | Write tags to print, as SVG at an exact printed size or as PNG |
 | `napa-calibrate` | Measure camera intrinsics from checkerboard photographs |
-| `napa-benchmark` | Score NAPA on your own labeled images, with optional recall, precision, and latency gates |
+| `napa-benchmark` | Score NAPA on your own labelled images, with optional recall, precision, and latency gates |
 
 ## Development
 
