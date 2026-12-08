@@ -8245,7 +8245,8 @@ static int light_plane(double points[][3], int n, int white, double out[3]) {
     return 1;
 }
 
-/* A visible-only fit excludes clamped cell samples and also measures fallback levels from those left. */
+/* With `visible`, samples outside the frame are skipped, and the medians of the rest replace levels->black and
+ * levels->white. */
 static void edge_light_model(const family_layout *L, const double H[9], const vec2 q[4],
                              const double *ring, const double *border, edge_levels *levels, const image_view *visible) {
     double bp[64][3], wp[68][3], b[3], w[3];
@@ -8461,7 +8462,8 @@ static double sample_tiny_cell(const image_view *im, vec2 p, double gain) {
 /* Area divided by the longest edge estimates the least-resolved dimension of a
  * tilted print. If both diagonal midpoints are within a pixel, the perspective
  * term is poorly determined. Project the four corners onto a parallelogram for
- * sampling only, preserving the fitted corners for reporting and refinement. */
+ * sampling only, preserving the fitted corners for reporting and refinement.
+ * With `sampling`, q must be positively wound. */
 static int tiny_sampling_quad(const vec2 q[4], vec2 sample[4], int *oblique, int initial, int sampling) {
     double area = signed_area(q), longest2 = 0;
     for (int k = 0; k < 4; k++) {
@@ -9060,7 +9062,7 @@ static uint64_t solve_aligned_mixture(aligned_mixture *m, double bits[64], doubl
 }
 
 /* First-pass payload bits only, on compact axis-aligned grids with mixed pixels.
- * Corners stay fixed. Dictionary, Hamming and border checks still decide acceptance. */
+ * Corners stay fixed. */
 static NAPA_NOINLINE int aligned_payload(const image_view *im, const vec2 q[4], const vec2 measured[4],
                                          double grid[64], double threshold, double rim_ink, double white, int contrast) {
     aligned_mixture m;
@@ -9488,7 +9490,7 @@ static int on_compact_rim(const compact_cells *m, const vec2 q[4]) {
  * coordinates use the measured rim. The caller retains its fitted quad for
  * refinement and for the reported corners. An earlier measurement of the
  * same print is reused: one that selected the same native pixels, or whose
- * rim the final quad lies on in the same reading order. `early` is read only. */
+ * rim the final quad lies on in the same reading order. */
 static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 q[4], double grid[64],
                                                double threshold, int contrast, int sharpening, int rough,
                                                int cells, const compact_cells *early, compact_cells *measurement) {
@@ -9674,16 +9676,8 @@ static NAPA_NOINLINE double visible_rim_contrast(const image_view *im, const dou
            amplification * select_kth(noise, nn, nn / 2, scratch);
 }
 
-typedef enum {
-    SAMPLE_CALLER_LIMIT,
-    SAMPLE_PROVISIONAL_REPAIR,
-    SAMPLE_INTERNAL_ROUGH,
-    SAMPLE_CENTRED
-} sampled_allowance;
-
 /* Two adjacent light cells on any side interrupt the rough black outline. An
- * isolated light sample can be a corner or a local reflection; a gap leaves
- * an over-budget whole too uncertain to displace independently fitted pieces. */
+ * isolated light sample can be a corner or a local reflection. */
 static int border_has_gap(const family_layout *L, const double *grid, double threshold) {
     const int width = L->width, stride = L->grid;
     const int starts[4] = {0, (width - 1) * stride, 0, width - 1};
@@ -9717,11 +9711,27 @@ static NAPA_NOINLINE void sample_inner_cells(const image_view *im, const double 
     for (int k = 0; k < n; k++) grid[at[k]] = val[k];
 }
 
-/* On a weak preliminary match, the final samples must establish their own
- * contrast. A split piece whose first fit resolves individual cells also
- * retains that sampling grid across subpixel refinements of its side length. */
+/* How many bit corrections a read may claim. */
 typedef enum {
-    SAMPLE_NORMAL, SAMPLE_EXACT_SEED, SAMPLE_SUPPORTED_SEED, SAMPLE_PROVISIONAL_SEED, SAMPLE_WEAK, SAMPLE_WEAK_RESOLVED
+    SAMPLE_CALLER_LIMIT,       /* the caller's max_hamming; a rough read searches the family's soft range */
+    SAMPLE_PROVISIONAL_REPAIR, /* up to the family's recommended distance, as a provisional word for a border
+                                * repair: the caller applies its own limit afterwards */
+    SAMPLE_INTERNAL_ROUGH,     /* a rough read for an internally exact-only caller: a large quad searches up to
+                                * the family's recommended distance */
+    SAMPLE_CENTRED             /* centre-of-mass sides: no integrated compact cells, and more than one
+                                * correction needs independent support */
+} sampled_allowance;
+
+/* What the preliminary read says about the final samples. On a weak preliminary match, the final samples must
+ * establish their own contrast. */
+typedef enum {
+    SAMPLE_NORMAL,            /* no preliminary read */
+    SAMPLE_EXACT_SEED,        /* the preliminary word matched exactly */
+    SAMPLE_SUPPORTED_SEED,    /* its corrections are within the caller's limit and on the least certain cells */
+    SAMPLE_PROVISIONAL_SEED,  /* the same, past the caller's limit: its measured bits label the final samples */
+    SAMPLE_WEAK,              /* past the caller's limit, without that support */
+    SAMPLE_WEAK_RESOLVED      /* a weak split piece whose first fit resolved individual cells: it keeps that
+                               * sampling grid across subpixel refinements of its side length */
 } sample_support;
 
 static uint64_t sampled_word(const family_layout *L, const double *grid, double threshold) {
@@ -9821,8 +9831,6 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
      * pass (no probe or recovery) over a tag the lens leaves straight; with
      * a camera gamma only the linearized copy qualifies. */
     const int linear_light = !det->has_camera_gamma || im->p == det->linear_frame;
-    /* Compact cell reconstruction models linear optical mixing; gamma-encoded
-     * views (preliminary rough decode and raw fallback) keep ordinary sampling. */
     if (!linear_light) tiny = oblique = 0;
     const int bent = tiny && lens_bends(im, q);
     const int native_pixels = L->nbits == 36 && !det->grid_probe && !det->recovery_support && !bent && linear_light;
@@ -9903,8 +9911,6 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     }
     double thr = 0.5 * (black + white);
     if (dark < min_border(L, params->min_border_cells) - slack) return 0;
-    /* Every other cell of the grid: the payload, and for families with data outside the quiet ring,
-     * that ring and the data around it. */
     /* Without an exact raster, compact sampling needs help below two native pixels
      * per cell in area. Oblique cells can still be narrow along one axis. */
     const int unresolved = tiny && (oblique || unresolved_area);
@@ -9931,6 +9937,8 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
                            det->recovery_support == NULL;
     const int provisional = unresolved && !oblique && !raster && !slack && prior && early_samples &&
                             early_samples->provisional_errors && L->nbits == 36 && !det->recovery_support;
+    /* Every other cell of the grid: the payload, and for families with data outside the quiet ring,
+     * that ring and the data around it. */
     if (unresolved && !calibrated && !raster) {
         double gain = params->sharpening_x100 / 100.0;
         for (int r = 1; r < 7; r++)
@@ -10104,8 +10112,9 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     int best = hard_distance;
     int bi = best <= limit ? hard_match : -1;
     if (bi < 0 && !raster && slack == 0 && params->sharpening_x100 > 0 && L->piece_hamming >= 0) {
-        /* Sharpening can flip a cell that read correctly before it. Only an exact code counts here: a corrected one
-         * would raise the chance of a false match for a very small gain. Families with short codes don't retry. */
+        /* Sharpening can flip a cell that read correctly without it. Take the unsharpened word only as an exact
+         * code: a corrected one would raise the chance of a false match for a very small gain. Families too short
+         * for split pieces to decode skip this. */
         const uint64_t unsharpened_code = sampled_word(L, unsharpened, thr);
         int unsharpened_best = 64, match = nearest_code(det, unsharpened_code, 0, &unsharpened_best);
         if (match >= 0) bi = match, best = unsharpened_best, code = unsharpened_code, memcpy(grid, unsharpened, sizeof(double) * (size_t)(G * G));
@@ -10409,7 +10418,7 @@ static int extend_cut_sides(const family_layout *L, const image_view *im, const 
 /* ---------------------------------------------------------------- components */
 
 /* Directions (dx, dy) whose extreme points seed the rough quad, in clockwise angular order (y points
- * down), about 22.5 degrees apart: a corner lies within about 11 degrees of one of them, so its extreme
+ * down), 18 to 27 degrees apart: a corner lies within about 13 degrees of one of them, so its extreme
  * can't slide far along a shallow side. */
 static const int16_t comp_dirs[16][2] = {{1, 0},  {2, 1},   {1, 1},   {1, 2},  {0, 1},  {-1, 2}, {-1, 1}, {-2, 1},
                                      {-1, 0}, {-2, -1}, {-1, -1}, {-1, -2}, {0, -1}, {1, -2}, {1, -1}, {2, -1}};
@@ -10417,7 +10426,9 @@ static const int16_t comp_dirs[16][2] = {{1, 0},  {2, 1},   {1, 1},   {1, 2},  {
 
 /* Each row supplies one supporting endpoint per direction. Compare two
  * rows, then compare the winner to the saved point by projecting their
- * coordinate difference. This needs no separate array of sixteen scores. */
+ * coordinate difference. With two rows, y (lx..rx) then ly (lx2..rx2), the
+ * second row's value replaces the first's only when strictly greater, so the
+ * winner is the one two strict updates in raster order would keep. */
 static inline void update_extrema(component *c, int y, int lx, int rx, int ly, int lx2, int rx2, int aspect) {
     int xscale = aspect > 0 ? aspect : 1, yscale = aspect < 0 ? -aspect : 1;
 #ifdef NAPA_NEON64
@@ -10569,13 +10580,6 @@ static int bits_count_both(const uint64_t *a, const uint64_t *b, int x0, int x1)
 #define PAIR_COUNT_BOTH(hw, a, b, x0, x1) ((void)(hw), bits_count_both(a, b, x0, x1))
 #endif
 
-/* Both rows of a pair, y (x0t..x1t) and y + 1 (x0b..x1b), in one update: comp_flush_row on the top row, then on
- * the bottom row. Per direction the bottom row's value replaces the top row's only when strictly greater, so the
- * winner of the two is the one the two strict updates in raster order would keep. */
-static void comp_flush_two(component *c, int y, int x0t, int x1t, int x0b, int x1b) {
-    update_extrema(c, y, x0t, x1t, y + 1, x0b, x1b, c->work.rows.aspect);
-}
-
 /* Fold the pending row pair into the extremes: its top row, then its bottom row, as comp_add_run's
  * flushes would. A negative x1 is -x1 - 1 of a union run whose last dark sample is still to find. */
 static void comp_flush_pair(component *c, const uint64_t *bits, int stride) {
@@ -10599,7 +10603,7 @@ static void comp_flush_pair(component *c, const uint64_t *bits, int stride) {
     const int tx1 = tx0 < 0 ? 0 : top_x1 >= 0 ? top_x1 : last_bit(t, -top_x1 - 1);
     const int bx1 = bx0 < 0 ? 0 : bot_x1 >= 0 ? bot_x1 : last_bit(t + stride, -bot_x1 - 1);
     if (tx0 >= 0 && bx0 >= 0) {
-        comp_flush_two(c, y, tx0, tx1, bx0, bx1);
+        update_extrema(c, y, tx0, tx1, y + 1, bx0, bx1, c->work.rows.aspect);
         c->work.rows.y = y + 1, c->work.rows.x0 = bx0, c->work.rows.x1 = bx1;
         return;
     }
@@ -10696,9 +10700,9 @@ static int grow_pieces(napa_detector *det, size_t n) {
 
 /* Level coordinates stay below NAPA_MAX_SIDE, so a box's minx has a spare top bit: it marks a component seen this stage. */
 #define PIECE_SEEN 0x8000u
-typedef char napa_side_fits_15_bits[NAPA_MAX_SIDE < 0x8000 ? 1 : -1]; /* coordinates leave PIECE_SEEN's bit free */
+typedef char napa_side_fits_15_bits[NAPA_MAX_SIDE < 0x8000 ? 1 : -1];
 
-/* Split-piece eligibility uses box density, independently of the whole quad's fill. */
+/* Less than a fifth of the box dark: too sparse for a tag outline. */
 static int box_is_sparse(int count, int width, int height) {
     return (double)count / ((double)width * height) < 0.2;
 }
@@ -10821,15 +10825,15 @@ static int corners_touch(const image_view *view, const napa_detection *d, double
     const double *c = d->corners;
     int dark = 0;
     for (int k = 0; k < 4; k++) {
-        int a = (k + 3) & 3, b = (k + 1) & 3, n = (k + 2) & 3;
+        int a = (k + 3) & 3, b = (k + 1) & 3, opposite = (k + 2) & 3;
         /* One cell along each side, away from the corner's two neighbours. */
         double ux = (c[2 * k] - c[2 * b]) / cells, uy = (c[2 * k + 1] - c[2 * b + 1]) / cells;
         double vx = (c[2 * k] - c[2 * a]) / cells, vy = (c[2 * k + 1] - c[2 * a + 1]) / cells;
         double outside = sample_bilinear(view, c[2 * k] + 0.6 * (ux + vx), c[2 * k + 1] + 0.6 * (uy + vy));
         double border = sample_bilinear(view, c[2 * k] - 0.5 * (ux + vx), c[2 * k + 1] - 0.5 * (uy + vy));
         /* The quiet zone beside the side from this corner to the next. */
-        double qx = 0.5 * (c[2 * k] + c[2 * b]) + 0.6 * 0.5 * (vx + (c[2 * b] - c[2 * n]) / cells);
-        double qy = 0.5 * (c[2 * k + 1] + c[2 * b + 1]) + 0.6 * 0.5 * (vy + (c[2 * b + 1] - c[2 * n + 1]) / cells);
+        double qx = 0.5 * (c[2 * k] + c[2 * b]) + 0.6 * 0.5 * (vx + (c[2 * b] - c[2 * opposite]) / cells);
+        double qy = 0.5 * (c[2 * k + 1] + c[2 * b + 1]) + 0.6 * 0.5 * (vy + (c[2 * b + 1] - c[2 * opposite + 1]) / cells);
         dark += outside < 0.5 * (border + sample_bilinear(view, qx, qy));
     }
     return dark >= 3;
