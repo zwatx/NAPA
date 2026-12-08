@@ -8322,6 +8322,41 @@ static NAPA_NOINLINE void refresh_edge_light(const image_view *im, const vec2 q[
         edge_light_model(levels->model_family, H, q, ring, border, levels, visible_only ? im : NULL);
 }
 
+/* Whether an 8-by-8 grid's border reads as a dark tag border between black and white: the soft decoder's test. */
+static int soft_border_dark(const double *grid, double black, double white) {
+    const double mid = 0.5 * (black + white), half = 0.5 * (white - black);
+    double brightest = -HUGE_VAL;
+    int dark = 0;
+    for (int r = 0; r < 8; r++)
+        for (int c = 0; c < 8; c++) {
+            if (r != 0 && r != 7 && c != 0 && c != 7) continue;
+            const double z = (grid[r * 8 + c] - mid) / half;
+            dark += z < 0;
+            if (z > brightest) brightest = z;
+        }
+    return !(dark < NAPA_SOFT_MIN_DARK_BORDER || brightest > NAPA_SOFT_MAX_BORDER_Z);
+}
+
+static void fill_soft_candidate(soft_candidate *e, const vec2 q[4], double black, double white, const double *grid,
+                                int order) {
+    for (int k = 0; k < 4; k++) e->quad[2 * k] = (float)q[k].x, e->quad[2 * k + 1] = (float)q[k].y;
+    e->black = (float)black, e->white = (float)white, e->order = order;
+    for (int k = 0; k < 64; k++) e->grid[k] = (float)grid[k];
+}
+
+/* Appends a candidate numbered in arrival order; sets *failed when out of memory. */
+static void push_soft_candidate(soft_candidate **items, size_t *count, size_t *capacity, int *failed,
+                                const vec2 q[4], double black, double white, const double *grid) {
+    if (*count == *capacity) {
+        const size_t cap = *capacity ? 2 * *capacity : 256;
+        soft_candidate *more = (soft_candidate *)grown(*items, capacity, cap, sizeof *more);
+        if (more == NULL) { *failed = 1; return; }
+        *items = more;
+    }
+    fill_soft_candidate(&(*items)[*count], q, black, white, grid, (int)*count);
+    (*count)++;
+}
+
 /* Keep a decode attempt for the soft decoder if it could be a tiny tag. The cells are the unsharpened samples. */
 static void soft_capture(napa_detector *det, const vec2 q[4], double black, double white, const double *grid) {
     const double contrast = white - black;
@@ -8329,64 +8364,27 @@ static void soft_capture(napa_detector *det, const vec2 q[4], double black, doub
     double side = 0;
     for (int k = 0; k < 4; k++) side += 0.25 * vec_length(q[(k + 1) & 3].x - q[k].x, q[(k + 1) & 3].y - q[k].y);
     if (!(side >= NAPA_SOFT_MIN_SIDE && side <= NAPA_SOFT_MAX_SIDE)) return;
+    if (!soft_border_dark(grid, black, white)) return;
     const double mid = 0.5 * (black + white), half = 0.5 * contrast;
-    int dark = 0;
-    double brightest = -HUGE_VAL, sum = 0, squares = 0;
-    for (int r = 0; r < 8; r++) {
-        for (int c = 0; c < 8; c++) {
+    double sum = 0, squares = 0;
+    for (int r = 1; r < 7; r++) {
+        for (int c = 1; c < 7; c++) {
             double z = (grid[r * 8 + c] - mid) / half;
-            if (r == 0 || r == 7 || c == 0 || c == 7) {
-                dark += z < 0;
-                if (z > brightest) brightest = z;
-            } else {
-                z = z < -1.5 ? -1.5 : z > 1.5 ? 1.5 : z;
-                sum += z, squares += z * z;
-            }
+            z = z < -1.5 ? -1.5 : z > 1.5 ? 1.5 : z;
+            sum += z, squares += z * z;
         }
     }
-    if (dark < NAPA_SOFT_MIN_DARK_BORDER || brightest > NAPA_SOFT_MAX_BORDER_Z) return;
     const double variance = squares / 36 - (sum / 36) * (sum / 36);
     if (variance < NAPA_SOFT_MIN_SPREAD * NAPA_SOFT_MIN_SPREAD || variance > NAPA_SOFT_MAX_SPREAD * NAPA_SOFT_MAX_SPREAD) return;
-    if (det->soft_count == det->soft_capacity) {
-        const size_t cap = det->soft_capacity ? 2 * det->soft_capacity : 256;
-        soft_candidate *more = (soft_candidate *)grown(det->soft_candidates, &det->soft_capacity, cap, sizeof *more);
-        if (more == NULL) { det->soft_failed = 1; return; }
-        det->soft_candidates = more;
-    }
-    soft_candidate *e = &det->soft_candidates[det->soft_count];
-    for (int k = 0; k < 4; k++) e->quad[2 * k] = (float)q[k].x, e->quad[2 * k + 1] = (float)q[k].y;
-    e->black = (float)black, e->white = (float)white, e->order = (int)det->soft_count;
-    for (int k = 0; k < 64; k++) e->grid[k] = (float)grid[k];
-    det->soft_count++;
+    push_soft_candidate(&det->soft_candidates, &det->soft_count, &det->soft_capacity, &det->soft_failed,
+                        q, black, white, grid);
 }
 
 static void blocked_capture(napa_detector *det, const vec2 q[4], double black, double white, const double *grid) {
     /* The soft decoder's own test for a dark tag border: without it most candidates aren't tag-like and the search is wasted. */
-    if (white - black < NAPA_SOFT_MIN_CONTRAST) return;
-    {
-        const double mid = 0.5 * (black + white), half = 0.5 * (white - black);
-        double brightest = -HUGE_VAL;
-        int dark = 0;
-        for (int r = 0; r < 8; r++)
-            for (int c = 0; c < 8; c++) {
-                if (r != 0 && r != 7 && c != 0 && c != 7) continue;
-                const double z = (grid[r * 8 + c] - mid) / half;
-                dark += z < 0;
-                if (z > brightest) brightest = z;
-            }
-        if (dark < NAPA_SOFT_MIN_DARK_BORDER || brightest > NAPA_SOFT_MAX_BORDER_Z) return;
-    }
-    if (det->blocked_count == det->blocked_capacity) {
-        const size_t cap = det->blocked_capacity ? 2 * det->blocked_capacity : 256;
-        soft_candidate *more = (soft_candidate *)grown(det->blocked_candidates, &det->blocked_capacity, cap, sizeof *more);
-        if (more == NULL) { det->soft_failed = 1; return; }
-        det->blocked_candidates = more;
-    }
-    soft_candidate *e = &det->blocked_candidates[det->blocked_count];
-    for (int k = 0; k < 4; k++) e->quad[2 * k] = (float)q[k].x, e->quad[2 * k + 1] = (float)q[k].y;
-    e->black = (float)black, e->white = (float)white, e->order = (int)det->blocked_count;
-    for (int k = 0; k < 64; k++) e->grid[k] = (float)grid[k];
-    det->blocked_count++;
+    if (white - black < NAPA_SOFT_MIN_CONTRAST || !soft_border_dark(grid, black, white)) return;
+    push_soft_candidate(&det->blocked_candidates, &det->blocked_count, &det->blocked_capacity, &det->soft_failed,
+                        q, black, white, grid);
 }
 
 /* Each side's non-corner border cells (top, right, bottom, left, unsharpened), as a fraction of the way from the
@@ -9991,12 +9989,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         soft_capture(det, q, soft_black, soft_white, soft_grid);
         blocked_capture(det, q, black, white, raster ? soft_grid : grid);
     }
-    if (det->grid_probe != NULL) {
-        soft_candidate *e = det->grid_probe;
-        for (int k = 0; k < 4; k++) e->quad[2 * k] = (float)q[k].x, e->quad[2 * k + 1] = (float)q[k].y;
-        e->black = (float)black, e->white = (float)white, e->order = 1;
-        for (int k = 0; k < 64; k++) e->grid[k] = (float)grid[k];
-    }
+    if (det->grid_probe != NULL) fill_soft_candidate(det->grid_probe, q, black, white, grid, 1);
     const int supported_direct = provisional &&
         supports_refined_samples(im, H, L, center, grid, calibrated, thr, params->sharpening_x100 / 100.0,
                                  *prior, early_samples, params->max_hamming);
