@@ -44,7 +44,7 @@ def test_rotated_oblique_tags_keep_ids_and_corners(minimum, angle, ids):
     image = cv2.warpAffine(image, matrix, (960, 960), flags=cv2.INTER_LINEAR, borderValue=255)
     truth = [np.c_[q, np.ones(4)] @ matrix.T for q in truth]
     before = image.copy()
-    detector = NapaDetector(min_tag_px=minimum)
+    detector = NapaDetector(min_tag_px=minimum, split_touching=False)
     try:
         ordinary = detector.detect(image)
     finally:

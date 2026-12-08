@@ -18,7 +18,7 @@ def test_ordinary_tag_touching_a_filled_corner(minimum, tag_id, turns):
         width = image.shape[1]
         image = np.rot90(image).copy()
         corners = np.column_stack((corners[:, 1], width - 1 - corners[:, 0]))
-    detector = NapaDetector(min_tag_px=minimum)
+    detector = NapaDetector(min_tag_px=minimum, split_touching=False)
     try:
         observations = detector.detect(image)
     finally:
