@@ -48,6 +48,9 @@ int main(void) {
     vec2 corridor[4] = {{48, 10}, {52, 10}, {54, 50}, {46, 50}};
     const double far_row = 4 + 4 * (1.5 / cells) / (2 - 1.5 / cells);
     assert(fabs(thinnest(det, &im, corridor) - far_row / cells * 40 / sqrt(40 * 40 + 2 * 2)) < 1e-9);
+    /* The same corridor upside down, so its thinnest cells are the other end cells of their sides. */
+    vec2 upside_down[4] = {{46, 10}, {54, 10}, {52, 50}, {48, 50}};
+    assert(fabs(thinnest(det, &im, upside_down) - far_row / cells * 40 / sqrt(40 * 40 + 2 * 2)) < 1e-9);
     /* Through a fisheye the side facing the frame's centre is squeezed most at its middle, where it lies along the
      * radius: 1.54 px there against 1.82 px in its end cells. */
     const double intrinsics[5] = {300, 300, 500, 400, 0}, no_distortion[4] = {0, 0, 0, 0};
@@ -65,6 +68,6 @@ int main(void) {
     assert(middle < ends - 0.2);
     assert(fabs(thinnest(det, &im, curved) - middle) < 1e-6);
     napa_destroy(det);
-    puts("thinnest border matches 5 closed-form shapes");
+    puts("thinnest border matches 6 closed-form shapes");
     return 0;
 }

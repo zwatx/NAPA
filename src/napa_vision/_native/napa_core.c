@@ -7367,8 +7367,8 @@ typedef char napa_border_cells_fit[NAPA_BORDER_CELLS_MAX >= 4 * (16 - 2) ? 1 : -
 /* Clipping (or any symmetric edge bias) shrinks every black region by delta: the outline by delta
  * per side and the one-cell border by 2 * delta. Measuring the border's width where a white payload
  * cell lies inside it gives delta = (cell - width) / 1.75 against the measured outline. Returns the
- * number of border measurements averaged into *delta. *thin_cell is the thinnest border cell it could have measured,
- * in pixels along its side's normal. */
+ * number of border measurements averaged into *delta. *thin_cell is the thinnest border cell it
+ * could have measured, in pixels along its side's normal. */
 static int border_bias(const family_layout *L, const image_view *im, const vec2 q[4], double black, double white,
                        double *delta, double *disagreement, double *thin_cell) {
     /* border_depth runs from -0.5 to 1.5 cells: samples a quarter and three quarters along are the outline and one
@@ -7391,10 +7391,11 @@ static int border_bias(const family_layout *L, const image_view *im, const vec2 
         nx /= side_len; ny /= side_len;
         /* Perspective thins a border steadily along its side, so the thinnest cell is at one end. A lens can thin the
          * middle instead. */
-        for (int c = 1; c < L->width - 1; c += M.lens || L->width < 5 ? 1 : L->width - 3) {
-            const double *depth = L->border_depth[side == 1 || side == 2];
+        const int step = M.lens ? 1 : L->width - 3;
+        const double *depth = L->border_depth[side == 1 || side == 2];
+        const int horizontal = side == 0 || side == 2;
+        for (int c = 1; c < L->width - 1; c += step) {
             const double along = L->cell_center[L->outer + c + 1];
-            const int horizontal = side == 0 || side == 2;
             const vec2 e0 = horizontal ? quad_point(&M, along, depth[AT_OUTLINE]) : quad_point(&M, depth[AT_OUTLINE], along);
             const vec2 e1 = horizontal ? quad_point(&M, along, depth[AT_ONE_CELL]) : quad_point(&M, depth[AT_ONE_CELL], along);
             const double cell_px = fabs((e1.x - e0.x) * nx + (e1.y - e0.y) * ny);

@@ -41,7 +41,7 @@ EXPECTED_OUTPUT: dict[str, tuple[str, ...]] = {
     "native_early_read.c": ("early reads at max_hamming 0 screen within each family's soft range plus 2",),
     "native_line_fit.c": ("TLS independent fallback",),
     "native_lens_estimate.c": ("shared lens estimate known-geometry cases passed",),
-    "native_thin_border.c": ("thinnest border matches 5 closed-form shapes",),
+    "native_thin_border.c": ("thinnest border matches 6 closed-form shapes",),
 }
 
 
