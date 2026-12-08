@@ -6607,12 +6607,17 @@ static NAPA_FORCE_INLINE int side_ends_broken(const double *px, const double *py
     return broken;
 }
 
+/* The squared-weight line choice's gates. */
+#define NAPA_STRONG_SHARE 0.3 /* a profile is strong at this share of the side's strongest profile weight */
+#define NAPA_STRONG_SPREAD_PX 0.35 /* pixels: the ordinary line must miss some strong profile by more */
+#define NAPA_STRONG_TURN 0.08 /* sine of the least turn from the ordinary line to the strong one, about 4.6 degrees */
+#define NAPA_STRONG_TIGHT_PX 0.5 /* pixels: a profile this close to a line is tight */
+#define NAPA_NATIVE_REACH 2.5 /* pixels: an r_out up to this samples the image at native resolution */
+
 /* fit_sides_impl's choice, on the initial fit, between a side's line (*lx, *ly) along (*dx, *dy) and the line its
  * profiles give with squared weights; the squared-weight line replaces it when it fits the strong profiles better.
  * (px0[i], py0[i]) is profile i's edge and wt0[i] its weight, whi the largest; (ex, ey) is the seed side's direction.
- * The limits: a profile is strong at 0.3 of whi and high at 0.5; the ordinary line must miss a strong profile by over
- * 0.35 px, and the squared-weight line must turn from it by asin(0.08), about 4.6 degrees, or more; a profile within
- * 0.5 px of a line is tight, and an outlier within 1 + 0.1 * reach px is near; native resolution is r_out <= 2.5 px. */
+ * A profile is high at 0.5 of whi, and an outlier within 1 + 0.1 * reach px of the ordinary line is near. */
 static NAPA_FORCE_INLINE void prefer_strong_line(const double *px0, const double *py0, const double *wt0, int good,
                                                  double whi, double reach, double r_out, double r_in, double len,
                                                  double ex, double ey, int unequal_strength, double *lx, double *ly,
@@ -6620,36 +6625,37 @@ static NAPA_FORCE_INLINE void prefer_strong_line(const double *px0, const double
     double l_smax = 0;
     int nstrong = 0;
     for (int i = 0; i < good; i++) {
-        if (wt0[i] >= 0.3 * whi) {
+        if (wt0[i] >= NAPA_STRONG_SHARE * whi) {
             const double d_ = fabs((px0[i] - *lx) * (-*dy) + (py0[i] - *ly) * *dx);
             if (d_ > l_smax) l_smax = d_;
             nstrong++;
         }
     }
-    if (nstrong >= 3 && l_smax > 0.35) {
+    if (nstrong >= 3 && l_smax > NAPA_STRONG_SPREAD_PX) {
         double spx[INITIAL_SIDE_POINTS], spy[INITIAL_SIDE_POINTS], swt[INITIAL_SIDE_POINTS];
         for (int i = 0; i < good; i++) spx[i] = px0[i], spy[i] = py0[i], swt[i] = wt0[i] * wt0[i];
         double strong_lx, strong_ly, strong_dx, strong_dy;
         if (fit_side_line(spx, spy, swt, good, reach, &strong_lx, &strong_ly, &strong_dx, &strong_dy) &&
-            fabs(*dx * strong_dy - *dy * strong_dx) >= 0.08) {
+            fabs(*dx * strong_dy - *dy * strong_dx) >= NAPA_STRONG_TURN) {
             int s_tight = 0, s_hi = 0, loses_inlier = 0, near_outlier = 0;
             int outlier_sides = 0;
             double s_sum = 0, l_sum = 0;
             for (int i = 0; i < good; i++) {
-                if (wt0[i] >= 0.3 * whi) {
+                if (wt0[i] >= NAPA_STRONG_SHARE * whi) {
                     const double residual = (px0[i] - strong_lx) * (-strong_dy) + (py0[i] - strong_ly) * strong_dx;
                     const double sd_ = fabs(residual);
-                    if (sd_ > 0.5) {
+                    if (sd_ > NAPA_STRONG_TIGHT_PX) {
                         outlier_sides |= residual > 0 ? 1 : 2;
                         near_outlier |= sd_ <= 1.0 + 0.1 * reach;
                     }
                     const double ld_ = fabs((px0[i] - *lx) * (-*dy) + (py0[i] - *ly) * *dx);
                     /* At native resolution the threshold outline independently measures the
                      * side direction. Keep its corroborated line if squaring discards a strong inlier. */
-                    if (r_out <= 2.5 && wt0[i] >= 0.5 * whi && ld_ <= 1.0 + 0.1 * reach && sd_ > 1.0 + 0.1 * reach &&
+                    if (r_out <= NAPA_NATIVE_REACH && wt0[i] >= 0.5 * whi && ld_ <= 1.0 + 0.1 * reach &&
+                        sd_ > 1.0 + 0.1 * reach &&
                         fabs(ex * *dy - ey * *dx) < fabs(ex * strong_dy - ey * strong_dx))
                         loses_inlier = 1;
-                    if (sd_ <= 0.5) {
+                    if (sd_ <= NAPA_STRONG_TIGHT_PX) {
                         s_tight++;
                         if (wt0[i] >= 0.5 * whi) s_hi++;
                         s_sum += sd_, l_sum += ld_;
@@ -6663,10 +6669,10 @@ static NAPA_FORCE_INLINE void prefer_strong_line(const double *px0, const double
                  * profile window. Keep the native outline when it agrees
                  * with the ordinary line and most of the measured points. */
                 int linear_tight = 0;
-                if (r_out <= 2.5 && fabs(ex * *dy - ey * *dx) * len <= 1 &&
+                if (r_out <= NAPA_NATIVE_REACH && fabs(ex * *dy - ey * *dx) * len <= 1 &&
                     fabs(ex * strong_dy - ey * strong_dx) * len > r_out + r_in) {
                     for (int i = 0; i < good; i++)
-                        linear_tight += fabs((px0[i] - *lx) * *dy - (py0[i] - *ly) * *dx) <= 0.5;
+                        linear_tight += fabs((px0[i] - *lx) * *dy - (py0[i] - *ly) * *dx) <= NAPA_STRONG_TIGHT_PX;
                 }
                 if (2 * linear_tight <= good)
                     *lx = strong_lx, *ly = strong_ly, *dx = strong_dx, *dy = strong_dy;
@@ -7150,7 +7156,7 @@ retake:
          * the profile windows overlap on a coarse level. In the latter case the stronger line
          * must have a majority of inliers and the displaced samples all to one side. */
         const int unequal_strength = good >= 5 && whi >= 2 * wlo;
-        if (check_strong && (unequal_strength || (r_out > 2.5 && len <= (good - 1) * (r_out + r_in))))
+        if (check_strong && (unequal_strength || (r_out > NAPA_NATIVE_REACH && len <= (good - 1) * (r_out + r_in))))
             prefer_strong_line(px0, py0, wt0, good, whi, reach, r_out, r_in, len, ex, ey, unequal_strength, &lx[k],
                                &ly[k], &dx[k], &dy[k]);
         if (coarse) {
