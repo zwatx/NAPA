@@ -13917,9 +13917,8 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
     att->q.lens_ok = 0;
     att->q.side_widths_seen[0] = 1; att->q.side_widths_seen[1] = 0;
     att->q.accepted_blur = 0;
-    /* Undersized and small (<1.8 px/cell) tags keep the pre-crossing centre-of-mass sides from the same final pass:
-     * when half-cell crossing probes drift into neighbouring payload cells and fail to decode cleanly, reading
-     * through centred recovers both the decode and un-drifted corners without a second pass. */
+    /* Undersized and small (<1.8 px/cell) tags also keep this pass's centre-of-mass sides, decoded below when the
+     * crossing fit fails: half-cell crossing probes can drift into neighbouring payload cells. */
     vec2 centred[4];
     const int undersized = policy->bit_limit >= 0;
     const int read_centred = undersized || att->q.cell < NAPA_SMALL_CELL_PX;
@@ -13944,9 +13943,6 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
     att->q.final_lv.has_model = 0; att->q.final_lv.model_pending = 0;
     att->code = 0;
     att->second = att->q.finer[1];
-    /* An aligned preliminary read has already estimated the shared pixel
-     * mixtures without a dictionary. Its measured bits can label the refined
-     * samples. On other weak reads fit binary levels to the native pixels. */
     /* A lone uncertain cell on a tilted preliminary grid should be
      * measured anew. Axis-aligned sides share their pixel phase. */
     int aligned_single = 1;
@@ -13964,6 +13960,9 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
      * measured word supplies the labels as the geometry is refined. */
     int weak = fit_in->early.hamming > policy->decode_params->max_hamming &&
         !fit_in->lv.compact_grid && !reliable_compact_seed;
+    /* An aligned preliminary read has already estimated the shared pixel
+     * mixtures without a dictionary. Its measured bits can label the refined
+     * samples. On other weak reads fit binary levels to the native pixels. */
     sample_support support = SAMPLE_NORMAL;
     if (weak) support = SAMPLE_WEAK;
     else if (fit_in->early.hamming == 0) support = SAMPLE_EXACT_SEED;
@@ -13984,19 +13983,20 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
         !fit_in->lv.all_border_dark && weak && att->q.cell >= 2 &&
         (!compact_search(policy->params) || (!det->has_camera_gamma && !lens_bends(rview, att->q.finer))) &&
         policy->decode_params->max_hamming < det->fam.recommended_hamming;
-    int decoded_ = decode_sampled_quad(det, rview, att->q.finer, policy->decode_params, 0, &att->q.d,
+    int decoded = decode_sampled_quad(det, rview, att->q.finer, policy->decode_params, 0, &att->q.d,
                                        att->q.side_level, &att->q.final_lv, &att->code, prior,
                                        &fit_in->lv, support,
                                        repair ? SAMPLE_PROVISIONAL_REPAIR : SAMPLE_CALLER_LIMIT, &fit_in->lv.compact);
-    if (decoded_ && (!within_bit_limit(policy, att->q.d.hamming) ||
+    if (decoded && (!within_bit_limit(policy, att->q.d.hamming) ||
                      (policy->bit_limit == 1 && (att->q.d.hamming > 0 || att->fit.early.hamming == 0) &&
                       att->q.d.id != att->fit.early.id)))
-        decoded_ = 0;
-    const int pending = decoded_ && repair && att->q.d.hamming > policy->decode_params->max_hamming;
-    if (pending) decoded_ = 0;
-    /* The ordinary fit may fail decoding (or leave bit errors on an undersized tag) because its edge levels were
-     * mixed by blur. Try the independent-light alternate before falling back to centre-of-mass sides. */
-    if ((!decoded_ || (undersized && att->q.d.hamming > 0)) && !att->fit.frame_sides && att->q.lv.has_model) {
+        decoded = 0;
+    const int pending = decoded && repair && att->q.d.hamming > policy->decode_params->max_hamming;
+    if (pending) decoded = 0;
+    /* Blur can mix the crossing fit's edge levels so that it fails to decode (or leaves bit errors on an undersized
+     * tag). Then the sides fitted against separately fitted black and white light planes are decoded too, and kept
+     * when they read the early ID within the limits, with fewer errors than any read already accepted. */
+    if ((!decoded || (undersized && att->q.d.hamming > 0)) && !att->fit.frame_sides && att->q.lv.has_model) {
         vec2 alt_q[4];
         memcpy(alt_q, att->q.alternative, sizeof alt_q);
         int alternative_ok = rview->invert || fit_independent_alternate(rview, att->fit.fine, alt_q,
@@ -14017,7 +14017,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
                                     &alt_code, prior, &fit_in->lv, support, SAMPLE_CALLER_LIMIT,
                                     &fit_in->lv.compact) &&
                 alt_d.id == att->fit.early.id && redecode_within_limits(det, policy, alt_d.hamming) &&
-                (!decoded_ || alt_d.hamming < att->q.d.hamming)) {
+                (!decoded || alt_d.hamming < att->q.d.hamming)) {
                 att->q.d = alt_d;
                 memcpy(att->q.side_level, alt_side, sizeof alt_side);
                 att->q.final_lv = alt_lv;
@@ -14025,14 +14025,14 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
                 att->q.accepted_blur = 1;
                 memcpy(att->q.finer, alt_q, sizeof att->q.finer);
                 memcpy(att->q.alternative, alt_q, sizeof att->q.alternative);
-                decoded_ = 1;
+                decoded = 1;
             }
         }
     }
-    /* On small/undersized tags where midpoint crossing did not yield a clean decode, decode the same pass's
-     * centre-of-mass sides instead. Non-undersized reads must confirm the early-decoded tag ID so loose hamming
-     * budgets cannot switch IDs. */
-    if (read_centred && (!decoded_ || (undersized && att->q.d.hamming > 0)) &&
+    /* Small and undersized tags then decode this pass's centre-of-mass sides if no read is accepted yet (or an
+     * undersized read still has bit errors), and keep them on fewer errors. Except on undersized tags they must read
+     * the early ID, so a loose Hamming limit cannot switch IDs. */
+    if (read_centred && (!decoded || (undersized && att->q.d.hamming > 0)) &&
         memcmp(centred, att->q.finer, sizeof centred) != 0) {
         napa_detection cd;
         double cside[4];
@@ -14047,7 +14047,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
                     (policy->bit_limit == 1 && (cd.hamming > 0 || att->fit.early.hamming == 0) &&
                      cd.id != att->fit.early.id)))
             cok = 0;
-        if (cok && (!decoded_ || cd.hamming < att->q.d.hamming)) {
+        if (cok && (!decoded || cd.hamming < att->q.d.hamming)) {
             att->q.d = cd;
             memcpy(att->q.side_level, cside, sizeof cside);
             att->q.final_lv = clv;
@@ -14059,14 +14059,14 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
             /* The reported quad is now centred: compare its corner 1 before decoding, so a cut side is only
              * remapped when decoding really reversed the winding. */
             att->second = centred[1];
-            decoded_ = 1;
+            decoded = 1;
         }
     }
     /* A provisional word can guide border correction. It must still pass
      * the caller's limit before the result is returned. */
-    att->provisional = pending && !decoded_;
-    if (pending) decoded_ = 1;
-    att->status = decoded_ ? REFINE_ACCEPTED : REFINE_DECODE_FAILED;
+    att->provisional = pending && !decoded;
+    if (pending) decoded = 1;
+    att->status = decoded ? REFINE_ACCEPTED : REFINE_DECODE_FAILED;
 }
 
 /* A long sharp border can bow farther from its chord than the converged gradient
