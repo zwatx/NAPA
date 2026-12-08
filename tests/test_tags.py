@@ -92,6 +92,28 @@ def test_tag_command_writes_files(tmp_path) -> None:
         tag_main(["5-2"])
 
 
+@pytest.mark.parametrize("arguments", [["0", "--family", "bogus"], ["0", "1", "600"], ["0", "--quiet-zone", "-1"]])
+def test_tag_command_writes_nothing_when_any_tag_is_invalid(tmp_path, arguments: list[str]) -> None:
+    output = tmp_path / "tags"
+    assert tag_main([*arguments, "--output", str(output)]) == 2
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("size", ["nan", "inf"])
+def test_tag_command_rejects_a_non_finite_size(tmp_path, size: str) -> None:
+    with pytest.raises(SystemExit):
+        tag_main(["0", "--size-mm", size, "--output", str(tmp_path)])
+
+
+def test_tag_command_reports_a_missing_native_core(tmp_path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    def missing(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("the Napa core is not available")
+
+    monkeypatch.setattr("napa_vision.tags.family_layout", missing)
+    assert tag_main(["0", "--output", str(tmp_path)]) == 2
+    assert "napa-tag: error: the Napa core is not available" in capsys.readouterr().err
+
+
 def test_a_printed_tag_in_the_field_yields_the_field_layout_corners() -> None:
     """A tag drawn by napa-tag, mounted as field layouts assume, gives the corners the pose solvers expect."""
 
