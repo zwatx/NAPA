@@ -7264,8 +7264,8 @@ retake:
 }
 
 static int fit_sides(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in, int min_edge,
-                     int pass, int max_points, double *edge_width, edge_levels *levels, double cells, int *frame_sides) {
-    return fit_sides_impl(im, in, out, r_out, r_in, min_edge, pass, max_points, edge_width, levels, cells,
+                     int max_points, double *edge_width, edge_levels *levels, double cells, int *frame_sides) {
+    return fit_sides_impl(im, in, out, r_out, r_in, min_edge, FIT_REFINE, max_points, edge_width, levels, cells,
                           NULL, NULL, NULL, NULL, NULL, frame_sides, NULL, 0);
 }
 
@@ -7291,20 +7291,19 @@ static int fit_initial_sides(const image_view *im, const vec2 in[4], vec2 out[4]
  * one was found. Ordinary tags keep centred compile-time NULL so its stack arrays stay off the hot pass; small and
  * undersized tags call fit_sides_alternate_centred to also capture each profile's pre-crossing centre-of-mass sides. */
 static int fit_sides_alternate(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in,
-                               int min_edge, int pass, int max_points, double *edge_width, edge_levels *levels,
-                               double cells, vec2 alternate[4], vec2 curved[4], vec2 est_lens[4], int *est_ok,
-                               double *width_ratio, int *frame_sides) {
-    return fit_sides_impl(im, in, out, r_out, r_in, min_edge, pass, max_points, edge_width, levels, cells,
+                               int min_edge, int max_points, double *edge_width, edge_levels *levels, double cells,
+                               vec2 alternate[4], vec2 curved[4], vec2 est_lens[4], int *est_ok, double *width_ratio,
+                               int *frame_sides) {
+    return fit_sides_impl(im, in, out, r_out, r_in, min_edge, FIT_REFINE, max_points, edge_width, levels, cells,
                           alternate, curved, est_lens, est_ok, width_ratio, frame_sides, NULL, 0);
 }
 
 static NAPA_NOINLINE int fit_sides_alternate_centred(const image_view *im, const vec2 in[4], vec2 out[4], double r_out,
-                                                     double r_in, int min_edge, int pass, int max_points,
-                                                     double *edge_width, edge_levels *levels, double cells,
-                                                     vec2 alternate[4], vec2 curved[4], vec2 est_lens[4],
-                                                     int *est_ok, double *width_ratio, int *frame_sides,
-                                                     vec2 centred[4]) {
-    return fit_sides_impl(im, in, out, r_out, r_in, min_edge, pass, max_points, edge_width, levels, cells,
+                                                     double r_in, int min_edge, int max_points, double *edge_width,
+                                                     edge_levels *levels, double cells, vec2 alternate[4],
+                                                     vec2 curved[4], vec2 est_lens[4], int *est_ok,
+                                                     double *width_ratio, int *frame_sides, vec2 centred[4]) {
+    return fit_sides_impl(im, in, out, r_out, r_in, min_edge, FIT_REFINE, max_points, edge_width, levels, cells,
                           alternate, curved, est_lens, est_ok, width_ratio, frame_sides, centred, 0);
 }
 
@@ -7317,7 +7316,7 @@ static NAPA_NOINLINE int fit_independent_alternate(const image_view *im, const v
     independent.model_pending = 0;
     vec2 ordinary[4];
     double width = 0;
-    return fit_sides_alternate(im, in, ordinary, reach, reach, min_edge, FIT_REFINE, NAPA_FINAL_POINTS,
+    return fit_sides_alternate(im, in, ordinary, reach, reach, min_edge, NAPA_FINAL_POINTS,
                               &width, &independent, cells, alternate, NULL, NULL, NULL, NULL, NULL);
 }
 
@@ -13532,8 +13531,8 @@ static NAPA_FORCE_INLINE int shift_white_sides(napa_detector *det, const image_v
          * in a window just wide enough for the edge, as the main refinement converges. */
         double r2 = refit_reach(edge_w);
         vec2 first[4];
-        int refit = moved_ok && fit_sides(rview, moved, first, r, r, policy->params->min_contrast, 0, NAPA_FINAL_POINTS, &edge_w, &lv, cells, NULL);
-        if (refit && r2 < r) refit = fit_sides(rview, first, fixed, r2, r2, policy->params->min_contrast, 0, NAPA_FINAL_POINTS, &edge_w, &lv, cells, NULL);
+        int refit = moved_ok && fit_sides(rview, moved, first, r, r, policy->params->min_contrast, NAPA_FINAL_POINTS, &edge_w, &lv, cells, NULL);
+        if (refit && r2 < r) refit = fit_sides(rview, first, fixed, r2, r2, policy->params->min_contrast, NAPA_FINAL_POINTS, &edge_w, &lv, cells, NULL);
         else if (refit) memcpy(fixed, first, sizeof fixed);
         if (refit && decode_quad(det, rview, fixed, policy->decode_params, 0, &d2, side2, &final_lv2, NULL) &&
             within_bit_limit(policy, d2.hamming) && d2.id == q->d.id) {
@@ -13603,8 +13602,8 @@ static NAPA_FORCE_INLINE void repair_white_corners(napa_detector *det, const ima
         double side2[4], level_after = 0, edge_w = q->edge_w;
         edge_levels lv = q->lv, final_lv2 = q->final_lv;
         vec2 first[4];
-        if (!fit_sides(rview, trial, first, reach, reach, policy->params->min_contrast, 0, NAPA_FINAL_POINTS, &edge_w, &lv, cells, NULL) ||
-            !fit_sides(rview, first, fixed, reach, reach, policy->params->min_contrast, 0, NAPA_FINAL_POINTS, &edge_w, &lv, cells, NULL) ||
+        if (!fit_sides(rview, trial, first, reach, reach, policy->params->min_contrast, NAPA_FINAL_POINTS, &edge_w, &lv, cells, NULL) ||
+            !fit_sides(rview, first, fixed, reach, reach, policy->params->min_contrast, NAPA_FINAL_POINTS, &edge_w, &lv, cells, NULL) ||
             signed_area(fixed) * signed_area(q->finer) <= 0 ||
             !decode_quad(det, rview, fixed, policy->decode_params, 0, &d2, side2, &final_lv2, NULL) ||
             d2.id != q->d.id || !redecode_within_limits(det, policy, d2.hamming))
@@ -13968,7 +13967,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
         if (pass > 0 && (next >= 0.9 * att->fit.reach || step <= 0.35)) break;
         att->fit.reach = next;
         ok = fit_sides(rview, att->fit.fine, att->q.finer, att->fit.reach, att->fit.reach,
-                       policy->params->min_contrast, 0, 8, &att->q.edge_w, &att->q.lv, cells,
+                       policy->params->min_contrast, 8, &att->q.edge_w, &att->q.lv, cells,
                        &att->fit.frame_sides);
         if (!ok) break;
         memcpy(att->fit.fine, att->q.finer, sizeof att->fit.fine);
@@ -13985,12 +13984,12 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
     if (ok) {
         if (read_centred)
             ok = fit_sides_alternate_centred(rview, att->fit.fine, att->q.finer, att->fit.reach, att->fit.reach,
-                                             policy->params->min_contrast, 0, NAPA_FINAL_POINTS, &att->q.edge_w,
+                                             policy->params->min_contrast, NAPA_FINAL_POINTS, &att->q.edge_w,
                                              &att->q.lv, cells, att->q.alternative, att->q.curved, att->q.lens_quad,
                                              &att->q.lens_ok, att->q.side_widths_seen, &att->fit.frame_sides, centred);
         else
             ok = fit_sides_alternate(rview, att->fit.fine, att->q.finer, att->fit.reach, att->fit.reach,
-                                     policy->params->min_contrast, 0, NAPA_FINAL_POINTS, &att->q.edge_w,
+                                     policy->params->min_contrast, NAPA_FINAL_POINTS, &att->q.edge_w,
                                      &att->q.lv, cells, att->q.alternative, att->q.curved, att->q.lens_quad,
                                      &att->q.lens_ok, att->q.side_widths_seen, &att->fit.frame_sides);
     }
@@ -15696,7 +15695,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
                 inner[3] = project(Hq, u0, v1);
             }
             const double r_out = kept > 0 && kept < 4 ? 1.5 * r : r;
-            if (fit_sides(view, inner, finer, r_out, r, params->min_contrast, 0, 8, &fit->edge_w, NULL, cells, &rescue_sides)) {
+            if (fit_sides(view, inner, finer, r_out, r, params->min_contrast, 8, &fit->edge_w, NULL, cells, &rescue_sides)) {
                 memcpy(probe, finer, sizeof probe);
                 if (decode_sampled_quad(det, view, probe, decode_params, 2, &fit->early, NULL, &fit->lv,
                                         &fit->early_code, NULL, NULL, SAMPLE_NORMAL, rough_allowance, NULL)) {
@@ -17105,8 +17104,8 @@ static int blocked_pass(napa_detector *det, const image_view *view, const napa_p
         const int code = blocked_code(det, e, &x0, &x1, &y0, &y1);
         if (code < 0) continue;
         const double cell = side / 8, reach = 0.45 * cell >= 1.5 ? 0.45 * cell : 1.5;
-        if (!fit_sides(view, q, fine, reach, reach, params->min_contrast, 0, 8, &edge, NULL, 8, NULL)) continue;
-        if (!fit_sides(view, fine, refined, reach, reach, params->min_contrast, 0, NAPA_FINAL_POINTS, &edge, NULL, 8, NULL)) continue;
+        if (!fit_sides(view, q, fine, reach, reach, params->min_contrast, 8, &edge, NULL, 8, NULL)) continue;
+        if (!fit_sides(view, fine, refined, reach, reach, params->min_contrast, NAPA_FINAL_POINTS, &edge, NULL, 8, NULL)) continue;
         wind_positive(refined);
         if (convex_area(refined) <= 0) continue;
         /* Read the fitted quad the way the decoder would, and ask the same question of what it sees. */
@@ -17318,7 +17317,7 @@ int napa_border_bias_cells(napa_detector *det, const uint8_t *img, int width, in
         /* The blur of the tag's outer edges: profiles reach most of a cell each way, so wide blur is not cut short. */
         vec2 fitted[4];
         double edge_w = 0, reach = 0.75 * cell + 1.0;
-        *edge_cells = fit_sides(&view, q, fitted, reach, reach, params->min_contrast, 0, 8, &edge_w, NULL, det->fam.width, NULL) && edge_w > 0
+        *edge_cells = fit_sides(&view, q, fitted, reach, reach, params->min_contrast, 8, &edge_w, NULL, det->fam.width, NULL) && edge_w > 0
                           ? edge_w / cell : NAN;
     }
     return 0;
