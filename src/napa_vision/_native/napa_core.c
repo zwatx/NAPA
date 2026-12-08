@@ -350,18 +350,18 @@ typedef struct {
     uint16_t minx, maxx, miny, maxy;
 } blob_box;
 
-/* Candidate stages retain the trace's numeric values; waiting for neck splitting has no trace event. */
+/* What happened to a candidate in the current pass. */
 enum {
     CANDIDATE_UNTRIED = 0,
-    CANDIDATE_WAITING_FOR_NECKS = 1,
-    CANDIDATE_SKIPPED = 5,
-    CANDIDATE_ROUGH_REJECTED = 6,
-    CANDIDATE_FIT_FAILED = 7,
-    CANDIDATE_DECODE_FAILED = 8,
-    CANDIDATE_REFINE_FIT_FAILED = 9,
-    CANDIDATE_REFINE_DECODE_FAILED = 10,
-    CANDIDATE_DUPLICATE = 11,
-    CANDIDATE_DECODED = 12
+    CANDIDATE_WAITING_FOR_NECKS,
+    CANDIDATE_SKIPPED,
+    CANDIDATE_ROUGH_REJECTED,
+    CANDIDATE_FIT_FAILED,
+    CANDIDATE_DECODE_FAILED,
+    CANDIDATE_REFINE_FIT_FAILED,
+    CANDIDATE_REFINE_DECODE_FAILED,
+    CANDIDATE_DUPLICATE,
+    CANDIDATE_DECODED
 };
 
 static int suppresses_pieces(int fate) {
