@@ -4695,6 +4695,34 @@ static NAPA_NOINLINE int native_quiet_floors(const label_context *ctx, int ty, i
     return 1;
 }
 
+/* The capacity a doubling buffer grows to for `need` elements: twice cap, or 4096 at first, until need fits. */
+static size_t doubled_capacity(size_t cap, size_t need) {
+    size_t grow = cap ? 2 * cap : 4096;
+    while (grow < need) grow *= 2;
+    return grow;
+}
+
+/* Room in split labelling's deferred contacts for `most` more: diagonals, and necks (with their roots) when split
+ * is 2. Kept out of line: only split labelling calls it, and it rarely has to grow anything. */
+static NAPA_NOINLINE int reserve_contacts(const label_contacts *contacts, size_t most, int split) {
+    if (*contacts->diag_n + most > *contacts->diag_capacity) {
+        const size_t cap = doubled_capacity(*contacts->diag_capacity, *contacts->diag_n + most);
+        int32_t *p = (int32_t *)grown(*contacts->diag, contacts->diag_capacity, cap, sizeof(int32_t));
+        if (p == NULL) return -1;
+        *contacts->diag = p;
+    }
+    if (split == 2 && *contacts->neck_n + most > *contacts->neck_capacity) {
+        size_t cap = doubled_capacity(*contacts->neck_capacity, *contacts->neck_n + most), room;
+        int32_t *p = (int32_t *)grown(*contacts->neck, &room, cap, sizeof(int32_t));
+        if (p == NULL) return -1;
+        *contacts->neck = p;
+        p = (int32_t *)grown(*contacts->neck_root, contacts->neck_capacity, cap, sizeof(int32_t));
+        if (p == NULL) return -1;
+        *contacts->neck_root = p;
+    }
+    return 0;
+}
+
 /* Threshold the level and label its dark samples as runs joined by union-find. Adjacent-row runs
  * connect within one sample, except supported filled-corner contacts in ordinary detection. Returns
  * the run count, or -1 when out of memory. Optional splitting defers the remaining corner contacts
@@ -4949,22 +4977,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
             if (prev_y == y - 1 && split) {
                 /* Two adjacent rows touch at most once per run of either. */
                 size_t most = 2 * ((size_t)(prev_end - prev_start) + (size_t)(n - start));
-                if (*contacts->diag_n + most > *contacts->diag_capacity) {
-                    size_t cap = *contacts->diag_capacity ? 2 * *contacts->diag_capacity : 4096;
-                    while (cap < *contacts->diag_n + most) cap *= 2;
-                    int32_t *p = (int32_t *)grown(*contacts->diag, contacts->diag_capacity, cap, sizeof(int32_t));
-                    if (p == NULL) return -1;
-                    *contacts->diag = p;
-                }
-                if (split == 2 && *contacts->neck_n + most > *contacts->neck_capacity) {
-                    size_t cap = *contacts->neck_capacity ? 2 * *contacts->neck_capacity : 4096, room;
-                    while (cap < *contacts->neck_n + most) cap *= 2;
-                    int32_t *p = (int32_t *)grown(*contacts->neck, &room, cap, sizeof(int32_t));
-                    if (p == NULL) return -1;
-                    *contacts->neck = p;
-                    if ((p = (int32_t *)grown(*contacts->neck_root, contacts->neck_capacity, cap, sizeof(int32_t))) == NULL) return -1;
-                    *contacts->neck_root = p;
-                }
+                if (reserve_contacts(contacts, most, split) != 0) return -1;
                 /* A constant split gives each mode its own copy of the inlined join_rows. */
                 if (split == 2) join_rows(ctx, contacts, prev_start, prev_end, start, n, 2, lw, lh, factor, shadow);
                 else join_rows(ctx, contacts, prev_start, prev_end, start, n, 1, lw, lh, factor, shadow);
@@ -5028,8 +5041,7 @@ typedef struct {
 /* Room in a for at least `runs` runs; doubling, so a thread's arena settles after a few frames. */
 static int arena_reserve(band_arena *a, size_t runs) {
     if (runs > a->run_capacity) {
-        size_t cap = a->run_capacity ? 2 * a->run_capacity : 4096, room;
-        while (cap < runs) cap *= 2;
+        size_t cap = doubled_capacity(a->run_capacity, runs), room;
         void *p;
         if ((p = grown(a->runs, &room, cap, sizeof(napa_run))) == NULL) return -1;
         a->runs = (napa_run *)p;
