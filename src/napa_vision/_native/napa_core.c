@@ -7049,7 +7049,11 @@ retake:
             return 0;
         /* Fit the same profiles with stronger weights when edge strengths differ substantially or
          * the profile windows overlap on a coarse level. In the latter case the stronger line
-         * must have a majority of inliers and the displaced samples all to one side. */
+         * must have a majority of inliers and the displaced samples all to one side.
+         * The limits: a profile is strong at 0.3 of the strongest weight (whi) and high at 0.5; the ordinary line must
+         * miss a strong profile by over 0.35 px, and the squared-weight line must turn from it by asin(0.08), about
+         * 4.6 degrees, or more; a profile within 0.5 px of a line is tight, and an outlier within 1 + 0.1 * reach px is
+         * near; native resolution is r_out <= 2.5 px. */
         const int unequal_strength = good >= 5 && whi >= 2 * wlo;
         if (check_strong && (unequal_strength || (r_out > 2.5 && len <= (good - 1) * (r_out + r_in)))) {
             double l_smax = 0;
@@ -7110,6 +7114,8 @@ retake:
             }
         }
         if (coarse) {
+            /* Separated: profile windows covering over half the side, reaching over 3 px out, with some profile more
+             * than 0.5 px off the ordinary line. */
             int separated = 0;
             if (r_out + r_in > 0.5 * len && r_out > 3 && good >= 5) {
                 for (int i = 0; i < good; i++)
