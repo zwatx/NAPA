@@ -526,7 +526,8 @@ typedef struct {
     size_t row_capacity;
     uint8_t *tile_min, *tile_max; /* rolling tile extrema, four rows per plane */
     size_t tile_capacity;
-    uint8_t *half; /* a level of half tiles (level_half): HALF_ROWS rows of row / 2 + 67 bytes, see threshold_index_impl */
+    /* a level of half tiles (level_half): HALF_ROWS rows of half_row_bytes(row), see threshold_index_impl */
+    uint8_t *half;
     uint8_t *calm; /* extreme-noise tile calm/pair-count rings: 8 rows of (row + TILE - 1) / TILE + 1 bytes, see rescue_calm_tiles */
 } label_scratch;
 
@@ -1164,6 +1165,9 @@ static void *grown(void *p, size_t *cap, size_t need, size_t elem) {
 enum { TILE = 4 }; /* samples per tile side */
 /* Half-tile scratch rows: eight of minima and eight of maxima (a ring over half rows) and two of thresholds. */
 enum { HALF_ROWS = 18 };
+/* Bytes from one half-tile row to the next for a level row of lw samples: its (lw + 1) / 2 half tiles, then room for
+ * the vector loads and zero padding past them. */
+static inline size_t half_row_bytes(size_t lw) { return lw / 2 + 67; }
 /* Grows s for level rows of up to `row` samples and up to `tiles` tiles. */
 static int scratch_reserve(label_scratch *s, size_t row, size_t tiles) {
     if (row > s->row_capacity) {
@@ -1190,7 +1194,7 @@ static int scratch_reserve(label_scratch *s, size_t row, size_t tiles) {
         row_link *rank = (row_link *)realloc(s->pair_rank, 2 * (row / 2 + 2) * sizeof(row_link));
         if (rank == NULL) return -1;
         s->pair_rank = rank;
-        uint8_t *half = (uint8_t *)realloc(s->half, HALF_ROWS * (row / 2 + 67));
+        uint8_t *half = (uint8_t *)realloc(s->half, HALF_ROWS * half_row_bytes(row));
         if (half == NULL) return -1;
         s->half = half;
         uint8_t *calm = (uint8_t *)realloc(s->calm, 8 * ((row + TILE - 1) / TILE + 1));
@@ -4782,7 +4786,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
     /* Half tiles (level_half): half row r's extrema live in ring rows r & 7, from the half row above the tile row to
      * the two of the tile row below, and each tile row's extrema are the pairs of its two half rows'. */
     const int half = ctx->level_half && !shadow, hw2 = (lw + 1) / 2, hh2 = (lh + 1) / 2;
-    const size_t hs = (size_t)(lw / 2 + 67);
+    const size_t hs = half_row_bytes((size_t)lw);
     uint8_t *const hmin = ctx->scratch->half, *const hmax = hmin + 8 * hs;
     if (half)
         for (int r = ty0 > 0 ? 2 * ty0 - 2 : 0; r < 2 * ty0 + 2 && r < hh2; r++)
@@ -12806,7 +12810,7 @@ static int contour_may_change(const contour_level *det, const component *c, int 
     const int hx0 = (c->minx - 1) / 2, hx1 = (c->maxx + 1) / 2;
     for (int hy = (c->miny - 1) / 2; hy <= (c->maxy + 1) / 2; hy++) {
         const uint8_t *wide = det->contour_tiles + (size_t)(hy / 2) * tw;
-        const uint8_t *cap = caps + (size_t)hy * (lw / 2 + 67);
+        const uint8_t *cap = caps + (size_t)hy * half_row_bytes((size_t)lw);
         const uint8_t *row = det->level + (size_t)(2 * hy) * lw;
         int hx = hx0;
 #ifdef NAPA_NEON64_LE
@@ -15102,7 +15106,7 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
         /* Split labelling stores inline runs and leaves the paired-row bitmap
          * idle. Its bytes hold the split contours' half-tile thresholds. */
         if (split) {
-            size_t caps = (size_t)((level->lh + 1) / 2) * (level->lw / 2 + 67);
+            size_t caps = (size_t)((level->lh + 1) / 2) * half_row_bytes((size_t)level->lw);
             if (reserve_level_bits(det, (caps + 7) / 8) != 0) return -2;
         }
         if (tiles > det->contour_capacity) {
