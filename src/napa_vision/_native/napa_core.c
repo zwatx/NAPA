@@ -6078,7 +6078,7 @@ static NAPA_FORCE_INLINE int lens_project_d(const napa_lens *L, const double r[3
         } else if (!(r[2] > 0) || D != NULL) {
             return 0;
         } else {
-            g = 0, dg[0] = dg[1] = dg[2] = 0;
+            g = 0;
         }
         x = g * r[0], y = g * r[1];
         if (D != NULL)
@@ -6105,8 +6105,6 @@ static NAPA_FORCE_INLINE int lens_project_d(const napa_lens *L, const double r[3
     p->x = L->fx * x + L->skew * y + L->cx, p->y = L->fy * y + L->cy;
     return isfinite(p->x) && isfinite(p->y);
 }
-
-static int lens_project(const napa_lens *L, const double r[3], vec2 *p) { return lens_project_d(L, r, p, NULL); }
 
 /* The camera ray a pixel sees, by Newton's method from the distorted point; 0 if it doesn't settle or the lens folds there. */
 static int lens_ray(const napa_lens *L, vec2 p, double r[3]) {
@@ -6162,7 +6160,7 @@ static int lens_to_plane(const lens_frame *f, const double r[3], vec2 *q) {
 static int lens_from_plane(const lens_frame *f, double x, double y, vec2 *p) {
     double r[3];
     for (int i = 0; i < 3; i++) r[i] = f->e[2][i] + (x * f->e[0][i] + y * f->e[1][i]) * f->inv_scale;
-    return lens_project(f->L, r, p);
+    return lens_project_d(f->L, r, p, NULL);
 }
 
 /* The same with the pixel's derivatives by the plane: x by x, x by y, y by x, y by y. */
@@ -6394,7 +6392,7 @@ static double nearest_midpoint_crossing(const uint32_t *prof, int K, int jl, int
 /* The edge in a profile the frame cuts short: where it crosses mid, the level between the tag's visible black
  * and white cells. Every sample used, including those balanced_crossing reads, lies inside the image. */
 static int observed_profile_edge(const image_view *im, const uint32_t *prof, int K, vec2 base, vec2 normal,
-                                 double r_out, double step, double mid, double min_edge,
+                                 double r_out, double step, double mid, int min_edge,
                                  double *position, double *weight) {
     int lo = K, hi = -1;
     for (int j = 0; j < K; j++) {
@@ -7033,6 +7031,7 @@ retake:
             if (!fit_side_line(cpx, cpy, cwt, good, reach, &clx[k], &cly[k], &cdx[k], &cdy[k])) side_crossed = 0;
         }
         double wlo = 0, whi = 0, px0[INITIAL_SIDE_POINTS], py0[INITIAL_SIDE_POINTS], wt0[INITIAL_SIDE_POINTS];
+        /* The initial fits sample at most INITIAL_SIDE_POINTS profiles; the bound guards px0's size. */
         const int check_strong = outermost && good >= 4 && good <= INITIAL_SIDE_POINTS;
         if (check_strong || coarse) {
             wlo = whi = wt[0];
@@ -7317,7 +7316,8 @@ static double signed_area(const vec2 q[4]) {
     return 0.5 * s;
 }
 
-/* Projective map of the unit square (0..1) onto quad q (Heckbert). */
+/* Projective map of the unit square (0..1) onto quad q (Heckbert). A degenerate quad gets the parallelogram on q0, q1
+ * and q3, which doesn't reach q2. */
 static void square_to_quad(const vec2 q[4], double H[9]) {
     double x0 = q[0].x, y0 = q[0].y, x1 = q[1].x, y1 = q[1].y;
     double x2 = q[2].x, y2 = q[2].y, x3 = q[3].x, y3 = q[3].y;
@@ -7459,7 +7459,8 @@ static void quad_map_init(const image_view *im, const vec2 q[4], quad_map *m) {
     lens_memo *memo = im->lens->memo;
     double Hp[9], departure = -1;
     square_to_quad(plane, Hp);
-    if (memo != NULL && memo->valid && same_corners(q, memo->key)) departure = memo->departure;
+    lens_memo *hit = memo != NULL && memo->valid && same_corners(q, memo->key) ? memo : NULL;
+    if (hit != NULL) departure = hit->departure;
     if (departure < 0) {
         static const double at[5][2] = {{0.5, 0}, {1, 0.5}, {0.5, 1}, {0, 0.5}, {0.5, 0.5}};
         departure = 0;
@@ -7472,7 +7473,7 @@ static void quad_map_init(const image_view *im, const vec2 q[4], quad_map *m) {
             }
             departure = fmax(departure, vec_length(c.x - b.x, c.y - b.y));
         }
-        if (memo != NULL && memo->valid && same_corners(q, memo->key)) memo->departure = departure;
+        if (hit != NULL) hit->departure = departure;
     }
     if (departure < NAPA_LENS_BIAS_STRAIGHT_PX) return;
     m->lens = 1;
@@ -7638,6 +7639,9 @@ static int border_profile(const image_view *im, const quad_map *M, const family_
     return 1;
 }
 
+/* border_bias reads at most width - 2 cells per side, and init_layout caps the grid at 16 cells. */
+typedef char napa_border_cells_fit[NAPA_BORDER_CELLS_MAX >= 4 * (16 - 2) ? 1 : -1];
+
 /* Clipping (or any symmetric edge bias) shrinks every black region by delta: the outline by delta
  * per side and the one-cell border by 2 * delta. Measuring the border's width where a white payload
  * cell lies inside it gives delta = (cell - width) / 1.75 against the measured outline. Returns the
@@ -7675,12 +7679,11 @@ static int border_bias(const family_layout *L, const image_view *im, const vec2 
             vec2 e0 = pts[AT_OUTLINE], e1 = pts[AT_ONE_CELL];
             double cell_px = fabs((e1.x - e0.x) * nx + (e1.y - e0.y) * ny);
             double d = (cell_px - width_px) / 1.75;
-            if (n < NAPA_BORDER_CELLS_MAX) cell_d[n] = d, cell_side[n] = (unsigned char)side;
+            cell_d[n] = d, cell_side[n] = (unsigned char)side;
             n++;
         }
     }
     if (!n) return 0;
-    if (n > NAPA_BORDER_CELLS_MAX) n = NAPA_BORDER_CELLS_MAX;
     /* Something lying across the border (a cable, a strap) spoils the cells under it by a large part of a cell, while
      * clipping, gamma and lenses move every cell by nearly the same amount. Leave out cells far from the middle value. */
     double sorted[NAPA_BORDER_CELLS_MAX];
@@ -8095,8 +8098,7 @@ static int read_border(const family_layout *L, const image_view *im, const doubl
         const double threshold = 0.5 * (black + white);
         int dark = 0;
         for (int i = 0; i < 28; i++) dark += values[i] < threshold;
-        if (grid != NULL)
-            for (int i = 0; i < 28; i++) grid[grid8_border_index[i]] = values[i];
+        for (int i = 0; i < 28; i++) grid[grid8_border_index[i]] = values[i];
         return dark;
     }
 #endif
