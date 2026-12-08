@@ -1600,7 +1600,7 @@ static inline int compact_search(const napa_params *p) { return p->min_tag_px < 
  * extreme noise (sigma above about 30 at stride two): capped at 64 it would let the noise form networks of dark blobs,
  * thousands of candidates a frame. The coarser levels reuse this level's floors, so the cap holds for them too: a tag in
  * such noise needs contrast well above it to be read (in a sweep, sigma 30 at contrast 60 read 7 of 12 tags, not 8).
- * It only applies where the differences are spread like noise (noise_spread): a dense board of small tags also has a
+ * It only applies where the differences are spread like noise (noise_like): a dense board of small tags also has a
  * wide spread, from its cell edges, and keeps NAPA_FLOOR_CAP. */
 #define NAPA_BOXED_FLOOR_CAP 128
 #define NAPA_BOX_SIGMAS 7.0
@@ -10904,14 +10904,14 @@ static int hist_median(const uint32_t hist[64], uint32_t n) {
  * keeps noise from forming dark networks. The caller supplies the cap for this grid. */
 static int floor_from(const uint32_t hist[64], uint32_t n, int min_contrast, double sigmas, int cap) {
     const int median = hist_median(hist, n);
-    int floor = (int)(sigmas * median / NOISE_MEDIAN_SIGMAS + 0.5);
-    if (floor > cap) floor = cap;
-    return floor > min_contrast ? floor : min_contrast;
+    int level = (int)(sigmas * median / NOISE_MEDIAN_SIGMAS + 0.5);
+    if (level > cap) level = cap;
+    return level > min_contrast ? level : min_contrast;
 }
 
 /* Whether floor_from's histogram could come from sensor noise alone (NAPA_NEAR_EQUAL): a printed board's flat cells
  * leave many more neighbouring samples equal than noise of the same median spread. */
-static int noise_spread(const uint32_t hist[64], uint32_t n) {
+static int noise_like(const uint32_t hist[64], uint32_t n) {
     const int median = hist_median(hist, n);
     if (median == 0) return 0;
     const double expected = NAPA_NEAR_EQUAL * n / median;
@@ -11208,7 +11208,7 @@ static void floor_rake_job(void *arg, int ry, int worker) {
     floor_job *job = (floor_job *)arg;
     const gather_job *g = job->rake;
     napa_detector *det = g->det;
-    if (ry-- == 0) {
+    if (ry == 0) {
         napa_pool *pool = det->pool;
         for (;;) {
             if (pool != NULL) napa_mutex_lock(&pool->lock);
@@ -11221,12 +11221,13 @@ static void floor_rake_job(void *arg, int ry, int worker) {
             det->rake_next = c + 1;
         }
     }
-    const int y0 = ry * NAPA_REGION, y1 = y0 + NAPA_REGION < job->lh ? y0 + NAPA_REGION : job->lh;
+    const int row = ry - 1;
+    const int y0 = row * NAPA_REGION, y1 = y0 + NAPA_REGION < job->lh ? y0 + NAPA_REGION : job->lh;
     for (int y = y0; y < y1; y += 8)
-        gather_image_row(g->det->level + (size_t)y * g->lw, g->img + (size_t)y * g->s * g->stride, g->lw, g->s, g->width, g->det->ssse3);
-    floor_row_regions(arg, ry, worker);
+        gather_image_row(det->level + (size_t)y * g->lw, g->img + (size_t)y * g->s * g->stride, g->lw, g->s, g->width, det->ssse3);
+    floor_row_regions(arg, row, worker);
     if (g->invert)
-        for (int y = y0; y < y1; y += 8) invert_bytes(g->det->level + (size_t)y * g->lw, (size_t)g->lw);
+        for (int y = y0; y < y1; y += 8) invert_bytes(det->level + (size_t)y * g->lw, (size_t)g->lw);
     if (det->pool != NULL) napa_mutex_lock(&det->pool->lock);
     det->rake_floors_left--;
     if (det->pool != NULL) napa_mutex_unlock(&det->pool->lock);
@@ -11318,7 +11319,7 @@ static int contrast_floors_raked(napa_detector *det, const uint8_t *L, int lw, i
     int frame = n_all ? floor_from(all, n_all, min_contrast, sigmas, cap) : min_contrast;
     /* The boxed cap is for noise across the frame. A wide spread with this many equal neighbours comes from structure,
      * such as the cells of a dense board of small tags, so the ordinary cap holds; the regions follow the frame below. */
-    det->limit_half_cap = n_all && frame > min_contrast && !noise_spread(all, n_all);
+    det->limit_half_cap = n_all && frame > min_contrast && !noise_like(all, n_all);
     if (cap == NAPA_BOXED_FLOOR_CAP && frame > NAPA_FLOOR_CAP && det->limit_half_cap)
         frame = floor_from(all, n_all, min_contrast, sigmas, NAPA_FLOOR_CAP);
     if (cap == NAPA_BOXED_FLOOR_CAP && n_all && frame == cap && min_contrast < cap) {
@@ -12281,6 +12282,11 @@ static int restore_rough_corner(const component *comp, int pick[4][2], double st
 
 /* Sparse paired border samples, before the expensive edge profiles: whether the rough quad (grown by `grow`) has a
  * quiet zone brighter than its border on three sides, and over all four on average when `strict`. */
+/* The quiet-zone screen: a side passes when its contrast sum reaches QUIET_SIDE_SHARE of min_contrast, and the strict
+ * screen also needs the four sides' sum to reach QUIET_STRICT_SUM times it. */
+#define QUIET_SIDE_SHARE 0.25
+#define QUIET_STRICT_SUM(shadow) ((shadow) ? 6.0 : 4.8)
+
 static NAPA_NOINLINE int quiet_zone_passes(const image_view *view, const vec2 rough[4], double grow, double cells,
                                            int min_contrast, int strict, int shadow) {
     vec2 q[4];
@@ -12299,10 +12305,10 @@ static NAPA_NOINLINE int quiet_zone_passes(const image_view *view, const vec2 ro
         int good = 0;
         for (int k = 0; k < 16; k += 4) {
             double contrast = (values[k] - values[k + 1]) + (values[k + 2] - values[k + 3]);
-            good += contrast >= min_contrast * .25;
+            good += contrast >= min_contrast * QUIET_SIDE_SHARE;
             total += contrast;
         }
-        return good >= 3 && (!strict || total >= (shadow ? 6.0 : 4.8) * min_contrast);
+        return good >= 3 && (!strict || total >= QUIET_STRICT_SUM(shadow) * min_contrast);
     }
     int good_sides = 0;
     double all_sides = 0;
@@ -12321,12 +12327,12 @@ static NAPA_NOINLINE int quiet_zone_passes(const image_view *view, const vec2 ro
             sample_at(view, x, y, 2, value);
             contrast_sum += value[0] - value[1];
         }
-        good_sides += contrast_sum >= min_contrast * 0.25;
+        good_sides += contrast_sum >= min_contrast * QUIET_SIDE_SHARE;
         all_sides += contrast_sum;
         if (good_sides < side) return 0; /* at most 3 - side more sides */
         if (!strict && good_sides == 3) return 1;
     }
-    return !(good_sides < 3 || (strict && all_sides < (shadow ? 6.0 : 4.8) * min_contrast));
+    return !(good_sides < 3 || (strict && all_sides < QUIET_STRICT_SUM(shadow) * min_contrast));
 }
 
 static double rough_perimeter(int pick[4][2]) {
@@ -13423,13 +13429,7 @@ static int memo_reserve(napa_detector *det, int ncand) {
 /* log2 of a candidate's box area, largest first. */
 static int area_rank(const component *c) {
     unsigned a = (unsigned)(c->maxx - c->minx + 1) * (unsigned)(c->maxy - c->miny + 1);
-#if defined(__GNUC__) || defined(__clang__)
     return napa_clz64((uint64_t)a | 1) - 32;
-#else
-    int log = 0;
-    while (a > 1) a >>= 1, log++;
-    return 31 - log;
-#endif
 }
 
 static int params_valid(const napa_params *params) {
@@ -13440,7 +13440,6 @@ static int params_valid(const napa_params *params) {
         params->sharpening_x100 >= 0 && params->sharpening_x100 <= 100 &&
         params->split_touching >= 0 && params->split_touching <= 2;
 }
-
 
 /* The converged profile and its alternate geometric hypotheses. */
 typedef struct {
