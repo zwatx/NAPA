@@ -15587,16 +15587,11 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
         ordinary < det->fam.recommended_hamming && fabs(signed_area(probe)) >= 4.0 * W * W &&
         (!compact_search(params) || (!det->has_camera_gamma && !lens_bends(view, probe)));
     const sampled_allowance rough_allowance = internal ? SAMPLE_INTERNAL_ROUGH : SAMPLE_CALLER_LIMIT;
-    candidate_fit reserve;
-    /* Preserve the ordinary geometry selection before considering a provisional rough fit. */
-    int reserved = decode_sampled_quad(det, view, probe, decode_params, 2, &fit->early, NULL,
-                                       &fit->lv, &fit->early_code, NULL, NULL, SAMPLE_NORMAL,
-                                       lookahead ? SAMPLE_PROVISIONAL_REPAIR : rough_allowance, NULL);
-    if (fit->lv.final_raster) return reserved;
-    if (reserved) {
-        if (!lookahead || fit->early.hamming <= ordinary + 2) return 1;
-        reserve = *fit;
-    }
+    /* With lookahead, a word past the limit is admitted provisionally and must be confirmed after refinement. */
+    if (decode_sampled_quad(det, view, probe, decode_params, 2, &fit->early, NULL, &fit->lv, &fit->early_code,
+                            NULL, NULL, SAMPLE_NORMAL, lookahead ? SAMPLE_PROVISIONAL_REPAIR : rough_allowance, NULL))
+        return 1;
+    if (fit->lv.final_raster) return 0;
     /* The blob can include the white quiet zone when that margin is darker than the
      * background around it (a grey card on a bright wall): then this quad is the margin's
      * outline and the black square is its inner 8/10. Refit there and try once more. */
@@ -15678,8 +15673,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
             }
         }
     }
-    if (reserved) *fit = reserve;
-    return reserved;
+    return 0;
 }
 
 /* decode_initial_candidate, then refine_decoded_candidate if it decoded, updating *fit as they do. Returns -2 when out
