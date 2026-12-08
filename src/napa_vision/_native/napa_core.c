@@ -12529,9 +12529,20 @@ static int slender_outline(const image_view *view, const vec2 q[4], int *clipped
     return fmax(width, height) >= NAPA_SLENDER_ASPECT * fmin(width, height);
 }
 
+/* The first fit's side-profile reach at level step s and scale px per level pixel: inner (tag side) and outer (quiet
+ * zone) half-widths in pixels, and their mean, which the candidate's later fits start from. The pre-pass and the serial
+ * loop must compute these the same way. */
+static double first_fit_inner(int s, double scale) { return 0.5 * s * scale + 1.0; }
+static double first_fit_outer(int s, double scale) { return 1.5 * s * scale + 1.0; }
+static double first_fit_reach(int s, double scale) { return 0.5 * (first_fit_outer(s, scale) + first_fit_inner(s, scale)); }
+/* Whether the first fit of a whole candidate at level base may start from fit_initial_from_level's coarse pass. */
+static int first_fit_coarse(int base, const family_layout *L, int piece, int shadow) {
+    return base >= 3 && eight_cell(L) && !piece && !shadow;
+}
+
 static int fit_initial_from_level(const image_view *view, const vec2 rough[4], vec2 fine[4], int s, double scale,
                                    int min_contrast, double *width, double cells, int *frame_sides, int allow_clipped, int coarse) {
-    double inner = 0.5 * s * scale + 1.0, outer = 1.5 * s * scale + 1.0;
+    double inner = first_fit_inner(s, scale), outer = first_fit_outer(s, scale);
     vec2 corrected[4];
     if (!view->lens) {
         const int long_first = fmax(fabs(rough[2].x - rough[0].x), fabs(rough[2].y - rough[0].y)) >= NAPA_FINAL_POINTS;
@@ -13299,7 +13310,7 @@ static void decode_ahead(const memo_job *j, napa_detector *wd, cand_memo *m, con
     napa_params strict_border;
     const napa_params *decode_params = candidate_decode_params(wd, j->params, extended_shape, 0, &strict_border);
     candidate_fit fit;
-    fit.reach = 0.5 * ((1.5 * s * j->smax + 1.0) + (0.5 * s * j->smax + 1.0));
+    fit.reach = first_fit_reach(s, j->smax);
     fit.edge_w = m->edge_w, fit.frame_sides = m->frame_sides;
     memcpy(fit.fine, m->fine, sizeof fit.fine);
     const double big_px = s * (bw * j->sx > bh * j->sy ? bw * j->sx : bh * j->sy);
@@ -13323,7 +13334,7 @@ static void memo_first_fit(const memo_job *j, cand_memo *m, const vec2 rough[4],
     m->fit = (signed char)fit_initial_memo(j->fits, j->view, rough, m->fine, j->s, j->smax,
                                            j->params->min_contrast, &m->edge_w, j->cells, &m->frame_sides,
                                            compact_search(j->params) && eight_cell(&j->det->fam),
-                                           j->base >= 3 && eight_cell(&j->det->fam) && !piece && !j->shadow);
+                                           first_fit_coarse(j->base, &j->det->fam, piece, j->shadow));
 }
 
 static void finish_candidate_extrema(component *c, const napa_run *runs, const int32_t *next_run, int head,
