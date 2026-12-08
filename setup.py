@@ -22,8 +22,10 @@ class BuildNative(build_ext):
                 # -pthread for the optional worker threads (napa_set_threads); older glibc keeps them in libpthread.
                 # -ffp-contract=off: Clang, and GCC outside ISO mode, fuse a * b + c into one rounding where the CPU
                 # has a multiply-add (every ARM64), so detections would differ between builds and machines.
+                # -g0: Python's CFLAGS usually carry -g, which more than doubles the shipped library.
                 extension.extra_compile_args = [
                     "-O3",
+                    "-g0",
                     "-std=c99",
                     "-ffp-contract=off",
                     "-fvisibility=hidden",
