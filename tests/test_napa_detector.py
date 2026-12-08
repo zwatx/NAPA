@@ -96,6 +96,23 @@ def test_rejects_invalid_images_and_parameters() -> None:
             NapaDetector(**kwargs)
 
 
+@pytest.mark.parametrize("sharpening", [None, "0.25", True, float("nan"), -0.01, 1.01])
+def test_sharpening_must_be_a_number_from_0_to_1(sharpening) -> None:
+    with pytest.raises(ValueError, match="sharpening must be a number from 0 to 1"):
+        NapaDetector(sharpening=sharpening)
+
+
+@pytest.mark.parametrize("sharpening", [0, 1, 0.5, np.float32(0.25), np.float64(0.25)])
+def test_sharpening_accepts_python_and_numpy_numbers(sharpening) -> None:
+    assert NapaDetector(sharpening=sharpening)._params.sharpening_x100 == round(float(sharpening) * 100)
+
+
+@pytest.mark.parametrize("option", ["soft_decode", "align_corners", "camera_gamma"])
+def test_an_unknown_family_is_reported_before_the_settings_that_depend_on_it(option: str) -> None:
+    with pytest.raises(ValueError, match="family must be one of tag36h11"):
+        NapaDetector(family="tag99h9", **{option: 2.2 if option == "camera_gamma" else True})
+
+
 def test_no_false_positives_on_noise_text_and_flat_frames() -> None:
     rng = np.random.default_rng(7)
     detector = NapaDetector()

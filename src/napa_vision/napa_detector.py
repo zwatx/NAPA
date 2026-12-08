@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import numbers
 import os
 import warnings
 import weakref
@@ -345,6 +346,8 @@ class NapaDetector:
         camera: Any = None,
         threads: int = 1,
     ) -> None:
+        if not isinstance(family, str) or family not in families():
+            raise ValueError(f"family must be one of {', '.join(families())}")
         if isinstance(min_tag_px, bool) or not isinstance(min_tag_px, int) or not 8 <= min_tag_px <= _MAX_SIDE:
             raise ValueError(f"min_tag_px must be an integer from 8 to {_MAX_SIDE}")
         if max_hamming is not None and (
@@ -359,8 +362,8 @@ class NapaDetector:
             or not 0 <= min_border_cells <= 28
         ):
             raise ValueError("min_border_cells must be an integer from 0 to 28")
-        if not 0.0 <= float(sharpening) <= 1.0:
-            raise ValueError("sharpening must be between 0 and 1")
+        if isinstance(sharpening, bool) or not isinstance(sharpening, numbers.Real) or not 0.0 <= sharpening <= 1.0:
+            raise ValueError("sharpening must be a number from 0 to 1")
         if isinstance(max_detections, bool) or not isinstance(max_detections, int) or max_detections < 1:
             raise ValueError("max_detections must be a positive integer")
         if not isinstance(split_touching, bool) and split_touching != "auto":
@@ -386,12 +389,12 @@ class NapaDetector:
             raise ValueError("recover_small_tags is calibrated for tag36h11 only")
         if not isinstance(align_corners, bool):
             raise ValueError("align_corners must be True or False")
+        if align_corners and family != "tag36h11":
+            raise ValueError("align_corners is calibrated for tag36h11 only")
         if not isinstance(fast_lens_guide, bool):
             raise ValueError("fast_lens_guide must be True or False")
         if not isinstance(regrow_small_tags, bool):
             raise ValueError("regrow_small_tags must be True or False")
-        if align_corners and family != "tag36h11":
-            raise ValueError("align_corners is calibrated for tag36h11 only")
         if camera_gamma is not None:
             if (
                 isinstance(camera_gamma, bool)
@@ -434,8 +437,6 @@ class NapaDetector:
             )
             self._extra_args = (int(recover_shadows), shadow_min_tag_px or 0, options)
             self._detect = library.napa_detect_options
-        if not isinstance(family, str) or family not in families():
-            raise ValueError(f"family must be one of {', '.join(families())}")
         layout = _FamilyLayout()
         _accepted(library.napa_family_info(family.encode(), ctypes.byref(layout)), "family")
         if tag_shape is not None and min_tag_px * 3 // (4 * layout.width) > 2:
