@@ -5485,7 +5485,7 @@ static NAPA_FORCE_INLINE void tls_axis(double sxx, double syy, double sxy, doubl
     }
 }
 
-/* Weighted total-least-squares line through good <= NAPA_SIDE_SAMPLES samples, then one pass dropping outliers. */
+/* Weighted total-least-squares line, then one pass dropping outliers. */
 static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[], int good, double reach,
                      double *lx, double *ly, double *dx, double *dy) {
     for (int pass = 0; pass < 2; pass++) {
@@ -5496,16 +5496,8 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
             my += wt[i] * py[i];
         }
         if (sw <= 0) return 0;
-#ifdef NAPA_SSE2
-        {
-            __m128d mm = _mm_div_pd(_mm_set_pd(my, mx), _mm_set1_pd(sw));
-            mx = _mm_cvtsd_f64(mm);
-            my = _mm_cvtsd_f64(_mm_unpackhi_pd(mm, mm));
-        }
-#else
         mx /= sw;
         my /= sw;
-#endif
         double sxx = 0, syy = 0, sxy = 0;
         for (int i = 0; i < good; i++) {
             double qx = px[i] - mx, qy = py[i] - my;
@@ -5517,28 +5509,6 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
         tls_axis(sxx, syy, sxy, &ct, &st);
         *lx = mx, *ly = my, *dx = ct, *dy = st;
         if (pass == 0) {
-#if defined(NAPA_SSE2)
-            const double lim = 1.0 + 0.1 * reach, ndy = -(*dy), ddx = *dx;
-            uint8_t keep[NAPA_SIDE_SAMPLES];
-            int kept = 0;
-            for (int i = 0; i < good; i++) {
-                uint8_t ok = (uint8_t)(fabs((px[i] - mx) * ndy + (py[i] - my) * ddx) <= lim);
-                keep[i] = ok;
-                kept += ok;
-            }
-            /* Keep the original fit and samples unless enough inliers support a refit. */
-            if (kept == good || kept < 3 || 2 * kept < good) break;
-            kept = 0;
-            for (int i = 0; i < good; i++) {
-                if (keep[i]) {
-                    px[kept] = px[i];
-                    py[kept] = py[i];
-                    wt[kept] = wt[i];
-                    kept++;
-                }
-            }
-            good = kept;
-#else
             int kept = 0;
             for (int i = 0; i < good; i++) {
                 double dist = fabs((px[i] - mx) * (-(*dy)) + (py[i] - my) * (*dx));
@@ -5557,7 +5527,6 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
                 }
             }
             good = kept;
-#endif
         }
     }
     return 1;
