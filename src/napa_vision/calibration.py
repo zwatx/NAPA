@@ -244,8 +244,10 @@ def _camera_calibration_from_dict(
             checkerboard=checkerboard,
             rejected_images=tuple(rejected),
         )
+    except ProvenanceError as exc:
+        raise CalibrationError(str(exc)) from exc
     except (TypeError, ValueError) as exc:
-        if isinstance(exc, (CalibrationError, ProvenanceError)):
+        if isinstance(exc, CalibrationError):
             raise
         raise CalibrationError("calibration arrays must contain finite numbers") from exc
 

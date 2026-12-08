@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 
@@ -103,3 +104,11 @@ def test_production_gate_requires_measured_calibration() -> None:
     )
     with pytest.raises(CalibrationError, match="measured"):
         calibration.require_production()
+
+
+@pytest.mark.parametrize("provenance", ["measured", {"kind": "guessed"}, {"kind": "measured", "source": " "}])
+def test_loading_reports_bad_provenance_as_a_calibration_error(tmp_path: Path, provenance: object) -> None:
+    path = tmp_path / "calibration.json"
+    path.write_text(json.dumps({"camera_matrix": np.eye(3).tolist(), "provenance": provenance}), encoding="utf-8")
+    with pytest.raises(CalibrationError, match="provenance"):
+        load_calibration_data(path)
