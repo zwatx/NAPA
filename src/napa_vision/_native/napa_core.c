@@ -6376,7 +6376,7 @@ static double nearest_midpoint_crossing(const uint32_t *prof, int K, int jl, int
      * (double)p >= mid and (double)p < mid are p >= ceil(mid) and p < ceil(mid): scan in integers and convert only a
      * found crossing. A mid outside the int64 range (or NaN) has no level a profile falls through. */
     if (!(mid >= -9223372036854775808.0 && mid < 9223372036854775808.0)) return -1;
-    /* ceil(mid) without libm: truncation toward zero already is it below zero. */
+    /* ceil(mid) without a libm call: truncation toward zero already rounds up below zero. */
     int64_t level = (int64_t)mid;
     if ((double)level < mid) level++;
     for (int j = jl - 1; j <= jr && j + 1 < K; j++) {
@@ -6505,10 +6505,9 @@ static int initial_plateau_peak(const uint32_t *prof, int K, double min_drop) {
 static int prefer_coarse_grid(const image_view *im, const vec2 first[4], const vec2 strong[4],
                               int min_contrast);
 
-/* A projected corner can leave too few of the scheduled edge profiles on the sensor.
- * Clip the side parameter against the rectangle where both ends of the normal profile
- * are observable. When only one or two scheduled profiles are visible, distribute the samples along that observed span.
- * With no observable scheduled profile, retain the normal treatment of a cut edge. */
+/* Where a corner off the frame leaves few of a side's scheduled profiles on the sensor, spread them over the part of the
+ * side whose profiles lie wholly on observed pixels. Nothing changes when that part is under 3 px long or, on the initial
+ * pass, when it holds no scheduled profile or already holds three. */
 static NAPA_NOINLINE void space_visible_profiles(const image_view *im, vec2 a, vec2 b, double nx, double ny,
                                                  double outer, double inner, double length, int initial,
                                                  int count, double *margin, double *step) {
@@ -6537,9 +6536,6 @@ static NAPA_NOINLINE void space_visible_profiles(const image_view *im, vec2 a, v
     *step = (hi - lo) / count;
 }
 
-/* Fit each side to the outer border edge searched from r_out outside to r_in inside the given quad. Sides taken
- * from the frame edge instead are added to *frame_sides (bit k: side k, from in[k] to in[k + 1]); with frame_sides
- * NULL, a side with no edge fails the fit. outermost: 0 refinement, 1 initial fit, 2 coarse initial fit. */
 #if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER) && defined(__x86_64__)
 __attribute__((target("sse4.1")))
 static NAPA_NOINLINE uint32_t profile_grad_sse41(const uint32_t *prof, uint32_t *g, int K) {
@@ -6559,6 +6555,9 @@ static NAPA_NOINLINE uint32_t profile_grad_sse41(const uint32_t *prof, uint32_t 
 }
 #endif
 
+/* Fit each side to the outer border edge searched from r_out outside to r_in inside the given quad. Sides taken
+ * from the frame edge instead are added to *frame_sides (bit k: side k, from in[k] to in[k + 1]); with frame_sides
+ * NULL, a side with no edge fails the fit. outermost: 0 refinement, 1 initial fit, 2 coarse initial fit. */
 static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in, int min_edge,
                      int outermost, int max_points, double *edge_width, edge_levels *levels, double cells,
                      vec2 alternate[4], vec2 curved[4], vec2 est_lens[4], int *est_ok, double *width_ratio,
@@ -6602,8 +6601,8 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
     for (int k = 0; k < 4; k++)
         partial_possible |= in[k].x < profile_reach || in[k].y < profile_reach ||
             in[k].x > w - 1 - profile_reach || in[k].y > h - 1 - profile_reach;
-    /* Both the straight and curved fits bound each corner's movement from in by corner_reach(reach).
-     * A corner farther inside cannot trigger the shared-lens fit, which only runs at the frame. */
+    /* Both the straight and curved fits bound each corner's movement from in by corner_reach(reach). A corner farther
+     * inside than that plus inside_frame's margin cannot trigger the shared-lens fit, which only runs at the frame. */
     if (est_lens != NULL && !use_lens) {
         double pad = 4 * reach + 4;
         for (int k = 0; k < 4; k++)
@@ -6669,7 +6668,8 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
              a.x > w - .5 || b.x > w - .5 || a.y > h - .5 || b.y > h - .5))
             space_visible_profiles(im, a, b, nx, ny, r_out, r_in, len, outermost, np, &margin, &dt);
         const double cell_len = len / cells, cross_limit = NAPA_CROSSING_CELLS * len / cells, half_cell = len / (2.0 * cells);
-        /* The profile step in 16.16 fixed point, rounded to nearest. */
+        /* The profile step in 16.16 fixed point, rounded to nearest. Under 16384 px, step * 65536 stays below 2^30, so
+         * the casts here and in lens_profiles are defined. */
         if (!(step > 0.0 && step < 16384.0)) return 0;
         double ixd = nx * step * 65536.0, iyd = ny * step * 65536.0;
         int32_t ixp = (int32_t)(ixd < 0 ? ixd - 0.5 : ixd + 0.5), iyp = (int32_t)(iyd < 0 ? iyd - 0.5 : iyd + 0.5);
@@ -6708,11 +6708,10 @@ retake:
             }
             uint32_t *prof = profiles[previous ^ 1]; /* grey levels in 8.24 fixed point */
             double sx0 = bx - pnx * r_out, sy0 = by - pny * r_out;
-            /* Whole profile inside the image: skip per-sample clamping, and step in 16.16 fixed point
-             * with 12-bit interpolation weights (1/8192 px); the profile and its gradient stay in fixed
-             * point, with no conversion per sample. The fixed-point
-             * walk is checked end to end, since its rounded step can drift past a profile that ends
-             * right at the border (the floating-point test comes first and also rejects NaN). */
+            /* Whole profile inside the image: skip per-sample clamping, and step in 16.16 fixed point with 12-bit
+             * interpolation weights (1/8192 px); the profile and its gradient stay in fixed point, with no conversion per
+             * sample. The fixed-point walk is checked end to end, since its rounded step can drift past a profile that
+             * ends right at the border (the floating-point test comes first and also rejects NaN). */
             int32_t fxp = 0, fyp = 0;
             int complete = interior, inside = interior;
             if (interior) {
@@ -6953,8 +6952,8 @@ retake:
         }
         if (good < 3) {
             width_sum = side_width_sum, width_n = side_width_n; /* this side's few edge points aren't its edge */
-            /* Only a caller that tracks the mark (and so measures the side later) may use the frame edge. */
-            /* A frame boundary is in pixels, not the lens fit's tangent plane. */
+            /* Only a caller that passes frame_sides may take the side from the frame edge, and only in pixels: the
+             * frame isn't straight in the lens plane. */
             if (use_lens || frame_sides == NULL) return 0;
             if (frame_side(im, a, b, r_out, &lx[k], &ly[k], &dx[k], &dy[k])) {
                 *frame_sides |= 1 << k;
@@ -6985,7 +6984,7 @@ retake:
         if (margin < NAPA_SIDE_MARGIN && !retaken && got[0] >= 4) {
             /* An end of the side joins the fit only where the border runs through it unbroken: every profile found an
              * edge, each about as strong as the middle of the side's and close to the line through the middle. Anything
-             * lying across the border near a corner breaks one of the three, and the side is taken again as before. */
+             * lying across the border near a corner breaks one of the three, and the side is sampled again with the plain margin. */
             double sw = 0, su = 0, sv = 0, suu = 0, suv = 0;
             for (int i = 0; i < good; i++) {
                 if (zone[i]) continue;
@@ -7012,7 +7011,7 @@ retake:
                 goto retake;
             }
         }
-        /* TLS compacts its arrays, so assess curvature from the original weighted samples first. */
+        /* fit_side_line drops outliers in place, so assess curvature from the full weighted samples first. */
         if (curved != NULL) fit_curve_side(&curves[k], fit_a, use_lens ? plane[(k + 1) & 3] : b, px, py, wt, good);
         if (track_lens) {
             samples.n[k] = crossing_samples.n[k] = good;
@@ -7285,8 +7284,8 @@ static NAPA_NOINLINE int fit_sides_alternate_centred(const image_view *im, const
                           alternate, curved, est_lens, est_ok, width_ratio, frame_sides, centred, 0);
 }
 
-/* The sides fitted again against the midpoint of separately fitted black and white light planes, instead of one
- * whose slope follows the white ring. Tried when the final decode fails. */
+/* The sides fitted against the midpoint of separately fitted black and white light planes, instead of the one whose
+ * slope follows the white ring. */
 static NAPA_NOINLINE int fit_independent_alternate(const image_view *im, const vec2 in[4], vec2 alternate[4],
                          double reach, int min_edge, double cells, const edge_levels *levels) {
     edge_levels independent = *levels;
@@ -7427,8 +7426,6 @@ static void sample_points_impl(const image_view *im, const double H[9], const do
 }
 
 static void sample_points(const image_view *im, const double H[9], const double *u, const double *v, int n, double *out) {
-    /* The caller fills both coordinate arrays through n-1. For an empty prefix
-     * neither the pair loop nor the scalar tail reads a coordinate. */
     sample_points_impl(im, H, u, v, n, out, NULL);
 }
 
@@ -7500,8 +7497,10 @@ static void cubic_through(const vec2 node[4], vec2 c[4]) {
     c[3].x = d3.x / 6, c[3].y = d3.y / 6;
 }
 
-/* Sample 4 <= n <= 64 points (u, v) of the square, evenly spaced along one line of it. Through a lens, four of them are projected
- * and the rest follow the cubic through those, which over the short lines this reads is as good as projecting each. */
+/* Sample 4 <= n <= 64 points (u, v) of the square, evenly spaced along one line of it. Through a lens, four of them are
+ * projected and the rest follow the cubic through those. Its error grows with the tag: on a border profile of a 200 px
+ * tag it measures 3e-5 px at the edge of a 4K fisheye (k1 = -0.05) and 2e-3 px in the corner of a VGA Brown-Conrady
+ * lens (k1 = -0.32). */
 static void quad_sample_line(const image_view *im, const quad_map *m, const double *u, const double *v, int n, double *out, vec2 *raw) {
     if (!m->lens) {
         sample_points_impl(im, m->H, u, v, n, out, raw);
@@ -7696,7 +7695,8 @@ static int border_bias(const family_layout *L, const image_view *im, const vec2 
 }
 
 /* One line of the square, across fixed and x running along it in cells: (u, v) = (x, across) / cells, or swapped. Through a
- * lens it is the cubic through four projected points, which over one tag is as good as projecting each point. */
+ * lens it is the cubic through four projected points. Over six cells of a 200 px tag its error measures 2.5e-3 px at the
+ * edge of a 4K fisheye (k1 = -0.05) and 0.09 px in the corner of a VGA Brown-Conrady lens (k1 = -0.32). */
 typedef struct {
     const quad_map *m;
     int axis;
@@ -8016,7 +8016,7 @@ static void grow_quad(const vec2 q[4], double d, vec2 out[4]) {
     }
 }
 
-/* Cell centres of the standard 8-by-8 grid, in border, ring and payload order. */
+/* Cell centres of an 8-cell square: its 28 border cells, then the 36 quiet-ring cells half a cell outside them. */
 static const double grid8_border_u[64] = {
     0.0625, 0.1875, 0.3125, 0.4375, 0.5625, 0.6875, 0.8125, 0.9375, 0.0625, 0.9375, 0.0625, 0.9375,
     0.0625, 0.9375, 0.0625, 0.9375, 0.0625, 0.9375, 0.0625, 0.9375, 0.0625, 0.1875, 0.3125, 0.4375,
@@ -8113,9 +8113,9 @@ static int read_border(const family_layout *L, const image_view *im, const doubl
     return dark;
 }
 
-/* Evaluate two independently weighted lines from the same native profiles.
- * Compare the black rim and the separation of the payload levels before the
- * first code lookup. No family word is needed to score either grid. */
+/* Of two outlines fitted from the same coarse profiles with different weights, whether the second reads more like an
+ * 8-cell tag: a more complete, higher-contrast black rim and fewer payload cells near mid-grey. It needs no code lookup.
+ * The coarse fit runs only for families 8 cells wide. */
 static int prefer_coarse_grid(const image_view *im, const vec2 first[4], const vec2 strong[4],
                               int min_contrast) {
     double H[2][9], contrast[2], midpoint[2];
