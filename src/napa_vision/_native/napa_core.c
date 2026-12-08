@@ -4723,6 +4723,20 @@ static NAPA_NOINLINE int reserve_contacts(const label_contacts *contacts, size_t
     return 0;
 }
 
+/* The tw tile floors of a tile row in floor region row ry, into fl. A tile spans 4 * factor samples of the grid where
+ * the floors were measured, so each floor region covers a run of whole tiles: fill the row run by run. */
+static NAPA_FORCE_INLINE void fill_floor_row(const label_context *ctx, uint8_t *fl, int ry, int tw, int factor) {
+    const int cols = ctx->floor_cols;
+    const uint8_t *frow = ctx->floors + (size_t)ry * cols;
+    for (int tx = 0; tx < tw;) {
+        int rx = tx * TILE * factor / NAPA_REGION;
+        int end = ((rx + 1) * NAPA_REGION + TILE * factor - 1) / (TILE * factor);
+        if (end > tw || rx >= cols - 1) end = tw;
+        memset(fl + tx, frow[rx < cols ? rx : cols - 1], (size_t)(end - tx));
+        tx = end;
+    }
+}
+
 /* Threshold the level and label its dark samples as runs joined by union-find. Adjacent-row runs
  * connect within one sample, except supported filled-corner contacts in ordinary detection. Returns
  * the run count, or -1 when out of memory. Optional splitting defers the remaining corner contacts
@@ -4753,7 +4767,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
      * into a row padded by one tile at each end (repeating the edge tile), then horizontally. */
     uint8_t *nlo = ctx->scratch->nb_lo, *nhi = ctx->scratch->nb_hi, *fl = ctx->scratch->nb_f;
     const uint8_t contrast_min = ctx->level_contrast_min;
-    int rows = ctx->floor_rows, cols = ctx->floor_cols;
+    const int rows = ctx->floor_rows;
     if (ctx->floor_uniform) memset(fl, ctx->floors[0], (size_t)tw);
     /* calm_valid: the tile rows in ctx->scratch->calm's ring, which holds quiet patches for boxed levels
      * (native_quiet_floors) and calm tiles otherwise (rescue_calm_tiles). */
@@ -4808,21 +4822,11 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                 } else tile_row_minmax(L, lw, lw, lh, ty + 1, tw, vmin, vmax, tmin, tmax);
             }
         }
-        /* A tile spans 4 * factor samples of the grid where the floors were measured. */
         int ry = ty * TILE * factor / NAPA_REGION;
         ry = ry < rows ? ry : rows - 1;
-        if (!ctx->floor_uniform && ry != floor_row) {
-            /* Each floor region covers a run of whole tiles: fill the row's floors run by run,
-             * and only when the tile row enters a new region row. */
-            const uint8_t *frow = ctx->floors + (size_t)ry * cols;
+        if (!ctx->floor_uniform && ry != floor_row) { /* only when the tile row enters a new region row */
             floor_row = ry;
-            for (int tx = 0; tx < tw;) {
-                int rx = tx * TILE * factor / NAPA_REGION;
-                int end = ((rx + 1) * NAPA_REGION + TILE * factor - 1) / (TILE * factor);
-                if (end > tw || rx >= cols - 1) end = tw;
-                memset(fl + tx, frow[rx < cols ? rx : cols - 1], (size_t)(end - tx));
-                tx = end;
-            }
+            fill_floor_row(ctx, fl, ry, tw, factor);
         }
         const size_t up = (size_t)(((ty > 0 ? ty - 1 : ty) - base) & row_mask) * tw;
         const size_t mid = (size_t)((ty - base) & row_mask) * tw;
