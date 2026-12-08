@@ -15589,7 +15589,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
     }
     /* The blob can include the white quiet zone when that margin is darker than the
      * background around it (a grey card on a bright wall): then this quad is the margin's
-     * outline and the black square is its inner 8/10. Refit there and try once more. */
+     * outline and the black square is its inner 8/10. Refit there and decode once more. */
     int rescue_sides = 0;
     /* A small candidate may be a fragment of a tag sampled every other pixel (or row): regrow it at full
      * resolution, fit that, and read again. */
@@ -15618,7 +15618,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
         vec2 inner[4] = {project(Hq, m0, m0), project(Hq, m1, m0), project(Hq, m1, m1), project(Hq, m0, m1)};
         /* Most failed decodes aren't tags at all. Refit only if the unfitted inner square already
          * shows a dark border inside a lighter margin, with loose limits (half the contrast, six
-         * more light border cells): this skips 86% of retries and kept every rescue tested. */
+         * more light border cells): this skips 86% of these refits and kept every rescue tested. */
         double Hin[9], igrid[256], iborder[64], iring[4 * 16 + 4], iblk = 0, iwht = 0;
         square_to_quad(inner, Hin);
         const int dark = read_border(&det->fam, view, Hin, params->min_contrast / 2, igrid, iborder, &iblk, &iwht, iring);
@@ -15626,7 +15626,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
             /* Sides of fit->fine already on the black border put inner's outer ring onto that dark border
              * and inner's border into the brighter payload. Leave those sides unstepped using the samples
              * already read above, so one fit_sides pass lands on all four border edges. */
-            const int o_ = det->fam.outer, G_ = det->fam.grid;
+            const int outer = det->fam.outer, grid = det->fam.grid;
             double rside[4] = {0, 0, 0, 0}, bside[4] = {0, 0, 0, 0};
             for (int k = 1; k <= W; k++) {
                 rside[0] += iring[2 * k];
@@ -15635,10 +15635,10 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
                 rside[1] += iring[2 * (W + 2) + 2 * (k - 1) + 1];
             }
             for (int k = 1; k < W - 1; k++) {
-                bside[0] += igrid[o_ * G_ + k + o_];
-                bside[1] += igrid[(k + o_) * G_ + W - 1 + o_];
-                bside[2] += igrid[(W - 1 + o_) * G_ + k + o_];
-                bside[3] += igrid[(k + o_) * G_ + o_];
+                bside[0] += igrid[outer * grid + k + outer];
+                bside[1] += igrid[(k + outer) * grid + W - 1 + outer];
+                bside[2] += igrid[(W - 1 + outer) * grid + k + outer];
+                bside[3] += igrid[(k + outer) * grid + outer];
             }
             const double mid_bw = 0.5 * (iblk + iwht);
             int keep[4], kept = 0;
