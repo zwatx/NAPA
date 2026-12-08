@@ -16504,6 +16504,9 @@ int napa_detect_shadows(napa_detector *det, const uint8_t *img, int width, int h
     return napa_detect_shadows_configured(det, img, width, height, stride, params, out, max_out, 0);
 }
 
+/* The soft blur bins' width, in cells of blur (see NAPA_SOFT_FIRST_BIN). */
+#define NAPA_SOFT_BIN_WIDTH 0.02
+
 /* Soft decoding: a post-pass for tiny tags whose bits can't be read one by one. Each kept decode attempt is compared,
  * as a whole picture of the tag, against every code. See docs/detection.md for what it does and doesn't promise. */
 typedef struct {
@@ -16659,7 +16662,7 @@ static int soft_prepare(napa_detector *det) {
     for (int m = 0; m < NAPA_SOFT_NONTAGS; m++) nontag_payload(m, T->nontag[m]);
     for (int b = 0; b < NAPA_SOFT_BINS; b++) {
         soft_bin *B = &T->bins[b];
-        const double blur = (b + NAPA_SOFT_FIRST_BIN) * 0.02;
+        const double blur = (b + NAPA_SOFT_FIRST_BIN) * NAPA_SOFT_BIN_WIDTH;
         float full[NAPA_SOFT_SAMPLES][10], ring[10][10], row[NAPA_SOFT_SAMPLES][10];
         for (int r = 0; r < NAPA_SOFT_SAMPLES; r++) {
             for (int c = 0; c < 10; c++) {
@@ -16928,7 +16931,8 @@ static int soft_pass(napa_detector *det, const image_view *view, napa_detection 
         int known = 0;
         for (size_t j = 0; j < count && !known; j++) known = quad_overlap(q, accepted[j].q) >= 0.5;
         if (known) continue;
-        int b = (int)floor(0.7 * 8 / side / 0.02 + 0.5) - NAPA_SOFT_FIRST_BIN;
+        /* The bin for 0.7 px of blur, in cells of this candidate's size. */
+        int b = (int)floor(0.7 * 8 / side / NAPA_SOFT_BIN_WIDTH + 0.5) - NAPA_SOFT_FIRST_BIN;
         b = b < 0 ? 0 : b >= NAPA_SOFT_BINS ? NAPA_SOFT_BINS - 1 : b;
         const soft_bin *B = &T->bins[b];
         float S[NAPA_SOFT_AREA], best, rival;
