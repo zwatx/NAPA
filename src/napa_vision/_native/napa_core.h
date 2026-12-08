@@ -19,6 +19,9 @@ extern "C" {
 
 typedef struct napa_detector napa_detector;
 
+#define NAPA_MAX_SIDE 30000 /* the largest image width or height accepted */
+#define NAPA_MAX_THREADS 16 /* the most threads napa_set_threads accepts */
+
 /* napa_params.min_border_cells counts dark border cells out of tag36h11's 28, whatever the family. */
 #define NAPA_BORDER_CELLS 28
 #define NAPA_DEFAULT_MIN_BORDER_CELLS 22 /* the Python wrapper's default */
@@ -80,12 +83,12 @@ NAPA_API int napa_family_info(const char *family, napa_family_layout *info); /* 
 NAPA_API int napa_family_code(const char *family, int id, uint64_t *code);
 NAPA_API void napa_destroy(napa_detector *det);
 /* Detect the detector's family of tags in an 8-bit grayscale image of width x height pixels, with stride bytes
- * per row (at least width). Each side is 1 to 30000 pixels; an image under 16 pixels on either side holds no tag
- * and returns 0. Returns the number of detections written, at most max_out: a return equal to max_out can mean
- * that more tags were found and dropped, so pass a larger buffer. Returns -1 on invalid input or parameters (see
- * napa_params for ranges), or -2 if allocation fails, which leaves the contents of out unspecified. max_out must
- * be nonnegative; out may be NULL only when max_out is zero. A detector handle is not thread-safe; use one per
- * thread or camera stream. */
+ * per row (at least width). Each side is 1 to NAPA_MAX_SIDE pixels; an image under 16 pixels on either side holds
+ * no tag and returns 0. Returns the number of detections written, at most max_out: a return equal to max_out can
+ * mean that more tags were found and dropped, so pass a larger buffer. Returns -1 on invalid input or parameters
+ * (see napa_params for ranges), or -2 if allocation fails, which leaves the contents of out unspecified. max_out
+ * must be nonnegative; out may be NULL only when max_out is zero. A detector handle is not thread-safe; use one
+ * per thread or camera stream. */
 NAPA_API int napa_detect(napa_detector *det, const uint8_t *img, int width, int height, int stride,
                          const napa_params *params, napa_detection *out, int max_out);
 /* Experimental shadow recovery: ordinary napa_detect results first, then exact-code detections
