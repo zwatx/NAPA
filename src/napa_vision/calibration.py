@@ -74,11 +74,13 @@ class CameraCalibration:
             raise CalibrationError("camera_matrix must be a finite 3x3 matrix")
         if matrix[0, 0] <= 0.0 or matrix[1, 1] <= 0.0 or abs(float(np.linalg.det(matrix))) < 1e-12:
             raise CalibrationError("camera_matrix must have positive focal lengths and be invertible")
-        if not np.allclose(matrix[2], [0.0, 0.0, 1.0], atol=1e-12) or abs(float(matrix[1, 0])) > 1e-12:
+        if not np.allclose(matrix[2], [0.0, 0.0, 1.0], rtol=0.0, atol=1e-12) or abs(float(matrix[1, 0])) > 1e-12:
             raise CalibrationError("camera_matrix must use the canonical pinhole form")
         if len(distortion) not in {4, 5, 8, 12, 14} or not np.all(np.isfinite(distortion)):
             raise CalibrationError("distortion_coefficients must contain 4, 5, 8, 12, or 14 finite values")
         if self.image_size is not None:
+            if not isinstance(self.image_size, (tuple, list)) or len(self.image_size) != 2:
+                raise CalibrationError("image_size must contain positive integer width and height")
             width, height = self.image_size
             if (
                 isinstance(width, bool)
@@ -111,6 +113,8 @@ class CameraCalibration:
         object.__setattr__(self, "camera_matrix", matrix)
         object.__setattr__(self, "distortion_coefficients", distortion)
         object.__setattr__(self, "rejected_images", tuple(self.rejected_images))
+        if self.image_size is not None:
+            object.__setattr__(self, "image_size", tuple(self.image_size))
 
     def validate_for_image_size(self, width: int, height: int) -> None:
         if self.image_size is None:
