@@ -6658,8 +6658,8 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
         double cpx[MAXP], cpy[MAXP];
         int side_changed = 0, side_crossed = 0;
         int good = 0;
-        double side_width_sum = width_sum;
-        int side_width_n = width_n;
+        const double side_width_sum = width_sum; /* the widths before this side's, restored if its edge is rejected */
+        const int side_width_n = width_n;
         double step = (r_out + r_in) / (K - 1);
         double margin = NAPA_SIDE_MARGIN;
         if (max_points > 24) {
@@ -6687,8 +6687,6 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
                              a.x <= w - guard && b.x <= w - guard && a.y <= h - guard && b.y <= h - guard;
         unsigned char zone[MAXP]; /* 0: the middle of the side; 1, 2: the ends the coarse passes leave out */
         int tried[3] = {0, 0, 0}, got[3] = {0, 0, 0}, retaken = 0;
-        const double kept_width_sum = width_sum, kept_side_width = side_width[k];
-        const int kept_width_n = width_n, kept_side_widths = side_widths[k];
         /* Adjacent samples of a straight, uniform edge can have identical fixed-point
          * profiles. Only the lobe calculation depends exclusively on those samples. */
         uint32_t profiles[2][(KMAX + 3) & ~3];
@@ -7015,7 +7013,7 @@ retake:
             if (broken) {
                 retaken = 1, margin = NAPA_SIDE_MARGIN, dt = (1 - 2 * margin) / np, good = 0, side_changed = 0;
                 tried[0] = tried[1] = tried[2] = got[0] = got[1] = got[2] = 0;
-                width_sum = kept_width_sum, width_n = kept_width_n, side_width[k] = kept_side_width, side_widths[k] = kept_side_widths;
+                width_sum = side_width_sum, width_n = side_width_n, side_width[k] = 0, side_widths[k] = 0;
                 goto retake;
             }
         }
