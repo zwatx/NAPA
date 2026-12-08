@@ -90,5 +90,7 @@ get no lens correction.
 - Tags need their white quiet zone. Merged into dark texture, they disappear. Steep tilt narrows the margin and makes
   this likelier.
 - Tags under `min_contrast` grey levels of contrast are skipped.
-- Motion blur longer than one cell (⅛ of the tag) is the worst case for corners: 3.4 px worst in the published
-  comparison. A successful decode is not proof of good geometry. Check on your camera.
+- Motion blur longer than one cell (⅛ of the tag) is the worst case for corners: 0.764 px worst across the 3,000-frame
+  main corpus in the [2026-11-15 synthetic comparison](../benchmarks/results/2026-11-15_merged_cpu_comparison/report.md)
+  (a 12th-generation laptop CPU, single-threaded, default `min_tag_px=22`), and worse under heavier camera blur. A
+  successful decode is not proof of good geometry. Check on your camera.

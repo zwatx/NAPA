@@ -248,7 +248,7 @@ A frozen dataclass. `readout_s` is the time from reading the first line to the l
 Reads a rolling shutter's readout time and direction from `(timestamp, image)` pairs of a moving camera. Without a
 layout, only tags 60 px or more across count. With `tag_layout` (tag ID to field-to-tag transform), it fits one
 camera pose per frame across the layout's tags instead of each tag on its own, which works for small tags. A sighting
-is then a frame. See [Reading the readout from a recording](poses.md#measuring-the-readout).
+is then a frame. See [Measuring the readout](poses.md#measuring-the-readout).
 
 `RollingShutterEstimate` is a frozen dataclass:
 
@@ -682,7 +682,7 @@ Detector(
 ```
 
 `families` is a space-separated list of any of `families()`, as upstream. An unknown family raises `ValueError`. NAPA runs one
-detector per family. `decode_sharpening` sets NAPA's `sharpening`, and `nthreads` sets its worker count (1–16).
+detector per family. `decode_sharpening` sets NAPA's `sharpening`, and `nthreads` sets its worker count (1 to 16).
 The other upstream parameters are kept in `params` but have no effect. `napa_options` go to `NapaDetector`, for example
 `min_tag_px=24`; an explicit `threads` overrides `nthreads`.
 
