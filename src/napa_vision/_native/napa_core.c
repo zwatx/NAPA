@@ -6102,8 +6102,10 @@ static NAPA_FORCE_INLINE int lens_project_d(const napa_lens *L, const double r[3
             D[1][0] = py_a * iz, D[1][1] = py_b * iz, D[1][2] = -(py_a * a + py_b * b) * iz;
         }
     }
-    p->x = L->fx * x + L->skew * y + L->cx, p->y = L->fy * y + L->cy;
-    return isfinite(p->x) && isfinite(p->y);
+    const double px = L->fx * x + L->skew * y + L->cx, py = L->fy * y + L->cy;
+    if (!(isfinite(px) && isfinite(py))) return 0;
+    p->x = px, p->y = py;
+    return 1;
 }
 
 /* The camera ray a pixel sees, by Newton's method from the distorted point; 0 if it doesn't settle or the lens folds there. */
@@ -6558,6 +6560,7 @@ static NAPA_NOINLINE uint32_t profile_grad_sse41(const uint32_t *prof, uint32_t 
 
 /* A gradient lobe ends where the gradient falls to 1/NAPA_LOBE_FLOOR_DIV of its peak. */
 enum { NAPA_LOBE_FLOOR_DIV = 20 };
+#define NAPA_MIN_SIDE_PX 6.0 /* the shortest side, in pixels, the side fit takes */
 
 /* Fit each side to the outer border edge searched from r_out outside to r_in inside the given quad. Sides taken
  * from the frame edge instead are added to *frame_sides (bit k: side k, from in[k] to in[k + 1]); with frame_sides
@@ -6626,7 +6629,7 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
         vec2 a = in[k], b = in[(k + 1) & 3];
         double ex = b.x - a.x, ey = b.y - a.y;
         double len = sqrt(ex * ex + ey * ey);
-        if (len < 6.0) return 0;
+        if (!(len >= NAPA_MIN_SIDE_PX)) return 0;
         ex /= len;
         ey /= len;
         double nx = -ey, ny = ex;
@@ -7267,10 +7270,10 @@ static int fit_sides(const image_view *im, const vec2 in[4], vec2 out[4], double
 static int fit_initial_sides(const image_view *im, const vec2 in[4], vec2 out[4],
                              double r_out, double r_in, int min_edge, double *width,
                              double cells, int *frame_sides, int coarse, int clipped_seed) {
-    /* The fitter rejects any side under 6 px, but only once it reaches it: check sides 1-3 before sampling. */
+    /* The fitter rejects any side under NAPA_MIN_SIDE_PX, but only once it reaches it: check sides 1-3 before sampling. */
     for (int k = 1; k < 4; k++) {
         double x = in[(k + 1) & 3].x - in[k].x, y = in[(k + 1) & 3].y - in[k].y;
-        if (x * x + y * y < 36.0) return 0;
+        if (!(x * x + y * y >= NAPA_MIN_SIDE_PX * NAPA_MIN_SIDE_PX)) return 0;
     }
     if (coarse)
         return fit_sides_impl(im, in, out, r_out, r_in, min_edge, 2, INITIAL_SIDE_POINTS, width, NULL,
