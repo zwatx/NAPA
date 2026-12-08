@@ -557,7 +557,7 @@ class CameraPoseSolver:
                 continue
             if not CameraPoseSolver._points_in_front(object_points, candidate_rvec, candidate_tvec):
                 continue
-            relative = cv2.Rodrigues(candidate_rvec)[0] @ rotation.T
+            relative = candidate_rotation @ rotation.T
             angle = float(np.arccos(np.clip((np.trace(relative) - 1.0) / 2.0, -1.0, 1.0)))
             if best is None or angle > best[0]:
                 best = (angle, candidate_rvec, candidate_tvec)
@@ -631,14 +631,13 @@ class CameraPoseSolver:
         camera: CameraGeometry,
     ) -> tuple[np.ndarray, np.ndarray] | None:
         cv2 = _import_cv2()
-        flags = cv2.SOLVEPNP_SQPNP if hasattr(cv2, "SOLVEPNP_SQPNP") else cv2.SOLVEPNP_ITERATIVE
         try:
             ok, rvecs, tvecs, errors = cv2.solvePnPGeneric(
                 object_points,
                 image_points,
                 camera.calibration_matrix,
                 camera.distortion_coefficients,
-                flags=flags,
+                flags=cv2.SOLVEPNP_SQPNP,
             )
         except cv2.error:
             return None
@@ -713,9 +712,6 @@ class CameraPoseSolver:
         while len(active) >= 2:
             diagnostics.iterations += 1
             object_points, image_points = self._multi_points(active, tag_size_m, tag_layout)
-            if not np.all(np.isfinite(image_points)):
-                diagnostics.rejection_reason = "one or more tag corners are non-finite"
-                return None
 
             candidate = self._generic_candidate(object_points, image_points, camera)
             used_ransac_candidate = False
