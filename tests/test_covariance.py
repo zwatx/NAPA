@@ -22,7 +22,13 @@ from napa_vision import (
     VisionProcessor,
     camera_pose_covariance,
 )
-from napa_vision.covariance import _rotation_matrices, mirror_path_pose, pose_difference
+from napa_vision.covariance import (
+    CORRELATION_SLACK,
+    _rotation_matrices,
+    mirror_path_pose,
+    mixture_pose,
+    pose_difference,
+)
 from napa_vision.geometry import (
     WPILIB_TO_OPENCV_ROTATION,
     invert_transform,
@@ -161,6 +167,22 @@ def test_pose2d_projection_differentiates_yaw() -> None:
     assert planar.yaw == pytest.approx(math.atan2(FIELD_TO_CAMERA[1, 0], FIELD_TO_CAMERA[0, 0]))
     assert planar.covariance == pytest.approx(jacobian @ pose.covariance @ jacobian.T, rel=1e-5)
     assert planar.std_devs() == pytest.approx(np.sqrt(np.diag(planar.covariance)))
+
+
+def test_pose2d_spread_wraps_yaw_across_the_branch_cut() -> None:
+    # Two solutions 0.1 rad apart in heading, on either side of +-pi.
+    own = np.eye(6) * 1e-4
+    pose = mixture_pose(
+        [
+            (transform_matrix([1.0, 2.0, 0.0], [0.0, 0.0, math.pi - 0.05]), own, 0.5),
+            (transform_matrix([1.0, 2.0, 0.0], [0.0, 0.0, -math.pi + 0.05]), own, 0.5),
+        ]
+    )
+    planar = pose.to_pose2d()
+    assert planar.yaw == pytest.approx(math.pi - 0.05)
+    # Only the heading spreads: its variance is the components' own plus half of 0.1 rad squared, widened by the
+    # reported correlation slack.
+    assert planar.covariance[2, 2] == pytest.approx((1.0 + CORRELATION_SLACK) * (1e-4 + 0.5 * 0.1**2))
 
 
 def test_multi_tag_covariance_matches_monte_carlo_and_carries_to_the_robot() -> None:
@@ -330,8 +352,7 @@ def test_planar_covariance_matches_full_svd_for_large_layouts(monkeypatch, tag_c
     current_covariance = current.covariance_0
     assert current_covariance is not None
 
-    # Compare the observable covariance with the previous full-matrix decomposition,
-    # including mirror selection and the deferred mirror-path computation.
+    # Compare thin SVD against full-matrix SVD, including mirror selection and the deferred mirror path.
     svd = np.linalg.svd
     with monkeypatch.context() as patch:
         patch.setattr(np.linalg, "svd", lambda matrix, **kwargs: svd(matrix, full_matrices=True))
@@ -381,6 +402,11 @@ def test_local_std_devs_follow_the_heading() -> None:
     assert facing_left.std_devs() == pytest.approx([0.2, 0.1, 0.05])
     # Facing +Y, the robot's forward axis is the field's Y and its left axis the field's -X.
     assert facing_left.local_std_devs() == pytest.approx([0.1, 0.2, 0.05])
+    # At 45 degrees the X/Y correlation separates the axes: forward variance is (0.04 + 0.01) / 2 + 0.015 and left
+    # variance (0.04 + 0.01) / 2 - 0.015.
+    correlated = np.array([[0.04, 0.015, 0.0], [0.015, 0.01, 0.0], [0.0, 0.0, 0.0025]])
+    diagonal = Pose2dWithCovariance(1.0, 2.0, math.pi / 4, correlated)
+    assert diagonal.local_std_devs() == pytest.approx([0.2, 0.1, 0.05])
 
 
 def test_planar_pose_keeps_a_read_only_copy_of_its_covariance() -> None:
@@ -562,6 +588,9 @@ def test_deferred_covariances_ignore_later_changes_to_their_inputs() -> None:
     )
     observations = [FiducialImageObservation(tag_id, _project(FIELD_TO_CAMERA, tag_id)) for tag_id in LAYOUT]
     singles = SingleTagPoseSolver().solve_many(observations, camera, TAG_SIZE_M)
+    expected_singles = [
+        single.covariance_0 for single in SingleTagPoseSolver().solve_many(observations, CAMERA, TAG_SIZE_M)
+    ]
     tag_angles = TagAngleSolver().solve_many(observations, camera, singles)
     pose = CameraPoseSolver().solve(observations, singles, camera, TAG_SIZE_M, LAYOUT)
     assert pose is not None
@@ -573,6 +602,8 @@ def test_deferred_covariances_ignore_later_changes_to_their_inputs() -> None:
     assert pose.covariance_0 == pytest.approx(reference.covariance_0)
     assert tag_angles[0].center_covariance == pytest.approx(expected_angle)
     assert all(single.covariance_0 is not None and np.all(np.isfinite(single.covariance_0)) for single in singles)
+    for single, expected in zip(singles, expected_singles, strict=True):
+        assert single.covariance_0 == pytest.approx(expected)
 
 
 def test_copies_and_replacements_keep_uncertainty_consistent() -> None:
