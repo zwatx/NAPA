@@ -9812,6 +9812,33 @@ static int corrections_uncertain(const family_layout *L, const double *grid, dou
     return clearer * denominator >= agreeing * (denominator - 1);
 }
 
+/* Record what a preliminary (slack) read measured in levels, for the later decode of the same quad.
+ * `whole_border` is whether every border cell read dark. */
+static void record_preliminary_read(edge_levels *levels, const family_layout *L, const napa_params *params,
+                                    const double *grid, const double *unsharpened, double thr, double black,
+                                    double white, uint64_t code, int bi, int best, int max_hamming, int raster,
+                                    int whole_border, float decision_margin) {
+    if (best > 0 && L->nbits == 36 && compact_search(params)) {
+        if (best > max_hamming) levels->provisional_errors = code ^ L->codes[bi];
+        for (int k = 0; k < 36; k++) {
+            int j = L->cell[k];
+            double v = grid[j] - thr;
+            double before = unsharpened[j] - .5 * (black + white);
+            if (v * before < 0 || fabs(v) < .5 * decision_margin)
+                levels->uncertain_cells |= UINT64_C(1) << (35 - k);
+        }
+    }
+    levels->supported_word = best == 0 ||
+        (L->nbits == 36 && best <= L->recommended_hamming &&
+         corrections_uncertain(L, grid, thr, code ^ L->codes[bi], 2));
+    if (L->nbits == 36 && best > 1 && best <= L->recommended_hamming && !raster && whole_border) {
+        levels->sampled_word = sampled_word(L, unsharpened, 0.5 * (black + white));
+        levels->stable_cells = ~(levels->sampled_word ^ code);
+    }
+    levels->model_family = L;
+    levels->model_pending = 1;
+}
+
 /* Whether a 36-bit read with more than one corrected bit (code, `best` bits from code bi) has the evidence it needs.
  * Multiple corrections on estimated cells or centred sides need it; an earlier independent read of the same word
  * with its own support also supplies it. `whole_border` is whether every border cell read dark. */
@@ -10242,28 +10269,9 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     }
     double wm = white_n ? white_sum / white_n : 0, bm = black_n ? black_sum / black_n : 0;
     out->decision_margin = (float)(wm < bm ? wm : bm);
-    if (levels != NULL && slack) {
-        if (best > 0 && L->nbits == 36 && compact_search(params)) {
-            if (best > max_hamming) levels->provisional_errors = code ^ L->codes[bi];
-            for (int k = 0; k < 36; k++) {
-                int j = L->cell[k];
-                double v = grid[j] - thr;
-                double before = unsharpened[j] - .5 * (black + white);
-                if (v * before < 0 || fabs(v) < .5 * out->decision_margin)
-                    levels->uncertain_cells |= UINT64_C(1) << (35 - k);
-            }
-        }
-        levels->supported_word = best == 0 ||
-            (L->nbits == 36 && best <= L->recommended_hamming &&
-             corrections_uncertain(L, grid, thr, code ^ L->codes[bi], 2));
-        if (L->nbits == 36 && best > 1 && best <= L->recommended_hamming && !raster &&
-            dark == full_border) {
-            levels->sampled_word = sampled_word(L, unsharpened, 0.5 * (black + white));
-            levels->stable_cells = ~(levels->sampled_word ^ code);
-        }
-        levels->model_family = L;
-        levels->model_pending = 1;
-    }
+    if (levels != NULL && slack)
+        record_preliminary_read(levels, L, params, grid, unsharpened, thr, black, white, code, bi, best, max_hamming,
+                                raster, dark == full_border, out->decision_margin);
     return 1;
 }
 
