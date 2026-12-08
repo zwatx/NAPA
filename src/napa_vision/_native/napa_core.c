@@ -15001,10 +15001,9 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
         }
         if (sampling->contrast < 0) return -2;
     }
+    const int finest = params->min_contrast * NAPA_FINEST_CONTRAST_NUM / NAPA_FINEST_CONTRAST_DEN;
     det->level_contrast_min = !shadow && (level->s == base || (base > 1 && level->s == 2 * base)) && !level->last
-        ? (uint8_t)(params->min_contrast * NAPA_FINEST_CONTRAST_NUM / NAPA_FINEST_CONTRAST_DEN > 255
-                        ? 255 : params->min_contrast * NAPA_FINEST_CONTRAST_NUM / NAPA_FINEST_CONTRAST_DEN)
-        : 0;
+        ? (uint8_t)(finest > 255 ? 255 : finest) : 0;
     det->rescue_floor = 0, det->rescue_delta = 4;
     if (sampling->boxed) {
         int rf = params->min_contrast > NAPA_FLOOR_CAP ? params->min_contrast : NAPA_FLOOR_CAP;
@@ -15036,7 +15035,7 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
     /* Keyed by sampling step: the passes can start from different steps. On one frame, with one contrast setting, a
      * step holds the same samples in two passes that started from the same step (every boxing decision repeats), or
      * in two that never box-averaged (both took every s-th pixel). Otherwise one may hold averages the other doesn't. */
-    saved_extrema *saved = level->s < 32 ? &det->saved[level->s] : NULL;
+    saved_extrema *saved = level->s < (int)(sizeof det->saved / sizeof det->saved[0]) ? &det->saved[level->s] : NULL;
     const int reuse = saved != NULL && saved->valid && (saved->base == base || (!saved->boxed && !sampling->boxed)) &&
         ((shadow && det->extrema_ready) || (!shadow && level->redo && det->extrema_wanted));
     det->level_extrema_in = reuse ? saved->tiles : NULL;
@@ -15840,9 +15839,9 @@ static void decode_shape_ahead(const memo_job *j, napa_detector *wd, const compo
                                   &dm->outcome, &wd->lens_wholes, &dm->replay) == 0;
 }
 
-enum { PIECE_MIN = 48 };
-
-enum { PIECE_COVERED = -3, PIECE_BAD_OUTLINE = -2 };
+/* PIECE_MIN: the fewest split pieces worth a threaded pre-pass. The other two are first-fit results memo_pieces
+ * records for pieces it rejects. */
+enum { PIECE_MIN = 48, PIECE_COVERED = -3, PIECE_BAD_OUTLINE = -2 };
 
 typedef struct {
     memo_job prep;
@@ -16317,6 +16316,9 @@ static int lens_guide_bounds(const uint8_t *img, int width, int height, int stri
     return 1;
 }
 
+/* Whether a level of lw x lh samples is the last: under NAPA_LAST samples across, for an 8-cell tag. */
+static int last_level(int lw, int lh, int W) { return lw < NAPA_LAST * W / 8 || lh < NAPA_LAST * W / 8; }
+
 static int detect_pass(napa_detector *det, const uint8_t *img, int width, int height, int stride, const napa_params *params,
                 napa_detection *out, int max_out, int found, int shadow) {
     if (det == NULL || img == NULL || max_out < 0 || (max_out > 0 && out == NULL)) return -1;
@@ -16397,7 +16399,7 @@ start:;
             level.s = s;
             level.lw = (pw + s - 1) / s;
             level.lh = (ph + s - 1) / s;
-            level.last = (level.lw < NAPA_LAST * W / 8) || (level.lh < NAPA_LAST * W / 8);
+            level.last = last_level(level.lw, level.lh, W);
             level.redo = s <= outputs.redone;
             if (sample_threshold_level(det, &config, &outputs, &sampling, &level, NULL) != 0) return -2;
         }
@@ -16415,7 +16417,7 @@ start:;
             ahead.s = ns;
             ahead.lw = (pw + ns - 1) / ns;
             ahead.lh = (ph + ns - 1) / ns;
-            ahead.last = (ahead.lw < NAPA_LAST * W / 8) || (ahead.lh < NAPA_LAST * W / 8);
+            ahead.last = last_level(ahead.lw, ahead.lh, W);
             ahead.redo = ns <= outputs.redone;
         }
         if (process_level_candidates(det, &config, &outputs, &level,
@@ -16474,12 +16476,13 @@ int napa_detect(napa_detector *det, const uint8_t *img, int width, int height, i
  * Each pass resets its failed-quad cache: a failure under one threshold is not evidence for the other. */
 int napa_detect_shadows_configured(napa_detector *det, const uint8_t *img, int width, int height, int stride,
                         const napa_params *params, napa_detection *out, int max_out, int shadow_min_tag_px) {
-    if (params == NULL || (shadow_min_tag_px != 0 &&
-        (shadow_min_tag_px < params->min_tag_px || shadow_min_tag_px < 8 || shadow_min_tag_px > 30000))) return -1;
+    if (params == NULL || (shadow_min_tag_px != 0 && (shadow_min_tag_px < params->min_tag_px ||
+                                                     shadow_min_tag_px < 8 || shadow_min_tag_px > NAPA_MAX_SIDE)))
+        return -1;
     if (max_out > 0 && out == NULL) return -1;
     if (det == NULL) return -1;
     /* Recovery reuses the ordinary pass's tile extrema at each step whose samples match (sample_threshold_level). */
-    for (int i = 0; i < 32; i++) det->saved[i].valid = 0;
+    for (size_t i = 0; i < sizeof det->saved / sizeof det->saved[0]; i++) det->saved[i].valid = 0;
     det->extrema_ready = 0;
     det->extrema_wanted = det->fam.piece_hamming >= 0;
     int n = detect_ordinary(det, img, width, height, stride, params, out, max_out);
