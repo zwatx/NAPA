@@ -14227,7 +14227,7 @@ static int raster_side(const image_view *im, vec2 a, vec2 b, double cells,
         s->beta[k] = k ? (1.0 - (double)(k * k) / (n * n)) * (k * k) / (4.0 * k * k - 1.0) : 0;
     double norm[5] = {0}, sum[5] = {0}, yy = 0, sample[RASTER_SIDE_SAMPLES];
     int binary = 1;
-    double mid = 0.5 * (white + black);
+    double mid = 0.5 * (white + black), contrast = white - black;
     if (im->invert) mid = 255 - mid;
     const int stride = s->vertical ? 1 : im->stride;
     const int limit = s->vertical ? im->w : im->h;
@@ -14245,7 +14245,6 @@ static int raster_side(const image_view *im, vec2 a, vec2 b, double cells,
         while (across > lo && across < hi && ((row[(size_t)(across + dir) * stride] >= mid) != increasing)) across += dir;
         if (across <= lo || across >= hi) return 0;
         int light = row[(size_t)across * stride], dark = row[(size_t)(across + dir) * stride];
-        double contrast = white - black;
         int outside = row[(size_t)(across - dir) * stride], inside = row[(size_t)(across + 2 * dir) * stride];
         /* Coverage treats each pixel as a mixture of two plateaus. Keep the
          * inferred coverage error below 0.05 pixel at both ends of the ramp. */
