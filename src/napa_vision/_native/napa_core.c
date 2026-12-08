@@ -17200,7 +17200,8 @@ static void gray_rows(void *arg, int k, int worker) {
 int napa_gray_from_pixels(napa_detector *det, const uint8_t *src, int width, int height, int stride, int pixel_bytes,
                           int colour, uint8_t *dst, int dst_stride) {
     if (src == NULL || dst == NULL || width < 1 || height < 1 || width > NAPA_MAX_SIDE || height > NAPA_MAX_SIDE) return -1;
-    if (pixel_bytes < 1 || pixel_bytes > 4 || (colour && pixel_bytes < 3) || dst_stride < width) return -1;
+    if (pixel_bytes < 1 || pixel_bytes > 4 || (colour != 0 && colour != 1) || (colour && pixel_bytes < 3) ||
+        dst_stride < width) return -1;
     if (stride < (width - 1) * pixel_bytes + (colour ? 3 : 1)) return -1;
     const size_t pixels = (size_t)width * height;
     /* Copying one byte per pixel is all memory traffic: threads only help the arithmetic of colour. */
@@ -17280,6 +17281,8 @@ int napa_border_bias_cells(napa_detector *det, const uint8_t *img, int width, in
         width < 2 || height < 2 || width > NAPA_MAX_SIDE || height > NAPA_MAX_SIDE || stride < width) return -1;
     for (int k = 0; k < 8; k++)
         if (!isfinite(corners[k])) return -1;
+    *bias_cells = NAN;
+    if (edge_cells != NULL) *edge_cells = NAN;
     const image_view view = {img, width, height, stride, det->fam.f->reversed, NULL}; /* measured in pixels, as given */
     vec2 q[4];
     double delta = NAN, disagreement = 0;
