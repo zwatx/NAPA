@@ -157,7 +157,7 @@ def test_behavior_allocations_fail_explicitly_and_can_retry(fault_library, monke
                 ctypes.byref(detector._params),
                 detector._results,
                 len(detector._results),
-                *detector._shadow_args,
+                *detector._extra_args,
             )
             assert library.napa_test_allocation_hits() == 1
             assert status == -2
