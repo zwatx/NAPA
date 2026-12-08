@@ -111,9 +111,6 @@ typedef pthread_cond_t napa_cond_t;
 #define NAPA_LINUX_AARCH64 1
 #endif
 
-#define NAPA_MAX_THREADS 16
-#define NAPA_MAX_SIDE 30000 /* the largest image width or height accepted */
-
 typedef struct napa_pool {
     int workers; /* threads besides the caller */
     napa_thread_t thread[NAPA_MAX_THREADS];
@@ -13414,7 +13411,7 @@ static int area_rank(const component *c) {
 }
 
 static int params_valid(const napa_params *params) {
-    return params != NULL && params->min_tag_px >= 8 && params->min_tag_px <= 30000 &&
+    return params != NULL && params->min_tag_px >= 8 && params->min_tag_px <= NAPA_MAX_SIDE &&
         params->max_hamming >= 0 && params->max_hamming <= 3 &&
         params->min_contrast >= 1 && params->min_contrast <= 255 &&
         params->min_border_cells >= 0 && params->min_border_cells <= NAPA_BORDER_CELLS &&
