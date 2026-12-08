@@ -6562,6 +6562,21 @@ static NAPA_NOINLINE uint32_t profile_grad_sse41(const uint32_t *prof, uint32_t 
 enum { NAPA_LOBE_FLOOR_DIV = 20 };
 #define NAPA_MIN_SIDE_PX 6.0 /* the shortest side, in pixels, the side fit takes */
 
+/* Corner k of a quad whose side k passes (lx[k], ly[k]) along the unit direction (dx[k], dy[k]): where sides k - 1
+ * and k meet. side_cross is the sine of the angle between them; side_corner divides by it, so the caller checks it
+ * against NAPA_CORNER_MIN_SIN first. */
+static NAPA_FORCE_INLINE double side_cross(const double dx[4], const double dy[4], int k) {
+    const int p = (k + 3) & 3;
+    return dx[p] * dy[k] - dy[p] * dx[k];
+}
+
+static NAPA_FORCE_INLINE vec2 side_corner(const double lx[4], const double ly[4], const double dx[4],
+                                          const double dy[4], int k, double cross) {
+    const int p = (k + 3) & 3;
+    const double t = ((lx[k] - lx[p]) * dy[k] - (ly[k] - ly[p]) * dx[k]) / cross;
+    return (vec2){lx[p] + t * dx[p], ly[p] + t * dy[p]};
+}
+
 enum { FIT_REFINE, FIT_INITIAL, FIT_INITIAL_COARSE }; /* fit_sides_impl's pass */
 
 /* Fit each side to the outer border edge searched from r_out outside to r_in inside the given quad. Sides taken
@@ -7144,13 +7159,9 @@ retake:
     }
     *edge_width = width_n ? width_sum / width_n : 0;
     for (int k = 0; k < 4; k++) {
-        int p = (k + 3) & 3; /* corner k joins side k-1 and side k */
-        double cross = dx[p] * dy[k] - dy[p] * dx[k];
+        const double cross = side_cross(dx, dy, k);
         if (fabs(cross) < NAPA_CORNER_MIN_SIN) return 0;
-        double ddx = lx[k] - lx[p], ddy = ly[k] - ly[p];
-        double t = (ddx * dy[k] - ddy * dx[k]) / cross;
-        out[k].x = lx[p] + t * dx[p];
-        out[k].y = ly[p] + t * dy[p];
+        out[k] = side_corner(lx, ly, dx, dy, k, cross);
         if (use_lens) {
             plane_out[k] = out[k];
             if (!lens_from_plane(&lens_view, out[k].x, out[k].y, &out[k])) return 0;
@@ -7178,14 +7189,12 @@ retake:
         double shift = 0;
         int complete = 1;
         for (int k = 0; k < 4; k++) {
-            int j = (k + 3) & 3;
-            double cross = sdx[j] * sdy[k] - sdy[j] * sdx[k];
+            const double cross = side_cross(sdx, sdy, k);
             if (fabs(cross) < NAPA_CORNER_MIN_SIN) {
                 complete = 0;
                 break;
             }
-            double t = ((slx[k] - slx[j]) * sdy[k] - (sly[k] - sly[j]) * sdx[k]) / cross;
-            strong[k] = (vec2){slx[j] + t * sdx[j], sly[j] + t * sdy[j]};
+            strong[k] = side_corner(slx, sly, sdx, sdy, k, cross);
             if (fabs(strong[k].x - in[k].x) + fabs(strong[k].y - in[k].y) > corner_reach(reach)) {
                 complete = 0;
                 break;
@@ -7199,13 +7208,9 @@ retake:
     if (centred != NULL) {
         int valid = any_crossed && !use_lens;
         for (int k = 0; k < 4 && valid; k++) {
-            int p = (k + 3) & 3;
-            double cross = cdx[p] * cdy[k] - cdy[p] * cdx[k];
+            const double cross = side_cross(cdx, cdy, k);
             if (!(fabs(cross) >= NAPA_CORNER_MIN_SIN)) { valid = 0; break; }
-            double ddx = clx[k] - clx[p], ddy = cly[k] - cly[p];
-            double t = (ddx * cdy[k] - ddy * cdx[k]) / cross;
-            centred[k].x = clx[p] + t * cdx[p];
-            centred[k].y = cly[p] + t * cdy[p];
+            centred[k] = side_corner(clx, cly, cdx, cdy, k, cross);
             double mv = fabs(centred[k].x - in[k].x) + fabs(centred[k].y - in[k].y);
             if (!(mv <= corner_reach(reach))) valid = 0;
         }
@@ -7215,13 +7220,9 @@ retake:
     if (alternate != NULL && any_alternate) {
         int valid = 1;
         for (int k = 0; k < 4; k++) {
-            int p = (k + 3) & 3;
-            double cross = adx[p] * ady[k] - ady[p] * adx[k];
+            const double cross = side_cross(adx, ady, k);
             if (fabs(cross) < NAPA_CORNER_MIN_SIN) { valid = 0; break; }
-            double ddx = alx[k] - alx[p], ddy = aly[k] - aly[p];
-            double t = (ddx * ady[k] - ddy * adx[k]) / cross;
-            alternate[k].x = alx[p] + t * adx[p];
-            alternate[k].y = aly[p] + t * ady[p];
+            alternate[k] = side_corner(alx, aly, adx, ady, k, cross);
             if (use_lens && !lens_from_plane(&lens_view, alternate[k].x, alternate[k].y, &alternate[k])) { valid = 0; break; }
             double mv = fabs(alternate[k].x - in[k].x) + fabs(alternate[k].y - in[k].y);
             if (!(mv <= corner_reach(reach))) { valid = 0; break; }
@@ -8044,13 +8045,7 @@ static void grow_quad(const vec2 q[4], double d, vec2 out[4]) {
         if ((a.x - cx) * nx + (a.y - cy) * ny < 0) nx = -nx, ny = -ny;
         px[k] = a.x + nx * d, py[k] = a.y + ny * d, dx[k] = ex, dy[k] = ey;
     }
-    for (int k = 0; k < 4; k++) {
-        int p = (k + 3) & 3;
-        double cross = dx[p] * dy[k] - dy[p] * dx[k];
-        double t = ((px[k] - px[p]) * dy[k] - (py[k] - py[p]) * dx[k]) / cross;
-        out[k].x = px[p] + t * dx[p];
-        out[k].y = py[p] + t * dy[p];
-    }
+    for (int k = 0; k < 4; k++) out[k] = side_corner(px, py, dx, dy, k, side_cross(dx, dy, k));
 }
 
 /* Cell centres of an 8-cell square: its 28 border cells, then the 36 quiet-ring cells half a cell outside them. */
