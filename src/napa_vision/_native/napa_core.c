@@ -15763,7 +15763,7 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
                                 screen_mode == QUIET_ZONE_STRICT, shadow);
         if (!pass) return 0;
     }
-    fit.reach = 0.5 * ((1.5 * s * smax + 1.0) + (0.5 * s * smax + 1.0));
+    fit.reach = first_fit_reach(s, smax);
     fit.edge_w = 0;
     int first_fit;
     if (mm && mm->fit >= 0) {
@@ -15776,14 +15776,14 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
     } else {
         first_fit = fit_initial_memo(config->fits, &view, rough, fit.fine, s, smax,
             params->min_contrast, &fit.edge_w, cells, &fit.frame_sides, compact_search(params) && eight_cell(&det->fam),
-            base >= 3 && eight_cell(&det->fam) && !piece && !shadow);
+            first_fit_coarse(base, &det->fam, piece, shadow));
     }
     if (!first_fit && !piece && !shadow && !extended_shape) {
         int supported_pick[4][2];
         memcpy(supported_pick, pick, sizeof supported_pick);
         double supported_area, supported_perimeter;
         if (restore_rough_corner(comp, supported_pick, s * sx, s * sy,
-                                 1.5 * s * smax + 1.0, corner_reach(fit.reach)) &&
+                                 first_fit_outer(s, smax), corner_reach(fit.reach)) &&
             !rough_quad_too_full(&det->fam, comp, supported_pick, &supported_area, &supported_perimeter) &&
             supported_area >= 0.3 * bw * bh) {
             vec2 supported[4];
@@ -15792,7 +15792,7 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
                 fit.edge_w = 0, fit.frame_sides = 0;
                 first_fit = fit_initial_memo(config->fits, &view, supported, fit.fine, s, smax,
                     params->min_contrast, &fit.edge_w, cells, &fit.frame_sides, compact_search(params) && eight_cell(&det->fam),
-                    base >= 3 && eight_cell(&det->fam));
+                    first_fit_coarse(base, &det->fam, 0, 0));
                 if (first_fit) memcpy(rough, supported, sizeof supported);
             }
         }
