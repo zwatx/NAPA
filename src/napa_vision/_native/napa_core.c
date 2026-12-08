@@ -7660,6 +7660,7 @@ static int border_bias(const family_layout *L, const image_view *im, const vec2 
         double nx = q[side].y - q[(side + 1) & 3].y;
         double ny = q[(side + 1) & 3].x - q[side].x;
         double side_len = vec_length(nx, ny);
+        if (!(side_len > 0)) continue; /* a repeated corner: no side to measure */
         nx /= side_len; ny /= side_len;
         for (int c = 1; c < L->width - 1; c++) {
             double prof[N];
@@ -7691,7 +7692,7 @@ static int border_bias(const family_layout *L, const image_view *im, const vec2 
     if (reach < 0.1) reach = 0.1;
     int kept = 0;
     for (int i = 0; i < n; i++) {
-        if (fabs(cell_d[i] - middle) > reach) continue;
+        if (!(fabs(cell_d[i] - middle) <= reach)) continue;
         sum += cell_d[i], side_sum[cell_side[i]] += cell_d[i], side_n[cell_side[i]]++, kept++;
     }
     n = kept;
@@ -8009,13 +8010,18 @@ static int refine_x_corner(const image_view *view, double *x, double *y) {
     return 1;
 }
 
-/* Move every side of a convex quad outward by d pixels. */
+/* Move every side of a convex quad outward by d pixels. A quad with a repeated corner or two adjacent sides along one
+ * line has no such move: out gets q unchanged. out may be q. */
 static void grow_quad(const vec2 q[4], double d, vec2 out[4]) {
-    double cx = 0, cy = 0, px[4], py[4], dx[4], dy[4];
+    double cx = 0, cy = 0, px[4], py[4], dx[4], dy[4], cross[4];
     for (int k = 0; k < 4; k++) cx += 0.25 * q[k].x, cy += 0.25 * q[k].y;
     for (int k = 0; k < 4; k++) {
         vec2 a = q[k], b = q[(k + 1) & 3];
         double ex = b.x - a.x, ey = b.y - a.y, len = vec_length(ex, ey);
+        if (!(len > 0)) {
+            memmove(out, q, 4 * sizeof *out);
+            return;
+        }
         ex /= len, ey /= len;
         double nx = ey, ny = -ex;
         if ((a.x - cx) * nx + (a.y - cy) * ny < 0) nx = -nx, ny = -ny;
@@ -8023,8 +8029,15 @@ static void grow_quad(const vec2 q[4], double d, vec2 out[4]) {
     }
     for (int k = 0; k < 4; k++) {
         int p = (k + 3) & 3;
-        double cross = dx[p] * dy[k] - dy[p] * dx[k];
-        double t = ((px[k] - px[p]) * dy[k] - (py[k] - py[p]) * dx[k]) / cross;
+        cross[k] = dx[p] * dy[k] - dy[p] * dx[k];
+        if (!(cross[k] != 0)) {
+            memmove(out, q, 4 * sizeof *out);
+            return;
+        }
+    }
+    for (int k = 0; k < 4; k++) {
+        int p = (k + 3) & 3;
+        double t = ((px[k] - px[p]) * dy[k] - (py[k] - py[p]) * dx[k]) / cross[k];
         out[k].x = px[p] + t * dx[p];
         out[k].y = py[p] + t * dy[p];
     }
