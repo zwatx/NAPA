@@ -6577,6 +6577,36 @@ static NAPA_FORCE_INLINE vec2 side_corner(const double lx[4], const double ly[4]
     return (vec2){lx[p] + t * dx[p], ly[p] + t * dy[p]};
 }
 
+/* fit_sides_impl's end-zone test for one side: whether an end of it (zone 1 or 2) breaks the border the middle
+ * (zone 0) sets. Sample i lies at (px[i], py[i]) with weight wt[i]; (ex, ey) runs along the side from o and (nx, ny)
+ * across it. got / tried count the profiles that found an edge, and that were taken, in each zone. */
+static NAPA_FORCE_INLINE int side_ends_broken(const double *px, const double *py, const double *wt,
+                                              const unsigned char *zone, int good, const int tried[3],
+                                              const int got[3], vec2 o, double ex, double ey, double nx, double ny,
+                                              double len, double cells) {
+    double sw = 0, su = 0, sv = 0, suu = 0, suv = 0;
+    for (int i = 0; i < good; i++) {
+        if (zone[i]) continue;
+        const double u = (px[i] - o.x) * ex + (py[i] - o.y) * ey, v = (px[i] - o.x) * nx + (py[i] - o.y) * ny;
+        sw += wt[i], su += wt[i] * u, sv += wt[i] * v, suu += wt[i] * u * u, suv += wt[i] * u * v;
+    }
+    const double typical = sw / got[0], den = sw * suu - su * su;
+    int broken = got[1] < tried[1] || got[2] < tried[2] || !(den > 0);
+    if (!broken) {
+        const double slope = (sw * suv - su * sv) / den, offset = (sv - slope * su) / sw;
+        double reach_px = NAPA_SIDE_END_REACH_CELLS * len / cells;
+        if (reach_px < 0.5) reach_px = 0.5;
+        for (int i = 0; i < good && !broken; i++) {
+            if (!zone[i]) continue;
+            const double u = (px[i] - o.x) * ex + (py[i] - o.y) * ey, v = (px[i] - o.x) * nx + (py[i] - o.y) * ny;
+            broken = !(wt[i] >= NAPA_SIDE_END_MIN_STRENGTH * typical &&
+                       wt[i] <= NAPA_SIDE_END_MAX_STRENGTH * typical) ||
+                     fabs(v - offset - slope * u) > reach_px;
+        }
+    }
+    return broken;
+}
+
 enum { FIT_REFINE, FIT_INITIAL, FIT_INITIAL_COARSE }; /* fit_sides_impl's pass */
 
 /* Fit each side to the outer border edge searched from r_out outside to r_in inside the given quad. Sides taken
@@ -7009,26 +7039,8 @@ retake:
              * edge, each about as strong as the middle of the side's and close to the line through the middle. Anything
              * lying across the border near a corner breaks one of the three, and the side is sampled again with the
              * plain margin. */
-            double sw = 0, su = 0, sv = 0, suu = 0, suv = 0;
-            for (int i = 0; i < good; i++) {
-                if (zone[i]) continue;
-                const double u = (px[i] - fit_a.x) * fit_ex + (py[i] - fit_a.y) * fit_ey, v = (px[i] - fit_a.x) * fit_nx + (py[i] - fit_a.y) * fit_ny;
-                sw += wt[i], su += wt[i] * u, sv += wt[i] * v, suu += wt[i] * u * u, suv += wt[i] * u * v;
-            }
-            const double typical = sw / got[0], den = sw * suu - su * su;
-            int broken = got[1] < tried[1] || got[2] < tried[2] || !(den > 0);
-            if (!broken) {
-                const double slope = (sw * suv - su * sv) / den, offset = (sv - slope * su) / sw;
-                double reach_px = NAPA_SIDE_END_REACH_CELLS * len / cells;
-                if (reach_px < 0.5) reach_px = 0.5;
-                for (int i = 0; i < good && !broken; i++) {
-                    if (!zone[i]) continue;
-                    const double u = (px[i] - fit_a.x) * fit_ex + (py[i] - fit_a.y) * fit_ey, v = (px[i] - fit_a.x) * fit_nx + (py[i] - fit_a.y) * fit_ny;
-                    broken = !(wt[i] >= NAPA_SIDE_END_MIN_STRENGTH * typical && wt[i] <= NAPA_SIDE_END_MAX_STRENGTH * typical) ||
-                             fabs(v - offset - slope * u) > reach_px;
-                }
-            }
-            if (broken) {
+            if (side_ends_broken(px, py, wt, zone, good, tried, got, fit_a, fit_ex, fit_ey, fit_nx, fit_ny, len,
+                                 cells)) {
                 retaken = 1, margin = NAPA_SIDE_MARGIN, dt = (1 - 2 * margin) / np, good = 0, side_changed = 0;
                 tried[0] = tried[1] = tried[2] = got[0] = got[1] = got[2] = 0;
                 width_sum = side_width_sum, width_n = side_width_n, side_width[k] = 0, side_widths[k] = 0;
