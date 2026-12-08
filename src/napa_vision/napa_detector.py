@@ -18,11 +18,13 @@ from .types import FiducialImageObservation
 
 _LIBRARY_ENV = "NAPA_CORE_LIBRARY"
 _LIBRARY_PATTERNS = ("_napa_core*.so", "_napa_core*.pyd")
-_MAX_SIDE = 30000  # napa_core.c NAPA_MAX_SIDE
 _MAX_STRIDE = (1 << 31) - 1  # native row strides are signed C ints
-_TAG_SHAPES = {"tall": 1, "wide": 2}  # napa_core.h NAPA_TAG_SHAPE_*
+# Copies of the C core's constants. tests/test_native_constants.py compares them with the C definitions.
+_MAX_SIDE = 30000  # napa_core.c NAPA_MAX_SIDE
 _MAX_THREADS = 16  # napa_core.c NAPA_MAX_THREADS
-_OPTION_SOFT_DECODE = 1
+_BORDER_CELLS = 28  # napa_core.h NAPA_BORDER_CELLS
+_TAG_SHAPES = {"tall": 1, "wide": 2}  # napa_core.h NAPA_TAG_SHAPE_*
+_OPTION_SOFT_DECODE = 1  # napa_core.h NAPA_OPTION_*
 _OPTION_ALIGN_CORNERS = 2
 _OPTION_RECOVER_SMALL_TAGS = 4
 _LENS_MODELS = {"brown_conrady": 1, "fisheye": 2}  # napa_core.h NAPA_LENS_*
@@ -356,9 +358,9 @@ class NapaDetector:
         if (
             isinstance(min_border_cells, bool)
             or not isinstance(min_border_cells, int)
-            or not 0 <= min_border_cells <= 28
+            or not 0 <= min_border_cells <= _BORDER_CELLS
         ):
-            raise ValueError("min_border_cells must be an integer from 0 to 28")
+            raise ValueError(f"min_border_cells must be an integer from 0 to {_BORDER_CELLS}")
         if not 0.0 <= float(sharpening) <= 1.0:
             raise ValueError("sharpening must be between 0 and 1")
         if isinstance(max_detections, bool) or not isinstance(max_detections, int) or max_detections < 1:

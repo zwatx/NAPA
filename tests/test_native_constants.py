@@ -1,0 +1,51 @@
+"""The Python wrapper's copies of the C core's constants must equal the C definitions."""
+
+from __future__ import annotations
+
+import inspect
+import re
+from pathlib import Path
+
+import pytest
+
+import napa_vision.napa_detector as napa_detector
+from napa_vision import NapaDetector
+
+_NATIVE = Path(__file__).resolve().parents[1] / "src" / "napa_vision" / "_native"
+
+
+@pytest.fixture(scope="module")
+def c_constants() -> dict[str, int]:
+    """Every integer ``#define NAPA_...`` in the core's header and source."""
+
+    constants: dict[str, int] = {}
+    for name in ("napa_core.h", "napa_core.c"):
+        source = (_NATIVE / name).read_text(encoding="utf-8")
+        for macro, value in re.findall(r"^#define (NAPA_\w+) (\d+)u?(?=\s|$)", source, re.MULTILINE):
+            assert constants.setdefault(macro, int(value)) == int(value), f"{macro} has two different definitions"
+    return constants
+
+
+@pytest.mark.parametrize(
+    ("copy", "macros"),
+    [
+        ("_MAX_SIDE", "NAPA_MAX_SIDE"),
+        ("_MAX_THREADS", "NAPA_MAX_THREADS"),
+        ("_BORDER_CELLS", "NAPA_BORDER_CELLS"),
+        ("_OPTION_SOFT_DECODE", "NAPA_OPTION_SOFT_DECODE"),
+        ("_OPTION_ALIGN_CORNERS", "NAPA_OPTION_ALIGN_CORNERS"),
+        ("_TAG_SHAPES", {"tall": "NAPA_TAG_SHAPE_TALL", "wide": "NAPA_TAG_SHAPE_WIDE"}),
+        ("_LENS_MODELS", {"brown_conrady": "NAPA_LENS_BROWN_CONRADY", "fisheye": "NAPA_LENS_FISHEYE"}),
+    ],
+)
+def test_python_copy_equals_the_c_definition(c_constants: dict[str, int], copy: str, macros: str | dict) -> None:
+    if isinstance(macros, dict):
+        expected = {name: c_constants[macro] for name, macro in macros.items()}
+    else:
+        expected = c_constants[macros]
+    assert getattr(napa_detector, copy) == expected
+
+
+def test_default_min_border_cells_equals_the_c_default(c_constants: dict[str, int]) -> None:
+    default = inspect.signature(NapaDetector).parameters["min_border_cells"].default
+    assert default == c_constants["NAPA_DEFAULT_MIN_BORDER_CELLS"]
