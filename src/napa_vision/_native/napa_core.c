@@ -6404,57 +6404,6 @@ static int observed_profile_edge(const image_view *im, const uint32_t *prof, int
  * so min_drop is the caller's gradient limit; the subpixel position comes from the gradient
  * lobe's centroid, not from here. K is INITIAL_PROFILE_POINTS: only the initial fit calls this. */
 static int initial_plateau_peak(const uint32_t *prof, int K, double min_drop) {
-#ifdef NAPA_SSE2
-    if (K == 11) {
-        /* 5 symmetric pairs (1,10), (2,9), (3,8), (4,7), (5,6) share denoms {10,18,24,28,30}.
-         * Since drops are exact integers < 2^40, the larger drop strictly wins within each pair
-         * (smaller index on tie), cutting divisions from 5 unconditional divpd to at most 3. */
-        double b[11];
-        int64_t sum = 0;
-        for (int j = 0; j < 11; j++) b[j] = (double)sum, sum += prof[j];
-        const __m128d zero = _mm_setzero_pd(), total = _mm_set1_pd((double)sum), k11 = _mm_set1_pd(11.0);
-        const __m128d least = _mm_set1_pd(min_drop);
-        const __m128d d_lo0 = _mm_sub_pd(_mm_mul_pd(_mm_loadu_pd(b + 1), k11), _mm_mul_pd(total, _mm_set_pd(2.0, 1.0)));
-        const __m128d d_hi0 = _mm_sub_pd(_mm_mul_pd(_mm_set_pd(b[9], b[10]), k11), _mm_mul_pd(total, _mm_set_pd(9.0, 10.0)));
-        const __m128d d_lo1 = _mm_sub_pd(_mm_mul_pd(_mm_loadu_pd(b + 3), k11), _mm_mul_pd(total, _mm_set_pd(4.0, 3.0)));
-        const __m128d d_hi1 = _mm_sub_pd(_mm_mul_pd(_mm_set_pd(b[7], b[8]), k11), _mm_mul_pd(total, _mm_set_pd(7.0, 8.0)));
-        const __m128d d_lo2 = _mm_sub_pd(_mm_mul_pd(_mm_set_sd(b[5]), k11), _mm_mul_pd(total, _mm_set_sd(5.0)));
-        const __m128d d_hi2 = _mm_sub_pd(_mm_mul_pd(_mm_set_sd(b[6]), k11), _mm_mul_pd(total, _mm_set_sd(6.0)));
-        const __m128d p0 = _mm_set_pd(18.0, 10.0), p1 = _mm_set_pd(28.0, 24.0), p2 = _mm_set_pd(1.0, 30.0);
-        const __m128d dm0 = _mm_max_pd(d_lo0, d_hi0), dm1 = _mm_max_pd(d_lo1, d_hi1), dm2 = _mm_max_pd(d_lo2, d_hi2);
-        const __m128d k0 = _mm_andnot_pd(_mm_cmplt_pd(dm0, _mm_mul_pd(least, p0)), _mm_cmpgt_pd(dm0, zero));
-        const __m128d k1 = _mm_andnot_pd(_mm_cmplt_pd(dm1, _mm_mul_pd(least, p1)), _mm_cmpgt_pd(dm1, zero));
-        const __m128d k2 = _mm_andnot_pd(_mm_cmplt_pd(dm2, _mm_mul_pd(least, p2)), _mm_cmpgt_pd(dm2, zero));
-        const int m0 = _mm_movemask_pd(k0), m1 = _mm_movemask_pd(k1), m2 = _mm_movemask_pd(k2) & 1;
-        if (!(m0 | m1 | m2)) return -1;
-        const __m128d s0 = m0 ? _mm_and_pd(k0, _mm_div_pd(_mm_mul_pd(dm0, dm0), p0)) : zero;
-        const __m128d s1 = m1 ? _mm_and_pd(k1, _mm_div_pd(_mm_mul_pd(dm1, dm1), p1)) : zero;
-        const __m128d s2 = m2 ? _mm_and_pd(k2, _mm_div_sd(_mm_mul_sd(dm2, dm2), p2)) : zero;
-        __m128d best = _mm_max_pd(_mm_max_pd(s0, s1), s2);
-        best = _mm_max_pd(best, _mm_unpackhi_pd(best, best));
-        best = _mm_unpacklo_pd(best, best);
-        unsigned ties = 0;
-        const int w0 = _mm_movemask_pd(_mm_cmpeq_pd(s0, best));
-        const int w1 = _mm_movemask_pd(_mm_cmpeq_pd(s1, best));
-        const int w2 = _mm_movemask_pd(_mm_cmpeq_pd(s2, best)) & 1;
-        if (w0) {
-            const int hi = _mm_movemask_pd(_mm_cmpgt_pd(d_hi0, d_lo0));
-            if (w0 & 1) ties |= 1u << ((hi & 1) ? 10 : 1);
-            if (w0 & 2) ties |= 1u << ((hi & 2) ? 9 : 2);
-        }
-        if (w1) {
-            const int hi = _mm_movemask_pd(_mm_cmpgt_pd(d_hi1, d_lo1));
-            if (w1 & 1) ties |= 1u << ((hi & 1) ? 8 : 3);
-            if (w1 & 2) ties |= 1u << ((hi & 2) ? 7 : 4);
-        }
-        if (w2) ties |= 1u << (_mm_comigt_sd(d_hi2, d_lo2) ? 6 : 5);
-        const int split = napa_ctz64(ties);
-        int peak = split - 1;
-        if (peak < 1) peak = 1;
-        if (split > 1 && peak < 9 && (int64_t)prof[peak] - prof[peak + 2] > (int64_t)prof[peak - 1] - prof[peak + 1]) peak++;
-        return peak;
-    }
-#endif
     int64_t total = 0, left = 0, right = 0;
     for (int j = 0; j < K; j++) total += prof[j];
     double best_score = 0;
@@ -6905,26 +6854,8 @@ retake:
                  * final window is capped below half a cell, so the next payload edge never contributes. */
                 jl = jr = bj;
                 uint32_t floor_weight = best / NAPA_LOBE_FLOOR_DIV;
-#ifdef NAPA_SSE2
-                {
-                    /* Bit j: g[j] > floor_weight, for 1 <= j <= K - 2. The lobe is the run of
-                     * set bits either side of bj; bit 0 stays clear and stops the left walk. */
-                    const __m128i sign = _mm_set1_epi32(INT32_MIN);
-                    const __m128i floor_flipped = _mm_set1_epi32((int32_t)(floor_weight ^ UINT32_C(0x80000000)));
-                    unsigned above = 0;
-                    for (int j = 1;; j += 4) {
-                        if (j > K - 5) j = K - 5;
-                        const __m128i v = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(g + j)), sign);
-                        above |= (unsigned)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(v, floor_flipped))) << j;
-                        if (j == K - 5) break;
-                    }
-                    jr = bj + napa_ctz64(~(uint64_t)(above >> (bj + 1)));
-                    jl = 64 - napa_clz64((~above & ((1u << bj) - 1)) | 1u);
-                }
-#else
                 while (jl > 1 && g[jl - 1] > floor_weight) jl--;
                 while (jr < K - 2 && g[jr + 1] > floor_weight) jr++;
-#endif
                 int64_t sg = 0, sj = 0;
                 for (int j = jl; j <= jr; j++) {
                     sg += g[j];
