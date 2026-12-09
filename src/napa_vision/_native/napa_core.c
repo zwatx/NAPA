@@ -9962,7 +9962,7 @@ struct fine_whole {
     int stride, terminal;
 };
 
-static int reserve_fine_whole(napa_detector *det, size_t index) {
+static int remember_fine_whole(napa_detector *det, size_t index, const component *shape, int step, int terminal) {
     if (index >= det->fine_whole_capacity) {
         size_t cap = det->fine_whole_capacity ? 2 * det->fine_whole_capacity : 64;
         if (cap < det->fine_whole_capacity || cap <= index) return 0;
@@ -9970,11 +9970,6 @@ static int reserve_fine_whole(napa_detector *det, size_t index) {
         if (p == NULL) return 0;
         det->fine_wholes = p;
     }
-    return 1;
-}
-
-static int remember_fine_whole(napa_detector *det, size_t index, const component *shape, int step, int terminal) {
-    if (!reserve_fine_whole(det, index)) return 0;
     det->fine_wholes[index].shape = *shape;
     det->fine_wholes[index].stride = step;
     det->fine_wholes[index].terminal = terminal;
@@ -10264,12 +10259,14 @@ static void floor_row_regions(void *arg, int ry, int worker) {
 #if defined(NAPA_SSE2) && NAPA_REGION == 64
         /* NAPA_REGION is 64: at most 8 sampled rows x 8 pairs per lane = 64 <= 255. */
         uint8_t h4[4][64];
-        uint32_t hist[64];
+#else
+        uint32_t h4[4][64];
+#endif
+        uint32_t hist[64], n = 0;
         memset(h4, 0, sizeof h4);
         int x0 = rx * NAPA_REGION, x1 = x0 + NAPA_REGION < lw ? x0 + NAPA_REGION : lw;
         int y1 = (ry + 1) * NAPA_REGION < lh ? (ry + 1) * NAPA_REGION : lh;
         int pairs = (x1 - x0) / 2;
-        uint32_t n = 0;
         for (int y = ry * NAPA_REGION; y < y1; y += 8) {
             uint8_t d[NAPA_REGION / 2];
             pair_diffs(job->L + (size_t)y * lw + x0, pairs, d);
@@ -10283,6 +10280,7 @@ static void floor_row_regions(void *arg, int ry, int worker) {
             for (; k < pairs; k++) h4[k & 3][d[k]]++;
             n += (uint32_t)pairs;
         }
+#if defined(NAPA_SSE2) && NAPA_REGION == 64
         const __m128i zero = _mm_setzero_si128();
         for (int k = 0; k < 64; k += 16) {
             __m128i a = _mm_loadu_si128((const __m128i *)(h4[0] + k));
@@ -10305,26 +10303,9 @@ static void floor_row_regions(void *arg, int ry, int worker) {
             _mm_storeu_si128((__m128i *)(all + k + 12), _mm_add_epi32(_mm_loadu_si128((const __m128i *)(all + k + 12)), v3));
         }
 #else
-        uint32_t h4[4][64], hist[64], n = 0;
-        memset(h4, 0, sizeof h4);
-        int x0 = rx * NAPA_REGION, x1 = x0 + NAPA_REGION < lw ? x0 + NAPA_REGION : lw;
-        int y1 = (ry + 1) * NAPA_REGION < lh ? (ry + 1) * NAPA_REGION : lh;
-        int pairs = (x1 - x0) / 2;
-        for (int y = ry * NAPA_REGION; y < y1; y += 8) {
-            uint8_t d[NAPA_REGION / 2];
-            pair_diffs(job->L + (size_t)y * lw + x0, pairs, d);
-            int k = 0;
-            for (; k + 4 <= pairs; k += 4) {
-                h4[0][d[k]]++;
-                h4[1][d[k + 1]]++;
-                h4[2][d[k + 2]]++;
-                h4[3][d[k + 3]]++;
-            }
-            for (; k < pairs; k++) h4[k & 3][d[k]]++;
-        }
         for (int k = 0; k < 64; k++) {
             hist[k] = h4[0][k] + h4[1][k] + h4[2][k] + h4[3][k];
-            n += hist[k], all[k] += hist[k];
+            all[k] += hist[k];
         }
 #endif
         job->det->floors[ry * cols + rx] = (uint8_t)(n >= 16 ? floor_from(hist, n, job->min_contrast, job->sigmas, job->cap) : 0);
@@ -10558,9 +10539,10 @@ static void remember_failure(napa_detector *det, const vec2 q[4], int s) {
     f->s = s;
 }
 
-/* Whether a finer level already rejected this quad: every corner of q within tol pixels of a failed
+/* Whether a finer level already rejected this quad: every corner of q within 0.3 pixels of a failed
  * quad's corner, in any cyclic order of the same winding. */
-static int failed_before(const napa_detector *det, const vec2 q[4], int s, double tol) {
+static int failed_before(const napa_detector *det, const vec2 q[4], int s) {
+    const double tol = 0.3;
     for (size_t i = 0; i < det->failed_n; i++) {
         const failed_quad *f = &det->failed[i];
         if (f->s >= s) continue;
@@ -10574,6 +10556,17 @@ static int failed_before(const napa_detector *det, const vec2 q[4], int s, doubl
         }
     }
     return 0;
+}
+
+/* Whether the quad of picks is convex and wound positively, with no three corners collinear. */
+static int picks_convex(int pick[4][2]) {
+    for (int i = 0; i < 4; i++) {
+        int j = (i + 1) & 3, k = (i + 2) & 3;
+        int64_t ax = (int64_t)pick[j][0] - pick[i][0], ay = (int64_t)pick[j][1] - pick[i][1];
+        int64_t bx = (int64_t)pick[k][0] - pick[j][0], by = (int64_t)pick[k][1] - pick[j][1];
+        if (ax * by - ay * bx <= 0) return 0;
+    }
+    return 1;
 }
 
 /* A small outline sampled sparsely can have three rough picks at box corners and the fourth along an edge or
@@ -10604,22 +10597,12 @@ static int complete_small_outline(int pick[4][2], int minx, int maxx, int miny, 
     int oldx = pick[missing][0], oldy = pick[missing][1];
     pick[missing][0] = corner & 1 ? maxx : minx;
     pick[missing][1] = corner & 2 ? maxy : miny;
-    for (int i = 0; i < 4; i++) {
-        int j = (i + 1) & 3, k = (i + 2) & 3;
-        int64_t ax = (int64_t)pick[j][0] - pick[i][0];
-        int64_t ay = (int64_t)pick[j][1] - pick[i][1];
-        int64_t bx = (int64_t)pick[k][0] - pick[j][0];
-        int64_t by = (int64_t)pick[k][1] - pick[j][1];
-        if (ax * by - ay * bx <= 0) {
-            pick[missing][0] = oldx;
-            pick[missing][1] = oldy;
-            return 0;
-        }
-    }
-    return 1;
+    if (picks_convex(pick)) return 1;
+    pick[missing][0] = oldx;
+    pick[missing][1] = oldy;
+    return 0;
 }
 
-static void soft_sample(const image_view *view, const vec2 q[4], float S[NAPA_SOFT_AREA]);
 static float standardize(float *a, int n);
 static int solve_8x8(double a[8][9], double x[8]);
 static double convex_area(const vec2 q[4]);
@@ -10852,11 +10835,11 @@ static void tone_standardize(const double raw[NAPA_SOFT_AREA], int step, float y
         for (int c = 0; c < 30; c += step) y[r * 30 + c] = sigma > 1e-6 ? (float)((y[r * 30 + c] - mean) / sigma) : 0;
 }
 
-/* The tag's lattice at every step-th row and column, standardized over those samples. */
-static void tone_sample(const image_view *view, const vec2 q[4], int step, float y[NAPA_SOFT_AREA]) {
+/* The tag's whole lattice, standardized. */
+static void tone_sample(const image_view *view, const vec2 q[4], float y[NAPA_SOFT_AREA]) {
     double raw[NAPA_SOFT_AREA];
-    tone_read(view, q, step, 0, raw);
-    tone_standardize(raw, step, y);
+    tone_read(view, q, 1, 0, raw);
+    tone_standardize(raw, 1, y);
 }
 
 /* Blur sweep along one axis, keeping the best fit so far. */
@@ -10887,12 +10870,7 @@ typedef struct {
 
 static void tone_picture(const napa_detector *det, const float cells[10][10], int u, int v, float picture[NAPA_SOFT_AREA]) {
     float across[10][32];
-    for (int r = 0; r < 10; r++)
-        for (int col = 0; col < 30; col++) {
-            float value = 0;
-            for (int k = 0; k < 10; k++) value += cells[r][k] * det->tone_blur[u].weights[col][k];
-            across[r][col] = value;
-        }
+    tone_across(cells, (const float (*)[10])det->tone_blur[u].weights, 1, across);
     for (int r = 0; r < 30; r++)
         for (int col = 0; col < 30; col++) {
             float value = 0;
@@ -10912,8 +10890,8 @@ static int tone_sides_visible(const image_view *view, const vec2 q[4], tone_meas
  * Size correction alone needs every side's whole edge, which is cheaper to check before the search; alignment doesn't. */
 static int tone_measure_tag(napa_detector *det, const image_view *view, const napa_detection *d, double edge_width, int aligning, tone_measure *m) {
     vec2 q[4];
-    m->center.x = m->center.y = 0;
-    for (int k = 0; k < 4; k++) q[k].x = d->corners[2 * k], q[k].y = d->corners[2 * k + 1], m->center.x += 0.25 * q[k].x, m->center.y += 0.25 * q[k].y;
+    for (int k = 0; k < 4; k++) q[k].x = d->corners[2 * k], q[k].y = d->corners[2 * k + 1];
+    m->center = detection_center(d);
     m->mean_side = mean_side(q);
     if (m->mean_side < NAPA_TONE_MIN_SIDE || edge_width < NAPA_TONE_MIN_EDGE_CELLS * m->mean_side / 8 || signed_area(q) <= 0) return 0;
     if (!det->fam.is_tag36h11) return 0;
@@ -11031,7 +11009,7 @@ static int tone_aligned_quad(const image_view *view, const napa_detection *d, co
     vec2 q[4];
     for (int k = 0; k < 4; k++) q[k].x = x[2 * k], q[k].y = x[2 * k + 1];
     if (memcmp(m->seen_at, d->corners, sizeof m->seen_at) == 0) memcpy(now, m->seen, sizeof now);
-    else tone_sample(view, q, 1, now);
+    else tone_sample(view, q, now);
     double start = 0;
     for (int i = 0; i < NAPA_SOFT_AREA; i++) start += (double)now[i] * t[i];
     start /= NAPA_SOFT_AREA;
@@ -11091,7 +11069,7 @@ static int tone_aligned_quad(const image_view *view, const napa_detection *d, co
             if (len > limit) x[2 * k] = origin[2 * k] + dx * limit / len, x[2 * k + 1] = origin[2 * k + 1] + dy * limit / len;
         }
         for (int k = 0; k < 4; k++) q[k].x = x[2 * k], q[k].y = x[2 * k + 1];
-        tone_sample(view, q, 1, now);
+        tone_sample(view, q, now);
         double value = 0;
         for (int i = 0; i < NAPA_SOFT_AREA; i++) value += (double)now[i] * t[i];
         value /= NAPA_SOFT_AREA;
@@ -11469,16 +11447,9 @@ static int restore_rough_corner(const component *comp, int pick[4][2], double st
     if (fabs((comp->ext[extreme][0] - oldx) * step_x) +
         fabs((comp->ext[extreme][1] - oldy) * step_y) > move_limit) return 0;
     pick[corner][0] = comp->ext[extreme][0], pick[corner][1] = comp->ext[extreme][1];
-    for (int k = 0; k < 4; k++) {
-        int j = (k + 1) & 3, n = (k + 2) & 3;
-        int64_t ax = (int64_t)pick[j][0] - pick[k][0], ay = (int64_t)pick[j][1] - pick[k][1];
-        int64_t bx = (int64_t)pick[n][0] - pick[j][0], by = (int64_t)pick[n][1] - pick[j][1];
-        if (ax * by - ay * bx <= 0) {
-            pick[corner][0] = oldx, pick[corner][1] = oldy;
-            return 0;
-        }
-    }
-    return 1;
+    if (picks_convex(pick)) return 1;
+    pick[corner][0] = oldx, pick[corner][1] = oldy;
+    return 0;
 }
 
 /* Sparse paired border samples, before the expensive edge profiles: whether the rough quad (grown by `grow`) has a
@@ -12259,16 +12230,13 @@ static void load_fit_geometry(candidate_fit *fit, const recovery_fit *saved) {
 static void remember_recovery_fit(napa_detector *det, const candidate_fit *fit) {
     if (det->recovery_count == det->recovery_capacity) {
         size_t cap = det->recovery_capacity ? 2 * det->recovery_capacity : 128;
-        if (cap < det->recovery_capacity || cap > SIZE_MAX / sizeof(recovery_fit)) {
+        recovery_fit *next = cap < det->recovery_capacity ? NULL
+            : (recovery_fit *)grown(det->recovery_fits, &det->recovery_capacity, cap, sizeof *next);
+        if (next == NULL) {
             det->recovery_failed = 1;
             return;
         }
-        recovery_fit *next = (recovery_fit *)realloc(det->recovery_fits, cap * sizeof *next);
-        if (!next) {
-            det->recovery_failed = 1;
-            return;
-        }
-        det->recovery_fits = next, det->recovery_capacity = cap;
+        det->recovery_fits = next;
     }
     save_fit_geometry(&det->recovery_fits[det->recovery_count++], fit);
 }
@@ -12681,8 +12649,8 @@ static double refit_reach(double edge_w) { return 1.25 * edge_w > 1.5 ? 1.25 * e
  * from the tag's black to its white: about 0 where the side runs along the border, about 1 where it runs out on the quiet
  * zone. levels[side][end], sides top, right, bottom, left of q's square; end 0 at the side's first corner. 0 if the
  * border can't be read. */
-static int side_end_levels_whiter(const family_layout *L, const image_view *im, const vec2 q[4], int min_contrast,
-                                  int whiter, double levels[4][2], double outer_level[4]) {
+static int side_end_levels(const family_layout *L, const image_view *im, const vec2 q[4], int min_contrast, int whiter,
+                           double levels[4][2], double outer_level[4]) {
     const int W = L->width, o = L->outer, G = L->grid;
     double H[9], grid[256], border[64], ring[4 * 16 + 4], black, white;
     square_to_quad(q, H);
@@ -12711,11 +12679,6 @@ static int side_end_levels_whiter(const family_layout *L, const image_view *im, 
             levels[k][e] = (0.5 * pair - black) / (white - black);
         }
     return 1;
-}
-
-static int side_end_levels(const family_layout *L, const image_view *im, const vec2 q[4], int min_contrast,
-                           double levels[4][2]) {
-    return side_end_levels_whiter(L, im, q, min_contrast, 0, levels, NULL);
 }
 
 /* The two side ends that meet at each corner, as (side, end) of side_end_levels: corner 0 is side 0's start and side
@@ -12752,7 +12715,7 @@ static NAPA_FORCE_INLINE int shift_white_sides(napa_detector *det, const image_v
      * dark, the side was fitted one cell inward onto the payload and must step outward by a cell instead. */
     double end_levels[4][2], outer_levels[4];
     int outward = 0;
-    if (bad && side_end_levels_whiter(&det->fam, rview, q->finer, policy->params->min_contrast, 1, end_levels, outer_levels))
+    if (bad && side_end_levels(&det->fam, rview, q->finer, policy->params->min_contrast, 1, end_levels, outer_levels))
         for (int k = 0; k < 4; k++) {
             if (!((bad >> k) & 1)) continue;
             if (outer_levels[k] < 0.3) {
@@ -12832,7 +12795,7 @@ static NAPA_FORCE_INLINE void repair_white_corners(napa_detector *det, const ima
         int corner = -1;
         /* If every decoded border cell was below the midpoint, no pair of end cells can exceed NAPA_END_WHITE. */
         if (q->final_lv.all_border_dark) break;
-        if (side_end_levels(&det->fam, rview, q->finer, policy->params->min_contrast, levels))
+        if (side_end_levels(&det->fam, rview, q->finer, policy->params->min_contrast, 0, levels, NULL))
             for (int k = 0; k < 4; k++)
                 for (int j = 0; j < 2; j++)
                     if (levels[corner_ends[k][j][0]][corner_ends[k][j][1]] > end_white)
@@ -12854,7 +12817,7 @@ static NAPA_FORCE_INLINE void repair_white_corners(napa_detector *det, const ima
             }
             square_to_quad(trial, Hs);
             trial[corner] = project(Hs, cu, cv);
-            if (!side_end_levels(&det->fam, rview, trial, policy->params->min_contrast, levels)) break;
+            if (!side_end_levels(&det->fam, rview, trial, policy->params->min_contrast, 0, levels, NULL)) break;
             level = corner_end_level(levels, corner, across);
         }
         if (level >= end_white - 0.3) break;
@@ -12871,7 +12834,7 @@ static NAPA_FORCE_INLINE void repair_white_corners(napa_detector *det, const ima
             d2.id != q->d.id || !redecode_within_limits(det, policy, d2.hamming))
             break;
         for (int k = 0; k < 4; k++) level_after += side2[k];
-        if (!side_end_levels(&det->fam, rview, fixed, policy->params->min_contrast, levels)) break;
+        if (!side_end_levels(&det->fam, rview, fixed, policy->params->min_contrast, 0, levels, NULL)) break;
         const double end_after = corner_end_level(levels, corner, across);
         if (!(end_after < 0.5 && end_after < end_white - 0.3 && level_after <= c->accepted_border_level)) break;
         q->d = d2;
@@ -15438,7 +15401,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
          * Cached early failures use the caller's thresholds: a fitted quad within 0.3 px fails
          * again, including when the new proposal requires a stricter border. (The rough quads can match while the
          * fits differ: the window grows with s.) */
-        if (failed_before(det, fit.fine, s, 0.3)) {
+        if (failed_before(det, fit.fine, s)) {
             *candidate_fate = extended_shape ? CANDIDATE_ROUGH_REJECTED : CANDIDATE_DECODE_FAILED;
             continue;
         }
