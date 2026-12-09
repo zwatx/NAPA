@@ -12951,52 +12951,53 @@ static void correct_border_geometry(napa_detector *det, const image_view *rview,
     accept_alternative_fit(det, rview, policy, q, c);
 }
 
+/* Replace *d with the read of quad when that reads the same tag with no more corrected bits and, if limited, within
+ * the redecode limits. */
+static int redecode_no_worse(napa_detector *det, const image_view *rview, const decode_policy *policy, vec2 quad[4],
+                             int limited, napa_detection *d) {
+    napa_detection redone;
+    if (!decode_quad(det, rview, quad, policy->decode_params, 0, &redone, NULL, NULL, NULL) ||
+        !same_tag_no_worse(d, &redone) || (limited && !redecode_within_limits(det, policy, redone.hamming)))
+        return 0;
+    *d = redone;
+    return 1;
+}
+
 static void select_curve_geometry(napa_detector *det, const image_view *rview, const decode_policy *policy,
                                     refined_quad *q, border_correction *c) {
+    vec2 ordered[4];
+    double span[4], clear_span = 0;
     c->curve_span = 0;
     c->near_frame = 0;
-    {
-        vec2 ordered[4];
-        double clear_span = 0;
-        memcpy(ordered, q->curved, sizeof ordered);
-        wind_positive(ordered);
-        for (int k = 0; k < 4; k++) {
-            c->corner_out[k] = !inside_frame(rview, q->finer[k]) || !inside_frame(rview, ordered[k]);
-            c->near_frame |= c->corner_out[k];
-        }
-        for (int k = 0; k < 4; k++) {
-            double span = vec_length(ordered[k].x - q->finer[k].x, ordered[k].y - q->finer[k].y);
-            if (span > c->curve_span) c->curve_span = span;
-            if (span > clear_span && !c->corner_out[k] && !c->corner_out[(k + 1) & 3] && !c->corner_out[(k + 3) & 3]) clear_span = span;
-        }
-        /* A side cut by the frame has no samples at its true end, so its curve is extrapolated. Believe it
-         * only if a corner whose two sides both lie inside the frame shows the bow too. */
-        if (clear_span >= NAPA_CURVED_TAG_MIN) c->near_frame = 0;
-        /* A lens bows every side; one side bowing alone, by a large part of a cell, is a poor curve fit. */
-        if (c->curve_span >= NAPA_CURVED_TAG_MIN) {
-            double span[4], top = 0;
-            int moved_corners = 0;
-            for (int k = 0; k < 4; k++) {
-                span[k] = vec_length(ordered[k].x - q->finer[k].x, ordered[k].y - q->finer[k].y);
-                if (span[k] > top) top = span[k];
-            }
-            for (int k = 0; k < 4; k++) moved_corners += span[k] >= NAPA_BOW_MIN_SHARE * top;
-            if (moved_corners < 3 && top > NAPA_BOW_LOPSIDED_CELLS * q->cell) c->curve_span = 0;
-        }
+    memcpy(ordered, q->curved, sizeof ordered);
+    wind_positive(ordered);
+    for (int k = 0; k < 4; k++) {
+        c->corner_out[k] = !inside_frame(rview, q->finer[k]) || !inside_frame(rview, ordered[k]);
+        c->near_frame |= c->corner_out[k];
+    }
+    for (int k = 0; k < 4; k++) {
+        span[k] = vec_length(ordered[k].x - q->finer[k].x, ordered[k].y - q->finer[k].y);
+        if (span[k] > c->curve_span) c->curve_span = span[k];
+        if (span[k] > clear_span && !c->corner_out[k] && !c->corner_out[(k + 1) & 3] && !c->corner_out[(k + 3) & 3]) clear_span = span[k];
+    }
+    /* A side cut by the frame has no samples at its true end, so its curve is extrapolated. Believe it
+     * only if a corner whose two sides both lie inside the frame shows the bow too. */
+    if (clear_span >= NAPA_CURVED_TAG_MIN) c->near_frame = 0;
+    /* A lens bows every side; one side bowing alone, by a large part of a cell, is a poor curve fit. */
+    if (c->curve_span >= NAPA_CURVED_TAG_MIN) {
+        int moved_corners = 0;
+        for (int k = 0; k < 4; k++) moved_corners += span[k] >= NAPA_BOW_MIN_SHARE * c->curve_span;
+        if (moved_corners < 3 && c->curve_span > NAPA_BOW_LOPSIDED_CELLS * q->cell) c->curve_span = 0;
     }
     if (q->cut) c->near_frame = 1; /* cut sides were measured from their inner edges */
     if (c->near_frame) c->curve_span = 0;
     if (!q->cut && q->lens_ok) {
-        napa_detection proposal;
         double lens_bias = c->measured_bias;
         if (lens_bias == 0 && q->final_lv.white < NAPA_CLIP_WHITE && c->bias_estimate >= NAPA_LOCAL_BIAS_MIN && c->bias_estimate < NAPA_MAX_BORDER_BIAS) lens_bias = c->bias_estimate;
         wind_positive(q->lens_quad);
         if (lens_bias != 0) grow_quad(q->lens_quad, lens_bias, q->lens_quad);
-        if (decode_quad(det, rview, q->lens_quad, policy->decode_params, 0, &proposal, NULL, NULL, NULL) &&
-            same_tag_no_worse(&q->d, &proposal) && redecode_within_limits(det, policy, proposal.hamming)) {
-            q->d = proposal;
+        if (redecode_no_worse(det, rview, policy, q->lens_quad, 1, &q->d))
             c->near_frame = 1, c->curve_span = 0; /* no later step should move these corners */
-        }
     }
     /* The final profile points precede these corrections, so keep any later geometry winner. */
     if (!q->cut && !c->corrected_border && !c->accepted_clip && !q->accepted_blur) {
@@ -13005,100 +13006,87 @@ static void select_curve_geometry(napa_detector *det, const image_view *rview, c
         for (int k = 0; k < 4; k++)
             curve_move += fabs(q->curved[k].x - q->finer[k].x) + fabs(q->curved[k].y - q->finer[k].y);
         if (curve_move > NAPA_MOVED_PX && !c->near_frame) {
-            napa_detection proposal;
             if (c->edge_shift != 0) grow_quad(q->curved, c->edge_shift, q->curved);
-            if (decode_quad(det, rview, q->curved, policy->decode_params, 0, &proposal, NULL, NULL, NULL) &&
-                same_tag_no_worse(&q->d, &proposal) && redecode_within_limits(det, policy, proposal.hamming))
-                q->d = proposal;
+            redecode_no_worse(det, rview, policy, q->curved, 1, &q->d);
         }
     }
 }
 
 static int polish_decoded_corners(napa_detector *det, const image_view *rview, const decode_policy *policy,
                                     refined_quad *q, border_correction *c) {
+    if (q->cut) return 0;
     const int W = det->fam.width;
-    if (!q->cut) {
-        vec2 local[4];
-        double mx = 0, my = 0, side = 0;
-        for (int k = 0; k < 4; k++) {
-            local[k].x = q->d.corners[2 * k], local[k].y = q->d.corners[2 * k + 1];
-            mx += 0.25 * local[k].x, my += 0.25 * local[k].y;
-        }
-        for (int k = 0; k < 4; k++)
-            side += 0.25 * vec_length(local[(k + 1) & 3].x - local[k].x, local[(k + 1) & 3].y - local[k].y);
-        const double one_cell = side / W;
-        int moved = 0;
-        vec2 start[4];
-        memcpy(start, local, sizeof start);
-        /* Sides that disagree about the border's width set aside the correction for the whole tag, as on a
-         * bowed one. A large narrowing still says how far the half level sits from the edge; widening is blur. */
-        /* How much each reason to refit applies, from 0 to 1, so a tag near a limit moves part of the way. */
-        double straight_weight = 0;
-        if (c->whole_share < 1 && q->final_lv.white < NAPA_CLIP_WHITE && c->bias_estimate < NAPA_MAX_BORDER_BIAS) {
-            /* An actual narrow border can make the unshifted edges look wrong if the rejected bias
-             * is added back here. Carry the payload's evidence into the local refit too. */
-            straight_weight = c->payload_agreement * (1 - c->whole_share) * fade(c->bias_estimate, NAPA_LOCAL_BIAS_MIN - NAPA_FADE_BIAS, NAPA_LOCAL_BIAS_MIN + NAPA_FADE_BIAS) * fade(NAPA_MAX_BORDER_BIAS - c->bias_estimate, 0, 0.2) *
-                              (1 - fade(q->side_widths_seen[0], NAPA_LOCAL_MAX_WIDTH_RATIO - NAPA_FADE_WIDTH_RATIO, NAPA_LOCAL_MAX_WIDTH_RATIO + NAPA_FADE_WIDTH_RATIO));
-            if (straight_weight > 0 && c->measured_bias == 0) c->measured_bias = c->bias_estimate;
-        }
-        const double bowed_weight = c->near_frame || c->curve_span > NAPA_LOCAL_MAX_BOW ? 0 : fade(c->curve_span, NAPA_CURVED_TAG_MIN - NAPA_FADE_BOW, NAPA_CURVED_TAG_MIN + NAPA_FADE_BOW);
-        /* Straight tags whose whole-tag correction stood are already right. */
-        const int refittable = !c->near_frame && (bowed_weight > 0 || straight_weight > 0);
-        for (int k = 0; k < 4; k++) {
-            vec2 fitted;
-            corner_sides sides;
-            /* corner_out follows q->finer's order and start the decoded order; they differ when the decode rotated. */
-            if (c->corner_out[k]) continue;
-            if (refittable && measure_corner_sides(start, k, one_cell, &sides)) {
-                double weight = bowed_weight;
-                if (weight < 1 && straight_weight > 0) {
-                    const double disagree = straight_weight * fade(corner_sides_offset(rview, start[k], &sides, one_cell, c->measured_bias), NAPA_LOCAL_EDGE_DISAGREE - NAPA_FADE_EDGE, NAPA_LOCAL_EDGE_DISAGREE + NAPA_FADE_EDGE);
-                    if (disagree > weight) weight = disagree;
-                }
-                if (weight > 0 && refit_corner(rview, start[k], &sides, one_cell, c->measured_bias, q->edge_w, &fitted)) {
-                    const double dx = fitted.x - start[k].x, dy = fitted.y - start[k].y;
-                    /* A small local move can still correct a bowed edge; fade it as bow confidence falls. */
-                    const double move_weight = fade(vec_length(dx, dy), NAPA_LOCAL_MIN_MOVE - NAPA_FADE_MOVE, NAPA_LOCAL_MIN_MOVE + NAPA_FADE_MOVE);
-                    weight *= bowed_weight + (1 - bowed_weight) * move_weight;
-                    if (weight > 0) local[k].x = start[k].x + weight * dx, local[k].y = start[k].y + weight * dy, moved = 1;
-                    continue;
-                }
-                if (weight > 0 && bowed_weight < 1) continue;
-            }
-            if (c->curve_span < NAPA_CURVED_TAG_MIN) continue;
-            double px = q->d.corners[2 * k], py = q->d.corners[2 * k + 1], norm = vec_length(px - mx, py - my);
-            double ux = (px - mx) / norm, uy = (py - my) / norm;
-            vec2 prev = local[(k + 3) & 3], next = local[(k + 1) & 3];
-            double ax = next.x - px, ay = next.y - py, bx = prev.x - px, by = prev.y - py;
-            double al = vec_length(ax, ay), bl = vec_length(bx, by);
-            ax /= al, ay /= al, bx /= bl, by /= bl;
-            double white = sample_bilinear(rview, px + 0.2 * one_cell * ux - one_cell * ax, py + 0.2 * one_cell * uy - one_cell * ay);
-            double white2 = sample_bilinear(rview, px + 0.2 * one_cell * ux - one_cell * bx, py + 0.2 * one_cell * uy - one_cell * by);
-            if (white2 > white) white = white2;
-            double inside = sample_bilinear(rview, px - one_cell * ux, py - one_cell * uy);
-            if (sample_bilinear(rview, px + one_cell * ux, py + one_cell * uy) >= 0.5 * (inside + white)) continue;
-            double nx = px, ny = py;
-            if (refine_x_corner(rview, &nx, &ny) && vec_length(nx - px, ny - py) < 3.0) local[k].x = nx, local[k].y = ny, moved = 1;
-        }
-        napa_detection polished;
-        if (moved && q->edge_w <= NAPA_POLISH_MAX_EDGE_CELLS * one_cell &&
-            decode_quad(det, rview, local, policy->decode_params, 0, &polished, NULL, NULL, NULL) &&
-            same_tag_no_worse(&q->d, &polished)) q->d = polished;
+    vec2 local[4];
+    double mx = 0, my = 0, side = 0;
+    for (int k = 0; k < 4; k++) {
+        local[k].x = q->d.corners[2 * k], local[k].y = q->d.corners[2 * k + 1];
+        mx += 0.25 * local[k].x, my += 0.25 * local[k].y;
     }
-    if (!q->cut) {
-        tone_measure tone;
-        int measured = tone_measure_tag(det, rview, &q->d, det->align_corners ? q->side_widths_seen[1] : q->edge_w, det->align_corners, &tone);
-        if (measured < 0) return -2;
-        if (measured) {
-            vec2 sized[4], aligned[4];
-            napa_detection redone;
-            if (tone_corrected_quad(&q->d, &tone, sized) &&
-                decode_quad(det, rview, sized, policy->decode_params, 0, &redone, NULL, NULL, NULL) &&
-                same_tag_no_worse(&q->d, &redone)) q->d = redone;
-            if (det->align_corners && tone_aligned_quad(rview, &q->d, &tone, aligned) &&
-                decode_quad(det, rview, aligned, policy->decode_params, 0, &redone, NULL, NULL, NULL) &&
-                same_tag_no_worse(&q->d, &redone)) q->d = redone;
+    for (int k = 0; k < 4; k++)
+        side += 0.25 * vec_length(local[(k + 1) & 3].x - local[k].x, local[(k + 1) & 3].y - local[k].y);
+    const double one_cell = side / W;
+    int moved = 0;
+    vec2 start[4];
+    memcpy(start, local, sizeof start);
+    /* Sides that disagree about the border's width set aside the correction for the whole tag, as on a
+     * bowed one. A large narrowing still says how far the half level sits from the edge; widening is blur. */
+    /* How much each reason to refit applies, from 0 to 1, so a tag near a limit moves part of the way. */
+    double straight_weight = 0;
+    if (c->whole_share < 1 && q->final_lv.white < NAPA_CLIP_WHITE && c->bias_estimate < NAPA_MAX_BORDER_BIAS) {
+        /* An actual narrow border can make the unshifted edges look wrong if the rejected bias
+         * is added back here. Carry the payload's evidence into the local refit too. */
+        straight_weight = c->payload_agreement * (1 - c->whole_share) * fade(c->bias_estimate, NAPA_LOCAL_BIAS_MIN - NAPA_FADE_BIAS, NAPA_LOCAL_BIAS_MIN + NAPA_FADE_BIAS) * fade(NAPA_MAX_BORDER_BIAS - c->bias_estimate, 0, 0.2) *
+                          (1 - fade(q->side_widths_seen[0], NAPA_LOCAL_MAX_WIDTH_RATIO - NAPA_FADE_WIDTH_RATIO, NAPA_LOCAL_MAX_WIDTH_RATIO + NAPA_FADE_WIDTH_RATIO));
+        if (straight_weight > 0 && c->measured_bias == 0) c->measured_bias = c->bias_estimate;
+    }
+    const double bowed_weight = c->near_frame || c->curve_span > NAPA_LOCAL_MAX_BOW ? 0 : fade(c->curve_span, NAPA_CURVED_TAG_MIN - NAPA_FADE_BOW, NAPA_CURVED_TAG_MIN + NAPA_FADE_BOW);
+    /* Straight tags whose whole-tag correction stood are already right. */
+    const int refittable = !c->near_frame && (bowed_weight > 0 || straight_weight > 0);
+    for (int k = 0; k < 4; k++) {
+        vec2 fitted;
+        corner_sides sides;
+        /* corner_out follows q->finer's order and start the decoded order; they differ when the decode rotated. */
+        if (c->corner_out[k]) continue;
+        if (refittable && measure_corner_sides(start, k, one_cell, &sides)) {
+            double weight = bowed_weight;
+            if (weight < 1 && straight_weight > 0) {
+                const double disagree = straight_weight * fade(corner_sides_offset(rview, start[k], &sides, one_cell, c->measured_bias), NAPA_LOCAL_EDGE_DISAGREE - NAPA_FADE_EDGE, NAPA_LOCAL_EDGE_DISAGREE + NAPA_FADE_EDGE);
+                if (disagree > weight) weight = disagree;
+            }
+            if (weight > 0 && refit_corner(rview, start[k], &sides, one_cell, c->measured_bias, q->edge_w, &fitted)) {
+                const double dx = fitted.x - start[k].x, dy = fitted.y - start[k].y;
+                /* A small local move can still correct a bowed edge; fade it as bow confidence falls. */
+                const double move_weight = fade(vec_length(dx, dy), NAPA_LOCAL_MIN_MOVE - NAPA_FADE_MOVE, NAPA_LOCAL_MIN_MOVE + NAPA_FADE_MOVE);
+                weight *= bowed_weight + (1 - bowed_weight) * move_weight;
+                if (weight > 0) local[k].x = start[k].x + weight * dx, local[k].y = start[k].y + weight * dy, moved = 1;
+                continue;
+            }
+            if (weight > 0 && bowed_weight < 1) continue;
         }
+        if (c->curve_span < NAPA_CURVED_TAG_MIN) continue;
+        double px = q->d.corners[2 * k], py = q->d.corners[2 * k + 1], norm = vec_length(px - mx, py - my);
+        double ux = (px - mx) / norm, uy = (py - my) / norm;
+        vec2 prev = local[(k + 3) & 3], next = local[(k + 1) & 3];
+        double ax = next.x - px, ay = next.y - py, bx = prev.x - px, by = prev.y - py;
+        double al = vec_length(ax, ay), bl = vec_length(bx, by);
+        ax /= al, ay /= al, bx /= bl, by /= bl;
+        double white = sample_bilinear(rview, px + 0.2 * one_cell * ux - one_cell * ax, py + 0.2 * one_cell * uy - one_cell * ay);
+        double white2 = sample_bilinear(rview, px + 0.2 * one_cell * ux - one_cell * bx, py + 0.2 * one_cell * uy - one_cell * by);
+        if (white2 > white) white = white2;
+        double inside = sample_bilinear(rview, px - one_cell * ux, py - one_cell * uy);
+        if (sample_bilinear(rview, px + one_cell * ux, py + one_cell * uy) >= 0.5 * (inside + white)) continue;
+        double nx = px, ny = py;
+        if (refine_x_corner(rview, &nx, &ny) && vec_length(nx - px, ny - py) < 3.0) local[k].x = nx, local[k].y = ny, moved = 1;
+    }
+    if (moved && q->edge_w <= NAPA_POLISH_MAX_EDGE_CELLS * one_cell) redecode_no_worse(det, rview, policy, local, 0, &q->d);
+    tone_measure tone;
+    int measured = tone_measure_tag(det, rview, &q->d, det->align_corners ? q->side_widths_seen[1] : q->edge_w, det->align_corners, &tone);
+    if (measured < 0) return -2;
+    if (measured) {
+        vec2 sized[4], aligned[4];
+        if (tone_corrected_quad(&q->d, &tone, sized)) redecode_no_worse(det, rview, policy, sized, 0, &q->d);
+        if (det->align_corners && tone_aligned_quad(rview, &q->d, &tone, aligned))
+            redecode_no_worse(det, rview, policy, aligned, 0, &q->d);
     }
     return 0;
 }
@@ -13163,21 +13151,25 @@ static NAPA_FORCE_INLINE sample_support pick_sample_support(const napa_detector 
     return support;
 }
 
+/* A quad's mean cell size in px, for a tag W cells across. */
+static double mean_cell_px(const vec2 q[4], int W) {
+    double cell = 0;
+    for (int k = 0; k < 4; k++) {
+        double ex = q[(k + 1) & 3].x - q[k].x, ey = q[(k + 1) & 3].y - q[k].y;
+        cell += sqrt(ex * ex + ey * ey) / (4.0 * W);
+    }
+    return cell;
+}
+
 /* Run the coarse-to-fine side refinement and confirming decode on one image view (either the raw frame or a
  * tone-linearized patch) without mutating the caller's fit. */
 static void refine_view_attempt(napa_detector *det, const image_view *rview, const decode_policy *policy,
                                 const candidate_fit *fit_in, refine_attempt *att) {
-    const int W = det->fam.width;
     const double cells = det->fam.cells;
     att->fit = *fit_in;
     att->q.edge_w = att->fit.edge_w;
     att->q.lv = att->fit.lv;
-    att->q.cell = 0;
-    for (int k = 0; k < 4; k++) {
-        double ex = att->fit.fine[(k + 1) & 3].x - att->fit.fine[k].x;
-        double ey = att->fit.fine[(k + 1) & 3].y - att->fit.fine[k].y;
-        att->q.cell += sqrt(ex * ex + ey * ey) / (4.0 * W);
-    }
+    att->q.cell = mean_cell_px(att->fit.fine, det->fam.width);
     /* Coarse-to-fine: shrink the symmetric window to the previous pass's resolution, but
      * never below the measured edge width, so the whole ramp stays inside it. */
     int ok = 1;
@@ -13907,9 +13899,13 @@ static int native_compact_corners(const image_view *view, const vec2 prior[4], i
     return 1;
 }
 
+static void set_corners(napa_detection *d, const vec2 q[4]) {
+    for (int k = 0; k < 4; k++) d->corners[2 * k] = q[k].x, d->corners[2 * k + 1] = q[k].y;
+}
+
 static refinement_result refine_decoded_candidate(napa_detector *det, const image_view *view, const decode_policy *policy,
                                     candidate_fit *fit, napa_detection *result, image_view *result_view) {
-    const int W = det->fam.width, width = view->w, height = view->h, stride = view->stride;
+    const int width = view->w, height = view->h, stride = view->stride;
     const uint8_t *img = view->p;
     vec2 measured_rim[4];
     const rim_use rim = eight_cell(&det->fam) && compact_search(policy->params) &&
@@ -13943,10 +13939,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
             decode_quad(det, view, reading, policy->decode_params, 0, result, NULL, NULL, NULL) &&
             result->id == fit->early.id && result->hamming == 0 &&
             result->corners[0] == reading[0].x && result->corners[1] == reading[0].y) {
-            for (int k = 0; k < 4; k++) {
-                result->corners[2 * k] = q[k].x;
-                result->corners[2 * k + 1] = q[k].y;
-            }
+            set_corners(result, q);
             *result_view = *view;
             return REFINE_ACCEPTED;
         }
@@ -13966,11 +13959,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     /* With a camera gamma set, refine on a tone-linearized copy of the tag's own rectangle: blur is linear in light,
      * so edges there sit where the fits expect. A tag too dark to clear the contrast floor in linear terms stays raw. */
     if (det->has_camera_gamma && linear_contrast_enough(det, &fit->lv, policy->params)) {
-        double cell = 0;
-        for (int k = 0; k < 4; k++) {
-            double ex = fit->fine[(k + 1) & 3].x - fit->fine[k].x, ey = fit->fine[(k + 1) & 3].y - fit->fine[k].y;
-            cell += sqrt(ex * ex + ey * ey) / (4.0 * W);
-        }
+        const double cell = mean_cell_px(fit->fine, det->fam.width);
         double x0 = fit->fine[0].x, x1 = fit->fine[0].x, y0 = fit->fine[0].y, y1 = fit->fine[0].y;
         for (int k = 1; k < 4; k++) {
             if (fit->fine[k].x < x0) x0 = fit->fine[k].x;
@@ -14001,36 +13990,24 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
         }
     }
     if (try_linear) {
-        refine_attempt lin_att;
-        refine_view_attempt(det, &lin_view, policy, fit, &lin_att);
-        /* Accept linearized directly unless it failed or (for undersized tags) needed a 1-bit correction, in which
-         * case also check whether the raw frame decodes exact (0 bits) before keeping the linearized 1-bit decode. */
-        if (lin_att.status == REFINE_ACCEPTED && !(policy->bit_limit == 1 && lin_att.q.d.hamming > 0)) {
-            chosen = lin_att;
-            rview = &lin_view;
-        } else {
+        refine_view_attempt(det, &lin_view, policy, fit, &chosen);
+        rview = &lin_view;
+        /* Keep the linearized read unless it failed or an undersized tag needed a corrected bit: then the raw frame
+         * is refined too, and its read is kept if it is the only one or is exact. */
+        if (chosen.status != REFINE_ACCEPTED || (policy->bit_limit == 1 && chosen.q.d.hamming > 0)) {
             refine_attempt raw_att;
             refine_view_attempt(det, view, policy, fit, &raw_att);
-            if (raw_att.status == REFINE_ACCEPTED &&
-                (lin_att.status != REFINE_ACCEPTED || raw_att.q.d.hamming == 0)) {
-                chosen = raw_att;
-                rview = view;
-            } else if (lin_att.status == REFINE_ACCEPTED) {
-                chosen = lin_att;
-                rview = &lin_view;
-            } else {
+            if (raw_att.status == REFINE_ACCEPTED && (chosen.status != REFINE_ACCEPTED || raw_att.q.d.hamming == 0))
+                chosen = raw_att, rview = view;
+            else if (chosen.status != REFINE_ACCEPTED)
                 return raw_att.status;
-            }
         }
     } else {
         refine_view_attempt(det, view, policy, fit, &chosen);
         if (chosen.status != REFINE_ACCEPTED) return chosen.status;
-        rview = view;
     }
     refined_quad q = chosen.q;
     *fit = chosen.fit;
-    const vec2 second = chosen.second;
-    const uint64_t code = chosen.code;
     /* Once an undersized tag decodes exact (0 corrected bits), tighten its policy back to exact so downstream
      * repairs cannot drift to a 1-bit match (including on an ID that differed from the first fit). */
     if (policy->bit_limit == 1 && q.d.hamming == 0) {
@@ -14040,12 +14017,12 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     /* A side on the frame edge stands in for a cut-off one: measure where its corners really are. Decoding
      * may have reversed the winding (swapped corners 1 and 3), which reverses the side order. */
     q.cut = fit->frame_sides;
-    if (q.cut && (q.finer[1].x != second.x || q.finer[1].y != second.y))
+    if (q.cut && (q.finer[1].x != chosen.second.x || q.finer[1].y != chosen.second.y))
         q.cut = (q.cut & 1) << 3 | (q.cut & 2) << 1 | (q.cut & 4) >> 1 | (q.cut & 8) >> 3;
     if (q.cut) {
         vec2 extended[4];
         napa_detection d1;
-        if (!extend_cut_sides(&det->fam, rview, q.finer, q.cut, code, q.final_lv.black, q.final_lv.white, extended) ||
+        if (!extend_cut_sides(&det->fam, rview, q.finer, q.cut, chosen.code, q.final_lv.black, q.final_lv.white, extended) ||
             !decode_quad(det, rview, extended, policy->decode_params, 0, &d1, NULL, NULL, NULL) ||
             !within_bit_limit(policy, d1.hamming) || d1.id != q.d.id) {
             return REFINE_CUT_FAILED;
@@ -14065,8 +14042,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     if (!q.cut && (compact_search(policy->params) || q.cell < NAPA_SMALL_CELL_PX) && eight_cell(&det->fam)) {
         vec2 prior[4], sample[4], measured[4];
         for (int k = 0; k < 4; k++) prior[k] = (vec2){result->corners[2*k], result->corners[2*k+1]};
-        int oblique = 0;
-        int outside = 0;
+        int oblique = 0, outside = 0;
         for (int k = 0; k < 4; k++) outside += !sample_is_observed(rview, prior[k].x, prior[k].y);
         /* When the border is narrower than two pixels, an axis-aligned rim's
          * outer pixel row still gives uniform coverage. In small-tag mode use
@@ -14088,12 +14064,8 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
         const int native = !raster && compact && !oblique && !outside && !bent && linear_light &&
             native_compact_corners(rview, prior, q.d.hamming > 0, policy->params->min_contrast, measured);
         if (raster || native || (compact_search(policy->params) && ((compact && oblique) || clipped_compact) &&
-            measured_tiny_rim(rview, prior, measured, 1))) {
-            for (int k = 0; k < 4; k++) {
-                result->corners[2*k] = measured[k].x;
-                result->corners[2*k+1] = measured[k].y;
-            }
-        }
+            measured_tiny_rim(rview, prior, measured, 1)))
+            set_corners(result, measured);
     }
     /* The ordinary read can confirm the preliminary ID on its own geometry.
      * Report the crossing fit in the orientation of the confirmed word. */
@@ -14119,7 +14091,7 @@ typedef struct pass_config {
     const uint8_t *pimg;
     int pw, ph, pstride, base, lo, hi, split, watch, shadow, shaped;
     double sx, sy, offx, offy, smax;
-    first_fit_memo *fits; /* NULL unless detect_ordinary records or replays initial fits */
+    first_fit_memo *fits; /* NULL unless napa_detect records or replays initial fits */
 } pass_config;
 
 /* Counts and restart state persist while each level's scratch is reused. */
@@ -14144,7 +14116,6 @@ typedef struct {
     const uint8_t *gray;
     int prev_lw, floor_stride, contrast;
     int boxed; /* some level so far was replaced by box averages, so every later one samples them */
-    int prev_s; /* the previous level's stride */
 } level_sampling;
 
 typedef struct {
@@ -14157,15 +14128,11 @@ typedef struct {
 
 static int sample_threshold_level(napa_detector *det, const pass_config *config, const pass_outputs *outputs,
                                   level_sampling *sampling, candidate_level *level, uint8_t *coarse) {
-    image_view view = config->view;
+    const image_view view = config->view;
     const napa_params *params = config->params;
     const uint8_t *pimg = config->pimg;
-    int pw = config->pw;
-    int ph = config->ph;
-    int pstride = config->pstride;
-    int base = config->base;
-    int split = config->split;
-    int shadow = config->shadow;
+    const int pw = config->pw, ph = config->ph, pstride = config->pstride;
+    const int base = config->base, split = config->split, shadow = config->shadow;
     int lazy_rows = 0, streamed = 0;
     gather_job rake = {det, pimg, pw, pstride, level->lw, level->lh, level->s, view.invert};
     det->rake_deferred = 0;
@@ -14193,16 +14160,16 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
         }
     } else {
         if (!coarse) coarse = det->level;
+        /* Each level doubles the previous level's stride. */
         for (int y = 0; y < level->lh; y++) {
-            const int step = level->s / sampling->prev_s; /* always 2 */
-            const uint8_t *src = sampling->gray + (size_t)(step * y) * sampling->prev_lw;
-            if (sampling->gray == det->level && step == 2) gather2(coarse + (size_t)y * level->lw, src, level->lw);
+            const uint8_t *src = sampling->gray + (size_t)(2 * y) * sampling->prev_lw;
+            if (sampling->gray == det->level) gather2(coarse + (size_t)y * level->lw, src, level->lw);
             /* Unlike owned scratch, an odd borrowed final row has no spare byte. */
-            else gather_row(coarse + (size_t)y * level->lw, src, level->lw, step, det->ssse3);
+            else gather_row(coarse + (size_t)y * level->lw, src, level->lw, 2, det->ssse3);
         }
         sampling->gray = coarse;
     }
-    sampling->prev_lw = level->lw, sampling->prev_s = level->s;
+    sampling->prev_lw = level->lw;
     if (level->s == base || (base == 1 && level->s == 2 && sampling->contrast > NAPA_NOISY_FLOOR)) {
         /* Do not blur stride-one proposals: a tiny border can be just one pixel wide. Its
          * higher floor suppresses raw noise; the next averaged level restores low contrast.
@@ -14307,8 +14274,7 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
     if (level->nruns >= 0 && det->level_extrema_out) saved->valid = 1;
     det->level_view = NULL; /* clear even on threshold allocation failure */
     det->level_extrema_out = NULL, det->level_extrema_in = NULL;
-    if (level->nruns < 0) return -2;
-    return 0;
+    return level->nruns < 0 ? -2 : 0;
 }
 
 #define NAPA_SWAP(T, a, b) do { T t_ = a; a = b; b = t_; } while (0)
@@ -14373,9 +14339,15 @@ static int box_covered(const napa_detector *det, const pass_config *config, cons
 }
 
 /* A pre-pass job over the level's first n candidates (det->cands), with the pass's geometry and settings. It only works
- * out rough quads, screens and first fits; callers turn on the rest. */
-static memo_job memo_job_for(napa_detector *det, const pass_config *config, const candidate_level *level, int n) {
+ * out rough quads, screens and first fits; callers turn on the rest. With known, it skips candidates the detections
+ * stored so far cover. */
+static memo_job memo_job_for(napa_detector *det, const pass_config *config, const candidate_level *level, int n,
+                             const pass_outputs *known) {
     memo_job j = {0};
+    if (known) {
+        j.known_out = known->out, j.known_centers = det->out_centers;
+        j.known_count = kept_found(known), j.coverage_start = level->covered_prefix;
+    }
     j.det = det, j.view = &config->view, j.params = config->params, j.config = config, j.fits = config->fits;
     j.s = level->s, j.base = config->base, j.lo = config->lo, j.last = level->last;
     j.shadow = config->shadow, j.shaped = config->shaped;
@@ -14419,7 +14391,7 @@ static void sample_next_level(next_level_job *job, int worker) {
         if (job->assembled && ncand > 0 && memo_reserve(det, ncand)) {
             order_largest_first(det, ncand); /* as process_level_candidates orders them */
             memo_job *c = &job->coarse;
-            *c = memo_job_for(det, config, level, ncand);
+            *c = memo_job_for(det, config, level, ncand, NULL);
             c->order = det->memo_order, c->fit_only = 1, c->ordinary_jobs = ncand;
             if (level->extremes_deferred) c->runs = det->runs;
             c->bits = det->level_bits, c->bit_stride = bit_row_words(level->lw);
@@ -14446,10 +14418,9 @@ static void decode_kept(void *ctx, int index, int worker) {
     cand_memo *m = &j->memo[ci];
     const component *comp = &j->cands[ci];
     const int bw = comp->maxx - comp->minx + 1, bh = comp->maxy - comp->miny + 1;
-    double best_area = m->area, perim_q = m->perimeter;
     vec2 rough[4];
     rough_corners(m->pick, j->s, j->sx, j->sy, j->offx, j->offy, rough);
-    decode_ahead(j, thread_detector(det, worker), m, comp, bw, bh, best_area, perim_q, rough);
+    decode_ahead(j, thread_detector(det, worker), m, comp, bw, bh, m->area, m->perimeter, rough);
 }
 
 /* The terminal level assembled early (sample_next_level): drop the candidates the previous level's detections cover,
@@ -14478,7 +14449,7 @@ static void keep_uncovered(napa_detector *det, const pass_config *config, const 
         nk = 0;
         for (int ci = 0; ci < n; ci++) if (det->memo[ci].fit > 0) list[nk++] = ci;
         kept_decode_job kj;
-        kj.job = memo_job_for(det, config, level, n);
+        kj.job = memo_job_for(det, config, level, n, NULL);
         kj.job.ahead = 1;
         kj.list = list;
         prepare_workers(det);
@@ -14522,11 +14493,7 @@ static int solid_word_box(const uint64_t *bits, int stride, int x, int y, int bw
 static int assemble_level_candidates(napa_detector *det, const pass_config *config, const pass_outputs *outputs,
                                      candidate_level *level) {
     level->contours_deferred = level->extremes_deferred = 0;
-    int base = config->base;
-    int lo = config->lo;
-    int hi = config->hi;
-    int split = config->split;
-    int shadow = config->shadow;
+    const int base = config->base, lo = config->lo, hi = config->hi, split = config->split, shadow = config->shadow;
     const int W = det->fam.width;
     const int s = level->s;
     /* Resolve runs into packed components, preserving root raster order. */
@@ -14829,8 +14796,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
     const napa_params *params = policy->params, *decode_params = policy->decode_params;
     const int W = det->fam.width;
     const double cells = det->fam.cells;
-    vec2 finer[4];
-    vec2 probe[4];
+    vec2 finer[4], probe[4];
     fit->lv.weak_small_border = 0; fit->lv.black = 255; fit->lv.white = 0; fit->lv.has_model = 0; fit->lv.model_pending = 0;
     memcpy(probe, fit->fine, sizeof probe);
     const int ordinary = ordinary_limit(det, decode_params);
@@ -15128,29 +15094,40 @@ static void memo_pieces(void *ctx, int index, int worker) {
     }
 }
 
+/* Whether det->dmemo holds n entries, growing it if needed. */
+static int reserve_dmemo(napa_detector *det, size_t n) {
+    if (n > det->dmemo_capacity) {
+        delayed_memo *p = (delayed_memo *)grown(det->dmemo, &det->dmemo_capacity, n, sizeof(delayed_memo));
+        if (p != NULL) det->dmemo = p;
+    }
+    return n <= det->dmemo_capacity;
+}
+
+/* Appends d to a list of extra detections (pieces or extended shapes) and its centre to theirs. */
+static int append_extra(napa_detection **list, size_t *capacity, vec2 **centers, size_t *center_capacity, int *count,
+                        const napa_detection *d) {
+    if ((size_t)*count == *capacity) {
+        size_t cap = *capacity ? 2 * *capacity : 64;
+        if (cap < *capacity) return 0;
+        napa_detection *p = (napa_detection *)grown(*list, capacity, cap, sizeof(napa_detection));
+        if (p == NULL) return 0;
+        *list = p;
+    }
+    if (!save_center(centers, center_capacity, *count, d)) return 0;
+    (*list)[(*count)++] = *d;
+    return 1;
+}
+
 static int process_level_candidates(napa_detector *det, const pass_config *config, pass_outputs *outputs,
                                     const candidate_level *level, next_level_job *next,
                                     int memo_ready) {
-    image_view view = config->view;
+    const image_view view = config->view;
     const napa_params *params = config->params;
-    int base = config->base;
-    int lo = config->lo;
-    int split = config->split;
-    int watch = config->watch;
-    int shadow = config->shadow;
-    int shaped = config->shaped;
-    double sx = config->sx;
-    double sy = config->sy;
-    double offx = config->offx;
-    double offy = config->offy;
+    const int base = config->base, lo = config->lo, shadow = config->shadow, shaped = config->shaped;
+    const double sx = config->sx, sy = config->sy, offx = config->offx, offy = config->offy;
     const double cells = det->fam.cells;
-    const int level_stride = level->s;
-    const int terminal_level = level->last;
-    const int redo = level->redo;
-    const int ncand = level->ncand;
-    const int npieces = level->npieces;
-    const int fine = level->fine;
-    const int covered_prefix = level->covered_prefix;
+    const int level_stride = level->s, terminal_level = level->last, redo = level->redo;
+    const int ncand = level->ncand, npieces = level->npieces, fine = level->fine, covered_prefix = level->covered_prefix;
     const int ordinary_count = ncand + npieces;
     /* With threads, work out every candidate's rough quad, screen and first fit in parallel first, and where it can,
      * its decode and refinement too; the loop below takes them in order as it would have computed them. */
@@ -15166,13 +15143,8 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         if (memo_reserve(det, ncand)) { /* always, when the extremes were deferred: assemble_level_candidates reserved it */
             int ahead = can_decode_ahead(det);
             if (ahead && view.lens) reset_lens_replays(det, 0);
-            if (ahead && pending > 0 && pending <= (size_t)INT32_MAX / 2) {
-                if (pending > det->dmemo_capacity) {
-                    delayed_memo *p = (delayed_memo *)grown(det->dmemo, &det->dmemo_capacity, pending, sizeof(delayed_memo));
-                    if (p != NULL) det->dmemo = p;
-                }
-                if (pending <= det->dmemo_capacity) det->dmemo_n = (int)pending;
-            }
+            if (ahead && pending > 0 && pending <= (size_t)INT32_MAX / 2 && reserve_dmemo(det, pending))
+                det->dmemo_n = (int)pending;
             /* A level of an ordinary pass with a next level works out the wholes it sets aside in its own pre-pass,
              * when every earlier level's were. */
             int wholes_now = 0, wholes_all = 0; /* wholes_all: none are left for the terminal level's pre-pass */
@@ -15190,19 +15162,13 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
                         det->whole_index[ci] = whole_set_aside(base, lo, level_stride, terminal_level, bw, bh) ? ready + count++ : -1;
                     }
                     const size_t total = (size_t)ready + (size_t)count;
-                    if (total > det->dmemo_capacity && total <= (size_t)INT32_MAX / 2) {
-                        delayed_memo *p = (delayed_memo *)grown(det->dmemo, &det->dmemo_capacity, total, sizeof(delayed_memo));
-                        if (p != NULL) det->dmemo = p;
-                    }
+                    if (total <= (size_t)INT32_MAX / 2) reserve_dmemo(det, total);
                     wholes_now = count > 0 && total <= det->dmemo_capacity;
                     wholes_all = count == 0 || wholes_now;
                 }
                 if (wholes_now) det->dmemo_ready = ready + count;
             }
-            memo_job job = memo_job_for(det, config, level, ncand);
-            job.known_out = outputs->out, job.known_centers = det->out_centers;
-            job.known_count = kept_found(outputs);
-            job.coverage_start = level->covered_prefix;
+            memo_job job = memo_job_for(det, config, level, ncand, outputs);
             if (ahead) {
                 prepare_workers(det);
                 /* Largest boxes first: the few candidates that go on to refine are among them, and a refinement
@@ -15252,11 +15218,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
     for (int ci = 0; ci < candidate_count; ci++) {
         if (ci == ncand && npieces >= PIECE_MIN && det->pool && memo_reserve(det, npieces)) {
             piece_memo_job job = {0};
-            job.prep = memo_job_for(det, config, level, npieces);
-            job.prep.known_out = outputs->out;
-            job.prep.known_centers = det->out_centers;
-            job.prep.known_count = kept_found(outputs);
-            job.prep.coverage_start = covered_prefix;
+            job.prep = memo_job_for(det, config, level, npieces, outputs);
             job.npieces = npieces, job.ncand = ncand, job.fine = fine;
             job.redo = redo, job.piece_found = prior_piece_count = outputs->piece_found;
             /* Small queues need enough ranges for all workers. Large queues save dispatch work. */
@@ -15277,13 +15239,8 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         if (!delayed && redo && (!piece || (k >= fine && det->pieces[k].work.candidate.fate != CANDIDATE_WAITING_FOR_NECKS))) continue;
         /* A redone terminal level was processed in full before the restart, saved outlines included. */
         if (delayed && redo) continue;
-        int t_minx, t_maxx, t_miny, t_maxy;
-        napa_params strict_border;
-        const napa_params *decode_params = params;
         vec2 rough[4];
         candidate_fit fit;
-        image_view lin_view = view;
-        const image_view *rview = &view;
         fit.frame_sides = 0;
         component *self = delayed ? &det->fine_wholes[pending_index].shape
                           : piece ? &det->pieces[k] : &det->cands[ci];
@@ -15291,7 +15248,6 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         const int undersized_whole = !piece && base > 1 &&
             (self->maxx - self->minx + 1 < lo || self->maxy - self->miny + 1 < lo);
         const int bit_limit = undersized_whole ? 0 : -1;
-        int extended_shape = 0;
         /* Wholes below the size band wait for the terminal level, where they are held to stricter decodes (an exact
          * payload, or one bit under small_tag_one_bit). */
         if (!delayed && !piece && whole_set_aside(base, lo, s, last, self->maxx - self->minx + 1, self->maxy - self->miny + 1)) {
@@ -15331,8 +15287,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
                 continue;
             }
         }
-        t_minx = self->minx, t_maxx = self->maxx, t_miny = self->miny, t_maxy = self->maxy;
-        int bw = t_maxx - t_minx + 1, bh = t_maxy - t_miny + 1;
+        const int bw = self->maxx - self->minx + 1, bh = self->maxy - self->miny + 1;
         /* Levels run fine to coarse; skip a blob whose centre a finer level already decoded. */
         double ccx = 0.5 * (self->minx + self->maxx) * s * sx + offx, ccy = 0.5 * (self->miny + self->maxy) * s * sy + offy;
         const double big_px = s * (bw * sx > bh * sy ? bw * sx : bh * sy);
@@ -15371,7 +15326,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         /* The axis-aligned box grows when a thin tag rotates. Sparse or slender whole
          * proposals use quad-relative fill and compactness; pieces use box-relative area. */
         int low_box_fill = !piece_ready && best_area < 0.3 * bw * bh;
-        extended_shape = !piece && whole_is_extended(base, s, last, undersized_whole, self, bw, bh, best_area);
+        const int extended_shape = !piece && whole_is_extended(base, s, last, undersized_whole, self, bw, bh, best_area);
         if ((piece && low_box_fill) || (extended_shape && extended_shape_rejected(self, pick, best_area, perim_q, compact_search(params) && eight_cell(&det->fam)))) {
             *candidate_fate = CANDIDATE_ROUGH_REJECTED;
             continue;
@@ -15382,7 +15337,9 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             if (covered_footprint(det->shape_out, det->shape_centers, outputs->shape_found,
                                   ccx, ccy, coverage_radius(big_px))) continue;
         }
-        decode_params = candidate_decode_params(det, params, extended_shape, undersized_whole, &strict_border);
+        napa_params strict_border;
+        const napa_params *decode_params = candidate_decode_params(det, params, extended_shape, undersized_whole,
+                                                                   &strict_border);
         int regrown = 0, fitted;
         if (dm && dm->stage >= 0) { /* decode_whole_ahead's */
             fitted = dm->stage, regrown = dm->regrown;
@@ -15441,8 +15398,6 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             continue;
         }
         napa_detection d = outcome->d;
-        lin_view = outcome->view;
-        rview = &lin_view;
         /* An undersized tag's limit as refine_decoded_candidate applied it: one bit under small_tag_one_bit. */
         const int limit = bit_limit == 0 && outcome->confirmed_one_bit ? 1 : bit_limit;
         if ((shadow && d.hamming != 0) || (limit >= 0 && d.hamming > limit)) continue;
@@ -15451,15 +15406,9 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
              * chance matches from random-payload grids), and keep them apart until the end. */
             *candidate_fate = extended_shape ? CANDIDATE_ROUGH_REJECTED : CANDIDATE_DECODED;
             if (d.hamming > det->fam.piece_hamming || already_found_footprint(det->piece_out, det->piece_centers, outputs->piece_found, &d)) continue;
-            if ((size_t)outputs->piece_found == det->piece_out_capacity) {
-                size_t cap = det->piece_out_capacity ? 2 * det->piece_out_capacity : 64;
-                napa_detection *p = (napa_detection *)grown(det->piece_out, &det->piece_out_capacity, cap, sizeof(napa_detection));
-                if (p == NULL) return -2;
-                det->piece_out = p;
-            }
-            if (!outputs->necks && !outputs->touching) outputs->touching = corners_touch(rview, &d, cells);
-            if (!save_center(&det->piece_centers, &det->piece_center_capacity, outputs->piece_found, &d)) return -2;
-            det->piece_out[outputs->piece_found++] = d;
+            if (!outputs->necks && !outputs->touching) outputs->touching = corners_touch(&outcome->view, &d, cells);
+            if (!append_extra(&det->piece_out, &det->piece_out_capacity, &det->piece_centers, &det->piece_center_capacity,
+                              &outputs->piece_found, &d)) return -2;
             continue;
         }
         if (already_found_footprint(outputs->out, det->out_centers, kept_found(outputs), &d)) {
@@ -15468,19 +15417,13 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         }
         if (extended_shape) {
             if (already_found_footprint(det->shape_out, det->shape_centers, outputs->shape_found, &d)) continue;
-            if ((size_t)outputs->shape_found == det->shape_out_capacity) {
-                size_t cap = det->shape_out_capacity ? 2 * det->shape_out_capacity : 64;
-                if (cap < det->shape_out_capacity) return -2;
-                napa_detection *p = (napa_detection *)grown(det->shape_out, &det->shape_out_capacity, cap, sizeof(napa_detection));
-                if (p == NULL) return -2;
-                det->shape_out = p;
-            }
-            if (!save_center(&det->shape_centers, &det->shape_center_capacity, outputs->shape_found, &d)) return -2;
-            det->shape_out[outputs->shape_found++] = d;
+            if (!append_extra(&det->shape_out, &det->shape_out_capacity, &det->shape_centers, &det->shape_center_capacity,
+                              &outputs->shape_found, &d)) return -2;
             continue;
         }
         *candidate_fate = CANDIDATE_DECODED;
-        if ((split || watch) && !outputs->necks && !outputs->touching) outputs->touching = corners_touch(rview, &d, cells);
+        if ((config->split || config->watch) && !outputs->necks && !outputs->touching)
+            outputs->touching = corners_touch(&outcome->view, &d, cells);
         if (outputs->found < outputs->max_out) {
             if (!save_center(&det->out_centers, &det->out_center_capacity, outputs->found, &d)) return -2;
             outputs->out[outputs->found] = d;
@@ -15512,18 +15455,16 @@ static int save_level_fates(napa_detector *det, pass_outputs *outputs, const can
 
 static int append_deferred_outputs(napa_detector *det, pass_outputs *outputs) {
     /* Append extended shapes after ordinary wholes and before optional pieces,
-     * keeping the unsplit detection prefix stable. */
-    for (int k = 0; k < outputs->shape_found && outputs->found < outputs->max_out; k++) {
-        if (!already_found_footprint(outputs->out, det->out_centers, outputs->found, &det->shape_out[k])) {
-            if (!save_center(&det->out_centers, &det->out_center_capacity, outputs->found, &det->shape_out[k])) return -2;
-            outputs->out[outputs->found++] = det->shape_out[k];
-        }
-    }
-    /* Pieces come last, so the other detections are unchanged by split_touching. */
-    for (int k = 0; k < outputs->piece_found && outputs->found < outputs->max_out; k++) {
-        if (!already_found_footprint(outputs->out, det->out_centers, outputs->found, &det->piece_out[k])) {
-            if (!save_center(&det->out_centers, &det->out_center_capacity, outputs->found, &det->piece_out[k])) return -2;
-            outputs->out[outputs->found++] = det->piece_out[k];
+     * keeping the unsplit detection prefix stable. Pieces come last, so the other detections are unchanged by
+     * split_touching. */
+    const napa_detection *lists[2] = {det->shape_out, det->piece_out};
+    const int counts[2] = {outputs->shape_found, outputs->piece_found};
+    for (int l = 0; l < 2; l++) {
+        for (int k = 0; k < counts[l] && outputs->found < outputs->max_out; k++) {
+            const napa_detection *d = &lists[l][k];
+            if (already_found_footprint(outputs->out, det->out_centers, outputs->found, d)) continue;
+            if (!save_center(&det->out_centers, &det->out_center_capacity, outputs->found, d)) return -2;
+            outputs->out[outputs->found++] = *d;
         }
     }
     return kept_found(outputs);
@@ -15558,8 +15499,15 @@ static int lens_guide_bounds(const uint8_t *img, int width, int height, int stri
     return 1;
 }
 
-/* Whether a level of lw x lh samples is the last: under NAPA_LAST samples across, for an 8-cell tag. */
-static int last_level(int lw, int lh, int W) { return lw < NAPA_LAST * W / 8 || lh < NAPA_LAST * W / 8; }
+/* The level sampling a pw x ph frame every s px. It is the last when under NAPA_LAST samples across, for an 8-cell
+ * tag, and redone when s is at most redone, a level a neck-splitting restart already processed. */
+static void level_at(candidate_level *level, int s, int pw, int ph, int W, int redone) {
+    level->s = s;
+    level->lw = (pw + s - 1) / s;
+    level->lh = (ph + s - 1) / s;
+    level->last = level->lw < NAPA_LAST * W / 8 || level->lh < NAPA_LAST * W / 8;
+    level->redo = s <= redone;
+}
 
 static int detect_pass(napa_detector *det, const uint8_t *img, int width, int height, int stride, const napa_params *params,
                 napa_detection *out, int max_out, int found, int shadow) {
@@ -15630,7 +15578,7 @@ static int detect_pass(napa_detector *det, const uint8_t *img, int width, int he
     const int overlap = det->pool != NULL && !split && !shadow;
 start:;
     outputs.fate_off = 0;
-    level_sampling sampling = {NULL, 0, base, params->min_contrast, 0, 0};
+    level_sampling sampling = {NULL, 0, base, params->min_contrast, 0};
     candidate_level ahead; /* the next level, once sampled alongside this one */
     int sampled_ahead = 0, assembled_ahead = 0, memo_ahead = 0; /* and assembled, and its pre-pass worked out */
     for (int s = base;; s *= 2) {
@@ -15638,11 +15586,7 @@ start:;
         if (sampled_ahead) {
             level = ahead, sampled_ahead = 0;
         } else {
-            level.s = s;
-            level.lw = (pw + s - 1) / s;
-            level.lh = (ph + s - 1) / s;
-            level.last = last_level(level.lw, level.lh, W);
-            level.redo = s <= outputs.redone;
+            level_at(&level, s, pw, ph, W, outputs.redone);
             if (sample_threshold_level(det, &config, &outputs, &sampling, &level, NULL) != 0) return -2;
         }
         int memo_ready = 0;
@@ -15651,17 +15595,9 @@ start:;
             keep_uncovered(det, &config, &outputs, &level, memo_ahead);
             memo_ready = memo_ahead, assembled_ahead = memo_ahead = 0;
         } else if (assemble_level_candidates(det, &config, &outputs, &level) != 0) return -2;
-        next_level_job next;
-        memset(&next, 0, sizeof next);
+        next_level_job next = {0};
         next.det = det, next.config = &config, next.outputs = &outputs, next.sampling = &sampling, next.level = &ahead;
-        if (overlap && !level.last) {
-            const int ns = s * 2;
-            ahead.s = ns;
-            ahead.lw = (pw + ns - 1) / ns;
-            ahead.lh = (ph + ns - 1) / ns;
-            ahead.last = last_level(ahead.lw, ahead.lh, W);
-            ahead.redo = ns <= outputs.redone;
-        }
+        if (overlap && !level.last) level_at(&ahead, s * 2, pw, ph, W, outputs.redone);
         if (process_level_candidates(det, &config, &outputs, &level,
                                      overlap && !level.last ? &next : NULL, memo_ready) != 0) return -2;
         if (next.done) {
@@ -15684,8 +15620,8 @@ start:;
 /* split_touching 2: frames where an ordinary pass finds tags touching dark shapes at their corners (AprilGrid boards,
  * tag mosaics) are detected again with split_touching, splitting necks from the start; other frames pay only the
  * corner checks on the tags they decode. */
-static int detect_ordinary(napa_detector *det, const uint8_t *img, int width, int height, int stride,
-                           const napa_params *params, napa_detection *out, int max_out) {
+int napa_detect(napa_detector *det, const uint8_t *img, int width, int height, int stride,
+                const napa_params *params, napa_detection *out, int max_out) {
     first_fit_memo *fits = &det->first_fits;
     fits->mode = fits->split_before && params->split_touching == 2 && det->fam.piece_hamming >= 0 ?
         FIRST_FIT_RECORD : FIRST_FIT_OFF;
@@ -15709,25 +15645,19 @@ static int detect_ordinary(napa_detector *det, const uint8_t *img, int width, in
     return n;
 }
 
-int napa_detect(napa_detector *det, const uint8_t *img, int width, int height, int stride,
-                const napa_params *params, napa_detection *out, int max_out) {
-    return detect_ordinary(det, img, width, height, stride, params, out, max_out);
-}
-
 /* Keep ordinary results first and untouched; recovery shares their coverage/duplicate checks.
  * Each pass resets its failed-quad cache: a failure under one threshold is not evidence for the other. */
 int napa_detect_shadows_configured(napa_detector *det, const uint8_t *img, int width, int height, int stride,
                         const napa_params *params, napa_detection *out, int max_out, int shadow_min_tag_px) {
-    if (params == NULL || (shadow_min_tag_px != 0 && (shadow_min_tag_px < params->min_tag_px ||
-                                                     shadow_min_tag_px < 8 || shadow_min_tag_px > NAPA_MAX_SIDE)))
+    if (det == NULL || params == NULL || (max_out > 0 && out == NULL) ||
+        (shadow_min_tag_px != 0 && (shadow_min_tag_px < params->min_tag_px ||
+                                    shadow_min_tag_px < 8 || shadow_min_tag_px > NAPA_MAX_SIDE)))
         return -1;
-    if (max_out > 0 && out == NULL) return -1;
-    if (det == NULL) return -1;
     /* Recovery reuses the ordinary pass's tile extrema at each step whose samples match (sample_threshold_level). */
     for (size_t i = 0; i < sizeof det->saved / sizeof det->saved[0]; i++) det->saved[i].valid = 0;
     det->extrema_ready = 0;
     det->extrema_wanted = det->fam.piece_hamming >= 0;
-    int n = detect_ordinary(det, img, width, height, stride, params, out, max_out);
+    int n = napa_detect(det, img, width, height, stride, params, out, max_out);
     /* A shaped ordinary pass sampled other positions than the recovery levels will: none of its extrema are reused. */
     det->extrema_ready = det->extrema_wanted && !det->tag_shape, det->extrema_wanted = 0;
     if (n < 0 || n == max_out || width < 16 || height < 16) return n;
@@ -16150,6 +16080,19 @@ static int same_rounded_quad(const soft_candidate *a, const soft_candidate *b) {
     return same;
 }
 
+/* The detection of code (one code in one rotation) on quad q, with the smaller of its cells' mean margins. */
+static void soft_detection(const family_layout *L, int code, const vec2 q[4], double white_margin, double black_margin,
+                           napa_detection *d) {
+    const int rot = L->rotations[code];
+    for (int k = 0; k < 4; k++) {
+        const vec2 c = q[(k - rot + 4) & 3];
+        d->corners[2 * k] = c.x, d->corners[2 * k + 1] = c.y;
+    }
+    d->id = L->ids[code];
+    d->hamming = NAPA_SOFT_DECODED;
+    d->decision_margin = (float)(white_margin < black_margin ? white_margin : black_margin);
+}
+
 static int soft_pass(napa_detector *det, const image_view *view, napa_detection *out, int n, int max_out) {
     if (det->soft_count == 0 || n >= max_out) return n;
     if (!soft_prepare(det)) return -2;
@@ -16161,10 +16104,7 @@ static int soft_pass(napa_detector *det, const image_view *view, napa_detection 
     size_t count = 0;
     for (size_t index = 0; index < det->soft_count; index++) {
         const soft_candidate *e = &det->soft_candidates[index];
-        if (index > 0) {
-            const soft_candidate *before = &det->soft_candidates[index - 1];
-            if (same_rounded_quad(e, before)) continue;
-        }
+        if (index > 0 && same_rounded_quad(e, e - 1)) continue;
         vec2 q[4];
         for (int k = 0; k < 4; k++) q[k].x = e->quad[2 * k], q[k].y = e->quad[2 * k + 1];
         const double side = mean_side(q);
@@ -16242,16 +16182,7 @@ static int soft_pass(napa_detector *det, const image_view *view, napa_detection 
                 else black_sum += threshold - v;
             }
         }
-        const double white_margin = white_sum / white_cells, black_margin = black_sum / (36 - white_cells);
-        const int rot = L->rotations[code];
-        napa_detection *d = &out[n++];
-        for (int k = 0; k < 4; k++) {
-            const vec2 c = q[(k - rot + 4) & 3];
-            d->corners[2 * k] = c.x, d->corners[2 * k + 1] = c.y;
-        }
-        d->id = L->ids[code];
-        d->hamming = NAPA_SOFT_DECODED;
-        d->decision_margin = (float)(white_margin < black_margin ? white_margin : black_margin);
+        soft_detection(L, code, q, white_sum / white_cells, black_sum / (36 - white_cells), &out[n++]);
     }
     free(accepted);
     return n;
@@ -16315,10 +16246,7 @@ static int blocked_pass(napa_detector *det, const image_view *view, const napa_p
     qsort(det->blocked_candidates, det->blocked_count, sizeof *det->blocked_candidates, compare_soft_rounded);
     for (size_t index = 0; index < det->blocked_count && n < max_out; index++) {
         const soft_candidate *e = &det->blocked_candidates[index];
-        if (index > 0) {
-            const soft_candidate *before = &det->blocked_candidates[index - 1];
-            if (same_rounded_quad(e, before)) continue;
-        }
+        if (index > 0 && same_rounded_quad(e, e - 1)) continue;
         vec2 q[4], fine[4], refined[4];
         double edge = 0;
         for (int k = 0; k < 4; k++) q[k].x = e->quad[2 * k], q[k].y = e->quad[2 * k + 1];
@@ -16353,16 +16281,8 @@ static int blocked_pass(napa_detector *det, const image_view *view, const napa_p
                 else black_sum += mid - v, black_cells++;
             }
         }
-        const double white_margin = white_cells ? white_sum / white_cells : 0, black_margin = black_cells ? black_sum / black_cells : 0;
-        const int rot = L->rotations[code];
-        napa_detection *d = &out[n++];
-        for (int k = 0; k < 4; k++) {
-            const vec2 c = refined[(k - rot + 4) & 3];
-            d->corners[2 * k] = c.x, d->corners[2 * k + 1] = c.y;
-        }
-        d->id = L->ids[code];
-        d->hamming = NAPA_SOFT_DECODED;
-        d->decision_margin = (float)(white_margin < black_margin ? white_margin : black_margin);
+        soft_detection(L, code, refined, white_cells ? white_sum / white_cells : 0,
+                       black_cells ? black_sum / black_cells : 0, &out[n++]);
     }
     return n;
 }
