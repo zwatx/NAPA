@@ -3299,31 +3299,54 @@ static NAPA_FORCE_INLINE int join_above(const label_context *ctx, int c, int par
     return parent;
 }
 
+/* A pair kept as single rows: row y's runs joined to the pair above's touchable runs (prank, or NULL), then row
+ * y + 1's to row y's, as single-row labelling joins them. Row y's edges go to tmask and tprefix, row y + 1's to mask
+ * and prefix; row y + 1's runs are the pair's touchable runs, to rank. */
+static NAPA_FORCE_INLINE int label_single_rows(const label_context *ctx, int lw, int lh, int factor, int y, int n,
+                                               const uint64_t *up, const uint64_t *top, const uint64_t *bot, int words,
+                                               const row_link *prank, row_link *rank, uint64_t *mask, int32_t *prefix,
+                                               uint64_t *tmask, int32_t *tprefix, uint64_t *junction, const int hw) {
+    napa_run *R = ctx->runs;
+    int32_t *P = ctx->parent;
+    const int start = n;
+    if (prank) boundary_windows(ctx, lw, lh, factor, up, top, words, y, junction);
+    index_edges(top, top, words, tmask, tprefix, hw);
+    n = runs_from_edges(tmask, lw, words, y, R, n);
+    for (int c = start; c < n; c++)
+        P[c] = prank ? join_above(ctx, c, c, &prank, junction) : c;
+    const int mid = n;
+    index_edges(bot, bot, words, mask, prefix, hw);
+    n = runs_from_edges(mask, lw, words, y + 1, R, n);
+    for (int b = mid; b < n; b++) {
+        label_indexed_run(ctx, lw, lh, factor, b, start, tmask, tprefix, 0, hw);
+        rank[b - mid] = (row_link){R[b].x0, R[b].x1, P[b]};
+    }
+    rank[n - mid] = (row_link){UINT16_MAX, UINT16_MAX, 0};
+    return n;
+}
+
 /* Label row pair y (has_bottom: whether row y + 1 is in it), whose dark bits are in ctx->level_bits, against
  * the pair above's touchable runs (prank is NULL when the rows are not adjacent). Runs are stored in
  * single-row labelling's order (see above): top-row runs first, then the rest. This pair's touchable runs go to
  * rank, left to right, and their
  * end sentinel follows the final run. The scratch rows hold the union's run flags and the fallback
- * single-row edges. ctx->scratch->row_bits holds the boundary windows. */
+ * single-row edges. ctx->scratch->row_bits holds the boundary windows. The POPCNT kernels use label_row_pair_x86. */
 static NAPA_FORCE_INLINE int label_row_pair(const label_context *ctx, int lw, int lh, int factor, int y, int has_bottom, int n,
                                             const row_link *prank, row_link *rank, uint64_t *mask, int32_t *prefix, uint64_t *scratch[3],
-                                            int32_t *tprefix, const int hw) {
+                                            int32_t *tprefix) {
     napa_run *R = ctx->runs;
     int32_t *P = ctx->parent;
-    const int words = (lw + 63) / 64, stride = words + 1, start = n;
+    const int words = (lw + 63) / 64, stride = words + 1;
     const uint64_t *top = ctx->level_bits + (size_t)y * stride, *bot = top + stride;
     const uint64_t *up = prank ? top - stride : NULL;
     uint64_t *junction = ctx->scratch->row_bits, *ft = scratch[0], *fb = scratch[1];
     uint16_t *edge = ctx->scratch->row_edges;
     int top_runs;
-    int ne = index_pair(ctx, lw, lh, factor, up, top, bot, has_bottom, words, y, edge, ft, fb, junction, &top_runs, hw);
+    int ne = index_pair(ctx, lw, lh, factor, up, top, bot, has_bottom, words, y, edge, ft, fb, junction, &top_runs, 0);
     if (ne >= 0) {
         /* Top-bearing runs precede bottom-only runs in raster order. The
          * carry at each union run's end already counted the top-bearing runs,
          * so both groups can go straight to their final slots. */
-#ifdef NAPA_SSSE3_DISPATCH
-        const row_link *above = prank;
-#endif
         int bottom_slot = n + top_runs;
         if (ne & 1) edge[ne++] = (uint16_t)lw;
         for (int k = 0; k < ne; k += 2) {
@@ -3332,44 +3355,14 @@ static NAPA_FORCE_INLINE int label_row_pair(const label_context *ctx, int lw, in
             const int bottom_bit = (int)((fb[end >> 6] >> (end & 63)) & 1);
             const int id = top_bit ? n++ : bottom_slot++;
             R[id] = (napa_run){(uint16_t)x0, (uint16_t)x1, (uint16_t)y, (uint16_t)(top_bit | bottom_bit << 1)};
-#ifdef NAPA_SSSE3_DISPATCH
-            /* In the POPCNT kernel, each two prior edges before x0 advance past
-             * exactly one run whose final contact window is left of x0. */
-            if (hw && top_bit && above) prank = above + (edges_before(scratch[2], tprefix, x0, hw) >> 1);
-#endif
             P[id] = top_bit && prank ? join_above(ctx, id, id, &prank, junction) : id;
             rank[k / 2] = (row_link){(uint16_t)x0, (uint16_t)x1, P[id]};
         }
-#ifdef NAPA_SSSE3_DISPATCH
-        /* Save the ranks of this pair's union for the next pair. The top-row
-         * fallback index is free between calls. */
-        if (hw) index_edges(top, has_bottom ? bot : top, words, scratch[2], tprefix, hw);
-#endif
         n = bottom_slot;
         rank[ne / 2] = (row_link){UINT16_MAX, UINT16_MAX, 0};
     } else {
-        uint64_t *tmask = scratch[2];
-        if (prank) boundary_windows(ctx, lw, lh, factor, up, top, words, y, junction);
-        index_edges(top, top, words, tmask, tprefix, hw);
-        n = runs_from_edges(tmask, lw, words, y, R, n);
-        for (int c = start; c < n; c++) {
-            P[c] = prank ? join_above(ctx, c, c, &prank, junction) : c;
-        }
-        const int mid = n;
-        index_edges(bot, bot, words, mask, prefix, hw);
-        n = runs_from_edges(mask, lw, words, y + 1, R, n);
-        for (int b = mid; b < n; b++) {
-            label_indexed_run(ctx, lw, lh, factor, b, start, tmask, tprefix, 0, hw);
-            rank[b - mid] = (row_link){R[b].x0, R[b].x1, P[b]};
-        }
-        rank[n - mid] = (row_link){UINT16_MAX, UINT16_MAX, 0};
-#ifdef NAPA_SSSE3_DISPATCH
-        /* Only the bottom row is reachable after a single-row fallback. */
-        if (hw) {
-            memcpy(scratch[2], mask, (size_t)words * sizeof *mask);
-            memcpy(tprefix, prefix, (size_t)words * sizeof *prefix);
-        }
-#endif
+        n = label_single_rows(ctx, lw, lh, factor, y, n, up, top, bot, words, prank, rank, mask, prefix, scratch[2],
+                              tprefix, junction, 0);
     }
     return n;
 }
@@ -3644,26 +3637,13 @@ __attribute__((target("popcnt"))) static NAPA_NOINLINE int label_row_pair_fallba
     const uint64_t *up, const uint64_t *top, const uint64_t *bot, int words,
     const row_link *prank, row_link *rank, uint64_t *mask, int32_t *prefix,
     uint64_t *tmask, int32_t *tprefix, uint64_t *junction) {
-    napa_run *R = ctx->runs;
-    int32_t *P = ctx->parent;
-    const int start = n;
-    if (prank) boundary_windows(ctx, lw, lh, factor, up, top, words, y, junction);
-    index_edges(top, top, words, tmask, tprefix, 1);
-    n = runs_from_edges(tmask, lw, words, y, R, n);
-    for (int c = start; c < n; c++)
-        P[c] = prank ? join_above(ctx, c, c, &prank, junction) : c;
-    const int mid = n;
-    index_edges(bot, bot, words, mask, prefix, 1);
-    n = runs_from_edges(mask, lw, words, y + 1, R, n);
-    for (int b = mid; b < n; b++) {
-        label_indexed_run(ctx, lw, lh, factor, b, start, tmask, tprefix, 0, 1);
-        rank[b - mid] = (row_link){R[b].x0, R[b].x1, P[b]};
-    }
-    rank[n - mid] = (row_link){UINT16_MAX, UINT16_MAX, 0};
-    return n;
+    return label_single_rows(ctx, lw, lh, factor, y, n, up, top, bot, words, prank, rank, mask, prefix, tmask, tprefix,
+                             junction, 1);
 }
 
-__attribute__((target("popcnt"))) static NAPA_NOINLINE int index_pair_x86_both(
+/* index_pair for a pair with both rows and a row above, also writing the union's edges to mask and prefix as
+ * index_edges does. Compiled for POPCNT, and for POPCNT with BMI2 (index_pair_x86_both_bmi2). */
+static NAPA_FORCE_INLINE int index_pair_both(
     const label_context *ctx, int lw, int lh, int factor, const uint64_t *up,
     const uint64_t *top, const uint64_t *bot, int words, int y,
     uint16_t *edges, uint64_t *ft, uint64_t *fb,
@@ -3753,97 +3733,12 @@ __attribute__((target("popcnt"))) static NAPA_NOINLINE int index_pair_x86_both(
     return count;
 }
 
-__attribute__((target("popcnt"))) static NAPA_NOINLINE int label_row_pair_x86(
-    const label_context *ctx, int lw, int lh, int factor, int y, int has_bottom, int n,
-    const row_link *prank, row_link *rank,
-    uint64_t *mask, int32_t *prefix,
-    const uint64_t *pmask, const int32_t *pprefix,
-    uint64_t *scratch[3], int32_t *tprefix) {
-    napa_run *R = ctx->runs;
-    int32_t *P = ctx->parent;
-    const int words = (lw + 63) / 64, stride = words + 1;
-    const uint64_t *top = ctx->level_bits + (size_t)y * stride, *bot = top + stride;
-    const uint64_t *up = prank ? top - stride : NULL;
-    uint64_t *junction = ctx->scratch->row_bits, *ft = scratch[0], *fb = scratch[1];
-    uint16_t *edge = ctx->scratch->row_edges;
-    int top_runs;
-    int ne;
-    if (has_bottom && up) {
-        ne = index_pair_x86_both(ctx, lw, lh, factor, up, top, bot, words, y, edge, ft, fb, junction, mask, prefix, &top_runs);
-    } else {
-        ne = index_pair(ctx, lw, lh, factor, up, top, bot, has_bottom, words, y, edge, ft, fb, junction, &top_runs, 1);
-        if (ne >= 0) index_edges(top, has_bottom ? bot : top, words, mask, prefix, 1);
-    }
-    if (ne < 0) {
-        return label_row_pair_fallback_x86(ctx, lw, lh, factor, y, n, up, top, bot, words,
-                                           prank, rank, mask, prefix, scratch[2], tprefix, junction);
-    }
-    const row_link *above = prank;
-    int bottom_slot = n + top_runs;
-    if (ne & 1) edge[ne++] = (uint16_t)lw;
-    const uint16_t y16 = (uint16_t)y;
-    const uint64_t y_high = (uint64_t)y16 << 32;
-    const uint64_t y_top_high = y_high | (UINT64_C(1) << 48);
-    if (!prank) {
-        for (int k = 0; k < ne; k += 2) {
-            uint32_t pair_e;
-            memcpy(&pair_e, edge + k, 4);
-            const uint32_t span = pair_e - 0x00010000u;
-            const int end = (int)(pair_e >> 16);
-            const int top_bit = (int)((ft[end >> 6] >> (end & 63)) & 1);
-            const int bottom_bit = (int)((fb[end >> 6] >> (end & 63)) & 1);
-            const int id = top_bit ? n++ : bottom_slot++;
-            const uint64_t r64 = (uint64_t)span | y_high | ((uint64_t)(top_bit | (bottom_bit << 1)) << 48);
-            const uint64_t lk64 = (uint64_t)span | ((uint64_t)(uint32_t)id << 32);
-            memcpy(&R[id], &r64, 8);
-            P[id] = id;
-            memcpy(&rank[k >> 1], &lk64, 8);
-        }
-    } else {
-        for (int k = 0; k < ne; k += 2) {
-            uint32_t pair_e;
-            memcpy(&pair_e, edge + k, 4);
-            const uint32_t span = pair_e - 0x00010000u;
-            const int x0 = (int)(pair_e & 0xffffu), end = (int)(pair_e >> 16);
-            const int top_bit = (int)((ft[end >> 6] >> (end & 63)) & 1);
-            const int bottom_bit = (int)((fb[end >> 6] >> (end & 63)) & 1);
-            if (!top_bit) {
-                const int id = bottom_slot++;
-                const uint64_t r64 = (uint64_t)span | y_high | ((uint64_t)bottom_bit << 49);
-                const uint64_t lk64 = (uint64_t)span | ((uint64_t)(uint32_t)id << 32);
-                memcpy(&R[id], &r64, 8);
-                P[id] = id;
-                memcpy(&rank[k >> 1], &lk64, 8);
-                continue;
-            }
-            const int id = n++;
-            const uint64_t r64 = (uint64_t)span | y_top_high | ((uint64_t)bottom_bit << 49);
-            memcpy(&R[id], &r64, 8);
-            int parent = id;
-            if (bits_any(junction, x0, end)) {
-                const row_link *link = above + (edges_before(pmask, pprefix, x0, 1) >> 1);
-                if (link[1].x0 > end) {
-                    parent = link->parent;
-                } else {
-                    const int x1 = end - 1;
-                    const row_link *cur = link;
-                    for (; cur->x0 <= end; cur++) {
-                        if (cur->parent == parent) continue;
-                        int lo = cur->x0 > x0 ? cur->x0 : x0;
-                        int hi = (cur->x1 < x1 ? cur->x1 : x1) + 1;
-                        if (!bits_any(junction, lo, hi)) continue;
-                        if (parent == id) parent = cur->parent;
-                        else union_roots(P, parent, cur->parent);
-                    }
-                }
-            }
-            P[id] = parent;
-            const uint64_t lk64 = (uint64_t)span | ((uint64_t)(uint32_t)parent << 32);
-            memcpy(&rank[k >> 1], &lk64, 8);
-        }
-    }
-    rank[ne >> 1] = (row_link){UINT16_MAX, UINT16_MAX, 0};
-    return bottom_slot;
+__attribute__((target("popcnt"))) static NAPA_NOINLINE int index_pair_x86_both(
+    const label_context *ctx, int lw, int lh, int factor, const uint64_t *up,
+    const uint64_t *top, const uint64_t *bot, int words, int y,
+    uint16_t *edges, uint64_t *ft, uint64_t *fb,
+    uint64_t *junction, uint64_t *mask, int32_t *prefix, int *top_runs) {
+    return index_pair_both(ctx, lw, lh, factor, up, top, bot, words, y, edges, ft, fb, junction, mask, prefix, top_runs);
 }
 
 #if !defined(_MSC_VER)
@@ -3852,97 +3747,17 @@ __attribute__((target("popcnt,bmi2"))) static NAPA_NOINLINE int index_pair_x86_b
     const uint64_t *top, const uint64_t *bot, int words, int y,
     uint16_t *edges, uint64_t *ft, uint64_t *fb,
     uint64_t *junction, uint64_t *mask, int32_t *prefix, int *top_runs) {
-    uint64_t carry = 0, ct = 0, cb = 0;
-    int count = 0, n_top = 0, boundary = 0;
-    const __m128i v8 = _mm_set1_epi16(8);
-    for (int w = 0; w < words; w++) {
-        const uint64_t t = top[w], b = bot[w], x = t | b;
-        if (!x) {
-            if (carry) {
-                edges[count++] = (uint16_t)(64 * w);
-                mask[w] = 1;
-            } else {
-                mask[w] = 0;
-            }
-            prefix[w] = count;
-            ft[w] = ct;
-            n_top += (int)ct;
-            fb[w] = cb;
-            carry = ct = cb = 0;
-            if (!(boundary & 2)) {
-                boundary = (int)(up[w] >> 63);
-                junction[w] = 0;
-            } else {
-                junction[w] = boundary_word(ctx, lw, lh, factor, up, top, w, y, &boundary);
-            }
-            continue;
-        }
-        const uint64_t diff = t ^ b;
-        if (diff) {
-            uint64_t diagonal = diff & (diff >> 1) & (t ^ (t >> 1));
-            if ((int64_t)diff < 0) {
-                const uint64_t t1 = top[w + 1] & 1, b1 = bot[w + 1] & 1;
-                diagonal |= ((t1 ^ b1) & ((t >> 63) ^ t1)) << 63;
-            }
-            if (diagonal) {
-                const uint64_t tp = t << 1 | (w ? top[w - 1] >> 63 : 0), t2 = t >> 2 | top[w + 1] << 62;
-                const uint64_t bp = b << 1 | (w ? bot[w - 1] >> 63 : 0), b2 = b >> 2 | bot[w + 1] << 62;
-                for (uint64_t d = diagonal & ((t & tp & b2) | (b & bp & t2)); d; d &= d - 1) {
-                    const int at = 64 * w + napa_ctz64(d);
-                    if (separate_bit_contact(ctx, lw, lh, factor, top, bot, at, y + 1, (int)(t >> (at & 63)) & 1)) return -1;
-                }
-            }
-        }
-        const uint64_t e = x ^ (x << 1 | carry);
-        carry = x >> 63;
-        mask[w] = e;
-        if (e) {
-            uint16_t *out = edges + count;
-            __m128i vbase = _mm_set1_epi16((short)(64 * w));
-            if ((uint32_t)e) {
-                uint32_t lo = (uint32_t)e;
-                for (int j = 0; j < 4; j++, lo >>= 8, vbase = _mm_add_epi16(vbase, v8)) {
-                    const unsigned byte = lo & 0xffu;
-                    _mm_storeu_si128((__m128i *)out, _mm_add_epi16(_mm_loadu_si128((const __m128i *)napa_edge_pos16_lut[byte]), vbase));
-                    out += napa_edge_cnt_lut[byte];
-                }
-            } else {
-                vbase = _mm_add_epi16(vbase, _mm_set1_epi16(32));
-            }
-            if (e >> 32) {
-                uint32_t hi = (uint32_t)(e >> 32);
-                for (int j = 0; j < 4; j++, hi >>= 8, vbase = _mm_add_epi16(vbase, v8)) {
-                    const unsigned byte = hi & 0xffu;
-                    _mm_storeu_si128((__m128i *)out, _mm_add_epi16(_mm_loadu_si128((const __m128i *)napa_edge_pos16_lut[byte]), vbase));
-                    out += napa_edge_cnt_lut[byte];
-                }
-            }
-            count = (int)(out - edges);
-        }
-        prefix[w] = count;
-        uint64_t sum = x + t, v = sum + ct;
-        ct = (uint64_t)((sum < x) | (v < sum));
-        ft[w] = v & ~x;
-        n_top += __builtin_popcountll(ft[w]);
-        sum = x + b, v = sum + cb;
-        cb = (uint64_t)((sum < x) | (v < sum));
-        fb[w] = v & ~x;
-        junction[w] = boundary_word(ctx, lw, lh, factor, up, top, w, y, &boundary);
-    }
-    mask[words] = 0;
-    prefix[words] = count;
-    ft[words] = ct, fb[words] = cb;
-    junction[words] = 0;
-    *top_runs = n_top + (int)ct;
-    return count;
+    return index_pair_both(ctx, lw, lh, factor, up, top, bot, words, y, edges, ft, fb, junction, mask, prefix, top_runs);
 }
+#endif
 
-__attribute__((target("popcnt,bmi2"))) static NAPA_NOINLINE int label_row_pair_x86_bmi2(
+/* label_row_pair for the POPCNT kernels; bmi2 picks index_pair_x86_both_bmi2. */
+static NAPA_FORCE_INLINE int label_row_pair_x86_impl(
     const label_context *ctx, int lw, int lh, int factor, int y, int has_bottom, int n,
     const row_link *prank, row_link *rank,
     uint64_t *mask, int32_t *prefix,
     const uint64_t *pmask, const int32_t *pprefix,
-    uint64_t *scratch[3], int32_t *tprefix) {
+    uint64_t *scratch[3], int32_t *tprefix, const int bmi2) {
     napa_run *R = ctx->runs;
     int32_t *P = ctx->parent;
     const int words = (lw + 63) / 64, stride = words + 1;
@@ -3953,7 +3768,13 @@ __attribute__((target("popcnt,bmi2"))) static NAPA_NOINLINE int label_row_pair_x
     int top_runs;
     int ne;
     if (has_bottom && up) {
-        ne = index_pair_x86_both_bmi2(ctx, lw, lh, factor, up, top, bot, words, y, edge, ft, fb, junction, mask, prefix, &top_runs);
+#if !defined(_MSC_VER)
+        if (bmi2) ne = index_pair_x86_both_bmi2(ctx, lw, lh, factor, up, top, bot, words, y, edge, ft, fb, junction, mask, prefix, &top_runs);
+        else
+#else
+        (void)bmi2;
+#endif
+            ne = index_pair_x86_both(ctx, lw, lh, factor, up, top, bot, words, y, edge, ft, fb, junction, mask, prefix, &top_runs);
     } else {
         ne = index_pair(ctx, lw, lh, factor, up, top, bot, has_bottom, words, y, edge, ft, fb, junction, &top_runs, 1);
         if (ne >= 0) index_edges(top, has_bottom ? bot : top, words, mask, prefix, 1);
@@ -4028,6 +3849,25 @@ __attribute__((target("popcnt,bmi2"))) static NAPA_NOINLINE int label_row_pair_x
     }
     rank[ne >> 1] = (row_link){UINT16_MAX, UINT16_MAX, 0};
     return bottom_slot;
+}
+
+__attribute__((target("popcnt"))) static NAPA_NOINLINE int label_row_pair_x86(
+    const label_context *ctx, int lw, int lh, int factor, int y, int has_bottom, int n,
+    const row_link *prank, row_link *rank,
+    uint64_t *mask, int32_t *prefix,
+    const uint64_t *pmask, const int32_t *pprefix,
+    uint64_t *scratch[3], int32_t *tprefix) {
+    return label_row_pair_x86_impl(ctx, lw, lh, factor, y, has_bottom, n, prank, rank, mask, prefix, pmask, pprefix, scratch, tprefix, 0);
+}
+
+#if !defined(_MSC_VER)
+__attribute__((target("popcnt,bmi2"))) static NAPA_NOINLINE int label_row_pair_x86_bmi2(
+    const label_context *ctx, int lw, int lh, int factor, int y, int has_bottom, int n,
+    const row_link *prank, row_link *rank,
+    uint64_t *mask, int32_t *prefix,
+    const uint64_t *pmask, const int32_t *pprefix,
+    uint64_t *scratch[3], int32_t *tprefix) {
+    return label_row_pair_x86_impl(ctx, lw, lh, factor, y, has_bottom, n, prank, rank, mask, prefix, pmask, pprefix, scratch, tprefix, 1);
 }
 #endif
 #endif
@@ -4616,7 +4456,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                 } else
 #endif
                 n = label_row_pair(ctx, lw, lh, factor, y, has_bottom, n, prank, rank,
-                                   masks[side], prefixes[side], pair_scratch, prefixes[2], hw);
+                                   masks[side], prefixes[side], pair_scratch, prefixes[2]);
                 prev_y = y + has_bottom;
             }
             continue;
@@ -4672,12 +4512,6 @@ static int threshold_context(const label_context *ctx, const label_contacts *con
     if (ctx->popcnt) return threshold_index_popcnt(ctx, contacts, lw, lh, factor, split, shadow, ty0, ty1, base);
 #endif
     return threshold_index_generic(ctx, contacts, lw, lh, factor, split, shadow, ty0, ty1, base);
-}
-
-static int threshold_rows(napa_detector *det, int lw, int lh, int factor, int split, int shadow, int ty0, int ty1, int base) {
-    label_context ctx = label_context_for(det);
-    label_contacts contacts = label_contacts_for(det);
-    return threshold_context(&ctx, &contacts, lw, lh, factor, split, shadow, ty0, ty1, base);
 }
 
 /* ---------------------------------------------------------------- banded labelling */
@@ -4820,6 +4654,14 @@ static void finish_rake(napa_detector *det, int lw, int lh) {
     det->rake_deferred = 0;
 }
 
+/* The serial pass over the whole level, after any rows the raker deferred. */
+static int threshold_rows(napa_detector *det, int lw, int lh, int factor, int split, int shadow) {
+    finish_rake(det, lw, lh);
+    label_context ctx = label_context_for(det);
+    label_contacts contacts = label_contacts_for(det);
+    return threshold_context(&ctx, &contacts, lw, lh, factor, split, shadow, 0, (lh + TILE - 1) / TILE, 0);
+}
+
 /* Index 0 rakes the deferred rows chunk by chunk, in order, from where the floors' run left off; index k + 1 labels
  * band k once its chunks are raked. */
 static void rake_band_job(void *arg, int i, int worker) {
@@ -4845,10 +4687,7 @@ static int threshold_banded(napa_detector *det, int lw, int lh, int factor, int 
     const int tw = (lw + TILE - 1) / TILE, th = (lh + TILE - 1) / TILE;
     int bands = det->threads * BANDS_PER_THREAD;
     if (bands > th / MIN_BAND_TILE_ROWS) bands = th / MIN_BAND_TILE_ROWS;
-    if (bands < 2) {
-        finish_rake(det, lw, lh);
-        return threshold_rows(det, lw, lh, factor, 0, shadow, 0, th, 0);
-    }
+    if (bands < 2) return threshold_rows(det, lw, lh, factor, 0, shadow);
     if (bands > det->band_count) {
         napa_band *p = (napa_band *)realloc(det->bands, (size_t)bands * sizeof(napa_band));
         if (p == NULL) return -1;
@@ -4919,8 +4758,7 @@ static int threshold_banded(napa_detector *det, int lw, int lh, int factor, int 
 
 static int threshold_level(napa_detector *det, int lw, int lh, int factor, int split, int shadow) {
     if (!split && pool_for(det, (size_t)lw * lh)) return threshold_banded(det, lw, lh, factor, shadow);
-    finish_rake(det, lw, lh);
-    return threshold_rows(det, lw, lh, factor, split, shadow, 0, (lh + TILE - 1) / TILE, 0);
+    return threshold_rows(det, lw, lh, factor, split, shadow);
 }
 
 enum { INITIAL_PROFILE_POINTS = 11, REFINEMENT_PROFILE_POINTS = 15 };
@@ -5885,13 +5723,7 @@ static int lens_frame_init(const napa_lens *L, const vec2 in[4], lens_frame *f, 
     }
     lens_memo *m = L->memo;
     if (m != NULL && m->valid) {
-        if (same_corners(in, m->key)) {
-            if (!(m->bow >= straight)) return 0;
-            *f = m->f;
-            memcpy(plane, m->plane, sizeof m->plane);
-            return 1;
-        }
-        if (m->chained && same_corners(in, m->next)) {
+        if (m->chained && !same_corners(in, m->key) && same_corners(in, m->next)) {
             const double bow = lens_bow(&m->f, in, m->next_plane);
             if (bow < 0) {
                 m->valid = 0;
@@ -5903,7 +5735,9 @@ static int lens_frame_init(const napa_lens *L, const vec2 in[4], lens_frame *f, 
             m->bow = bow;
             m->chained = 0;
             m->departure = -1;
-            if (!(bow >= straight)) return 0;
+        }
+        if (same_corners(in, m->key)) {
+            if (!(m->bow >= straight)) return 0;
             *f = m->f;
             memcpy(plane, m->plane, sizeof m->plane);
             return 1;
@@ -6602,7 +6436,7 @@ retake:
                         if (partial_family != NULL) {
                             partial_levels = (edge_levels){.model_family = partial_family};
                             refresh_edge_light(im, in, &partial_levels, 1);
-                        } else partial_levels.black = 255, partial_levels.white = 0;
+                        }
                         partial_levels_ready = 1;
                     }
                     if (partial_levels.white - partial_levels.black >= min_edge) {

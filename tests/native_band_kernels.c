@@ -157,7 +157,7 @@ static unsigned long check_half_level(void) {
             det->floor_cols = cols, det->floor_rows = rows, det->floor_uniform = !regional;
             det->level_contrast_min = (uint8_t)(image_mode == 5 ? 60 : 0);
             det->level_half = 1, det->limit_half_cap = limit_cap;
-            const int n = threshold_rows(det, w, h, 1, 0, 0, 0, th, 0);
+            const int n = threshold_rows(det, w, h, 1, 0, 0);
             assert(n >= 0);
             uint8_t *got = (uint8_t *)calloc(pixels, 1);
             assert(got != NULL);
@@ -269,7 +269,7 @@ static void check_streamed_band_joins(void) {
         assert(contrast_floors(det, det->level, w, h, 20, 6, 64) >= 20);
         det->level_half = 1, det->level_contrast_min = 48;
         memset(det->level_bits, 0, bit_bytes);
-        int count = threshold_rows(det, w, h, 1, 0, 0, 0, (h + TILE - 1) / TILE, 0);
+        int count = threshold_rows(det, w, h, 1, 0, 0);
         assert(count > 0);
         napa_run *runs = malloc((size_t)count * sizeof(*runs));
         int32_t *roots = malloc((size_t)count * sizeof(*roots));

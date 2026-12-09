@@ -70,7 +70,7 @@ static void check_banded_labels(void) {
                         for (int i = 0; i < cols * rows; i++) det->floors[i] = (uint8_t)(regional ? rnd() % 60 : 8);
                         det->floor_cols = cols, det->floor_rows = rows, det->floor_uniform = !regional;
                         det->level_half = kind == 2;
-                        const int n = threshold_rows(det, w, h, factor, 0, shadow, 0, th, 0);
+                        const int n = threshold_rows(det, w, h, factor, 0, shadow);
                         assert(n > 0);
                         napa_run *runs = (napa_run *)malloc((size_t)n * sizeof(napa_run));
                         int32_t *roots = (int32_t *)malloc((size_t)n * sizeof(int32_t));
