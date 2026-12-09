@@ -21,7 +21,8 @@ import cv2
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+if __package__ in {None, ""}:
+    sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 
 from benchmarks import cpu_backends as cb  # noqa: E402
 from napa_vision.napa_detector import NapaDetector, _library  # noqa: E402
@@ -99,10 +100,11 @@ def score(truth: list[dict], detections: list[cb.Detection]) -> dict:
     Complete truths have priority. Duplicate detections and correct IDs at the wrong
     location are false positives. Incomplete truths never inflate recall or precision.
     """
-    truth = sorted(truth, key=lambda t: not t["eval_complete"])
+    order = sorted(range(len(truth)), key=lambda k: not truth[k]["eval_complete"])
     remaining = set(range(len(detections)))
-    matched, errors, ignored, localized = [], [], 0, 0
-    for tag in truth:
+    matched, matched_truth, errors, ignored, localized = [], [], [], 0, 0
+    for k in order:
+        tag = truth[k]
         candidates = [
             (overlap(np.asarray(c), np.asarray(tag["corners"])), j)
             for j, (i, c) in enumerate(detections)
@@ -117,6 +119,7 @@ def score(truth: list[dict], detections: list[cb.Detection]) -> dict:
             continue
         d = corner_distances(np.asarray(detections[j][1]), np.asarray(tag["corners"]))
         matched.append(tag["tag_id"])
+        matched_truth.append(k)
         errors.extend(d.tolist())
         localized += int(d.max() <= 1.0)
     expected = sum(bool(t["eval_complete"]) for t in truth)
@@ -127,6 +130,8 @@ def score(truth: list[dict], detections: list[cb.Detection]) -> dict:
         "fp": len(remaining),
         "ignored": ignored,
         "matched_ids": matched,
+        "matched_truth": matched_truth,
+        "unmatched_detections": sorted(remaining),
         "localized_1px": localized,
         "corner_errors_px": errors,
     }

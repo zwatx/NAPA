@@ -40,7 +40,8 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import numpy as np  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+if __package__ in {None, ""}:
+    sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 
 from benchmarks import cpu_backends as cb  # noqa: E402
 from benchmarks import performance_matrix as pm  # noqa: E402
