@@ -91,6 +91,6 @@ get no lens correction.
   this likelier.
 - Tags under `min_contrast` grey levels of contrast are skipped.
 - Motion blur longer than one cell (⅛ of the tag) is the worst case for corners. Across every tag in the
-  [2026-11-15 synthetic comparison](../benchmarks/results/2026-11-15_merged_cpu_comparison/report.md) at the default
+  [2026-12-08 synthetic comparison](../benchmarks/results/2026-12-08_cpu_comparison/report.md) at the default
   `min_tag_px=22`, the worst corner is 0.764 px off on the main corpus and 1.587 px on the stress set. A successful
   decode is not proof of good geometry. Check on your camera.
