@@ -30,7 +30,6 @@ from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
-# OpenBLAS starts its pool at NumPy import, before CLI thread configuration.
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import numpy as np  # noqa: E402
 
@@ -39,7 +38,7 @@ WORK = ROOT / "work"
 SHIM_DIR = Path(os.environ.get("NAPA_BENCH_SHIMS", WORK / "build" / "shims"))
 THIRD_PARTY = Path(os.environ.get("NAPA_BENCH_THIRD_PARTY", WORK / "thirdparty"))
 MAX_OUT = 1024
-SKIPPED_EXIT = 3  # resource worker: the backend's library or shim isn't available
+SKIPPED_EXIT = 3
 
 Detection = tuple[int, np.ndarray]
 DetectFn = Callable[[np.ndarray], list[Detection]]
@@ -54,17 +53,13 @@ class Backend:
     config: dict[str, object]
 
 
-# ------------------------------------------------------------------------------------------ helpers
-
-
 def configure_threads(threads: int, cpus: list[int]) -> dict[str, str]:
     """Pin hidden pools before any backend is imported; returns the values in effect."""
 
     os.environ.setdefault("RAYON_NUM_THREADS", str(threads))
     os.environ.setdefault("OMP_NUM_THREADS", str(threads))
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-    # RapidTag pins its Rayon workers to the CPUs with the highest max frequency (CPUs 0-11 on an i7-12700H),
-    # overriding the process affinity, unless this names the cores. Name exactly the permitted CPUs.
+    # RapidTag ignores process affinity unless RAPIDTAG_CORES names the permitted CPUs.
     os.environ.setdefault("RAPIDTAG_CORES", ",".join(map(str, cpus)))
     return {
         k: os.environ[k] for k in ("RAYON_NUM_THREADS", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "RAPIDTAG_CORES")
@@ -140,7 +135,6 @@ def _git_head(path: Path) -> str | None:
             text=True,
             check=True,
         ).stdout.splitlines()
-        # An unpacked source archive may sit inside another checkout's work directory.
         return head if Path(root).resolve() == path.resolve() else None
     except (OSError, subprocess.CalledProcessError):
         return None
@@ -179,10 +173,6 @@ class _Outputs:
 _INT_P = ctypes.POINTER(ctypes.c_int)
 _DOUBLE_P = ctypes.POINTER(ctypes.c_double)
 
-
-# ------------------------------------------------------------------------------------------- Napa
-
-# Older "napa" rows used min_tag_px=32 with splitting off. Current presets use automatic splitting.
 NAPA_DEFAULT_MIN_TAG_PX = 22
 
 
@@ -233,7 +223,6 @@ def napa_config(detector) -> dict[str, object]:
         "tag_shape": detector.tag_shape,
         "camera": None,
         "max_detections": len(detector._results),
-        # napa_core.c: base = min_tag_px * 3 / (4 * family width); at least 1.
         "base_sampling_stride_px": max(1, params.min_tag_px * 3 // (4 * layout.width)),
         "noisy_frame_box_averaging": (
             "noisy frames: original stride 1; centred 3x3 at stride 2 following stride 1; stride-sized blocks otherwise"
@@ -263,9 +252,6 @@ def napa_backend(name: str, min_tag_px: int = NAPA_DEFAULT_MIN_TAG_PX, *, thread
     finally:
         probe.close()
     return Backend(name, factory, config)
-
-
-# ------------------------------------------------------------------------------- upstream AprilTag
 
 
 def _apriltag_library() -> ctypes.CDLL:
@@ -329,10 +315,9 @@ def apriltag_backend(name: str, decimate: float, threads: int) -> Backend:
                 out.corners.ctypes.data_as(_DOUBLE_P),
                 MAX_OUT,
             )
-            # AprilTag puts pixel centres at +0.5 (apriltag.c value_for_pixel, quad fit "pixel center bias").
             return out.rows(count, -0.5)
 
-        detect.handle = handle  # keep the native detector alive with the closure
+        detect.handle = handle
         return detect
 
     handle = create()
@@ -365,9 +350,6 @@ def apriltag_backend(name: str, decimate: float, threads: int) -> Backend:
     return Backend(name, factory, config)
 
 
-# ----------------------------------------------------------------------------------- WPILib AprilTag
-
-
 def wpilib_backend(name: str, decimate: float, threads: int) -> Backend:
     """WPILib's build of AprilTag 3 (robotpy-apriltag) with WPILib's own defaults, as FRC robot code runs it."""
 
@@ -386,7 +368,6 @@ def wpilib_backend(name: str, decimate: float, threads: int) -> Backend:
         detector = create()
 
         def detect(image: np.ndarray) -> list[Detection]:
-            # AprilTag puts pixel centres at +0.5, as upstream does.
             return [
                 (int(d.getId()), np.array([[d.getCorner(i).x, d.getCorner(i).y] for i in range(4)]) - 0.5)
                 for d in detector.detect(image)
@@ -403,8 +384,6 @@ def wpilib_backend(name: str, decimate: float, threads: int) -> Backend:
         "bits_corrected": 2,
         **{f"effective_{k}": getattr(config, k) for k in ("numThreads", "quadDecimate", "quadSigma", "refineEdges")},
         **{f"effective_{k}": getattr(config, k) for k in ("decodeSharpening",)},
-        # WPILib's defaults differ from upstream's: clusters of 300 px (upstream 24) and a 45 degree critical angle
-        # (upstream 10), so small and steep tags are dropped before decoding.
         **{f"effective_quad_{k}": getattr(quad, k) for k in ("minClusterPixels", "criticalAngle", "maxLineFitMSE")},
         **{f"effective_quad_{k}": getattr(quad, k) for k in ("minWhiteBlackDiff", "deglitch")},
         "corner_refinement": "refineEdges (on)",
@@ -412,9 +391,6 @@ def wpilib_backend(name: str, decimate: float, threads: int) -> Backend:
         "pixel_offset_applied": -0.5,
     }
     return Backend(name, factory, settings)
-
-
-# --------------------------------------------------------------------------------------------- Locus
 
 
 def locus_backend(name: str, threads: int, decimation: int | None = None, profile: str = "standard") -> Backend:
@@ -430,7 +406,6 @@ def locus_backend(name: str, threads: int, decimation: int | None = None, profil
 
         def detect(image: np.ndarray) -> list[Detection]:
             batch = detector.detect(image)
-            # Locus puts pixel centres at +0.5 (docs/explanation/coordinates.md).
             corners = np.asarray(batch.corners, np.float64) - 0.5
             return [(int(i), c) for i, c in zip(np.asarray(batch.ids).tolist(), corners, strict=True)]
 
@@ -455,9 +430,6 @@ def locus_backend(name: str, threads: int, decimation: int | None = None, profil
         "pixel_offset_applied": -0.5,
     }
     return Backend(name, factory, config)
-
-
-# -------------------------------------------------------------------------------------- OpenCV ArUco
 
 
 _REFINE = {"none": 0, "subpix": 1, "contour": 2, "apriltag": 3}
@@ -487,7 +459,7 @@ def opencv_backend(
         p.useAruco3Detection = aruco3
         p.minSideLengthCanonicalImg = canonical_side
         if aruco3_scale is not None and max_side:
-            # aruco_detector.cpp: fxfy = c / (c + max_side * ratio), so ratio = c * (1 / scale - 1) / max_side.
+            # Invert OpenCV ArUco3 scale: fxfy = c / (c + max_side * ratio).
             p.minMarkerLengthRatioOriginalImg = canonical_side * (1 / aruco3_scale - 1) / max_side
         return p
 
@@ -531,10 +503,6 @@ def opencv_backend(
         "dictionary": "DICT_APRILTAG_36h11",
         "threads": cv2.getNumThreads(),
         **{f"param_{f}": getattr(p, f) for f in fields},
-        # aruco_detector.cpp (5.0.0): useAruco3Detection forces CORNER_REFINE_SUBPIX, but its refinement
-        # (findCornerInPyrImage) runs cornerSubPix only on pyramid levels above the one detected on: at the
-        # default ratio of 0 detection is at full scale, so no refinement runs. Without ArUco3,
-        # minSideLengthCanonicalImg and minMarkerLengthRatioOriginalImg are zeroed.
         "effective_corner_refinement": (
             "subpix on the upsampling pyramid levels"
             if aruco3_scale
@@ -555,9 +523,6 @@ def opencv_backend(
         "pixel_offset_applied": 0.0,
     }
     return Backend(name, factory, config)
-
-
-# --------------------------------------------------------------------------------------- ArUco Nano
 
 
 def _nano_library() -> ctypes.CDLL:
@@ -638,9 +603,6 @@ def aruco_nano_backend(name: str, threads: int) -> Backend:
     return Backend(name, factory, config)
 
 
-# ---------------------------------------------------------------------------------------- vkapriltag
-
-
 def vkapriltag_backend(name: str, decimation: int, family: str = "tag36h11") -> Backend:
     """Optional: a Vulkan-compute detector, run as a worker process. Skipped without the worker or a Vulkan device."""
 
@@ -661,8 +623,6 @@ def vkapriltag_backend(name: str, decimation: int, family: str = "tag36h11") -> 
         return process
 
     def stop(process: subprocess.Popen) -> None:
-        # The worker exits when its input closes. A dropped Popen never closes its pipes (subprocess keeps a running
-        # child alive to reap it later), so each abandoned worker would wait forever, holding its Vulkan memory.
         process.stdin.close()
         try:
             process.wait(timeout=10)
@@ -671,7 +631,7 @@ def vkapriltag_backend(name: str, decimation: int, family: str = "tag36h11") -> 
             process.wait()
         process.stdout.close()
 
-    stop(start())  # fails here, so the backend is skipped, when there is no device
+    stop(start())
 
     def factory() -> DetectFn:
         process = start()
@@ -695,12 +655,10 @@ def vkapriltag_backend(name: str, decimation: int, family: str = "tag36h11") -> 
                 payload,
                 np.dtype([("id", "<i4"), ("hamming", "<i4"), ("corners", "<f8", (4, 2))]),
             )
-            return [
-                (int(row["id"]), row["corners"] - 0.5) for row in rows
-            ]  # pixel i covers [i, i + 1), as in libapriltag
+            return [(int(row["id"]), row["corners"] - 0.5) for row in rows]
 
         detect.handle = process
-        weakref.finalize(detect, stop, process)  # ends the worker when the detector is dropped, or at exit
+        weakref.finalize(detect, stop, process)
         return detect
 
     config = {
@@ -711,9 +669,6 @@ def vkapriltag_backend(name: str, decimation: int, family: str = "tag36h11") -> 
         "pixel_offset_applied": -0.5,
     }
     return Backend(name, factory, config)
-
-
-# ------------------------------------------------------------------------------------------ RapidTag
 
 
 def rapidtag_backend(name: str, refine: str = "none") -> Backend:
@@ -750,7 +705,6 @@ def rapidtag_backend(name: str, refine: str = "none") -> Backend:
         "build": "PyPI abi3 manylinux wheel (portable; no target-cpu=native)",
         "dictionary": "DICT_APRILTAG_36h11",
         **{f"param_{f}": getattr(p, f) for f in fields},
-        # detector.rs: min perimeter is 4 * min_side_length_canonical_img whenever it is non-zero.
         "effective_min_marker_side": "32 px (4 * min_side_length_canonical_img perimeter)",
         "input_copy": "copies the frame into a Vec on every call (lib.rs extract_frame)",
         "threads": int(os.environ.get("RAYON_NUM_THREADS", "0")) or None,
@@ -760,10 +714,7 @@ def rapidtag_backend(name: str, refine: str = "none") -> Backend:
     return Backend(name, factory, config)
 
 
-# ------------------------------------------------------------------------------------------ registry
-
-
-NAPA_SWEEP = (16, 22, 32, 43, 64)  # base strides 1, 2, 3, 4, 6
+NAPA_SWEEP = (16, 22, 32, 43, 64)
 
 
 def registry(threads: int) -> dict[str, Callable[[], Backend]]:
@@ -786,8 +737,6 @@ def registry(threads: int) -> dict[str, Callable[[], Backend]]:
         "opencv": lambda: opencv_backend("opencv", threads),
         "opencv-subpix": lambda: opencv_backend("opencv-subpix", threads, refine="subpix"),
         "opencv-aruco3": lambda: opencv_backend("opencv-aruco3", threads, aruco3=True),
-        # Historical name: half-scale detection with the default 32 px canonical side, so the effective minimum is
-        # about 64 px, not 32. Kept so existing result files stay comparable.
         "opencv-aruco3-min32": lambda: opencv_backend("opencv-aruco3-min32", threads, aruco3=True, aruco3_scale=0.5),
         "opencv-aruco3-half16": lambda: opencv_backend(
             "opencv-aruco3-half16", threads, aruco3=True, aruco3_scale=0.5, canonical_side=16
@@ -835,9 +784,6 @@ def build_backends(names: list[str], threads: int) -> tuple[list[Backend], dict[
     return backends, skipped
 
 
-# ----------------------------------------------------------------------------------- resource worker
-
-
 def resource_main(argv: list[str] | None = None) -> int:
     """Measure one backend alone: construction, CPU time, wall time, and peak RSS over a frame set.
 
@@ -856,8 +802,6 @@ def resource_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
 
-    # Thread pools started by NumPy's import (OpenBLAS) must already be limited by the parent's environment;
-    # recorded here so a run with an unlimited BLAS pool is visible.
     threads_at_start = thread_report()
     cpus = sorted(os.sched_getaffinity(0))
     env = configure_threads(args.threads, cpus)
@@ -867,14 +811,12 @@ def resource_main(argv: list[str] | None = None) -> int:
         names = [str(n) for n in data["names"]] if "names" in data.files else keys
     workers = args.workers if args.mode == "parallel" else 1
     work = [(index, image) for _ in range(args.passes) for index, image in enumerate(images)]
-    latencies: list[tuple[int, int]] = []  # (frame index, ns)
+    latencies: list[tuple[int, int]] = []
     lock = threading.Lock()
 
-    # Phases, each measured at its boundary: import + probe, construction, then (after resetting the peak)
-    # warm-up and the timed passes. "Peak over constructed" therefore covers warm-up and detection only.
     rss_before = memory_status()["VmRSS"]
     cpu0, wall0 = time.process_time_ns(), time.perf_counter_ns()
-    backends, skipped = build_backends([args.backend], args.threads)  # imports + probes the library
+    backends, skipped = build_backends([args.backend], args.threads)
     if not backends:
         print(skipped[args.backend], file=sys.stderr)
         return SKIPPED_EXIT
@@ -888,7 +830,7 @@ def resource_main(argv: list[str] | None = None) -> int:
         construct_ms = (time.perf_counter_ns() - start) / 1e6
         rss_after_construct = memory_status()["VmRSS"]
         peak_reset = reset_peak_rss()
-        for image in images:  # warm-up pass: first-touch buffers, lazy pools, caches
+        for image in images:
             detect(image)
         rss_after_warmup = memory_status()["VmRSS"]
         threads_after_warmup = thread_report()
@@ -901,8 +843,6 @@ def resource_main(argv: list[str] | None = None) -> int:
         wall_ns, cpu_ns = time.perf_counter_ns() - wall0, time.process_time_ns() - cpu0
         gc.enable()
     else:
-        # Each worker builds its own detector in its own thread (some bindings, e.g. Locus, are unsendable).
-        # Barriers separate construction, warm-up, and the timed region across all workers.
         cursor = iter(range(len(work)))
         built, warm, warmed, go = (threading.Barrier(workers + 1) for _ in range(4))
         errors: list[BaseException] = []
@@ -911,7 +851,7 @@ def resource_main(argv: list[str] | None = None) -> int:
             detect = None
             try:
                 detect = backend.factory()
-            except BaseException as exc:  # reported after the barriers, never left hanging
+            except BaseException as exc:
                 errors.append(exc)
             built.wait()
             warm.wait()
@@ -1003,8 +943,6 @@ def resource_main(argv: list[str] | None = None) -> int:
             "after_construct": rss_after_construct,
             "after_warmup": rss_after_warmup,
             "end": memory["VmRSS"],
-            # VmHWM was reset at after_construct, so this peak covers warm-up and the timed passes only.
-            # VmHWM can read a few pages below a sampled RSS: report the larger of the two.
             "vmhwm": memory["VmHWM"],
             "peak": max(memory["VmHWM"], rss_after_warmup, memory["VmRSS"]),
             "peak_minus_before": max(memory["VmHWM"], rss_after_warmup, memory["VmRSS"]) - rss_before,

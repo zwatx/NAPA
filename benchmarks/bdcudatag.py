@@ -189,7 +189,7 @@ def main() -> None:
                 detect.close()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     record = {
-        "source_commit": COMMIT,  # upstream dataset, retained for existing result readers
+        "source_commit": COMMIT,
         "repository_commit": cb._git_head(ROOT),
         "settings": settings,
         "input_sha256": input_sha256,

@@ -21,7 +21,6 @@ def test_frames_are_distinct_and_reproducible_one_at_a_time() -> None:
     assert len({frame.name for frame in frames}) == 8
     assert np.array_equal(frames[6].image, again.image)
     assert [tag.tag_id for tag in frames[6].tags] == [tag.tag_id for tag in again.tags]
-    # Distinct frames: no two images (or ID sets) repeat.
     assert len({frame.image.tobytes() for frame in frames}) == 8
     assert len({tuple(tag.tag_id for tag in frame.tags) for frame in frames}) == 8
 
@@ -35,7 +34,6 @@ def test_every_scenario_renders_and_negatives_have_no_tags() -> None:
         ids = [tag.tag_id for tag in frame.tags]
         assert len(ids) == len(set(ids))
         for tag in frame.tags:
-            # The black-square corners stay inside; frame-edge may clip the quiet zone.
             assert tag.corners.min() >= 0 and tag.corners[:, 0].max() < 640 and tag.corners[:, 1].max() < 480
 
 
@@ -70,7 +68,6 @@ def test_range_frames_hold_one_tag_of_each_requested_size() -> None:
     assert len(frames) == len(matrix.RANGE_SIDES_PX) * 2
     for frame in frames:
         (tag,) = frame.tags
-        # Up to 15 degrees of tilt foreshortens the mean side by at most a few percent.
         assert tag.side_px == pytest.approx(frame.details["side_px"], rel=0.05)
     assert matrix.render_range_frame(5, cases=2).image.tobytes() == frames[5].image.tobytes()
     report = matrix.range_report(

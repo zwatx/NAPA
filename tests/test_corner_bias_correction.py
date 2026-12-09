@@ -18,7 +18,6 @@ def _blurred(side: int, angle: float) -> tuple[np.ndarray, np.ndarray]:
 @pytest.mark.parametrize("gamma", [1.0, 2.2])
 def test_corners_stay_accurate_whatever_the_camera_encoding(side: int, angle: float, gamma: float) -> None:
     light, expected = _blurred(side, angle)
-    # Levels clear of 0 and 255, so this isn't the separately handled clipped case.
     image = np.clip(np.rint(255 * (0.08 + 0.72 * light) ** (1 / gamma)), 0, 255).astype(np.uint8)
     found = NapaDetector(min_tag_px=16, recover_shadows=False).detect(image)
     assert [o.tag_id for o in found] == [42]
@@ -31,7 +30,6 @@ def test_sharp_printed_border_width_does_not_move_corners(border: float) -> None
     corners = np.array([[94.25, 81.6], [174.15, 95.1], [159.2, 175.8], [85.35, 161.45]])
     square = np.array([[1, 1], [9, 1], [9, 9], [1, 9]], dtype=np.float32)
     matrix = cv2.getPerspectiveTransform(corners.astype(np.float32), square)
-    # Keep the outer black square fixed and redistribute the six inner cells.
     bounds = np.r_[0, 1, 1 + border, 1 + border + np.arange(1, 7) * (8 - 2 * border) / 6, 9, 10]
     size, oversample = 200, 8
     axis = (np.arange(size * oversample) + 0.5) / oversample - 0.5
@@ -43,7 +41,6 @@ def test_sharp_printed_border_width_does_not_move_corners(border: float) -> None
     white = tag_cells(tag_id)[row.clip(0, 9), col.clip(0, 9)]
     levels = np.where(inside, np.where(white, 0.8, 0.05), 0.3)
     image = levels.reshape(size, oversample, size, oversample).mean(axis=(1, 3))
-    # Linear light and unclipped levels isolate the artwork from camera tone.
     image = np.rint(image * (255 * 0.85 / 0.8)).astype(np.uint8)
     found = NapaDetector(min_tag_px=22).detect(image)
     assert [tag.tag_id for tag in found] == [tag_id]
@@ -70,7 +67,6 @@ def _outward_shift(actual: np.ndarray, expected: np.ndarray) -> float:
 
 @pytest.mark.parametrize("side,angle,sigma", [(64, 15.0, 2.2), (40, 20.0, 1.4), (80, 10.0, 2.6)])
 def test_blur_under_a_gamma_curve_does_not_shrink_the_tag(side: int, angle: float, sigma: float) -> None:
-    # Blur in linear light, then encode: the fitted edges drift inward by a few percent, a direct range error.
     image, expected = scene(42, side, angle_deg=angle)
     light = cv2.GaussianBlur(image.astype(np.float64) / 255, (0, 0), sigma)
     encoded = np.clip(np.rint(255 * (0.08 + 0.72 * light) ** (1 / 2.2)), 0, 255).astype(np.uint8)
@@ -95,8 +91,6 @@ def test_blur_on_a_straight_tone_curve_does_not_grow_the_tag(side: int, angle: f
 def test_motion_blur_under_a_gamma_curve_keeps_corners_close(
     side: int, direction: float, streak: float, angle: float
 ) -> None:
-    # Motion widens the edges of only some sides, so the sides disagree about the border's width for a reason
-    # that has nothing to do with tone; a corner refit that trusts that disagreement pulls corners off.
     encoded, expected = streaked_scene(side, direction, streak, angle)
     found = NapaDetector(min_tag_px=16, recover_shadows=False).detect(encoded)
     assert [o.tag_id for o in found] == [42]
@@ -132,7 +126,6 @@ def test_align_corners_must_be_a_bool() -> None:
 
 @pytest.mark.parametrize("side,angle,blur,limit", [(28, 0.7, 0.4, 0.56), (30, 0.7, 0.4, 0.57), (40, 0.7, 0.6, 0.42)])
 def test_sides_nearly_along_the_pixel_grid_stay_accurate(side: int, angle: float, blur: float, limit: float) -> None:
-    # A side that hugs the grid keeps one pixel phase along its whole length, so phase errors don't average out.
     image, expected = scene(42, side, angle_deg=angle)
     found = NapaDetector(min_tag_px=16, recover_shadows=False).detect(cv2.GaussianBlur(image, (0, 0), blur))
     assert [o.tag_id for o in found] == [42]
@@ -140,9 +133,6 @@ def test_sides_nearly_along_the_pixel_grid_stay_accurate(side: int, angle: float
 
 
 def test_foreshortened_tag_is_not_shrunk_by_its_thick_sides() -> None:
-    # A 9 x 37 px tag on a board seen at a steep angle, white clipped. Along its short sides the cells are 1.1 px wide:
-    # the payload there is grey, those sides' borders read about 1.5 px wider than a cell, and undoing that as a tone
-    # bias moved every side in by 0.85 px, most of a cell on the long sides (1.44 px corner error).
     with np.load(Path(__file__).parent / "fixtures" / "oblique-thin-border-85.npz") as fixture:
         image, expected, tag_id = fixture["image"], fixture["corners"], int(fixture["tag_id"])
     detector = NapaDetector(min_tag_px=8)
@@ -158,7 +148,6 @@ def test_foreshortened_tag_is_not_shrunk_by_its_thick_sides() -> None:
 def test_small_clipped_tags_keep_their_correction(
     side: int, angle: float, blur: float, gain: float, limit: float
 ) -> None:
-    # Cells of 2 and 2.5 px, where the correction is a real share of a cell: left out, these read 0.71 and 0.32 px.
     image, corners = scene(42, side, angle_deg=angle, size=(120, 100))
     light = cv2.GaussianBlur(image.astype(np.float32), (0, 0), blur)
     clipped = np.clip(25 + gain * light, 0, 255).astype(np.uint8)
@@ -168,4 +157,4 @@ def test_small_clipped_tags_keep_their_correction(
     finally:
         detector.close()
     assert tag.tag_id == 42
-    assert worst_corner_error(tag.corners, corners) < limit  # measured 0.197 and 0.082 px
+    assert worst_corner_error(tag.corners, corners) < limit  # measured 0.197 / 0.082 px

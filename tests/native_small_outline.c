@@ -1,7 +1,6 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Independent geometry, rejection-restore and bounds checks for small outline seeds. */
 #include "../src/napa_vision/_native/napa_core.c"
 #include <stdio.h>
 
@@ -17,8 +16,6 @@ static void demand(int condition, const char *what, const char *group) {
     }
 }
 
-/* Positive oracle: a completed rectangle has unique bbox vertices, rectilinear
- * consecutive sides and the independently known rectangle shoelace area. */
 static void rectangle_invariants(int q[4][2], int x0, int x1, int y0, int y1, const char *group) {
     int64_t area2 = 0;
     for (int i = 0; i < 4; i++) {
@@ -65,8 +62,6 @@ static void check(const char *group, int input[4][2], int x0, int x1, int y0, in
     rectangle_invariants(storage.q, x0, x1, y0, y1, group);
 }
 
-/* Expected winding comes from known vertex labels TL,TR,BR,BL in y-down
- * coordinates, independent of the helper's cross-product implementation. */
 static int clockwise_labels(const int order[4]) {
     for (int k = 1; k < 4; k++) if (order[k] != (order[0] + k) % 4) return 0;
     return 1;
@@ -134,12 +129,12 @@ static void malformed(void) {
         check("out of bbox",q,0,4,0,4,0,-1,0,0);malformed_cases++;
     }
     const int bad[][4][2]={
-        {{4,0},{2,2},{0,4},{4,0}}, /* duplicate corner */
-        {{4,0},{2,2},{0,4},{2,2}}, /* duplicate noncorner */
-        {{4,0},{4,2},{0,2},{0,0}}, /* two distinct noncorners */
-        {{2,2},{3,3},{1,1},{1,2}}, /* all noncorners */
-        {{4,0},{4,0},{4,0},{4,0}}, /* all same */
-        {{0,0},{4,0},{0,0},{2,4}}  /* duplicate with edge point */
+        {{4,0},{2,2},{0,4},{4,0}},
+        {{4,0},{2,2},{0,4},{2,2}},
+        {{4,0},{4,2},{0,2},{0,0}},
+        {{2,2},{3,3},{1,1},{1,2}},
+        {{4,0},{4,0},{4,0},{4,0}},
+        {{0,0},{4,0},{0,0},{2,4}}
     };
     for(size_t i=0;i<sizeof bad/sizeof bad[0];i++) {
         int q[4][2];memcpy(q,bad[i],sizeof q);
@@ -154,12 +149,12 @@ static void malformed(void) {
 
 static void real_traces(void) {
     const int traces[6][4][2]={
-        {{76,54},{76,57},{71,59},{71,54}}, /* 18px42 point */
-        {{76,54},{76,59},{71,59},{71,55}}, /* 18px42 mean */
-        {{76,54},{76,57},{71,59},{71,54}}, /* 18px137 point */
-        {{76,54},{76,59},{71,59},{71,55}}, /* 18px137 mean */
-        {{77,54},{76,58},{72,59},{72,54}}, /* 20px424 point */
-        {{77,54},{77,56},{72,59},{72,54}}  /* 20px424 mean */
+        {{76,54},{76,57},{71,59},{71,54}},
+        {{76,54},{76,59},{71,59},{71,55}},
+        {{76,54},{76,57},{71,59},{71,54}},
+        {{76,54},{76,59},{71,59},{71,55}},
+        {{77,54},{76,58},{72,59},{72,54}},
+        {{77,54},{77,56},{72,59},{72,54}}
     };
     for(int t=0;t<6;t++) for(int rotation=0;rotation<4;rotation++) {
         int source[4][2],x0=t<4?71:72,x1=t<4?76:77,y0=54,y1=59;

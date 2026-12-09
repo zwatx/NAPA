@@ -8,7 +8,6 @@
 #include <assert.h>
 #include <stdio.h>
 
-/* Fit both means and sum squared residuals independently for every split. */
 static int profile_residual_oracle(const uint32_t p[11], double min_drop, int *chosen_split) {
     const double unit = 16777216.0;
     double least = INFINITY;
@@ -50,14 +49,12 @@ static int check_profile_against_residuals(const int values[11], double min_g, i
 static void check_initial_plateau_peak(void) {
     const double unit = 16777216.0;
     int p[11], split;
-    /* Both end splits have only one adjacent central derivative. */
     for (int i = 0; i < 11; i++) p[i] = i == 0 ? 140 : 100;
     assert(check_profile_against_residuals(p, 10 * unit, &split) == 1 && split == 1);
     for (int i = 0; i < 11; i++) p[i] = i == 10 ? 100 : 140;
     assert(check_profile_against_residuals(p, 10 * unit, &split) == 9 && split == 10);
 
-    /* Only splits 3 and 10 have positive drops. Their squared scores round
-     * to the same double, so split 3 must win even if split 10 is tried first. */
+    /* Splits 3 and 10 round to the same double score; tie-break must pick split 3 (peak 2). */
     uint32_t tied[11];
     for (int i = 0; i < 11; i++) tied[i] = UINT32_C(1) << 31;
     tied[2] += 206230862;
@@ -66,13 +63,10 @@ static void check_initial_plateau_peak(void) {
     tied[10] -= 133121449;
     assert(initial_plateau_peak(tied, 11, 0) == 2);
 
-    /* Equality passes; one fixed-point unit above the measured step does not. */
     for (int i = 0; i < 11; i++) p[i] = i < 6 ? 140 : 100;
     assert(check_profile_against_residuals(p, 40 * unit, &split) == 5 && split == 6);
     assert(check_profile_against_residuals(p, 40 * unit + 1, &split) == -1);
 
-    /* A strong plateau fit does not bypass the caller's derivative-strength gate.
-     * In particular, split1 must not borrow the stronger nonadjacent derivative2. */
     const int boundary[11] = {197, 74, 195, 19, 185, 125, 127, 125, 149, 92, 97};
     int peak = check_profile_against_residuals(boundary, 10 * unit, &split);
     assert(split == 1 && peak == 1);
@@ -86,7 +80,6 @@ static void check_initial_plateau_peak(void) {
     for (int i = 0; i < 11; i++) p[i] = i < 6 ? 100 : 140;
     assert(check_profile_against_residuals(p, 10 * unit, &split) == -1);
 
-    /* General profiles exercise the objective, not a universal notch-rejection rule. */
     uint32_t state = UINT32_C(0x12345678);
     for (int trial = 0; trial < 512; trial++) {
         for (int i = 0; i < 11; i++) {
@@ -102,8 +95,6 @@ static void check_x_corners(void) {
     image_view view = {pixels, 64, 64, 64, 0, NULL};
     for (int turn = 0; turn < 4; turn++) for (int phase = 0; phase < 4; phase++) {
         const double angle = 0.3 * turn, tx = 31 + 0.25 * phase, ty = 32.75 - 0.25 * phase;
-        /* Gaussian-blurred crossing of two orthogonal edges, integrated over each pixel.
-         * Its intersection is (tx, ty), independently of the gradient fit under test. */
         for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) {
             double sum = 0;
             for (int sy = 0; sy < 4; sy++) for (int sx = 0; sx < 4; sx++) {
@@ -120,7 +111,6 @@ static void check_x_corners(void) {
             assert(hypot(x - tx, y - ty) < 0.1);
         }
     }
-    /* Flat patches and a lone edge do not determine a corner, and must leave the input unchanged. */
     view.invert = 0;
     for (int edge = 0; edge < 2; edge++) {
         for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++)
@@ -131,8 +121,6 @@ static void check_x_corners(void) {
     }
 }
 
-/* Analytic blurred edges: the unseen profile entries are deliberately unrelated to the image.
- * They cannot affect a supported crossing, its balance correction, or its derivative weight. */
 static void check_observed_profiles(void) {
     const image_view im = {.w = 64, .h = 64};
     const vec2 bases[4] = {{2.2, 32}, {60.8, 32}, {32, 2.2}, {32, 60.8}};
@@ -161,7 +149,6 @@ static void check_observed_profiles(void) {
     uint32_t prof[11];
     for (int j = 0; j < 11; j++) prof[j] = (uint32_t)((20 + 100 * erfc((j - 5) / sqrt(2.0))) * 16777216.0 + 0.5);
     double position, weight;
-    /* A boundary pixel is observed, but a bracket without the symmetric balance window is insufficient. */
     assert(sample_is_observed(&im, 63, 32));
     assert(!observed_profile_edge(&im, prof, 11, (vec2){63, 32}, (vec2){-1, 0}, 5, 1, 120, 20, &position, &weight));
     assert(observed_profile_edge(&im, prof, 11, (vec2){62, 32}, (vec2){-1, 0}, 5, 1, 120, 20, &position, &weight));
@@ -171,7 +158,6 @@ static void check_observed_profiles(void) {
     assert(!observed_profile_edge(&im, prof, 11, (vec2){60.8, 32}, (vec2){-1, 0}, 5, 1, 101, 20, &position, &weight));
 }
 
-/* Independent order-statistic definition, including ties, for odd and even observed counts. */
 static double visible_median_oracle(const double *values, int n) {
     double ranks[2] = {0, 0};
     for (int i = 0; i < n; i++) {
@@ -234,15 +220,13 @@ static void check_visible_light(void) {
         }
     }
     assert(odd_seen);
-    /* An uninformative visible image must not retain an earlier clamped illumination model. */
     reference.model_family = L;
     reference.model_pending = reference.has_model = 1;
     refresh_edge_light(&im, q, &reference, 1);
     assert(!reference.has_model && !reference.model_pending && reference.black >= reference.white);
-    /* Most virtual cells clamp onto the dark frame boundary, hiding the contrast of the three black
-     * and five white cell centers actually visible in this corner. The visible fit uses those cells. */
     for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++)
         pixels[y * 64 + x] = (uint8_t)((x >= 62 || y >= 62) ? 0 : x >= 50 && y >= 50 ? 20 : 200);
+    /* Clamped out-of-frame cells hit the dark (0) border; visible cells still see 20 vs 200. */
     const vec2 mostly_outside[4] = {{50, 50}, {106, 50}, {106, 106}, {50, 106}};
     double aggregate_grid[256], aggregate_border[64], aggregate_black, aggregate_white;
     square_to_quad(mostly_outside, H);
@@ -284,7 +268,7 @@ int main(void) {
         wt[i] = i < 24 ? 1e-12 : 1;
     }
     fit_curve_side(&side, a, b, px, py, wt, 48);
-    assert(!side.qualified); /* a nearly weightless half cannot support an extrapolated endpoint */
+    assert(!side.qualified);
     for (int i = 0; i < 48; i++) wt[i] = 1;
     fit_curve_side(&side, a, b, px, py, wt, 11);
     assert(!side.qualified);
@@ -296,7 +280,6 @@ int main(void) {
     double lx[4] = {100, 200, 100, 0}, ly[4] = {0, 100, 200, 100};
     double dx[4] = {1, 0, -1, 0}, dy[4] = {0, 1, 0, -1};
     assert(intersect_curves(sides, input, input, lx, ly, dx, dy, 1, result));
-    /* The quadratic y=20*(x/200-0.5)^2 meets the unchanged vertical sides at y=5. */
     assert(fabs(result[0].y - 5) < 1e-6 && fabs(result[1].y - 5) < 1e-6 && result[2].y == 200);
     assert(!intersect_curves(sides, input, input, lx, ly, dx, dy, 0.1, result));
     dx[3] = 1; dy[3] = 0;

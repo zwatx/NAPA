@@ -1,7 +1,6 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Independent numeric centre-cache oracles; footprint policy is tested separately. */
 #include <stdlib.h>
 static int fail_realloc;
 static size_t failed_size;
@@ -18,7 +17,6 @@ static void *coverage_realloc(void *p, size_t n) {
 #include <float.h>
 #include <stdio.h>
 
-/* Preserve the prefilters' exact arithmetic independently of the geometric decision. */
 static int near_cached(const vec2 *centres, int n, double x, double y, double radius) {
     return first_near(centres, n, x, y, radius) != 0;
 }
@@ -96,8 +94,6 @@ static int check_public_allocation_failure(napa_detector *det) {
     napa_detection expected[4], actual[4];
     CHECK(napa_detect(det, image, W, H, W, &params, expected, 4) == 1);
     CHECK(expected[0].id == 137);
-    /* The first call primes every image buffer. Fail the new centre allocation, then retry on
-     * the same detector: no partial cache may become visible to the next detection call. */
     free(det->out_centers);
     det->out_centers = NULL;
     det->out_center_capacity = 0;
@@ -122,7 +118,6 @@ int main(void) {
     napa_detection query = point(0, 0);
     CHECK(!duplicate_near_cached(NULL, 0, &query));
 
-    /* Empty and full growth failures must preserve ownership, capacity and live entries. */
     fail_realloc = 1;
     CHECK(!save_center(&det->out_centers, &det->out_center_capacity, 0, &query));
     fail_realloc = 0;
@@ -142,7 +137,6 @@ int main(void) {
             CHECK(memcmp(saved, old, sizeof(saved)) == 0);
         }
     }
-    /* Prefixes exclude stale tail entries, including the first entry after each growth edge. */
     for (int k = 0; k < 5; k++) {
         int n = lengths[k];
         query = ordinary[n ? n - 1 : 0];
@@ -177,7 +171,6 @@ int main(void) {
         }
     }
 
-    /* Ordered accumulation, scaling before addition, cancellation, subnormals and signed zero. */
     const double special[][8] = {
         {1e16, -1e16, 1, -1, -1e16, 1e16, 1, -1},
         {DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, -DBL_MAX, -DBL_MAX, -DBL_MAX, -DBL_MAX},

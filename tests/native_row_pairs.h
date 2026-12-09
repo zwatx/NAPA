@@ -1,20 +1,14 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Check ordinary labelling's row-pair runs against an independent dark mask and expand them to
- * single-row runs in raster order, each with the single-row index of its blob's root. Include after
- * napa_core.c. */
+/* Include after napa_core.c. */
 #include <stdio.h>
 
-/* mask: w x h, 1 where dark. Returns the single-row run count, or -1 (with a message) when the
- * row-pair runs do not cover the dark samples exactly, say the wrong rows, or put a blob's root
- * anywhere but the run holding its first dark sample in raster order. rows and roots hold at least
- * one entry per dark sample. */
 static int expand_row_pairs(napa_detector *d, const uint8_t *mask, int w, int h, int n, napa_run *rows,
                             int32_t *roots, const char *name) {
     int pixels = w * h, count = 0, last_root = -1;
     int *owner = (int *)malloc((size_t)pixels * sizeof(int)), *first = (int *)malloc((size_t)(n + 1) * sizeof(int));
-    uint8_t *single = (uint8_t *)calloc((size_t)h + 1, 1); /* pairs kept as single rows, by top row */
+    uint8_t *single = (uint8_t *)calloc((size_t)h + 1, 1);
     if (!owner || !first || !single) exit(2);
     for (int p = 0; p < pixels; p++) owner[p] = -1;
     for (int i = 0; i < n; i++) if (d->runs[i].y & 1) single[d->runs[i].y - 1] = 1;
@@ -29,7 +23,6 @@ static int expand_row_pairs(napa_detector *d, const uint8_t *mask, int w, int h,
         for (int k = 0; k < 2; k++) {
             int y = r->y + k, any = 0;
             if (!(r->rows >> k & 1)) {
-                /* A union run holds every dark sample of both rows in its columns. */
                 if ((r->y & 1) || single[r->y]) continue;
                 for (int x = r->x0; y < h && x <= r->x1; x++) any |= mask[y * w + x];
                 if (any) { fprintf(stderr, "%s: run %d misses dark row %d\n", name, i, y); return -1; }
@@ -42,7 +35,6 @@ static int expand_row_pairs(napa_detector *d, const uint8_t *mask, int w, int h,
             }
             if (!any) { fprintf(stderr, "%s: run %d has no dark sample in row %d\n", name, i, y); return -1; }
         }
-        /* Its rows are dark in every column of the run and in neither column beside it. */
         for (int x = r->x0 - 1; x <= r->x1 + 1; x++) {
             int dark = 0;
             for (int k = 0; k < 2; k++)
@@ -64,8 +56,6 @@ static int expand_row_pairs(napa_detector *d, const uint8_t *mask, int w, int h,
         int root = find_root(d->parent, item);
         if (root > item) { fprintf(stderr, "%s: root after its run\n", name); return -1; }
         if (first[root] < 0) {
-            /* The blob's first dark sample in raster order: its root must hold it, and roots follow
-             * that order, as blob numbers do. */
             if (root != item || root < last_root) {
                 fprintf(stderr, "%s: root %d is not the first run of its blob in order\n", name, root);
                 return -1;

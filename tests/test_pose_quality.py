@@ -70,7 +70,6 @@ def test_multi_tag_solver_rejects_corrupted_tag_and_recovers_pose() -> None:
 
 def test_multi_tag_solver_drops_a_misread_tag_whose_layout_is_behind_the_camera() -> None:
     profile, expected, layout, observations = _scene()
-    # A misread ID: its corners sit in the image, but its layout pose is behind the camera.
     layout[9] = transform_matrix([-2.0, 1.0, 1.0], [0.0, 0.0, 0.0])
     observations[-1] = FiducialImageObservation(9, observations[-1].corners + np.array([40.0, -30.0]))
     solver = CameraPoseSolver(max_reprojection_error_px=2.0, max_tag_reprojection_error_px=3.0)

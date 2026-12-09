@@ -1,8 +1,3 @@
-/* Thin C ABI over upstream AprilTag 3 (AprilRobotics/apriltag) for benchmarks/cpu_comparison.py.
- *
- * The detector and family are created once; each call wraps the caller's buffer in an image_u8_t without
- * copying, runs apriltag_detector_detect, and copies IDs, Hamming distances, and corners out. Corners are
- * returned exactly as AprilTag reports them (pixel centres at +0.5); the Python adapter converts them. */
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -29,8 +24,6 @@ void *at_create(int nthreads, float quad_decimate, float quad_sigma, int refine_
     return h;
 }
 
-/* Effective settings, read back from the detector: nthreads, quad_decimate, quad_sigma, refine_edges,
- * decode_sharpening, min_cluster_pixels, min_white_black_diff, max_line_fit_mse, critical_rad, deglitch. */
 void at_settings(void *handle, double *out) {
     at_handle *h = (at_handle *)handle;
     out[0] = h->td->nthreads;

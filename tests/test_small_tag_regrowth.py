@@ -38,7 +38,6 @@ def test_small_tags_that_come_apart_are_read_in_the_same_pass(
         finally:
             detector.close()
         assert [o.tag_id for o in found] == [tag_id]
-        # Corners as close as sampling every pixel gets them.
         np.testing.assert_allclose(found[0].corners, whole[0].corners, atol=0.05)
         results.append((found[0].hamming, found[0].decision_margin, found[0].corners.tobytes()))
     assert results[0] == results[1]

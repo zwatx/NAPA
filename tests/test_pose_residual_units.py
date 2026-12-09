@@ -35,7 +35,6 @@ def _radial_rms(
         profile.camera.distortion_coefficients,
     )
     delta = projected.reshape(4, 2) - observation.corners
-    # Independent Euclidean-distance definition, not OpenCV's returned scalar.
     distances = np.linalg.norm(delta, axis=1)
     return float(np.sqrt(distances @ distances / len(distances)))
 
@@ -125,7 +124,6 @@ def test_generic_candidate_compares_mixed_error_metadata_in_corner_units(monkeyp
     projected, _ = cv2.projectPoints(
         points, rotation, worse, profile.camera.calibration_matrix, profile.camera.distortion_coefficients
     )
-    # The worse candidate has native coordinate RMS; the better one's metadata is missing.
     coordinate_rms = np.linalg.norm(projected - image) / np.sqrt(2 * len(points))
     monkeypatch.setattr(
         cv2,

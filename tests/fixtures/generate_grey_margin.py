@@ -21,7 +21,7 @@ def render(seed: int) -> tuple[np.ndarray, np.ndarray, int]:
     square = square * (1 + square @ perspective / side)[:, None]
     rotation = np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]])
     corners = square @ rotation.T + center
-    scale, margin = 16, 16  # 16 px per cell in the artwork; a one-cell quiet zone
+    scale, margin = 16, 16
     artwork = np.ones((10 * scale, 10 * scale))
     artwork[margin : margin + 8 * scale, margin : margin + 8 * scale] = np.kron(
         tag_cells(tag_id, quiet_zone_cells=0).astype(float), np.ones((scale, scale))

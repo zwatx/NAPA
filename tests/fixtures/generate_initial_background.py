@@ -19,7 +19,6 @@ def make_fixture():
     mask = np.zeros_like(clean)
     cv2.fillConvexPoly(mask, np.round((corners + 0.5) * scale - 0.5).astype(np.int32), 255)
     image = clean.copy()
-    # A weaker edge beside the quiet zone must not displace the printed border.
     x = int(np.ceil(corners[1, 0])) + 2
     cv2.rectangle(image, (x * scale, 86 * scale), ((x + 3) * scale, 104 * scale), 140, -1)
     cv2.rectangle(image, (159 * scale, 86 * scale), ((x + 3) * scale, 89 * scale), 140, -1)

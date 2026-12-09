@@ -127,7 +127,6 @@ def export(existing: Path, output: Path, source_revision: str) -> dict:
     environment = manifest["export_environment"]
     if (np.__version__, cv2.__version__) != (environment["numpy"], environment["opencv"]):
         raise ValueError("NumPy/OpenCV versions differ from the original export")
-    # Validate original metadata file checksums before trusting its full pixel hashes.
     for split in SPLITS:
         name = f"data/{split}/metadata.jsonl"
         if sha256(existing / name) != manifest["files_sha256"][name]:

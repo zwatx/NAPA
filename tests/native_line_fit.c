@@ -1,7 +1,6 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Independent atan2 TLS oracle; rejected fits must not duplicate or lose samples. */
 #ifdef NDEBUG
 #error "Assertions required"
 #endif
@@ -43,12 +42,10 @@ static void permute(int *p, int at) {
         t=p[at]; p[at]=p[i]; p[i]=t;
     }
 }
-/* Distance of (x, y) from the line through (lx, ly) along the unit vector (dx, dy). */
 static double off_line(double x, double y, double lx, double ly, double dx, double dy) {
     return fabs((x - lx) * -dy + (y - ly) * dx);
 }
 
-/* fit_unresolved_side against a plain TLS fit of the same profiles. */
 static void unresolved(const double *x, const double *y, const double *w, int n, vec2 a, vec2 b, double nx, double ny,
                        double cell, double reach, double out[4], double plain[4]) {
     double px[16], py[16], wt[16];
@@ -60,29 +57,22 @@ static void unresolved(const double *x, const double *y, const double *w, int n,
 
 static void check_unresolved_sides(void) {
     double line[4], plain[4];
-    /* A vertical seed side whose inside is -x; one cell is 1.5 px. */
     const vec2 a = {0, 0}, b = {0, 12};
     const double one[] = {1, 1, 1, 1, 1, 1};
-    /* Equal support with a line inward along the whole side: refit on the rim. */
     const double ex[] = {0, -3, 0, -3, 0, -3}, ey[] = {1, 2, 6, 6, 11, 10};
     unresolved(ex, ey, one, 6, a, b, -1, 0, 1.5, 2.5, line, plain);
     assert(off_line(0, 0, plain[0], plain[1], plain[2], plain[3]) > 1);
     assert(off_line(0, 0, line[0], line[1], line[2], line[3]) < 1e-12);
     assert(off_line(0, 12, line[0], line[1], line[2], line[3]) < 1e-12);
-    /* Equal support crossing the seed may be a real tilt: keep the plain fit. */
     const double cx[] = {0, 0, 0, -3, -3, -3}, cy[] = {1, 2, 3, 9, 10, 11};
     unresolved(cx, cy, one, 6, a, b, -1, 0, 1.5, 2.5, line, plain);
     assert(memcmp(line, plain, sizeof line) == 0);
-    /* A rim majority already fitted by the outlier pass is left bit-identical. */
     const double fx[] = {0, 0, 0, 0, 0, -3}, fy[] = {1, 3, 5, 7, 9, 11};
     unresolved(fx, fy, one, 6, a, b, -1, 0, 1.5, 2.5, line, plain);
     assert(memcmp(line, plain, sizeof line) == 0);
-    /* A profile between the rim and the payload edge rules the split out. */
     const double mx[] = {0, -1, 0, 0, -3, 0}, my[] = {1, 3, 5, 7, 9, 11};
     unresolved(mx, my, one, 6, a, b, -1, 0, 1.5, 2.5, line, plain);
     assert(memcmp(line, plain, sizeof line) == 0);
-    /* ICRA frame 00017 tag 36, right side, first refinement pass: four profiles on the rim and two on the
-     * payload edge 2.6 px in. The plain fit tilts across the seed and its outlier pass keeps the payload. */
     const vec2 sa = {29.96, 18.46}, sb = {30.63, 30.90};
     const double len = hypot(sb.x - sa.x, sb.y - sa.y), snx = -(sb.y - sa.y) / len, sny = (sb.x - sa.x) / len;
     const double rx[] = {30.492, 27.612, 27.679, 30.363, 30.508, 30.458};
@@ -94,8 +84,6 @@ static void check_unresolved_sides(void) {
         const double d = off_line(rx[i], ry[i], line[0], line[1], line[2], line[3]);
         assert(i == 1 || i == 2 ? d > 2 : d < 0.2);
     }
-    /* A dense board's tag 2, bottom side, first refinement pass: five profiles on the rim and one on the
-     * payload edge. The plain fit leaves the seed but keeps every rim profile, so it stands. */
     const vec2 ba = {181.63, 40.98}, bb = {171.43, 41.15};
     const double blen = hypot(bb.x - ba.x, bb.y - ba.y), bnx = -(bb.y - ba.y) / blen, bny = (bb.x - ba.x) / blen;
     const double bx[] = {179.726, 178.469, 177.170, 175.886, 174.593, 173.297};
@@ -109,7 +97,6 @@ static void check_unresolved_sides(void) {
 int main(void) {
     int p[] = {0,1,2,3,4,5,6,7,8};
     permute(p, 0);
-    /* Rigid transforms preserve the fallback, including a nearly vertical principal axis. */
     for (int turn = 0; turn < 4; turn++) {
         const double sx[] = {-30,-20,-10,10,20,30}, sy[] = {3,-3,0,0,-3,3};
         const double weights[] = {1,1,1,1,1,1};
@@ -124,7 +111,6 @@ int main(void) {
     const double y[] = {3,-3,0,3,0,3,0,-3,3};
     const double w[] = {1,1,2,1,2,1,2,1,1};
     check(p, 9, x, y, w);
-    /* A supported inlier set still refits to its own exact horizontal line. */
     double xx[] = {-30,-20,-10,10,20,30}, yy[] = {0,0,0,0,0,5}, ww[] = {1,1,1,1,1,1};
     double lx,ly,dx,dy;
     assert(fit_side_line(xx,yy,ww,6,0,&lx,&ly,&dx,&dy));

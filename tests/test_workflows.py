@@ -50,10 +50,8 @@ def test_calibration_workflow_reports_missing_opencv(tmp_path, monkeypatch: pyte
 def test_calibration_workflow_measures_rendered_checkerboards(tmp_path, capsys) -> None:
     camera = np.array([[600.0, 0.0, 320.0], [0.0, 600.0, 240.0], [0.0, 0.0, 1.0]])
     square_px, square_m = 40, 0.03
-    # 8x6 squares, so 7x5 inner corners, inside a one-square white margin.
     board = np.kron(np.indices((6, 8)).sum(axis=0) % 2, np.full((square_px, square_px), 255)).astype(np.uint8)
     board = np.pad(board, square_px, constant_values=255)
-    # Board pixel centres to metres on the board plane, with the first inner corner at the origin.
     origin = 2 * square_px - 0.5
     board_to_plane = np.array([[1.0, 0.0, -origin], [0.0, 1.0, -origin], [0.0, 0.0, square_px / square_m]])
     images = tmp_path / "images"
@@ -85,6 +83,6 @@ def test_calibration_workflow_measures_rendered_checkerboards(tmp_path, capsys) 
     assert calibration.image_size == (640, 480)
     assert calibration.views_used == 5
     assert calibration.rejected_images == (f"{images / 'blank.png'}: complete checkerboard not found",)
-    # Measured within 1.3 px of the rendering camera, at 0.09 px RMS.
+    # measured <= 1.3 px camera error, 0.09 px RMS
     assert calibration.camera_matrix == pytest.approx(camera, abs=5.0)
     assert calibration.rms_reprojection_error_px < 0.3

@@ -1,7 +1,6 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Independent pixel flood-fill oracle for the threshold/run connectivity kernels. */
 #include "../src/napa_vision/_native/napa_core.c"
 #include "native_row_pairs.h"
 #include <stdio.h>
@@ -14,7 +13,6 @@ static int floor_at(const napa_detector *d, int x, int y, int factor) {
     return d->floors[ry * d->floor_cols + rx];
 }
 
-/* Directly scan each tile's 3x3 neighbourhood; no production threshold helpers. */
 static void dark_mask(const napa_detector *d, int w, int h, int factor, int shadow, uint8_t *mask) {
     for (int ty = 0; ty < h; ty += 4) for (int tx = 0; tx < w; tx += 4) {
         int lo = 255, hi = 0;
@@ -34,8 +32,6 @@ static void dark_mask(const napa_detector *d, int w, int h, int factor, int shad
     }
 }
 
-/* A diagonal pixel edge can be removed only between two supported solid blocks.
- * Scan rectangles and horizontal pixel spans instead of production run endpoints. */
 static int omit_edge(const napa_detector *d, const uint8_t *mask, int w, int h,
                      int factor, int x, int y, int dx) {
     int bx = x + dx, left = x < bx ? x : bx;
@@ -112,7 +108,6 @@ static void check_impl(napa_detector *d, int w, int h, int factor, const char *n
             else
 #endif
             actual = threshold_index_generic(&ctx, &contacts, w, h, factor, split, shadow, 0, (h + 3) / 4, 0);
-            /* Ordinary labelling stores row-pair runs: check and expand them to single rows. */
             const int paired = !split && !shadow;
             const napa_run *got = d->runs;
             if (paired) {
@@ -121,7 +116,6 @@ static void check_impl(napa_detector *d, int w, int h, int factor, const char *n
                 got = pair_rows;
             }
             if (actual != n) { fprintf(stderr, "%s: run count %d != %d\n", name, actual, n); exit(4); }
-            /* Reconstruct all deferred split edges before comparing the graph. */
             for (int kind = 0; kind < 2; kind++) {
                 int32_t *pairs = kind ? d->neck : d->diag;
                 size_t count = kind ? d->neck_n : d->diag_n;
@@ -212,7 +206,6 @@ int main(void) {
         }
         check(d, w, h, factor, "generated", -1); napa_destroy(d);
     }
-    /* Both ends of the indexed [f,g) range, including a surviving middle run. */
     for (int middle = 0; middle < 2; middle++) {
         napa_detector *d = image(20, 8, 1);
         block(d, 20, 2, 1, 2, 2, 20); block(d, 20, 12, 1, 2, 2, 20);
@@ -220,7 +213,7 @@ int main(void) {
         if (middle) block(d, 20, 7, 1, 2, 2, 20);
         check(d, 20, 8, 1, "two trimmed contacts", 3); napa_destroy(d);
     }
-    /* Odd rows put the contact inside a row pair (rows 62 and 63), even ones between two pairs. */
+    /* odd=1 puts the contact inside one row pair (rows 62-63); odd=0 places it between pairs. */
     for (int odd = 0; odd < 2; odd++)
     for (int variant = 0; variant < 9; variant++) for (int mirrored = 0; mirrored < 4; mirrored++) {
         int w = 128, h = 128, x = variant == 1 ? 0 : 62, y = variant == 2 ? odd : 62 - odd;
@@ -229,15 +222,15 @@ int main(void) {
         if (variant >= 5) memset(d->level, 160, (size_t)w * h);
         block(d, w, x, y, 2, 2, 40); block(d, w, x + 2, y + 2, 2, 2, 40);
         int expected = 2;
-        if (variant == 3) { d->level[y * w + x] = 45; expected = 1; } /* support above endpoint */
-        if (variant == 4) { d->level[(y + 1) * w + x + 2] = 55; expected = 1; } /* weak opposite white */
+        if (variant == 3) { d->level[y * w + x] = 45; expected = 1; }
+        if (variant == 4) { d->level[(y + 1) * w + x + 2] = 55; expected = 1; }
         if (variant >= 5) {
             d->floor_uniform = 0;
             d->floors[(variant == 5 || variant == 8 ? 0 : 1) * d->floor_cols + (variant >= 7 ? 0 : 1)] = 100;
             d->level[(y + 1) * w + x + 2] = 120;
             expected = 1;
         }
-        if (odd && variant >= 5) expected = -1; /* the floor regions sit differently: BFS alone decides */
+        if (odd && variant >= 5) expected = -1;
         if (mirrored & 1) reflect(d, w, h);
         if (mirrored & 2) reflect_vertical(d, w, h);
         char name[80];
@@ -256,9 +249,6 @@ int main(void) {
         if (mirrored) reflect(d, 70, 12);
         check(d, 70, 12, 1, "thin staircase", 1); napa_destroy(d);
     }
-    /* Every pair of byte patterns, repeated vertically to make the support blocks solid.
-     * Shifts straddle 64-bit transition words; pixel BFS independently checks every contact.
-     * One blank row first moves the contact from between two row pairs to inside one. */
     const int shifts[] = {1, 60, 124};
     for (int at = 0; at < 3; at++) for (int drop = 0; drop < 2; drop++) {
         int offset = shifts[at], w = offset + 9, h = 4 + drop;

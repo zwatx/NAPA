@@ -23,11 +23,11 @@ class FamilyLayout:
     name: str
     ncodes: int
     nbits: int
-    width: int  # cells across the detected square: its side is the tag size
-    total_width: int  # cells across the printed tag
-    reversed: bool  # the square prints white inside a black frame
+    width: int
+    total_width: int
+    reversed: bool
     min_distance: int
-    cells: tuple[tuple[int, int], ...]  # each code bit's cell, from the square's top-left, in the core's orientation
+    cells: tuple[tuple[int, int], ...]
     codes: tuple[int, ...]
 
 
@@ -83,8 +83,6 @@ def tag_cells(tag_id: int, *, family: str = "tag36h11", quiet_zone_cells: int = 
     _check_quiet_zone(quiet_zone_cells)
     total, width = layout.total_width, layout.width
     outer = (total - width) // 2
-    # Upstream AprilTag's drawing: black, then a one-cell white ring (around the square for classic
-    # families, as the square's own border for reversed ones), then every white data cell.
     pattern = np.zeros((total, total), dtype=bool)
     ring = width + (0 if layout.reversed else 2)
     start = (total - ring) // 2
@@ -94,8 +92,6 @@ def tag_cells(tag_id: int, *, family: str = "tag36h11", quiet_zone_cells: int = 
     for k, (x, y) in enumerate(layout.cells):
         pattern[y + outer, x + outer] = bool(code >> (layout.nbits - 1 - k) & 1)
     if layout.reversed:
-        # Cells that are neither data, the square's border, nor the black frame around it carry nothing:
-        # the official artwork leaves them blank (white on paper), such as tagCircle tags' corners.
         data = np.zeros_like(pattern)
         for x, y in layout.cells:
             data[y + outer, x + outer] = True
@@ -106,9 +102,9 @@ def tag_cells(tag_id: int, *, family: str = "tag36h11", quiet_zone_cells: int = 
         frame = distance == (width + 1) / 2
         pattern[~(data | border | frame)] = True
     else:
-        pattern = pattern[1:-1, 1:-1]  # the white ring is the quiet zone, drawn below
+        pattern = pattern[1:-1, 1:-1]
     cells = np.pad(pattern, quiet_zone_cells, constant_values=True)
-    # The core stores codes in OpenCV's orientation, which fixes Napa's corner order; turn them to the official one.
+    # Core stores codes in OpenCV orientation (180 deg from official artwork).
     return np.rot90(cells, 2).copy()
 
 
@@ -142,7 +138,7 @@ def tag_svg(
     cells = tag_cells(tag_id, family=family, quiet_zone_cells=quiet_zone_cells)
     side = cells.shape[0]
     cell_mm = size_mm / family_layout(family).width
-    caption = 1.0 if label else 0.0  # cells reserved below the quiet zone for the label
+    caption = 1.0 if label else 0.0
     rects = []
     for row in range(side):
         column = 0
@@ -180,7 +176,7 @@ def png_bytes(image: np.ndarray) -> bytes:
     if image.dtype != np.uint8 or image.ndim != 2 or 0 in image.shape:
         raise ValueError("png_bytes expects a non-empty uint8 grayscale image")
     height, width = image.shape
-    rows = np.zeros((height, width + 1), np.uint8)  # each row starts with filter type 0
+    rows = np.zeros((height, width + 1), np.uint8)
     rows[:, 1:] = image
 
     def chunk(kind: bytes, data: bytes) -> bytes:

@@ -1,7 +1,6 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* box_rake against its definition: the rounded mean of each block, clipped to the image. */
 #include "../src/napa_vision/_native/napa_core.c"
 
 #include <stdio.h>
@@ -22,7 +21,6 @@ static int expected(const uint8_t *img, int w, int h, int stride, int s, int ker
 }
 
 int main(void) {
-    /* Real blocks for every representable sum, including ties; no reciprocal in the oracle. */
     for (int k = 2; k <= 16; k++) {
         for (int clipped = 0; clipped <= 1; clipped++) {
             uint8_t img[32 * 32] = {0}, level[4];
@@ -46,7 +44,6 @@ int main(void) {
         int w = 16 + (int)(rnd() % 200), h = 16 + (int)(rnd() % 144), stride = w + (rnd() % 3 ? 0 : (int)(rnd() % 9));
         int s = 2 + (int)(rnd() % 15), kernel = s == 2 && rnd() % 2 ? 3 : s, mode = (int)(rnd() % 3);
         int lw = (w + s - 1) / s, lh = (h + s - 1) / s;
-        /* The last row ends at the allocation, so a sanitizer or a crash shows any read past the image. */
         size_t bytes = (size_t)stride * (h - 1) + w;
         uint8_t *img = malloc(bytes), *level = malloc((size_t)lw * lh);
         uint16_t *rows = malloc(2 * sizeof(uint16_t) * w);

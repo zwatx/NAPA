@@ -40,7 +40,6 @@ CONFIGS = (
     ),
 )
 FILES = ("train-00000-of-00001.parquet", "rich_truth.json", "manifest.json", "checksums.json")
-# Defaults and min_tag_px=16, with automatic, forced, or disabled splitting.
 NAPA_BACKENDS = ("napa", "napa16", "napa-split", "napa16-split", "napa-nosplit", "napa16-nosplit")
 
 

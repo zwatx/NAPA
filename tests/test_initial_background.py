@@ -25,7 +25,6 @@ def test_oblique_tag_beside_weaker_background(turns):
         image = np.rot90(image).copy()
         corners = rot90_corners(corners, width)
     before = image.copy()
-    # The fixture targets the min_tag_px=32 grid; the default 22 misses turns 1 and 2 (the xfail below covers one).
     detector = NapaDetector(min_tag_px=32)
     try:
         observations = detector.detect(image)
@@ -65,8 +64,6 @@ def _raw(observations):
 @pytest.mark.parametrize("capacity", [1, 2, 64])
 @pytest.mark.parametrize(("split", "shadows"), [(False, False), (True, False), (False, True), (True, True)])
 def test_capacity_keeps_the_leading_detections(capacity, split, shadows):
-    # The fixture turned twice (found at min_tag_px=32) beside a plain tag: whatever the capacity and recovery passes,
-    # the detections kept are the leading ones of an uncapped ordinary call, unchanged.
     left = np.rot90(_fixture()[0], 2).copy()
     image = np.full((240, 640), 190, np.uint8)
     image[:, :320] = left
