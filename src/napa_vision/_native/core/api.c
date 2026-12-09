@@ -1,12 +1,8 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Part of napa_core.c's single translation unit, included there and not compiled on its own:
- * input conversion (napa_gray_from_pixels), settings and the remaining public entry points. */
 
-/* ---------------------------------------------------------------- input conversion */
-
-/* OpenCV's BGR-to-grey weights, in 15-bit fixed point: cv2.cvtColor gives exactly these values. */
+/* OpenCV BGR-to-gray weights in Q15 fixed point (sum = 32768). */
 #define NAPA_GRAY_B 3735u
 #define NAPA_GRAY_G 19235u
 #define NAPA_GRAY_R 9798u
@@ -23,15 +19,14 @@ static void gray_rows(void *arg, int k, int worker) {
     const int y0 = (int)((long long)job->height * k / job->chunks), y1 = (int)((long long)job->height * (k + 1) / job->chunks);
     const int w = job->width, step = job->pixel_bytes;
 #ifdef NAPA_NEON
-    /* Vector loads read every byte of their 16 pixels; a view's last pixel can end a byte or more early (its last
-     * channel only), so the last pixel of each row is always left to the scalar loop. */
+    /* Leave the last pixel scalar: a strided view may end before pixel_bytes on the final pixel. */
     const int vector_end = w - 1;
 #endif
     for (int y = y0; y < y1; y++) {
         const uint8_t *s = job->src + (size_t)y * job->stride;
         uint8_t *d = job->dst + (size_t)y * job->dst_stride;
         int x = 0;
-        if (!job->colour) { /* one byte of each pixel: a strided view, such as YUYV's luma */
+        if (!job->colour) {
 #ifdef NAPA_NEON
             if (step == 2)
                 for (; x + 16 <= vector_end; x += 16) vst1q_u8(d + x, vld2q_u8(s + 2 * x).val[0]);
@@ -64,7 +59,7 @@ static void gray_rows(void *arg, int k, int worker) {
                 hi = vmlal_n_u16(hi, vget_high_u16(parts[1][h]), NAPA_GRAY_G);
                 lo = vmlal_n_u16(lo, vget_low_u16(parts[2][h]), NAPA_GRAY_R);
                 hi = vmlal_n_u16(hi, vget_high_u16(parts[2][h]), NAPA_GRAY_R);
-                half[h] = vcombine_u16(vrshrn_n_u32(lo, 15), vrshrn_n_u32(hi, 15)); /* + 2^14, >> 15 */
+                half[h] = vcombine_u16(vrshrn_n_u32(lo, 15), vrshrn_n_u32(hi, 15));
             }
             vst1q_u8(d + x, vcombine_u8(vmovn_u16(half[0]), vmovn_u16(half[1])));
         }
@@ -82,7 +77,6 @@ int napa_gray_from_pixels(napa_detector *det, const uint8_t *src, int width, int
     if (pixel_bytes < 1 || pixel_bytes > 4 || (colour && pixel_bytes < 3) || dst_stride < width) return -1;
     if (stride < (width - 1) * pixel_bytes + (colour ? 3 : 1)) return -1;
     const size_t pixels = (size_t)width * height;
-    /* Copying one byte per pixel is all memory traffic: threads only help the arithmetic of colour. */
     const int chunks = colour && det != NULL && pool_for(det, pixels) ? det->threads * 2 : 1;
     gray_job job = {src, dst, width, height, stride, dst_stride, pixel_bytes, colour != 0, chunks};
     pool_run(chunks > 1 ? det->pool : NULL, gray_rows, &job, chunks);
@@ -137,13 +131,12 @@ int napa_set_lens(napa_detector *det, int model, const double *intrinsics, const
     for (int i = 0; i < 5; i++)
         if (!isfinite(intrinsics[i])) return -1;
     for (int i = 0; i < count; i++)
-        /* No real lens comes near 1e6; the limit keeps the distortion polynomials far from overflow. */
         if (!isfinite(coefficients[i]) || fabs(coefficients[i]) > 1e6) return -1;
     if (!(intrinsics[0] > 0) || !(intrinsics[1] > 0) || (count == 14 && (coefficients[12] != 0 || coefficients[13] != 0))) return -1;
     napa_lens L;
     memset(&L, 0, sizeof L);
     L.model = model, L.fx = intrinsics[0], L.fy = intrinsics[1], L.cx = intrinsics[2], L.cy = intrinsics[3];
-    L.skew = model == NAPA_LENS_FISHEYE ? intrinsics[4] : 0; /* OpenCV's standard model ignores it */
+    L.skew = model == NAPA_LENS_FISHEYE ? intrinsics[4] : 0;
     for (int i = 0; i < count && i < 12; i++) L.k[i] = coefficients[i];
     L.rational = L.k[5] != 0 || L.k[6] != 0 || L.k[7] != 0;
     L.prism = L.k[8] != 0 || L.k[9] != 0 || L.k[10] != 0 || L.k[11] != 0;
@@ -159,7 +152,7 @@ int napa_border_bias_cells(napa_detector *det, const uint8_t *img, int width, in
         width < 2 || height < 2 || width > NAPA_MAX_SIDE || height > NAPA_MAX_SIDE || stride < width) return -1;
     for (int k = 0; k < 8; k++)
         if (!isfinite(corners[k])) return -1;
-    const image_view view = {img, width, height, stride, det->fam.f->reversed, NULL}; /* measured in pixels, as given */
+    const image_view view = {img, width, height, stride, det->fam.f->reversed, NULL};
     vec2 q[4];
     double delta = NAN, disagreement = 0, thin_cell;
     for (int k = 0; k < 4; k++) q[k].x = corners[2 * k], q[k].y = corners[2 * k + 1];
@@ -175,7 +168,6 @@ int napa_border_bias_cells(napa_detector *det, const uint8_t *img, int width, in
     const double cell = side / det->fam.width;
     *bias_cells = delta / cell;
     if (edge_cells != NULL) {
-        /* The blur of the tag's outer edges: profiles reach most of a cell each way, so wide blur is not cut short. */
         vec2 fitted[4];
         double edge_w = 0, reach = 0.75 * cell + 1.0;
         *edge_cells = fit_sides(&view, q, fitted, reach, reach, params->min_contrast, 8, &edge_w, NULL, det->fam.width, NULL) && edge_w > 0
@@ -184,8 +176,6 @@ int napa_border_bias_cells(napa_detector *det, const uint8_t *img, int width, in
     return 0;
 }
 
-/* An addition may not replace an ordinary tag, even if their decoded IDs
- * differ. Check the intersection against the smaller footprint. */
 static int recovery_duplicate(const napa_detection *out, int n, const napa_detection *d) {
     vec2 q[4], center;
     double aspect, side;
@@ -211,8 +201,6 @@ static int replay_small_candidates(napa_detector *det, const image_view *view, c
     retry_params.max_hamming = 2;
     if (retry_params.min_border_cells < 22) retry_params.min_border_cells = 22;
     const decode_policy policy = {params, &retry_params, 0, 0, 2};
-    /* Keep the ordinary pass's lens memo for the next frame. Recovery can replace it with
-     * a nearby candidate whose straightness decision would then affect ordinary detection. */
     lens_memo ordinary_lens;
     if (view->lens) ordinary_lens = det->lens_cache;
     det->recovery_support = out;
@@ -222,7 +210,6 @@ static int replay_small_candidates(napa_detector *det, const image_view *view, c
         memcpy(fit.fine, saved->fine, sizeof fit.fine);
         fit.reach = saved->reach, fit.edge_w = saved->edge_w, fit.frame_sides = saved->frame_sides;
         candidate_outcome result;
-        /* The first fit already exists. A retry does not regrow a component. */
         if (decode_and_refine(det, view, &policy, &fit, saved->fine, 0, &result) < 0) {
             n = -2;
             break;
@@ -272,6 +259,5 @@ int napa_detect_soft(napa_detector *det, const uint8_t *img, int width, int heig
     return napa_detect_options(det, img, width, height, stride, params, out, max_out, recover_shadows, shadow_min_tag_px, NAPA_OPTION_SOFT_DECODE);
 }
 
-/* setuptools links every extension with a module-init export on Windows. The library is loaded
- * with ctypes, never imported, so this placeholder only satisfies the linker. */
+/* Linker stub required by setuptools on Windows; library is loaded via ctypes. */
 NAPA_API void *PyInit__napa_core(void) { return 0; }

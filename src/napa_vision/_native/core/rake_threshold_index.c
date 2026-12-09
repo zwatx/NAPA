@@ -1,19 +1,13 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Part of napa_core.c's single translation unit, included there and not compiled on its own:
- * threshold_index: thresholding and labelling a level, with calm-tile rescue and quiet-zone floors. */
-
 #ifdef NAPA_SSE2
-/* Bytes whose absolute difference is at most limit. */
 static inline __m128i sse2_close_bytes(__m128i a, __m128i b, __m128i limit) {
     __m128i diff = _mm_sub_epi8(_mm_max_epu8(a, b), _mm_min_epu8(a, b));
     return _mm_cmpeq_epi8(_mm_min_epu8(diff, limit), diff);
 }
 #endif
-/* Count disjoint horizontal and vertical pairs with |delta| <= delta_lim in each 4x4 tile of tile row ty (at most 16
- * per tile), and total pair counts in tot[tx]. Called only when a boxed level has region floor > rescue_floor to tell
- * locally calm tags apart from extreme background noise or fine checkerboards. */
+
 static NAPA_NOINLINE void tile_row_calm(const uint8_t *L, int lw, int lh, int ty, int tw, uint8_t delta_lim,
                                         uint8_t *calm, uint8_t *tot) {
     const int y0 = ty * TILE;
@@ -55,7 +49,7 @@ static NAPA_NOINLINE void tile_row_calm(const uint8_t *L, int lw, int lh, int ty
             __m128i b = _mm_loadu_si128((const __m128i *)(row + 4 * tx + lw));
             __m128i c = _mm_loadu_si128((const __m128i *)(row + 4 * tx + 2 * lw));
             __m128i d = _mm_loadu_si128((const __m128i *)(row + 4 * tx + 3 * lw));
-            /* Each match is -1. Keep horizontal matches only at the even byte in each pair. */
+            /* Matches are -1; mask horizontal matches to even bytes, then negate to sum. */
             __m128i ab = _mm_add_epi8(sse2_close_bytes(a, _mm_srli_epi16(a, 8), limit),
                                       sse2_close_bytes(b, _mm_srli_epi16(b, 8), limit));
             __m128i cd = _mm_add_epi8(sse2_close_bytes(c, _mm_srli_epi16(c, 8), limit),
@@ -97,9 +91,6 @@ static NAPA_NOINLINE void tile_row_calm(const uint8_t *L, int lw, int lh, int ty
     }
 }
 
-/* Rescue tiles in tile row ty suppressed by a boxed region floor > rescue_floor when their 3x3 tile neighbourhood
- * is locally calm (at least a quarter of its disjoint H+V pairs have |delta| <= delta_lim, corresponding to Q1 <= delta_lim
- * and local floor <= 64). Pure Gaussian noise at sigma >= 30 and fine checkerboards fail this test; clean tags pass it. */
 static NAPA_NOINLINE int rescue_calm_tiles(const uint8_t *L, int lw, int lh, int ty, int tw, int th,
                                            int shadow, int half, uint8_t contrast_min, uint8_t rescue_floor,
                                            uint8_t delta_lim, const uint8_t *nlo, const uint8_t *nhi,
@@ -146,12 +137,8 @@ static NAPA_NOINLINE int rescue_calm_tiles(const uint8_t *L, int lw, int lh, int
     return rescued;
 }
 
-/* A 2x2 mixed difference cancels a constant, a ramp or an axis-aligned edge. Its expected magnitude for independent
- * Gaussian noise is sqrt(8/pi) times sigma. The baseline admits about seven levels of noise on the print, the ceiling
- * about 23. */
+/* 2x2 mixed diff has E[|d|] = sqrt(8/pi)*sigma: 11 (~sigma 7) to 36 (~sigma 23). */
 enum { QUIET_BASE_BUDGET = 11, QUIET_MAX_BUDGET = 36 };
-/* A quiet patch's evidence. The tile threshold (24 px window) tolerates a moderately noisy patch; the half-tile one
- * (12 px) needs a quieter patch so it doesn't shrink a faint border. */
 enum { QUIET_TILE = 1, QUIET_HALF = 2 };
 
 static unsigned quiet_strip_sum(const uint8_t *a, const uint8_t *b) {
@@ -175,7 +162,6 @@ static NAPA_FORCE_INLINE uint64x2_t quiet_pair_sums(int16x8_t sums) {
 #endif
 
 #ifdef NAPA_SSE2
-/* Four adjacent 8-pixel strips, four mixed differences per strip. */
 static inline __m128i quiet_strip_four(const uint8_t *a, const uint8_t *b) {
     const __m128i low = _mm_set1_epi16(255), one = _mm_set1_epi16(1);
     __m128i sums[2];
@@ -207,8 +193,6 @@ static uint8_t quiet_patch(unsigned first, unsigned total, unsigned strip_limit,
 
 static NAPA_NOINLINE int native_quiet_row(const image_view *src, int ty, int tw, uint8_t *quiet, unsigned budget) {
     const unsigned strip_limit = quiet_strip_limit(budget), patch_limit = 16 * budget;
-    /* The half-width neighbourhood covers a quarter of the area: a quarter of the extra noise allowance, on top of the
-     * baseline budget. */
     const unsigned half_budget = QUIET_BASE_BUDGET + (budget - QUIET_BASE_BUDGET) / 4;
     const int y = 8 * ty, whole = src->w / 8;
     memset(quiet, 0, (size_t)tw);
@@ -270,7 +254,6 @@ static NAPA_NOINLINE int native_quiet_row(const image_view *src, int ty, int tw,
     return any;
 }
 
-/* Lower the floor only in the 3x3 threshold neighbourhood of a quiet native patch. */
 static NAPA_NOINLINE int native_quiet_floors(const label_context *ctx, int ty, int tw, int th, uint8_t floor,
                                              const uint8_t *original, uint8_t *tiles, uint8_t *halves,
                                              int valid[4], int occupied[4]) {
@@ -300,15 +283,12 @@ static NAPA_NOINLINE int native_quiet_floors(const label_context *ctx, int ty, i
     return 1;
 }
 
-/* The capacity a doubling buffer grows to for `need` elements: twice cap, or 4096 at first, until need fits. */
 static size_t doubled_capacity(size_t cap, size_t need) {
     size_t grow = cap ? 2 * cap : 4096;
     while (grow < need) grow *= 2;
     return grow;
 }
 
-/* Room in split labelling's deferred contacts for `most` more: diagonals, and necks (with their roots) when split
- * is 2. Kept out of line: only split labelling calls it, and it rarely has to grow anything. */
 static NAPA_NOINLINE int reserve_contacts(const label_contacts *contacts, size_t most, int split) {
     if (*contacts->diag_n + most > *contacts->diag_capacity) {
         const size_t cap = doubled_capacity(*contacts->diag_capacity, *contacts->diag_n + most);
@@ -328,8 +308,6 @@ static NAPA_NOINLINE int reserve_contacts(const label_contacts *contacts, size_t
     return 0;
 }
 
-/* The tw tile floors of a tile row in floor region row ry, into fl. A tile spans 4 * factor samples of the grid where
- * the floors were measured, so each floor region covers a run of whole tiles: fill the row run by run. */
 static NAPA_FORCE_INLINE void fill_floor_row(const label_context *ctx, uint8_t *fl, int ry, int tw, int factor) {
     const int cols = ctx->floor_cols;
     const uint8_t *frow = ctx->floors + (size_t)ry * cols;
@@ -342,24 +320,15 @@ static NAPA_FORCE_INLINE void fill_floor_row(const label_context *ctx, uint8_t *
     }
 }
 
-/* Threshold the level and label its dark samples as runs joined by union-find. Adjacent-row runs
- * connect within one sample, except supported filled-corner contacts in ordinary detection. Returns
- * the run count, or -1 when out of memory. Optional splitting defers the remaining corner contacts
- * (split 1), or also one-sample necks (split 2), in contacts for split_pieces.
- *
- * Works over tile rows [ty0, ty1) of the level. Tile extrema come from level_extrema_in when saved; otherwise they are
- * computed here one tile row ahead, into ctx->scratch->tile_min and tile_max, which hold tile rows from `base`
- * on (a band keeps only its own rows and the one on each side). */
 static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, const label_contacts *contacts,
                                                   int lw, int lh, int factor, const int split, int shadow, const int hw,
                                                   int ty0, int ty1, int base) {
     const uint8_t *L = ctx->level;
     napa_run *R = ctx->runs;
     int32_t *P = ctx->parent;
-    /* Run edges of the previous and current row (row pairs: also a fallback pair's top row). */
     uint64_t masks[3][INDEX_WORDS];
     int32_t prefixes[3][INDEX_WORDS];
-    uint64_t flags[2][INDEX_WORDS]; /* row pairs: which rows each union run holds */
+    uint64_t flags[2][INDEX_WORDS];
     uint64_t *pair_scratch[3] = {flags[0], flags[1], masks[2]};
     const int paired = !split && !shadow;
     int n = 0, prev_y = -2, prev_start = 0, prev_end = 0;
@@ -368,23 +337,17 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
     int th = (lh + TILE - 1) / TILE;
     uint8_t *vmin = ctx->scratch->row_min, *vmax = ctx->scratch->row_max, *trow = ctx->scratch->row_thr;
 
-    /* 3x3 tile neighbourhood, separably and without branches so the loops vectorise: vertically
-     * into a row padded by one tile at each end (repeating the edge tile), then horizontally. */
     uint8_t *nlo = ctx->scratch->nb_lo, *nhi = ctx->scratch->nb_hi, *fl = ctx->scratch->nb_f;
     const uint8_t contrast_min = ctx->level_contrast_min;
     const int rows = ctx->floor_rows;
     if (ctx->floor_uniform) memset(fl, ctx->floors[0], (size_t)tw);
-    /* calm_valid: the tile rows in ctx->scratch->calm's ring, which holds quiet patches for boxed levels
-     * (native_quiet_floors) and calm tiles otherwise (rescue_calm_tiles). */
     int floor_row = -1, calm_valid[4] = {-1, -1, -1, -1}, occupied[4] = {0};
     const uint8_t *saved = ctx->level_extrema_in;
     const size_t tile_count = (size_t)tw * th;
     if (saved) base = 0;
-    const int row_mask = saved ? INT32_MAX : 3; /* saved planes are indexed by absolute row */
+    const int row_mask = saved ? INT32_MAX : 3;
     const uint8_t *tile_min = saved ? saved : ctx->scratch->tile_min;
     const uint8_t *tile_max = saved ? saved + tile_count : ctx->scratch->tile_max;
-    /* Half tiles (level_half): half row r's extrema live in ring rows r & 7, from the half row above the tile row to
-     * the two of the tile row below, and each tile row's extrema are the pairs of its two half rows'. */
     const int half = ctx->level_half && !shadow, hw2 = (lw + 1) / 2, hh2 = (lh + 1) / 2;
     const size_t hs = half_row_bytes((size_t)lw);
     uint8_t *const hmin = ctx->scratch->half, *const hmax = hmin + 8 * hs;
@@ -429,7 +392,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
         }
         int ry = ty * TILE * factor / NAPA_REGION;
         ry = ry < rows ? ry : rows - 1;
-        if (!ctx->floor_uniform && ry != floor_row) { /* only when the tile row enters a new region row */
+        if (!ctx->floor_uniform && ry != floor_row) {
             floor_row = ry;
             fill_floor_row(ctx, fl, ry, tw, factor);
         }
@@ -446,7 +409,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
         int fl_dirty = 0;
         const uint8_t *tile_floors = fl, *half_floors = fl;
         if (ctx->boxed_source && native_quiet_floors(ctx, ty, tw, th, rfloor, fl, nlo, nhi, calm_valid, occupied)) {
-            /* The plain boxed path can use the free neighbourhood scratch for its two floor rows. */
+            /* Reuse nlo/nhi for quiet floors: boxed levels skip both shadow and rescue_calm_tiles. */
             tile_floors = nlo;
             half_floors = nhi;
         }
@@ -495,9 +458,9 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                                 tt, half_floors, hthr, hthr + hs, hw2, has_two, contrast_min, ctx->limit_half_cap);
         } else if (any) {
             expand4(trow, tt, tw);
-            memset(trow + lw, 0, (size_t)(4 * tw + 64 - lw)); /* nothing past the row is dark */
+            memset(trow + lw, 0, (size_t)(4 * tw + 64 - lw));
         }
-        if (fl_dirty) { /* the rescue lowered some floors for this tile row only */
+        if (fl_dirty) {
             if (ctx->floor_uniform) memset(fl, ctx->floors[0], (size_t)tw);
             else floor_row = -1;
         }
@@ -553,8 +516,6 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
             level_row_bits(ctx, L, lw, lh, y, trow, bits);
             if (half && filter_bridges)
                 filter_boxed_bridges(ctx, lw, lh, y, hthr + ((y - y0) >> 1) * hs, bits);
-            /* Shadow labelling labels each run as it is emitted, against the row above's edge index; split
-             * labelling stores the rows' runs unlabelled and joins them below (join_rows). */
             if (!split) index_edges(bits, bits, (lw + 63) / 64, masks[y & 1], prefixes[y & 1], hw);
             int start = n;
             if (!split && prev_y == y - 1 && prev_start < prev_end)
@@ -564,10 +525,8 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
             if (split || prev_y != y - 1 || prev_start == prev_end)
                 for (int i = start; i < n; i++) P[i] = i;
             if (prev_y == y - 1 && split) {
-                /* Two adjacent rows touch at most once per run of either. */
                 size_t most = 2 * ((size_t)(prev_end - prev_start) + (size_t)(n - start));
                 if (reserve_contacts(contacts, most, split) != 0) return -1;
-                /* A constant split gives each mode its own copy of the inlined join_rows. */
                 if (split == 2) join_rows(ctx, contacts, prev_start, prev_end, start, n, 2, lw, lh, factor, shadow);
                 else join_rows(ctx, contacts, prev_start, prev_end, start, n, 1, lw, lh, factor, shadow);
             }
@@ -578,7 +537,6 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
 }
 static int threshold_index_generic(const label_context *ctx, const label_contacts *contacts,
                                    int lw, int lh, int factor, int split, int shadow, int ty0, int ty1, int base) {
-    /* Constant flags give the ordinary case its own copy without the split and shadow branches. */
     if (!split && !shadow) return threshold_index_impl(ctx, contacts, lw, lh, factor, 0, 0, 0, ty0, ty1, base);
     return threshold_index_impl(ctx, contacts, lw, lh, factor, split, shadow, 0, ty0, ty1, base);
 }

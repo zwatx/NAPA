@@ -1,28 +1,13 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Part of napa_core.c's single translation unit, included there and not compiled on its own:
- * blob components: extrema, rough-quad seeds, split pieces and duplicate coverage. */
-
-/* ---------------------------------------------------------------- components */
-
-/* Directions (dx, dy) whose extreme points seed the rough quad, in clockwise angular order (y points
- * down), 18 to 27 degrees apart: a corner lies within about 13 degrees of one of them, so its extreme
- * can't slide far along a shallow side. */
 static const int16_t comp_dirs[16][2] = {{1, 0},  {2, 1},   {1, 1},   {1, 2},  {0, 1},  {-1, 2}, {-1, 1}, {-2, 1},
                                      {-1, 0}, {-2, -1}, {-1, -1}, {-1, -2}, {0, -1}, {1, -2}, {1, -1}, {2, -1}};
 
-
-/* Each row supplies one supporting endpoint per direction. Compare two
- * rows, then compare the winner to the saved point by projecting their
- * coordinate difference. With two rows, y (lx..rx) then ly (lx2..rx2), the
- * second row's value replaces the first's only when strictly greater, so the
- * winner is the one two strict updates in raster order would keep. */
 static inline void update_extrema(component *c, int y, int lx, int rx, int ly, int lx2, int rx2, int aspect) {
     int xscale = aspect > 0 ? aspect : 1, yscale = aspect < 0 ? -aspect : 1;
 #ifdef NAPA_NEON64
-    /* In these boxes every difference projected on (dx, dy) fits a halfword:
-     * the largest sum of absolute direction coefficients is three. */
+    /* |dx| + |dy| <= 3, so diffs < 8192 keep dot products within int16_t. */
     if (!aspect && c->maxx - c->minx < 8192 && c->maxy - c->miny < 8192) {
         for (int k = 0; k < 16; k += 8) {
             int16x8x2_t dir = vld2q_s16(&comp_dirs[k][0]);
@@ -51,9 +36,6 @@ static inline void update_extrema(component *c, int y, int lx, int rx, int ly, i
         return;
     }
 #elif defined(NAPA_SSE2)
-    /* Keep (x,y) together: pmaddwd projects four coordinate differences
-     * directly onto their directions. comp_dirs signs are constant per group:
-     * 0..3 all dx>0, 4..7 and 8..11 all dx<=0, 12..15 only lane 0 has dx<=0. */
     if (!aspect) {
         const __m128i zero = _mm_setzero_si128();
         const __m128i left = _mm_set1_epi32((int)((uint32_t)y << 16 | (uint16_t)lx));
@@ -62,6 +44,7 @@ static inline void update_extrema(component *c, int y, int lx, int rx, int ly, i
         const __m128i d1 = _mm_loadu_si128((const __m128i *)&comp_dirs[4][0]);
         const __m128i d2 = _mm_loadu_si128((const __m128i *)&comp_dirs[8][0]);
         const __m128i d3 = _mm_loadu_si128((const __m128i *)&comp_dirs[12][0]);
+        /* Hardcoded to comp_dirs dx signs: 0..3 >0, 4..11 <=0, 12..15 {<=0, >0, >0, >0}. */
         __m128i p0 = right, p1 = left, p2 = left;
         __m128i p3 = _mm_unpacklo_epi64(_mm_unpacklo_epi32(left, right), right);
         if (ly != y) {
@@ -109,7 +92,6 @@ static void comp_flush_row(component *c) {
     update_extrema(c, y, x0, x1, y, x0, x1, c->work.rows.aspect);
 }
 
-/* Runs arrive in raster order with the pending row initially at -1. */
 static void comp_add_run(component *c, const napa_run *r) {
     if (r->y != c->work.rows.y) {
         if (c->work.rows.y >= 0) comp_flush_row(c);
@@ -119,8 +101,6 @@ static void comp_add_run(component *c, const napa_run *r) {
     c->count += r->x1 - r->x0 + 1;
 }
 
-/* Row-pair runs (label_row_pair). The first dark bit at or after x, and the last at or before x, of a
- * row known to have one there. */
 static int first_bit(const uint64_t *b, int x) {
     int w = x >> 6;
     uint64_t v = b[w] & (~(uint64_t)0 << (x & 63));
@@ -135,11 +115,11 @@ static int last_bit(const uint64_t *b, int x) {
     return 64 * w + 63 - napa_clz64(v);
 }
 
-/* Samples x0..x1 dark in both rows a and b. */
 #ifdef NAPA_SSE2
 static NAPA_FORCE_INLINE int bits_count_both_impl(const uint64_t *a, const uint64_t *b, int x0, int x1, const int hw) {
     int high = x1 - (x0 & ~7);
     if (high < 64) {
+        /* Unaligned 8-byte load relies on the row's trailing zero word. */
         uint64_t va, vb;
         memcpy(&va, (const uint8_t *)a + (x0 >> 3), sizeof va);
         memcpy(&vb, (const uint8_t *)b + (x0 >> 3), sizeof vb);
@@ -162,19 +142,15 @@ static int bits_count_both(const uint64_t *a, const uint64_t *b, int x0, int x1)
     return count + napa_popcount64(v & (~(uint64_t)0 >> (63 - (x1 & 63))));
 }
 #endif
-/* bits_count_both for comp_add_pair_run_impl: inlined with the POPCNT instruction when hw is 1, as INDEX_POPCOUNT. */
 #ifdef NAPA_SSSE3_DISPATCH
 #define PAIR_COUNT_BOTH(hw, a, b, x0, x1) ((hw) ? bits_count_both_impl(a, b, x0, x1, 1) : bits_count_both(a, b, x0, x1))
 #else
 #define PAIR_COUNT_BOTH(hw, a, b, x0, x1) ((void)(hw), bits_count_both(a, b, x0, x1))
 #endif
 
-/* Fold the pending row pair into the extremes: its top row, then its bottom row, as comp_add_run's
- * flushes would. A negative x1 is -x1 - 1 of a union run whose last dark sample is still to find. */
+/* pair_y == -2 marks a solid full-width rectangle; negative top_x1/bot_x1 defer last_bit(-x - 1). */
 static void comp_flush_pair(component *c, const uint64_t *bits, int stride) {
     if (c->work.rows.pair_y == -2) {
-        /* The runs read so far fill a rectangle across the component's width.
-         * Its first or last row supplies each exact extremum. */
         const int bottom = c->work.rows.y;
         for (int k = 0; k < 16; k++) {
             c->ext[k][0] = (uint16_t)(comp_dirs[k][0] > 0 ? c->maxx : c->minx);
@@ -202,11 +178,6 @@ static void comp_flush_pair(component *c, const uint64_t *bits, int stride) {
     comp_flush_row(c);
 }
 
-/* comp_add_run for row-pair runs, which arrive pair by pair: runs dark in the top row left to right,
- * then the rest left to right (label_row_pair). A union run dark in one row only is exactly that row's
- * run. One dark in both counts its samples as its length plus the columns dark in both rows, and its
- * rows' extents come from the dark bits: the top row's last only at the flush. Runs dark in the bottom
- * row arrive in two sweeps, so its extents take the outermost. */
 static NAPA_FORCE_INLINE void comp_add_pair_run_impl(component *c, const napa_run *r, const uint64_t *bits, int stride,
                                                      const int hw) {
     const int pair_y = r->y & ~1;
@@ -233,7 +204,6 @@ static NAPA_FORCE_INLINE void comp_add_pair_run_impl(component *c, const napa_ru
         c->count += r->x1 - r->x0 + 1 + PAIR_COUNT_BOTH(hw, t, b, r->x0, r->x1);
         if (c->work.rows.top_x0 < 0) c->work.rows.top_x0 = first_bit(t, r->x0);
         c->work.rows.top_x1 = -r->x1 - 1;
-        /* The first such run is the leftmost dark in the bottom row so far: only top-row runs came before. */
         if (c->work.rows.bot_x0 < 0) c->work.rows.bot_x0 = first_bit(b, r->x0);
         c->work.rows.bot_x1 = -r->x1 - 1;
         return;
@@ -245,12 +215,11 @@ static NAPA_FORCE_INLINE void comp_add_pair_run_impl(component *c, const napa_ru
     } else if (c->work.rows.bot_x0 < 0) {
         c->work.rows.bot_x0 = r->x0, c->work.rows.bot_x1 = r->x1;
     } else {
-        /* Runs are disjoint: compare with the range of the run holding the current extreme. */
         if (r->x0 < c->work.rows.bot_x0) c->work.rows.bot_x0 = r->x0;
         if (r->x1 > (c->work.rows.bot_x1 >= 0 ? c->work.rows.bot_x1 : -c->work.rows.bot_x1 - 1)) c->work.rows.bot_x1 = r->x1;
     }
 }
-/* hw is a constant 1 in the copies built for the POPCNT instruction (comp_add_pair_runs_popcnt) and 0 here. */
+
 static NAPA_FORCE_INLINE void comp_add_pair_run(component *c, const napa_run *r, const uint64_t *bits, int stride) {
     comp_add_pair_run_impl(c, r, bits, stride, 0);
 }
@@ -261,12 +230,10 @@ static double quad_area_pts(int p[4][2]) {
     return 0.5 * fabs((double)((int64_t)acx * bdy - (int64_t)acy * bdx));
 }
 
-/* The component holding piece r, once split_pieces has joined pieces: a joined piece's count holds
- * -(parent + 1), and parents are earlier pieces, so the root is the component's first. */
 static int32_t joined_root(blob_box *B, int32_t r) {
     while (B[r].count < 0) {
         int32_t p = -B[r].count - 1;
-        if (B[p].count < 0) B[r].count = B[p].count; /* path halving */
+        if (B[p].count < 0) B[r].count = B[p].count;
         r = p;
     }
     return r;
@@ -287,11 +254,9 @@ static int grow_pieces(napa_detector *det, size_t n) {
     return 0;
 }
 
-/* Level coordinates stay below NAPA_MAX_SIDE, so a box's minx has a spare top bit: it marks a component seen this stage. */
 #define PIECE_SEEN 0x8000u
 typedef char napa_side_fits_15_bits[NAPA_MAX_SIDE < 0x8000 ? 1 : -1];
 
-/* Less than a fifth of the box dark: too sparse for a tag outline. */
 static int box_is_sparse(int count, int width, int height) {
     return (double)count / ((double)width * height) < 0.2;
 }
@@ -300,24 +265,16 @@ static int ordinary_box_in_band(int small, int big, int min_size, int max_size) 
     return small >= min_size && big <= max_size && big <= 8 * small;
 }
 
-/* Outlines on the finest grids wider and taller than this, in level samples, are large: they are not proposed as
- * split pieces, and a whole is held back (dense_whole_needs_deferral). */
 #define NAPA_DENSE_WHOLE_PX 72
 
-/* Large outlines on the finest grids can merge into the background at coarser levels, so they are held back and
- * fitted from the fine outline with the last level's candidates. */
 static int dense_whole_needs_deferral(int base, int s, int last, int width, int height) {
     return base == 1 && s <= 2 && !last && width > NAPA_DENSE_WHOLE_PX && height > NAPA_DENSE_WHOLE_PX;
 }
 
-/* Whether the candidate loop sets an ordinary whole aside for the terminal replay (remember_fine_whole) instead of
- * trying it now: undersized for the search, or dense on a fine level. The threaded pre-pass numbers the wholes it works
- * out ahead by this same test (whole_index), so the two must agree. */
 static int whole_set_aside(int base, int lo, int s, int last, int width, int height) {
     return (base > 1 && (width < lo || height < lo)) || dense_whole_needs_deferral(base, s, last, width, height);
 }
 
-/* A whole set aside for the terminal replay, with the stride and fit policy of the level that found it. */
 struct fine_whole {
     component shape;
     int stride, terminal;
@@ -337,8 +294,6 @@ static int remember_fine_whole(napa_detector *det, size_t index, const component
     return 1;
 }
 
-/* Propose component r as piece n if it passes the candidate size and shape test on its own, the first time it
- * is seen this stage. Returns the new piece count, or -1 when out of memory. */
 static int propose_piece(napa_detector *det, int32_t r, int n, int lo, int hi, int dense) {
     blob_box *B = det->boxes;
     if (B[r].minx & PIECE_SEEN) return n;
@@ -360,24 +315,19 @@ static int propose_piece(napa_detector *det, int32_t r, int n, int lo, int hi, i
     return n + 1;
 }
 
-/* One stage of split_pieces: E holds *n_pairs run pairs. Rewrite them as pairs of the components they
- * join so far (dropping pairs already joined), propose each such component that passes the candidate
- * size and shape test on its own, then join the pairs. Returns the new piece count, or -1. */
 static int join_pairs(napa_detector *det, int32_t *E, size_t *n_pairs, int n, int lo, int hi, int dense) {
     blob_box *B = det->boxes;
     const int32_t *P = det->parent;
     size_t ne = 0;
     for (size_t e = 0; e < *n_pairs; e += 2) {
         int32_t ra = joined_root(B, -P[E[e]] - 1), rb = joined_root(B, -P[E[e + 1]] - 1);
-        if (ra == rb) continue; /* joined another way */
+        if (ra == rb) continue;
         E[ne++] = ra;
         E[ne++] = rb;
         if ((n = propose_piece(det, ra, n, lo, hi, dense)) < 0 || (n = propose_piece(det, rb, n, lo, hi, dense)) < 0)
             return -1;
     }
     *n_pairs = ne;
-    /* The later component merges into the earlier one. Every component a join touches is the root of a pair
-     * already reached here, so clearing marks pair by pair leaves none in a box that is read. */
     for (size_t e = 0; e < ne; e += 2) {
         B[E[e]].minx &= ~PIECE_SEEN;
         B[E[e + 1]].minx &= ~PIECE_SEEN;
@@ -395,38 +345,24 @@ static int join_pairs(napa_detector *det, int32_t *E, size_t *n_pairs, int n, in
     return n;
 }
 
-/* split_touching: the level was labelled with necks and corner contacts left unjoined. A tag whose border
- * touches another dark shape only at a corner (an AprilGrid's corner squares, a checkerboard) is one
- * eight-connected blob with it, which isn't tag-shaped; anti-aliasing often leaves a one-sample neck at
- * such a corner instead. Join the necks, then the corners, proposing the pieces on either side of each
- * before it is joined: the finest pieces separate tags at necks, the next keep a tag whole where its own
- * thin border has necks. Supported filled-corner edges were never recorded, so afterwards the boxes
- * are the same blobs as ordinary detection. Returns the number of pieces, neck-stage pieces first (*fine of
- * them), or -1 when out of memory. */
 static int split_pieces(napa_detector *det, int lo, int hi, int dense, int *fine) {
     int n = join_pairs(det, det->neck, &det->neck_n, 0, lo, hi, dense);
     if (n < 0) return -1;
     *fine = n;
-    /* Each neck pair's components' roots now, before corner joins (and path halving) pass them by. */
+    /* Snapshot neck-stage roots before diagonal joins merge past them. */
     for (size_t e = 0; e < det->neck_n; e++) det->neck_root[e] = joined_root(det->boxes, det->neck[e]);
     return join_pairs(det, det->diag, &det->diag_n, n, lo, hi, dense);
 }
 
-/* Whether a found tag touches dark shapes at its corners, as grid tags do: just outside at least three corners,
- * diagonally, the image is darker than halfway between the tag's border there and its quiet zone. (A tag lying on
- * grass or against an edge has dark beyond one or two corners.) Families with data cells outside the border have them
- * where these samples fall, so their boards may not be recognised. */
 static int corners_touch(const image_view *view, const napa_detection *d, double cells) {
     const double *c = d->corners;
     int dark = 0;
     for (int k = 0; k < 4; k++) {
         int a = (k + 3) & 3, b = (k + 1) & 3, opposite = (k + 2) & 3;
-        /* One cell along each side, away from the corner's two neighbours. */
         double ux = (c[2 * k] - c[2 * b]) / cells, uy = (c[2 * k + 1] - c[2 * b + 1]) / cells;
         double vx = (c[2 * k] - c[2 * a]) / cells, vy = (c[2 * k + 1] - c[2 * a + 1]) / cells;
         double outside = sample_bilinear(view, c[2 * k] + 0.6 * (ux + vx), c[2 * k + 1] + 0.6 * (uy + vy));
         double border = sample_bilinear(view, c[2 * k] - 0.5 * (ux + vx), c[2 * k + 1] - 0.5 * (uy + vy));
-        /* The quiet zone beside the side from this corner to the next. */
         double qx = 0.5 * (c[2 * k] + c[2 * b]) + 0.6 * 0.5 * (vx + (c[2 * b] - c[2 * opposite]) / cells);
         double qy = 0.5 * (c[2 * k + 1] + c[2 * b + 1]) + 0.6 * 0.5 * (vy + (c[2 * b + 1] - c[2 * opposite + 1]) / cells);
         dark += outside < 0.5 * (border + sample_bilinear(view, qx, qy));
@@ -443,7 +379,6 @@ static vec2 detection_center(const napa_detection *d) {
     return c;
 }
 
-/* Stores detection index's centre, growing *centers as needed: coverage tests read it for every proposal. */
 static int save_center(vec2 **centers, size_t *capacity, int index, const napa_detection *d) {
     if ((size_t)index >= *capacity) {
         size_t cap = *capacity ? 2 * *capacity : 64;
@@ -456,8 +391,6 @@ static int save_center(vec2 **centers, size_t *capacity, int index, const napa_d
     return 1;
 }
 
-/* Whether (x, y) lies inside the detection's quad, either winding. A nearby centre alone isn't enough: an
- * oblique tag's centre can be close to a point outside it. */
 static NAPA_FORCE_INLINE int detection_contains(const napa_detection *d, double x, double y) {
     int positive = 0, negative = 0;
     for (int k = 0; k < 4; k++) {
@@ -473,12 +406,10 @@ static NAPA_FORCE_INLINE int detection_contains(const napa_detection *d, double 
     return positive || negative;
 }
 
-/* 1 + the index of the first centre within radius of (x, y), or 0. */
 static NAPA_FORCE_INLINE int first_near(const vec2 *centers, int n, double x, double y, double radius) {
     int i = 0;
 #ifdef NAPA_NEON64
     const float64x2_t xx = vdupq_n_f64(x), yy = vdupq_n_f64(y), rr = vdupq_n_f64(radius);
-    /* Skip four distant centres together, then locate the first hit in scalar order. */
     for (; sizeof(vec2) == 2 * sizeof(double) && n - i >= 4; i += 4) {
         double xy[8];
         memcpy(xy, centers + i, sizeof xy);
@@ -493,7 +424,6 @@ static NAPA_FORCE_INLINE int first_near(const vec2 *centers, int n, double x, do
     return 0;
 }
 
-/* Whether a detection from index start on, with its centre within radius, contains (x, y). */
 static NAPA_NOINLINE int covered_tail(const napa_detection *out, const vec2 *centers, int n, int start,
                                      double x, double y, double radius) {
     for (int i = start; i < n;) {
@@ -511,8 +441,6 @@ static NAPA_FORCE_INLINE int covered_footprint(const napa_detection *out, const 
     return first && covered_tail(out, centers, n, first - 1, x, y, radius);
 }
 
-/* Where to look for an earlier copy of d: its centre, within a quarter of its diagonal's taxicab length plus two
- * pixels. */
 static void duplicate_query(const napa_detection *d, vec2 *point, double *radius) {
     *point = detection_center(d);
     *radius = 0.25 * (fabs(d->corners[0] - d->corners[4]) + fabs(d->corners[1] - d->corners[5])) + 2.0;

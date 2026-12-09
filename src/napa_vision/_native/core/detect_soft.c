@@ -1,31 +1,27 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Part of napa_core.c's single translation unit, included there and not compiled on its own:
- * the soft-decode and blocked-code post-passes. */
 
-/* The soft blur bins' width, in cells of blur (see NAPA_SOFT_FIRST_BIN). */
 #define NAPA_SOFT_BIN_WIDTH 0.02
 
-/* Soft decoding: a post-pass for tiny tags whose bits can't be read one by one. Each kept decode attempt is compared,
- * as a whole picture of the tag, against every code. See docs/detection.md for what it does and doesn't promise. */
 typedef struct {
-    float blur[NAPA_SOFT_SAMPLES][6];  /* how much each payload row or column reaches each row or column of samples */
-    float base[NAPA_SOFT_AREA];        /* the tag with its payload cells at mid grey */
-    float sigma[NAPA_SOFT_IDS];        /* each ID's template spread: rotating a tag doesn't change it */
+    float blur[NAPA_SOFT_SAMPLES][6];
+    float base[NAPA_SOFT_AREA];
+    float sigma[NAPA_SOFT_IDS];
     float nontag_sigma[NAPA_SOFT_NONTAGS];
-    double free_fit[NAPA_SOFT_FIT][NAPA_SOFT_FIT]; /* inverse normal matrix for [1, base, each payload cell] */
+    double free_fit[NAPA_SOFT_FIT][NAPA_SOFT_FIT];
 } soft_bin;
 
 struct soft_tables {
-    float payload[NAPA_SOFT_CODES][36]; /* +1 white, -1 black, for every code in every rotation as observed */
+    float payload[NAPA_SOFT_CODES][36];
     float nontag[NAPA_SOFT_NONTAGS][36];
     soft_bin bins[NAPA_SOFT_BINS];
 };
 
 static double normal_cdf(double x) { return 0.5 * (1 + erf(x / sqrt(2.0))); }
 
-static inline double soft_position(int i) { return (i + 0.5) / 3 - 1; } /* in cells: the tag and its white ring span -1 to 9 */
+/* Cell coords across [-1, 9]: 3 samples/cell for 8-cell tag + 1-cell white ring. */
+static inline double soft_position(int i) { return (i + 0.5) / 3 - 1; }
 
 static void soft_template(const soft_bin *B, const float p[36], float out[NAPA_SOFT_AREA]) {
     float across[NAPA_SOFT_SAMPLES][6];
@@ -74,7 +70,7 @@ static void nontag_payload(int kind, float p[36]) {
             case 5: white = (r < 3 && c < 3) || (r >= 3 && c >= 3); break;
             case 6: white = c >= 2 && c < 4; break;
             case 7: white = r >= 2 && r < 4; break;
-            default: break; /* blank */
+            default: break;
             }
             p[r * 6 + c] = white ? 1.0f : -1.0f;
         }
@@ -85,7 +81,6 @@ typedef struct {
     float sum_base, projection[36];
 } soft_projection;
 
-/* Inverts a symmetric positive definite matrix in place by Gauss-Jordan elimination. */
 static int invert_fit_matrix(double a[NAPA_SOFT_FIT][NAPA_SOFT_FIT]) {
     double m[NAPA_SOFT_FIT][2 * NAPA_SOFT_FIT];
     for (int r = 0; r < NAPA_SOFT_FIT; r++)
@@ -127,8 +122,6 @@ static int soft_prepare_fit(soft_bin *B) {
     return invert_fit_matrix(B->free_fit);
 }
 
-/* The share of the freely fitted payload amplitude that contradicts the code. Blur leaves cell centres unreliable,
- * but a fit that knows the blur recovers each cell, and a real tag's cells then agree with its code almost entirely. */
 static double soft_disagreement(const soft_bin *B, const soft_projection *P, const float code[36]) {
     double right[NAPA_SOFT_FIT], fit[NAPA_SOFT_FIT];
     right[0] = 0, right[1] = P->sum_base;
@@ -236,7 +229,6 @@ static inline float soft_score(const soft_projection *P, const float p[36], floa
     return d / (NAPA_SOFT_AREA * sigma);
 }
 
-/* The best code over all rotations, and the best code of any other ID. */
 static void soft_rank(const family_layout *L, const soft_tables *T, const soft_bin *B, const soft_projection *P, int *best_code,
                       float *best, float *rival) {
     float score[NAPA_SOFT_CODES];
@@ -251,7 +243,6 @@ static void soft_rank(const family_layout *L, const soft_tables *T, const soft_b
     *best_code = top, *best = score[top], *rival = second;
 }
 
-/* Twice the signed area when the quad is convex and wound positively; otherwise 0. */
 static double convex_area(const vec2 q[4]) {
     double area = 0;
     for (int k = 0; k < 4; k++) {
@@ -262,7 +253,6 @@ static double convex_area(const vec2 q[4]) {
     return area;
 }
 
-/* Twice the intersection area of two convex quads, each wound positively. */
 static double quad_intersection(const vec2 a[4], const vec2 b[4]) {
     vec2 poly[12], next[12];
     int n = 4;
@@ -289,14 +279,12 @@ static double quad_intersection(const vec2 a[4], const vec2 b[4]) {
     return fabs(overlap);
 }
 
-/* Intersection over union of two convex quads, each wound positively. */
 static double quad_overlap(const vec2 a[4], const vec2 b[4]) {
     const double overlap = quad_intersection(a, b);
     const double total = convex_area(a) + convex_area(b) - overlap;
     return total > 0 ? overlap / total : 0;
 }
 
-/* A detection's corners, wound positively, or 0 if they aren't a convex quad. */
 static int detection_quad(const napa_detection *d, vec2 q[4]) {
     for (int k = 0; k < 4; k++) q[k].x = d->corners[2 * k], q[k].y = d->corners[2 * k + 1];
     wind_positive(q);
@@ -317,7 +305,6 @@ static float soft_correlation(const float *a, const float *b) {
     return d / NAPA_SOFT_AREA;
 }
 
-/* Gauss-Newton on the eight corner coordinates, pulling the sampled tag onto the winning code's picture. */
 static void soft_align(const image_view *view, const float t[NAPA_SOFT_AREA], const vec2 start[4], double limit, vec2 out[4]) {
     double x[8], origin[8], kept[8];
     float now[NAPA_SOFT_AREA], moved[NAPA_SOFT_AREA], jacobian[8][NAPA_SOFT_AREA];
@@ -385,14 +372,12 @@ static int compare_soft_lead(const void *a, const void *b) {
     return (x->lead < y->lead) - (x->lead > y->lead);
 }
 
-/* Whether two kept attempts round to the same corners. */
 static int same_rounded_quad(const soft_candidate *a, const soft_candidate *b) {
     int same = 1;
     for (int k = 0; k < 8 && same; k++) same = lrintf(a->quad[k]) == lrintf(b->quad[k]);
     return same;
 }
 
-/* The detection of code (one code in one rotation) on quad q, with the smaller of its cells' mean margins. */
 static void soft_detection(const family_layout *L, int code, const vec2 q[4], double white_margin, double black_margin,
                            napa_detection *d) {
     const int rot = L->rotations[code];
@@ -421,11 +406,10 @@ static int soft_pass(napa_detector *det, const image_view *view, napa_detection 
         for (int k = 0; k < 4; k++) q[k].x = e->quad[2 * k], q[k].y = e->quad[2 * k + 1];
         const double side = mean_side(q);
         if (convex_area(q) <= 0 || overlaps_found(out, n, q)) continue;
-        /* Many attempts land on one tag: one good reading is enough. */
         int known = 0;
         for (size_t j = 0; j < count && !known; j++) known = quad_overlap(q, accepted[j].q) >= 0.5;
         if (known) continue;
-        /* The bin for 0.7 px of blur, in cells of this candidate's size. */
+        /* Blur bin for 0.7 px blur converted to cells (cell = side / 8). */
         int b = (int)floor(0.7 * 8 / side / NAPA_SOFT_BIN_WIDTH + 0.5) - NAPA_SOFT_FIRST_BIN;
         b = b < 0 ? 0 : b >= NAPA_SOFT_BINS ? NAPA_SOFT_BINS - 1 : b;
         const soft_bin *B = &T->bins[b];
@@ -468,7 +452,6 @@ static int soft_pass(napa_detector *det, const image_view *view, napa_detection 
         int clash = 0;
         for (size_t j = 0; j < index && !clash; j++) clash = quad_overlap(a->q, accepted[j].q) >= 0.5;
         if (clash) continue;
-        /* Line the quad up with the winning code, then score it again from scratch: it must be the same code in the same rotation. */
         float t[NAPA_SOFT_AREA], S[NAPA_SOFT_AREA], best, rival;
         soft_projection P;
         vec2 q[4];
@@ -515,7 +498,6 @@ static int blocked_prepare(napa_detector *det) {
     return 1;
 }
 
-/* The one code whose wrong cells a flat rectangle explains, or -1 if none does or more than one tag could. */
 static int blocked_code(const napa_detector *det, const soft_candidate *e, int *x0_out, int *x1_out, int *y0_out, int *y1_out) {
     const float mid = 0.5f * (e->black + e->white), allowed = (float)(NAPA_BLOCKED_MAX_SPAN * (e->white - e->black > 1e-3f ? e->white - e->black : 1e-3f));
     uint64_t read = 0;
@@ -533,7 +515,6 @@ static int blocked_code(const napa_detector *det, const soft_candidate *e, int *
             const unsigned row = (unsigned)(wrong >> (r * 6)) & 63u;
             if (row) { columns |= row; if (y0 < 0) y0 = r; y1 = r; }
         }
-        /* columns isn't 0: at least NAPA_BLOCKED_MIN_WRONG bits are wrong. */
         const int x0 = napa_ctz64(columns), x1 = 63 - napa_clz64(columns);
         if ((x1 - x0 + 1) * (y1 - y0 + 1) > NAPA_BLOCKED_MAX_AREA) continue;
         float lo = HUGE_VALF, hi = -HUGE_VALF;
@@ -549,8 +530,6 @@ static int blocked_code(const napa_detector *det, const soft_candidate *e, int *
     return found;
 }
 
-/* Tags with part of the payload hidden: run after every other pass. The winner gets the ordinary side fit, then must
- * explain its samples the same way from the fitted corners. */
 static int blocked_pass(napa_detector *det, const image_view *view, const napa_params *params, napa_detection *out, int n, int max_out) {
     if (det->blocked_count == 0 || n >= max_out) return n;
     if (!blocked_prepare(det)) return -2;
@@ -572,7 +551,6 @@ static int blocked_pass(napa_detector *det, const image_view *view, const napa_p
         if (!fit_sides(view, fine, refined, reach, reach, params->min_contrast, NAPA_FINAL_POINTS, &edge, NULL, 8, NULL)) continue;
         wind_positive(refined);
         if (convex_area(refined) <= 0) continue;
-        /* Read the fitted quad the way the decoder would, and ask the same question of what it sees. */
         soft_candidate probe;
         napa_detection unused;
         memset(&probe, 0, sizeof probe);

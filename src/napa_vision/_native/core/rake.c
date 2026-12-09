@@ -1,11 +1,6 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Part of napa_core.c's single translation unit, included there and not compiled on its own:
- * rake sampling: level rows, box filtering, dark-sample bits, runs and tile extrema. */
-
-/* ---------------------------------------------------------------- rake */
-
 #ifdef _MSC_VER
 #define NAPA_RESTRICT __restrict
 #else
@@ -23,10 +18,8 @@
 #define NAPA_NOINLINE
 #endif
 
-/* The lesser and greater of two samples. */
 static NAPA_FORCE_INLINE uint8_t min_u8(uint8_t a, uint8_t b) { return a < b ? a : b; }
 static NAPA_FORCE_INLINE uint8_t max_u8(uint8_t a, uint8_t b) { return a > b ? a : b; }
-/* The least or greatest of rows u, m and d at column x. */
 static NAPA_FORCE_INLINE uint8_t min3_at(const uint8_t *u, const uint8_t *m, const uint8_t *d, int x) {
     return min_u8(min_u8(m[x], u[x]), d[x]);
 }
@@ -34,8 +27,7 @@ static NAPA_FORCE_INLINE uint8_t max3_at(const uint8_t *u, const uint8_t *m, con
     return max_u8(max_u8(m[x], u[x]), d[x]);
 }
 
-/* dst[x] = src[2x] for x < n. Coarser levels are every second sample of the level before. Not restrict:
- * building a level in place passes dst == src for the first row, which a forward pass reads before writing. */
+/* Not restrict: in-place level construction passes dst == src for row 0. */
 static void gather2(uint8_t *dst, const uint8_t *src, int n) {
     int x = 0;
 #ifdef NAPA_SSE2
@@ -52,7 +44,6 @@ static void gather2(uint8_t *dst, const uint8_t *src, int n) {
 }
 
 #if defined(NAPA_LINUX_AARCH64) && defined(NAPA_NEON64)
-/* gather2 while streaming-prefetching a source row two steps ahead, one cache line per 32 output bytes. */
 static void gather2_pf(uint8_t *NAPA_RESTRICT dst, const uint8_t *NAPA_RESTRICT src,
                        const uint8_t *ahead, int n) {
     int x = 0;
@@ -71,7 +62,6 @@ static void gather2_pf(uint8_t *NAPA_RESTRICT dst, const uint8_t *NAPA_RESTRICT 
 
 #ifdef NAPA_SSSE3_DISPATCH
 __attribute__((target("ssse3"))) static int gather3_ssse3(uint8_t *dst, const uint8_t *src, int n) {
-    /* Bytes 0, 3, ..., 45 of three 16-byte loads, each shuffled into its slice of the output. */
     const __m128i m0 = _mm_setr_epi8(0, 3, 6, 9, 12, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
     const __m128i m1 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, 2, 5, 8, 11, 14, -1, -1, -1, -1, -1);
     const __m128i m2 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 1, 4, 7, 10, 13);
@@ -87,8 +77,7 @@ __attribute__((target("ssse3"))) static int gather3_ssse3(uint8_t *dst, const ui
 }
 #endif
 
-/* dst[x] = src[s * x] for x < n, the rake along one image row. src must be readable to
- * src[s * (n - 1)] only, so vector paths stop a full vector before the end. */
+/* Stop 1 sample short for SIMD: src is only guaranteed readable through src[s * (n - 1)]. */
 static void gather_row(uint8_t *dst, const uint8_t *src, int n, int s, int ssse3) {
     int x = 0;
     if (s == 1) {
@@ -96,11 +85,11 @@ static void gather_row(uint8_t *dst, const uint8_t *src, int n, int s, int ssse3
         return;
     }
     if (s == 2) {
-        x = n > 1 ? n - 1 : 0; /* the SIMD loads read src[2x + 1] */
+        x = n > 1 ? n - 1 : 0;
         gather2(dst, src, x);
     } else if (s == 3) {
 #ifdef NAPA_SSSE3_DISPATCH
-        if (ssse3 && n > 1) x = gather3_ssse3(dst, src, n - 1); /* the loads read up to src[3x + 47] */
+        if (ssse3 && n > 1) x = gather3_ssse3(dst, src, n - 1);
 #elif defined(NAPA_NEON)
         for (; x + 16 <= n - 1; x += 16) vst1q_u8(dst + x, vld3q_u8(src + 3 * x).val[0]);
 #endif
@@ -109,8 +98,6 @@ static void gather_row(uint8_t *dst, const uint8_t *src, int n, int s, int ssse3
     for (; x < n; x++) dst[x] = src[(size_t)x * s];
 }
 
-/* Full-width source rows, including the last row, have exactly width valid bytes.
- * When the last stride-two sample has a following byte, use the full vectors. */
 static inline void gather_image_row(uint8_t *dst, const uint8_t *src, int n, int s, int width, int ssse3) {
 #if defined(NAPA_NEON64) || defined(NAPA_SSE2)
     if (s == 2 && n <= width / 2) {
@@ -123,7 +110,6 @@ static inline void gather_image_row(uint8_t *dst, const uint8_t *src, int n, int
     gather_row(dst, src, n, s, ssse3);
 }
 
-/* The sums of `count` adjacent blocks of `kernel` bytes (2, 4, 8 or 16), reading each byte once. */
 static void block_sums(const uint8_t *row, uint16_t *sum, int count, int kernel) {
     int i = 0;
 #ifdef NAPA_SSE2
@@ -155,7 +141,6 @@ static void block_sums(const uint8_t *row, uint16_t *sum, int count, int kernel)
     if (kernel == 2) {
         for (; i + 8 <= count; i += 8) vst1q_u16(sum + i, vpaddlq_u8(vld1q_u8(row + 2 * i)));
     } else {
-        /* Each step halves the count from two bytes per sum: 16 x 2 bytes make 8 sums of 4, then 4 of 8, then 2 of 16. */
         int per = 32 / kernel;
         for (; i + per <= count; i += per) {
             uint16x8_t a = vpaddlq_u8(vld1q_u8(row + kernel * i)), b = vpaddlq_u8(vld1q_u8(row + kernel * i + 16));
@@ -182,7 +167,6 @@ static void block_sums(const uint8_t *row, uint16_t *sum, int count, int kernel)
 }
 
 #if defined(NAPA_LINUX_AARCH64) && defined(NAPA_NEON)
-/* Each two-by-two average is independent, so the rows need no shared scratch. */
 static void box_rake2_rows(uint8_t *level, int lw, const uint8_t *img, int w, int h, int stride, int begin, int end) {
     const int whole = w / 2;
     for (int y = begin; y < end; y++) {
@@ -221,20 +205,14 @@ static void box_rake2_part(void *arg, int k, int worker) {
 }
 #endif
 
-/* The averaging rake: level[y][x] = mean of the kernel x kernel image block centred on (x * s, y * s), clipped
- * to the image. kernel is s, or 3 at stride 2 when the base stride is 1. Sensor noise drops by a factor of kernel. Needs
- * kernel <= 16 (16-bit sums) and two scratch rows of w samples: acc (column sums) and hs (horizontal box sums). */
 static void box_rake(uint8_t *level, int lw, int lh, const uint8_t *img, int w, int h, int stride, int s, int kernel,
                      uint16_t *acc, uint16_t *hs) {
     int half = (kernel - 1) / 2;
     uint32_t count = (uint32_t)(kernel * kernel);
-    /* ceil(2^32 / count): for n = sum + count/2 <= 65408, reciprocal error
-     * is < n/2^32 < 1/count, so floor(n*m/2^32) equals floor(n/count). */
+    /* Exact reciprocal for kernel <= 16 (sum + count/2 <= 65408). */
     uint64_t m = ((UINT64_C(1) << 32) + count - 1) / count;
-    /* Blocks of a power-of-two width that tile the row are summed along the row first, which reads each pixel once. */
     int shift = 0;
     if (kernel == s && (s == 2 || s == 4 || s == 8 || s == 16)) shift = s == 2 ? 2 : s == 4 ? 4 : s == 8 ? 6 : 8;
-    /* Whole blocks are whole_lo <= x < whole_hi; the rest are clipped by the image edge. */
     int whole_lo = (half + s - 1) / s, whole_hi = (w - kernel + half) / s + 1;
     if (whole_hi > lw) whole_hi = lw;
     for (int y = 0; y < lh; y++) {
@@ -274,12 +252,10 @@ static void box_rake(uint8_t *level, int lw, int lh, const uint8_t *img, int w, 
             row = img + (size_t)r * stride;
             for (int x = 0; x < w; x++) acc[x] = (uint16_t)(acc[x] + row[x]);
         }
-        /* hs[c] = acc[c] + ... + acc[c + kernel - 1], for every block start c that fits in the row. */
-        /* Built by doubling, so a kernel of k takes about log2(k) passes instead of k. */
         for (int c = 0; c < w; c++) hs[c] = acc[c];
         int span = 1;
         for (int bit = 3; bit >= 0; bit--) {
-            if ((kernel >> (bit + 1)) == 0) continue; /* bits at or above the top one */
+            if ((kernel >> (bit + 1)) == 0) continue;
             int doubled = 2 * span;
             for (int c = 0; c + doubled <= w; c++) hs[c] = (uint16_t)(hs[c] + hs[c + span]);
             span = doubled;
@@ -289,7 +265,7 @@ static void box_rake(uint8_t *level, int lw, int lh, const uint8_t *img, int w, 
             }
         }
         int x_lo = whole_lo, x_hi = whole_hi;
-        if (r1 - r0 < kernel) x_lo = x_hi = 0; /* a clipped row band: every block is partial */
+        if (r1 - r0 < kernel) x_lo = x_hi = 0;
         for (int x = x_lo; x < x_hi; x++) dst[x] = (uint8_t)(((hs[x * s - half] + count / 2) * m) >> 32);
         for (int x = 0; x < lw; x++) {
             if (x == x_lo && x_lo < x_hi) x = x_hi;
@@ -304,8 +280,7 @@ static void box_rake(uint8_t *level, int lw, int lh, const uint8_t *img, int w, 
     }
 }
 
-/* Bit x of bits[x / 64] is set where row[x] < thr[x], for x < lw; thr is zero (no sample is dark)
- * from lw up to the next multiple of 64, and both rows are readable that far. */
+/* Requires row and zero-padded thr readable to 64-byte multiple. */
 static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *bits) {
     int words = (lw + 63) / 64;
     for (int w = 0; w < words; w++) {
@@ -315,14 +290,11 @@ static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *
         for (int k = 0; k < 4; k++) {
             __m128i a = _mm_loadu_si128((const __m128i *)(r + 16 * k));
             __m128i b = _mm_loadu_si128((const __m128i *)(t + 16 * k));
-            __m128i ge = _mm_cmpeq_epi8(_mm_max_epu8(a, b), a); /* a >= b, unsigned */
+            __m128i ge = _mm_cmpeq_epi8(_mm_max_epu8(a, b), a);
             word |= (uint64_t)_mm_movemask_epi8(ge) << (16 * k);
         }
         word = ~word;
 #elif defined(NAPA_NEON64_LE)
-        /* Fold all four comparisons together: each final byte holds eight consecutive bits.
-         * Disjoint weights keep every pairwise sum exact in an unsigned byte. The lane-to-word
-         * cast is little-endian; other NEON targets use the path below. */
         static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
         const uint8x16_t wv = vld1q_u8(weights);
         uint8x16_t t0 = vld1q_u8(t), t1 = vld1q_u8(t + 16), t2 = vld1q_u8(t + 32), t3 = vld1q_u8(t + 48);
@@ -344,7 +316,7 @@ static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *
             uint8x16_t lt = vandq_u8(vcltq_u8(vld1q_u8(r + 16 * k), vld1q_u8(t + 16 * k)), wv);
             uint8x8_t sum = vpadd_u8(vget_low_u8(lt), vget_high_u8(lt));
             sum = vpadd_u8(sum, sum);
-            sum = vpadd_u8(sum, sum); /* lane 0: bits of samples 0-7, lane 1: samples 8-15 */
+            sum = vpadd_u8(sum, sum);
             word |= (uint64_t)(vget_lane_u8(sum, 0) | (vget_lane_u8(sum, 1) << 8)) << (16 * k);
         }
 #else
@@ -354,8 +326,7 @@ static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *
     }
 }
 
-/* dark_bits for two adjacent level rows against one half-tile threshold row hthr (2 samples per hthr byte,
- * zero-padded by 32 bytes past (lw + 1) / 2), read once for both. */
+/* Requires r0/r1 readable to 64-byte multiple and hthr zero-padded 32 bytes past (lw + 1) / 2. */
 static void dark_bits_half_pair(const uint8_t *NAPA_RESTRICT r0, const uint8_t *NAPA_RESTRICT r1,
                                 const uint8_t *NAPA_RESTRICT hthr, int lw,
                                 uint64_t *NAPA_RESTRICT b0, uint64_t *NAPA_RESTRICT b1) {
@@ -432,8 +403,6 @@ static void dark_bits_half_pair(const uint8_t *NAPA_RESTRICT r0, const uint8_t *
 #endif
 }
 
-/* Append row y's runs of set bits as napa_runs. Run starts and ends are the set bits of
- * bits ^ (bits << 1), found with count-trailing-zeros, so the cost is per run, not per sample. */
 static int extract_runs(const uint64_t *bits, int lw, int y, napa_run *R, int n) {
     int open = 0, x0 = 0;
     for (int w = 0; w * 64 < lw; w++) {
@@ -456,7 +425,6 @@ static int extract_runs(const uint64_t *bits, int lw, int y, napa_run *R, int n)
     return n;
 }
 
-/* dst[4i..4i+3] = src[i] for i < n: each tile's threshold for its four sample columns. */
 static void expand4(uint8_t *dst, const uint8_t *src, int n) {
     int i = 0;
 #ifdef NAPA_SSE2
@@ -482,7 +450,6 @@ static void expand4(uint8_t *dst, const uint8_t *src, int n) {
     for (; i < n; i++) memset(dst + 4 * i, src[i], 4);
 }
 
-/* dst[2i], dst[2i + 1] = src[i] for i < n: each half tile's value for its two sample columns. */
 static void expand2(uint8_t *dst, const uint8_t *src, int n) {
     int i = 0;
 #ifdef NAPA_SSE2
@@ -503,9 +470,6 @@ static void expand2(uint8_t *dst, const uint8_t *src, int n) {
 }
 
 #ifdef NAPA_SSE2
-/* Columns i to i + 31's 16 pair extrema: the least of each column pair over rows a and b (*lo) and the greatest over
- * c and d (*hi). Each sample's min and max down the two rows, then across each 16-bit lane's two bytes, left in its
- * low byte. */
 static NAPA_FORCE_INLINE void sse2_pair_extrema(const uint8_t *a, const uint8_t *b, const uint8_t *c, const uint8_t *d,
                                                 int i, __m128i *lo, __m128i *hi) {
     const __m128i low = _mm_set1_epi16(0x00ff);
@@ -521,13 +485,9 @@ static NAPA_FORCE_INLINE void sse2_pair_extrema(const uint8_t *a, const uint8_t 
 }
 #endif
 
-/* lo[t] = the least of a[2t], a[2t + 1], b[2t], b[2t + 1] and hi[t] = the greatest of the same four of c and d, from
- * the given t up to (n + 1) / 2; an odd n's last pair is its last column alone. With two half rows' minima and maxima
- * this gives the 4x4 tiles' extrema (exactly tile_row_minmax's). The SIMD kernels below finish their rows with it. */
 static NAPA_FORCE_INLINE void pair_extrema_tail(const uint8_t *a, const uint8_t *b, const uint8_t *c, const uint8_t *d,
                                                 int n, int t, uint8_t *NAPA_RESTRICT lo, uint8_t *NAPA_RESTRICT hi) {
 #if !defined(NAPA_SSE2) && !defined(NAPA_NEON64)
-    /* Whole pairs without the edge clamp, which compilers vectorise; the loop below finishes an odd last column. */
     for (; t < n / 2; t++) {
         const int k = 2 * t;
         lo[t] = min_u8(min_u8(a[k], b[k]), min_u8(a[k + 1], b[k + 1]));
@@ -541,13 +501,11 @@ static NAPA_FORCE_INLINE void pair_extrema_tail(const uint8_t *a, const uint8_t 
     }
 }
 
-/* pair_extrema_tail from t = 0. */
 static void pair_extrema(const uint8_t *a, const uint8_t *b, const uint8_t *c, const uint8_t *d, int n,
                          uint8_t *NAPA_RESTRICT lo, uint8_t *NAPA_RESTRICT hi) {
     int i = 0;
 #ifdef NAPA_SSE2
-    /* Overlap the first two vectors when a row ends between full blocks.
-     * Both stores agree on the overlap; the scalar tail handles partial tiles. */
+    /* Overlap the first two vectors so the loop finishes aligned to the row end. */
     const int remainder = n & 30;
     for (int next = remainder ? remainder : 32; i + 32 <= n; i = next, next += 32) {
         __m128i l, h;
@@ -564,8 +522,6 @@ static void pair_extrema(const uint8_t *a, const uint8_t *b, const uint8_t *c, c
     pair_extrema_tail(a, b, c, d, n, i / 2, lo, hi);
 }
 
-/* One tile row's two half rows' 2x2 extrema (hlo0/hhi0 and hlo1/hhi1) and its 4x4 tile extrema (tmin/tmax) in one
- * pass over its four level rows. */
 static void tile_and_half_row_minmax(const uint8_t *L, int lw, int lh, int ty,
                                      uint8_t *NAPA_RESTRICT hlo0, uint8_t *NAPA_RESTRICT hhi0,
                                      uint8_t *NAPA_RESTRICT hlo1, uint8_t *NAPA_RESTRICT hhi1,
@@ -616,7 +572,6 @@ static void tile_and_half_row_minmax(const uint8_t *L, int lw, int lh, int ty,
     }
 #elif defined(NAPA_SSE2)
     const __m128i low = _mm_set1_epi16(0x00ff);
-    /* The first two blocks overlap as in pair_extrema's loop. */
     const int remainder = lw & 28;
     for (int next = remainder ? remainder : 32; i + 32 <= lw; i = next, next += 32) {
         __m128i lo0, hi0, lo1, hi1;
@@ -638,14 +593,11 @@ static void tile_and_half_row_minmax(const uint8_t *L, int lw, int lh, int ty,
     pair_extrema_tail(hlo0, hlo1, hhi0, hhi1, hw2, i / 4, tmin, tmax);
 }
 
-/* Half row r of a level: the extrema of its 2x2 half tiles, over level rows 2r and 2r + 1 (an odd level's last row
- * alone). Loads each input row once for both min and max. */
 static void half_row_minmax(const uint8_t *L, int lw, int lh, int r,
                             uint8_t *NAPA_RESTRICT lo, uint8_t *NAPA_RESTRICT hi) {
     const uint8_t *a = L + (size_t)(2 * r) * lw, *b = 2 * r + 1 < lh ? a + lw : a;
     int i = 0;
 #ifdef NAPA_SSE2
-    /* The first two blocks overlap as in pair_extrema's loop. */
     const int remainder = lw & 30;
     for (int next = remainder ? remainder : 32; i + 32 <= lw; i = next, next += 32) {
         __m128i l, h;

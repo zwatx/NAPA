@@ -1,10 +1,7 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Part of napa_core.c's single translation unit, included there and not compiled on its own:
- * reading the border ring, edge lighting, soft-decode capture and recovery geometry. */
 
-/* Cell centres of an 8-cell square: its 28 border cells, then the 36 quiet-ring cells half a cell outside them. */
 static const double grid8_border_u[64] = {
     0.0625, 0.1875, 0.3125, 0.4375, 0.5625, 0.6875, 0.8125, 0.9375, 0.0625, 0.9375, 0.0625, 0.9375,
     0.0625, 0.9375, 0.0625, 0.9375, 0.0625, 0.9375, 0.0625, 0.9375, 0.0625, 0.1875, 0.3125, 0.4375,
@@ -44,10 +41,6 @@ static const uint8_t grid8_payload_index[36] = {
 };
 #endif
 
-/* Read the square's border cells (into grid and border) and the quiet ring half a cell outside them, for
- * the square mapped by H: 28 and 36 samples for an 8-cell square. Black and white are their medians.
- * Returns how many border cells are darker than the midpoint, or -1 if white - black is under
- * min_contrast. */
 static int read_border(const family_layout *L, const image_view *im, const double H[9], int min_contrast,
                        double *grid, double *border, double *black_out, double *white_out, double *ring_out) {
     const int W = L->width, o = L->outer, G = L->grid;
@@ -76,7 +69,7 @@ static int read_border(const family_layout *L, const image_view *im, const doubl
             nb++;
         }
     }
-    if (nb <= 0) return -1; /* unreachable for valid families; proves u/v are initialized */
+    if (nb <= 0) return -1;
     sample_points(im, H, u, v, nb, border);
     for (int r = 0, k = 0; r < W; r++)
         for (int c = 0; c < W; c += (r == 0 || r == W - 1) ? 1 : W - 1) grid[(r + o) * G + c + o] = border[k++];
@@ -100,9 +93,6 @@ static int read_border(const family_layout *L, const image_view *im, const doubl
     return dark;
 }
 
-/* Of two outlines fitted from the same coarse profiles with different weights, whether the second reads more like
- * an 8-cell tag: a more complete, higher-contrast black rim and fewer payload cells near mid-grey. It needs no code
- * lookup. The coarse fit runs only for families 8 cells wide. */
 static int prefer_coarse_grid(const image_view *im, const vec2 first[4], const vec2 strong[4],
                               int min_contrast) {
     double H[2][9], contrast[2], midpoint[2];
@@ -120,7 +110,6 @@ static int prefer_coarse_grid(const image_view *im, const vec2 first[4], const v
         if (!v && count[v] == 28) return 0;
     }
     if (count[1] <= count[0] || count[1] * contrast[1] < count[0] * contrast[0]) return 0;
-    /* A fully closed, higher-contrast rim already corroborates the side fit. */
     if (count[1] == 28 && contrast[1] >= contrast[0]) return 1;
     int weak[2] = {0, 0};
     for (int v = 0; v < 2; v++) {
@@ -130,20 +119,13 @@ static int prefer_coarse_grid(const image_view *im, const vec2 first[4], const v
             weak[v] += fabs(z - midpoint[v]) < contrast[v] / 8;
         }
     }
-    /* A corrected word tolerates few ambiguous cells: also require fewer payload centres in the middle quarter of
-     * the measured light range. */
     return weak[1] < weak[0] && weak[1] <= 2;
 }
 
-/* The params' min_border_cells counts out of NAPA_BORDER_CELLS; scale it to the family's. */
 static int min_border(const family_layout *L, int min_border_cells) {
     return (min_border_cells * 4 * (L->width - 1) + NAPA_BORDER_CELLS / 2) / NAPA_BORDER_CELLS;
 }
 
-/* A plane through the light levels of one colour's samples: a least-squares fit, then three reweighted passes.
- * Samples mixed with the other colour pull toward it, so after the first pass dark white-ring samples and bright
- * black-border samples are down-weighted: an expectile fit (tau 0.9) in which a sample on the other colour's
- * side of the plane counts one ninth as much. */
 static int light_plane(double points[][3], int n, int white, double out[3]) {
     out[0] = out[1] = out[2] = 0;
     for (int pass = 0; pass < 4; pass++) {
@@ -151,6 +133,7 @@ static int light_plane(double points[][3], int n, int white, double out[3]) {
         for (int i = 0; i < n; i++) {
             double x[3] = {1, points[i][0], points[i][1]}, value = points[i][2];
             double residual = value - (out[0] + out[1] * x[1] + out[2] * x[2]);
+            /* Asymmetric expectile weights (tau = 0.9) down-weight samples pulled toward the other colour. */
             double weight = pass == 0 ? 1.0 : ((white ? residual < 0 : residual > 0) ? 0.1 : 0.9);
             for (int r = 0; r < 3; r++) {
                 for (int c = 0; c < 3; c++) a[r][c] += weight * x[r] * x[c];
@@ -174,8 +157,6 @@ static int light_plane(double points[][3], int n, int white, double out[3]) {
     return 1;
 }
 
-/* With `visible`, samples outside the frame are skipped, and the medians of the rest replace levels->black and
- * levels->white. */
 static void edge_light_model(const family_layout *L, const double H[9], const vec2 q[4],
                              const double *ring, const double *border, edge_levels *levels, const image_view *visible) {
     double bp[64][3], wp[68][3], b[3], w[3];
@@ -214,7 +195,6 @@ static void edge_light_model(const family_layout *L, const double H[9], const ve
         levels->black = median_of(values, nb, scratch);
         for (int i = 0; i < nw; i++) values[i] = wp[i][2];
         levels->white = median_of(values, nw, scratch);
-        /* Round-off in two independently fitted planes can turn identical levels into a false contrast. */
         if (!(levels->white - levels->black > 1e-9)) return;
     }
     if (light_plane(bp, nb, 0, b) && light_plane(wp, nw, 1, w)) {
@@ -225,9 +205,7 @@ static void edge_light_model(const family_layout *L, const double H[9], const ve
             if (!(black >= 0 && white <= 255 && white > black)) return;
         }
         for (int k = 0; k < 3; k++) levels->midpoint[k] = 0.5 * (b[k] + w[k]);
-        /* Thin border samples mix with payload under blur. For normal print the midpoint keeps its centre level
-         * but takes its slope from the white ring; fit_independent_alternate uses the plain one. Inverting the
-         * image breaks this multiplicative-light model. */
+        /* Multiplicative lighting: take midpoint slope from the white ring; inversion breaks this. */
         if (!L->f->reversed) {
             memcpy(levels->independent_midpoint, levels->midpoint, sizeof levels->midpoint);
             double scale = levels->midpoint[0] / w[0];
@@ -249,7 +227,6 @@ static NAPA_NOINLINE void refresh_edge_light(const image_view *im, const vec2 q[
         edge_light_model(levels->model_family, H, q, ring, border, levels, visible_only ? im : NULL);
 }
 
-/* Whether an 8-by-8 grid's border reads as a dark tag border between black and white: the soft decoder's test. */
 static int soft_border_dark(const double *grid, double black, double white) {
     const double mid = 0.5 * (black + white), half = 0.5 * (white - black);
     double brightest = -HUGE_VAL;
@@ -271,7 +248,6 @@ static void fill_soft_candidate(soft_candidate *e, const vec2 q[4], double black
     for (int k = 0; k < 64; k++) e->grid[k] = (float)grid[k];
 }
 
-/* Appends a candidate numbered in arrival order; sets *failed when out of memory. */
 static void push_soft_candidate(soft_candidate **items, size_t *count, size_t *capacity, int *failed,
                                 const vec2 q[4], double black, double white, const double *grid) {
     if (*count == *capacity) {
@@ -284,7 +260,6 @@ static void push_soft_candidate(soft_candidate **items, size_t *count, size_t *c
     (*count)++;
 }
 
-/* Keep a decode attempt for the soft decoder if it could be a tiny tag. The cells are the unsharpened samples. */
 static void soft_capture(napa_detector *det, const vec2 q[4], double black, double white, const double *grid) {
     const double contrast = white - black;
     if (contrast < NAPA_SOFT_MIN_CONTRAST || contrast > NAPA_SOFT_MAX_CONTRAST) return;
@@ -306,8 +281,6 @@ static void soft_capture(napa_detector *det, const vec2 q[4], double black, doub
                         q, black, white, grid);
 }
 
-/* Each side's non-corner border cells (top, right, bottom, left, unsharpened), as a fraction of the way from the
- * tag's black to its white: about 0 for a true border side. */
 static void border_side_levels(const family_layout *L, const double *grid, double black, double white, double side_level[4]) {
     const int W = L->width, o = L->outer, G = L->grid;
     for (int k = 0; k < 4; k++) side_level[k] = 0;
@@ -338,8 +311,6 @@ static int recovery_supported(const napa_detector *det, const vec2 q[4]) {
     vec2 center;
     recovery_geometry(q, &aspect, &side, &center);
     if (aspect <= 1.5) return 1;
-    /* Strongly slanted reads need two similarly sized, similarly slanted
-     * ordinary detections nearby. Recoveries never corroborate each other. */
     int support = 0;
     for (int i = 0; i < det->recovery_support_count; i++) {
         const napa_detection *d = &det->recovery_support[i];

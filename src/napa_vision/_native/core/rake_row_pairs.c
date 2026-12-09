@@ -1,25 +1,6 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Part of napa_core.c's single translation unit, included there and not compiled on its own:
- * row-pair labelling for ordinary detection, and joining a band's first rows to the band above. */
-
-/* ---- Row-pair labelling: ordinary detection (no split, no shadow).
- * Rows go in pairs from each tile row's first row, so a pair's top row y is even; a level's odd last row
- * is a pair alone. A run of the pair's union (samples where either row is dark) is one 8-connected
- * piece of the two rows, unless the rows meet inside it only diagonally at a corner that single-row
- * labelling keeps apart (separate_corner_contact). A pair without such a corner is labelled as its
- * union runs (napa_run.rows 1, 2 or 3), about half as many union-find nodes as single rows. A pair
- * with one keeps its single-row runs, top row first (rows 1, y their own row), joined exactly as
- * single-row labelling joins them. Either way the runs the next pair can
- * touch (all union runs, or the bottom row's runs) are disjoint and separated by columns where the
- * pair's bottom row is empty, which makes the window test in join_above exact.
- *
- * Runs are stored in the order single-row labelling first meets them, so union by smaller index keeps
- * each blob's root, and the blobs' numbering, as single-row labelling has them. napa_detect's resolve
- * and extremes passes (comp_add_pair_run) read the rows' extents and counts from det->level_bits. */
-
-/* Append the runs whose edges index_edges found, as row y's runs (rows 1). */
 static NAPA_FORCE_INLINE int runs_from_edges(const uint64_t *mask, int lw, int words, int y, napa_run *R, int n) {
     int open = 0, x0 = 0;
     for (int w = 0; w < words; w++) {
@@ -40,11 +21,9 @@ static NAPA_FORCE_INLINE int runs_from_edges(const uint64_t *mask, int lw, int w
     return n;
 }
 
-/* Whether bits lo..hi (lo <= hi) hold a set bit. */
 static NAPA_FORCE_INLINE int bits_any(const uint64_t *b, int lo, int hi) {
 #if defined(NAPA_SSE2)
-    /* The row has a spare zero word. An unaligned little-endian load covers
-     * short intervals even when the original word boundary falls inside. */
+    /* Unaligned 8-byte load relies on the row's trailing zero word. */
     int high = hi - (lo & ~7);
     if (high < 64) {
         uint64_t v;
@@ -59,23 +38,15 @@ static NAPA_FORCE_INLINE int bits_any(const uint64_t *b, int lo, int hi) {
     return v != 0;
 }
 
-/* Word w of the windows where rows up (y - 1) and dn (y) touch as single-row labelling joins them;
- * carry holds the rows' bits 63 of word w - 1 (bit 0 up, bit 1 dn). Window x holds samples x - 1 and
- * x of both rows, so at most one run of each row there, and the rows touch through it when both are
- * dark in it. A window dark only at opposite corners holds a diagonal contact, which the corner rule
- * may keep apart; any other holds an overlap. */
+/* Bit x marks a valid 8-connected contact in cols {x-1, x}; carry packs prev bit 63 (up:0, dn:1); reads trailing zero word. */
 static NAPA_FORCE_INLINE uint64_t boundary_word(const label_context *ctx, int lw, int lh, int factor,
                                                 const uint64_t *up, const uint64_t *dn, int w, int y, int *carry) {
     const uint64_t u = up[w], d = dn[w], ul = u << 1 | (uint64_t)(*carry & 1), dl = d << 1 | (uint64_t)(*carry >> 1);
     *carry = (int)(u >> 63) | (int)(d >> 63) << 1;
     uint64_t win = (u | ul) & (d | dl);
     if (!win) return 0;
-    /* Only opposite corners make a diagonal contact; most words have none. */
     uint64_t diagonals = (u ^ d) & (ul ^ dl) & (u ^ ul);
     if (!diagonals) return win;
-    /* Bit x of u2 / d2: column x - 2 of up / dn; of u1 / d1: column x + 1 (rows end in a zero padding word). A
-     * diagonal at window x touches columns x - 1 and x; separate_bit_contact keeps it only when the dark sample
-     * before it and the one after it are dark too, so it is called for no other. */
     const uint64_t u2 = u << 2 | (w ? up[w - 1] >> 62 : 0), d2 = d << 2 | (w ? dn[w - 1] >> 62 : 0);
     const uint64_t u1 = u >> 1 | up[w + 1] << 63, d1 = d >> 1 | dn[w + 1] << 63;
     const uint64_t kept = ((ul & u2 & d1) | (dl & d2 & u1)) & diagonals;
@@ -87,8 +58,6 @@ static NAPA_FORCE_INLINE uint64_t boundary_word(const label_context *ctx, int lw
     return win;
 }
 
-/* All the boundary windows. Window lw holds only column lw - 1, which window lw - 1 covers, so its bit
- * never matters; the padding word is cleared. */
 static NAPA_FORCE_INLINE void boundary_windows(const label_context *ctx, int lw, int lh, int factor,
                                                const uint64_t *up, const uint64_t *dn, int words, int y,
                                                uint64_t *junction) {
@@ -97,12 +66,6 @@ static NAPA_FORCE_INLINE void boundary_windows(const label_context *ctx, int lw,
     junction[words] = 0;
 }
 
-/* One pass over a pair's words (has_bottom: whether row y + 1 is in it): emit its union's edge positions as
- * index_edges; at each run's end + 1, whether the run holds top-row (ft) or bottom-row (fb) samples (a row's dark
- * bits lie inside the union's runs, so adding them to the union carries out of exactly the runs holding one); and,
- * given the row above (up), the boundary windows, as boundary_windows. Returns the number of edges, or -1 when the
- * rows meet only diagonally somewhere single-row labelling keeps apart: the pair then keeps single rows, and the
- * windows are incomplete. */
 static NAPA_FORCE_INLINE int index_pair(const label_context *ctx, int lw, int lh, int factor, const uint64_t *up,
                                         const uint64_t *top, const uint64_t *bot, int has_bottom, int words, int y,
                                         uint16_t *edges, uint64_t *ft, uint64_t *fb,
@@ -112,7 +75,6 @@ static NAPA_FORCE_INLINE int index_pair(const label_context *ctx, int lw, int lh
     for (int w = 0; w < words; w++) {
         const uint64_t t = top[w], b = has_bottom ? bot[w] : 0, x = t | b;
         if (!x) {
-            /* Only a run from the previous word can end here. */
             if (carry) edges[count++] = (uint16_t)(64 * w);
             ft[w] = ct;
             n_top += (int)ct;
@@ -121,11 +83,7 @@ static NAPA_FORCE_INLINE int index_pair(const label_context *ctx, int lw, int lh
             if (up) junction[w] = boundary_word(ctx, lw, lh, factor, up, top, w, y, &boundary);
             continue;
         }
-        /* Bit x: the rows meet only diagonally between columns x and x + 1 (a row's word past its end
-         * is the zero padding word). */
         const uint64_t tn = t >> 1 | top[w + 1] << 63, bn = has_bottom ? b >> 1 | bot[w + 1] << 63 : 0;
-        /* As in boundary_word: only diagonals whose dark sample before and after are dark too (bit x of tp / bp:
-         * column x - 1; of t2 / b2: column x + 2) can be kept apart by separate_bit_contact. */
         uint64_t diagonal = (t ^ b) & (tn ^ bn) & (t ^ tn);
         if (diagonal) {
             const uint64_t tp = t << 1 | (w ? top[w - 1] >> 63 : 0), t2 = t >> 2 | top[w + 1] << 62;
@@ -150,6 +108,7 @@ static NAPA_FORCE_INLINE int index_pair(const label_context *ctx, int lw, int lh
             } while (remaining);
             count += INDEX_POPCOUNT(hw, e);
         }
+        /* Since t,b <= x, x + t propagates a carry to the 0 bit after each run iff t is nonzero in it. */
         uint64_t sum = x + t, v = sum + ct;
         ct = (uint64_t)((sum < x) | (v < sum));
         ft[w] = v & ~x;
@@ -165,8 +124,6 @@ static NAPA_FORCE_INLINE int index_pair(const label_context *ctx, int lw, int lh
     return count;
 }
 
-/* Both rows arrive left to right. Keep a cursor on the first older run that can reach the new one. Its saved
- * representative remains in the same component even if another run has since linked it to an earlier root. */
 static NAPA_FORCE_INLINE int join_above(const label_context *ctx, int c, int parent, const row_link **cursor,
                                          const uint64_t *junction) {
     const int x0 = ctx->runs[c].x0, x1 = ctx->runs[c].x1;
@@ -185,9 +142,6 @@ static NAPA_FORCE_INLINE int join_above(const label_context *ctx, int c, int par
     return parent;
 }
 
-/* A pair kept as single rows: row y's runs joined to the pair above's touchable runs (prank, or NULL), then row
- * y + 1's to row y's, as single-row labelling joins them. Row y's edges go to tmask and tprefix, row y + 1's to mask
- * and prefix; row y + 1's runs are the pair's touchable runs, to rank. */
 static NAPA_FORCE_INLINE int label_single_rows(const label_context *ctx, int lw, int lh, int factor, int y, int n,
                                                const uint64_t *up, const uint64_t *top, const uint64_t *bot, int words,
                                                const row_link *prank, row_link *rank, uint64_t *mask, int32_t *prefix,
@@ -211,11 +165,6 @@ static NAPA_FORCE_INLINE int label_single_rows(const label_context *ctx, int lw,
     return n;
 }
 
-/* Label row pair y (has_bottom: whether row y + 1 is in it), whose dark bits are in ctx->level_bits, against the pair
- * above's touchable runs (prank is NULL when the rows are not adjacent). Runs are stored in single-row labelling's order
- * (see above): top-row runs first, then the rest. This pair's touchable runs go to rank, left to right, then an end
- * sentinel. The scratch rows hold the union's run flags and the fallback single-row edges; ctx->scratch->row_bits
- * holds the boundary windows. The POPCNT kernels use label_row_pair_x86 instead. */
 static NAPA_FORCE_INLINE int label_row_pair(const label_context *ctx, int lw, int lh, int factor, int y, int has_bottom, int n,
                                             const row_link *prank, row_link *rank, uint64_t *mask, int32_t *prefix, uint64_t *scratch[3],
                                             int32_t *tprefix) {
@@ -229,8 +178,7 @@ static NAPA_FORCE_INLINE int label_row_pair(const label_context *ctx, int lw, in
     int top_runs;
     int ne = index_pair(ctx, lw, lh, factor, up, top, bot, has_bottom, words, y, edge, ft, fb, junction, &top_runs, 0);
     if (ne >= 0) {
-        /* Top-bearing runs precede bottom-only runs in raster order. The carry at each union run's end already counted
-         * the top-bearing runs, so both groups can go straight to their final slots. */
+        /* Place top-bearing runs before bottom-only runs to preserve single-row raster order for roots. */
         int bottom_slot = n + top_runs;
         if (ne & 1) edge[ne++] = (uint16_t)lw;
         for (int k = 0; k < ne; k += 2) {
@@ -256,7 +204,6 @@ typedef char napa_run_pack_check[(sizeof(napa_run) == 8 && offsetof(napa_run, x0
                                   offsetof(napa_run, y) == 4 && offsetof(napa_run, rows) == 6) ? 1 : -1];
 typedef char napa_link_pack_check[(sizeof(row_link) == 8 && offsetof(row_link, x0) == 0 && offsetof(row_link, x1) == 2 &&
                                    offsetof(row_link, parent) == 4) ? 1 : -1];
-/* Row b: the positions of b's set bits, padded with zeros; napa_edge_cnt_lut[b]: how many there are. */
 static const uint16_t __attribute__((aligned(64))) napa_edge_pos16_lut[256][8] = {
     {0,0,0,0,0,0,0,0}, {0,0,0,0,0,0,0,0}, {1,0,0,0,0,0,0,0}, {0,1,0,0,0,0,0,0},
     {2,0,0,0,0,0,0,0}, {0,2,0,0,0,0,0,0}, {1,2,0,0,0,0,0,0}, {0,1,2,0,0,0,0,0},
@@ -334,8 +281,6 @@ __attribute__((target("popcnt"))) static NAPA_NOINLINE int label_row_pair_fallba
                              junction, 1);
 }
 
-/* index_pair for a pair with both rows and a row above, also writing the union's edges to mask and prefix as
- * index_edges does. Compiled for POPCNT, and for POPCNT with BMI2 (index_pair_x86_both_bmi2). */
 static NAPA_FORCE_INLINE int index_pair_both(
     const label_context *ctx, int lw, int lh, int factor, const uint64_t *up,
     const uint64_t *top, const uint64_t *bot, int words, int y,
@@ -444,7 +389,6 @@ __attribute__((target("popcnt,bmi2"))) static NAPA_NOINLINE int index_pair_x86_b
 }
 #endif
 
-/* label_row_pair for the POPCNT kernels; bmi2 picks index_pair_x86_both_bmi2. */
 static NAPA_FORCE_INLINE int label_row_pair_x86_impl(
     const label_context *ctx, int lw, int lh, int factor, int y, int has_bottom, int n,
     const row_link *prank, row_link *rank,
@@ -486,6 +430,7 @@ static NAPA_FORCE_INLINE int label_row_pair_x86_impl(
         for (int k = 0; k < ne; k += 2) {
             uint32_t pair_e;
             memcpy(&pair_e, edge + k, 4);
+            /* Packed {x0, end} -> {x0, x1 = end - 1} matching napa_run / row_link layout. */
             const uint32_t span = pair_e - 0x00010000u;
             const int end = (int)(pair_e >> 16);
             const int top_bit = (int)((ft[end >> 6] >> (end & 63)) & 1);
@@ -565,10 +510,6 @@ __attribute__((target("popcnt,bmi2"))) static NAPA_NOINLINE int label_row_pair_x
 #endif
 #endif
 
-/* Join the first pair of a band (threshold_banded), whose runs are c..end - 1 and whose top row y is even, to
- * the pair above it (top row y - 2), the last of the band before, whose runs end at c. That pair's touchable
- * runs and their edges are rebuilt from the dark bits, and each run of the band's first pair that is dark in
- * row y joins them as label_row_pair would have: through join_above, with the same windows. */
 static void join_band_pairs(const label_context *ctx, int lw, int lh, int factor, int y, int c, int end) {
     uint64_t mask[INDEX_WORDS];
     int32_t prefix[INDEX_WORDS];
@@ -576,9 +517,9 @@ static void join_band_pairs(const label_context *ctx, int lw, int lh, int factor
     const int words = (lw + 63) / 64, stride = words + 1;
     int above = c;
     while (above > 0 && R[above - 1].y >= y - 2) above--;
-    if (above == c || c == end || R[c].y != y || !(R[c].rows & 1)) return; /* nothing labelled to join on one side */
+    if (above == c || c == end || R[c].y != y || !(R[c].rows & 1)) return;
     const uint64_t *top = ctx->level_bits + (size_t)(y - 2) * stride, *bot = top + stride;
-    /* A pair kept as single rows stores its bottom row's runs last; they are its touchable runs. */
+    /* Union runs store even y - 2; y - 1 means the previous pair fell back to single rows. */
     const int single = R[c - 1].y == y - 1;
     row_link *prank = ctx->scratch->pair_rank;
     index_edges(single ? bot : top, bot, words, mask, prefix, 0);
@@ -594,17 +535,13 @@ static void join_band_pairs(const label_context *ctx, int lw, int lh, int factor
         ctx->parent[c] = join_above(ctx, c, ctx->parent[c], &cursor, ctx->scratch->row_bits);
 }
 
-/* Join the first row y of a band (threshold_banded) of shadow labelling, whose runs are c..end - 1, to row
- * y - 1, the last of the band before, whose runs end at c, as label_indexed_run would have: for each run, left
- * is the first run above whose end reaches its left neighbour, right the first that starts past its right
- * one. Shadow labelling keeps corner contacts, so every run in left..right - 1 joins. */
 static void join_band_rows(const label_context *ctx, int y, int c, int end) {
     const napa_run *R = ctx->runs;
     int32_t *P = ctx->parent;
-    const int first = c; /* the band's first run: row y - 1's runs end here */
+    const int first = c;
     int above = first;
     while (above > 0 && R[above - 1].y == y - 1) above--;
-    if (above == first) return; /* nothing labelled in row y - 1 */
+    if (above == first) return;
     int left = above, right = above;
     for (; c < end && R[c].y == y; c++) {
         while (left < first && R[left].x1 + 1 < R[c].x0) left++;

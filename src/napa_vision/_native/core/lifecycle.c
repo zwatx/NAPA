@@ -1,22 +1,17 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Part of napa_core.c's single translation unit, included there and not compiled on its own:
- * creating and destroying detectors, CPU feature checks, and scratch buffers. */
-
-/* ---------------------------------------------------------------- lifecycle */
 
 napa_detector *napa_create(void) { return napa_create_family("tag36h11"); }
 
 #ifdef NAPA_SSSE3_DISPATCH
-/* The CPU features the dispatched functions need. clang-cl defines __clang__, but __builtin_cpu_supports needs clang's
- * builtins library, which clang-cl doesn't link, so under _MSC_VER CPUID is read directly. */
+/* clang-cl defines __clang__ but lacks __builtin_cpu_supports; read CPUID leaf 1 under _MSC_VER. */
 static void cpu_features(int *ssse3, int *popcnt) {
 #ifdef _MSC_VER
     int info[4];
     __cpuid(info, 1);
-    *ssse3 = (info[2] >> 9) & 1;   /* leaf 1, ECX bit 9 */
-    *popcnt = (info[2] >> 23) & 1; /* leaf 1, ECX bit 23 */
+    *ssse3 = (info[2] >> 9) & 1;
+    *popcnt = (info[2] >> 23) & 1;
 #else
     __builtin_cpu_init();
     *ssse3 = __builtin_cpu_supports("ssse3") != 0;
@@ -43,7 +38,7 @@ napa_detector *napa_create_family(const char *family) {
 
 static void band_free(napa_detector *det);
 static void scratch_free(label_scratch *s);
-/* Each worker owns its code stamps and replay arrays and borrows the immutable family tables. */
+
 static void free_workers(napa_detector *det) {
     for (int w = 0; w < det->worker_count; w++) {
         free(det->workers[w].fam.stamp);
@@ -54,7 +49,6 @@ static void free_workers(napa_detector *det) {
     det->workers = NULL, det->worker_count = 0;
 }
 
-/* n detectors for the pool's threads (see workers). Without them the threads still run, only without decoding ahead. */
 static void make_workers(napa_detector *det, int n) {
     napa_detector *w = (napa_detector *)calloc((size_t)n, sizeof(napa_detector));
     if (w == NULL) return;
@@ -71,7 +65,6 @@ static void make_workers(napa_detector *det, int n) {
     }
 }
 
-/* The detector pool thread `worker` decodes on: det itself for the caller (0), else that thread's own. */
 static napa_detector *thread_detector(napa_detector *det, int worker) {
     return worker == 0 ? det : &det->workers[worker - 1];
 }
@@ -132,9 +125,6 @@ void napa_destroy(napa_detector *det) {
     free(det);
 }
 
-/* Reallocates p to hold `need` elements of `elem` bytes and sets *cap to need. On overflow or when out of memory it
- * returns NULL and leaves p and *cap as they were. Each caller picks need, so every buffer keeps its own first size and
- * growth factor. Arrays that share one capacity pass a scratch cap for all but the last. */
 static void *grown(void *p, size_t *cap, size_t need, size_t elem) {
     if (need > SIZE_MAX / elem) return NULL;
     void *q = realloc(p, need * elem);
@@ -142,17 +132,13 @@ static void *grown(void *p, size_t *cap, size_t need, size_t elem) {
     return q;
 }
 
-enum { TILE = 4 }; /* samples per tile side */
-/* Half-tile scratch rows: eight of minima and eight of maxima (a ring over half rows) and two of thresholds. */
+enum { TILE = 4 };
 enum { HALF_ROWS = 18 };
-/* Bytes from one half-tile row to the next for a level row of lw samples: its (lw + 1) / 2 half tiles, then room for
- * the vector loads and zero padding past them. */
+
 static inline size_t half_row_bytes(size_t lw) { return lw / 2 + 67; }
-/* Grows s for level rows of up to `row` samples and up to `tiles` tiles. */
+
 static int scratch_reserve(label_scratch *s, size_t row, size_t tiles) {
     if (row > s->row_capacity) {
-        /* Row buffers run 128 bytes past the row: whole tiles plus whole 64-sample mask words. Tile rows hold up to
-         * row / 4 + 1 tiles; the rest is room for vector loads past the last tile. */
         uint8_t **bytes[3] = {&s->row_min, &s->row_max, &s->row_thr}, **tile_rows[4] = {&s->nb_lo, &s->nb_hi, &s->nb_t, &s->nb_f};
         void *p;
         for (int k = 0; k < 3; k++) {
@@ -165,7 +151,6 @@ static int scratch_reserve(label_scratch *s, size_t row, size_t tiles) {
         }
         if ((p = realloc(s->row_bits, (row / 64 + 2) * sizeof(uint64_t))) == NULL) return -1;
         s->row_bits = p;
-        /* Every edge of a row (row + 1 at most), plus room for index_pair, which stores edges four at a time. */
         if ((p = realloc(s->row_edges, (row + 16) * sizeof(uint16_t))) == NULL) return -1;
         s->row_edges = p;
         if ((p = realloc(s->pair_rank, 2 * (row / 2 + 2) * sizeof(row_link))) == NULL) return -1;
@@ -206,7 +191,6 @@ static int reserve_level_bits(napa_detector *det, size_t bit_words) {
 }
 
 static int ensure_buffers(napa_detector *det, size_t pixels, size_t tiles, size_t row, size_t max_runs) {
-    /* pixels / row rows of at least (row + 63) / 64 + 1 words. */
     const size_t bit_words = (row ? pixels / row : 0) * (row / 64 + 2);
     if (reserve_level_bits(det, bit_words) != 0) return -1;
     if (max_runs > det->run_capacity) {
@@ -224,7 +208,7 @@ static int ensure_buffers(napa_detector *det, size_t pixels, size_t tiles, size_
     const size_t window_tiles = 4 * ((row + TILE - 1) / TILE);
     if (scratch_reserve(&det->scratch, row, tiles < window_tiles ? tiles : window_tiles) != 0) return -1;
     if (pixels > det->level_capacity) {
-        /* 64 spare bytes: the last row's SIMD compares read up to 63 samples past its end. */
+        /* +64 bytes for SIMD over-reads past the last row. */
         uint8_t *level = (uint8_t *)realloc(det->level, pixels + 64);
         if (level == NULL) return -1;
         det->level = level;

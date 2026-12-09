@@ -1,12 +1,8 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Part of napa_core.c's single translation unit, included there and not compiled on its own:
- * noise and contrast floors, failed-quad memory and small-outline completion. */
 
-/* ---------------------------------------------------------------- detect */
-
-/* The median absolute difference of two samples of N(0, sigma^2) noise, in sigmas: sqrt(2) * Phi^-1(0.75). */
+/* sqrt(2) * Phi^-1(0.75): median |d| of adjacent N(0, sigma^2) samples. */
 #define NOISE_MEDIAN_SIGMAS 0.954
 
 static int hist_median(const uint32_t hist[64], uint32_t n) {
@@ -16,10 +12,6 @@ static int hist_median(const uint32_t hist[64], uint32_t n) {
     return median;
 }
 
-/* Tile contrast floor from a histogram of neighbouring-sample differences (clamped to 63): `sigmas`
- * times the noise. The median absolute difference of neighbouring samples is about 0.95 sigma for
- * Gaussian noise, and a flat noisy tile neighbourhood spans about 5.5 sigma, so a floor of 6 sigma
- * keeps noise from forming dark networks. */
 static int floor_from(const uint32_t hist[64], uint32_t n, int min_contrast, double sigmas, int cap) {
     const int median = hist_median(hist, n);
     int level = (int)(sigmas * median / NOISE_MEDIAN_SIGMAS + 0.5);
@@ -27,8 +19,6 @@ static int floor_from(const uint32_t hist[64], uint32_t n, int min_contrast, dou
     return level > min_contrast ? level : min_contrast;
 }
 
-/* Whether floor_from's histogram could come from sensor noise alone (NAPA_NEAR_EQUAL): a printed board's flat cells
- * leave many more neighbouring samples equal than noise of the same median spread. */
 static int noise_like(const uint32_t hist[64], uint32_t n) {
     const int median = hist_median(hist, n);
     if (median == 0) return 0;
@@ -49,7 +39,6 @@ __attribute__((target("popcnt,bmi2"))) static NAPA_NOINLINE void comp_add_pair_r
 #endif
 #endif
 
-/* out[i] = min(|row[2i + 1] - row[2i]|, 63) for i < n: neighbouring-sample differences, 16 at a time. */
 static void pair_diffs(const uint8_t *row, int n, uint8_t *out) {
     int i = 0;
 #ifdef NAPA_SSE2
@@ -82,11 +71,10 @@ typedef struct {
     const uint8_t *L;
     int lw, lh, cols, min_contrast, cap;
     double sigmas;
-    uint32_t (*all)[64]; /* per region row: the sum of its regions' histograms */
-    const struct gather_job *rake; /* threads: also rake the rows the floors read, and the rest (contrast_floors_raked) */
+    uint32_t (*all)[64];
+    const struct gather_job *rake;
 } floor_job;
 
-/* The noise floors of region row ry, and that row's share of the frame histogram. */
 static void floor_row_regions(void *arg, int ry, int worker) {
     (void)worker;
     floor_job *job = (floor_job *)arg;
@@ -94,10 +82,8 @@ static void floor_row_regions(void *arg, int ry, int worker) {
     uint32_t *all = job->all[ry];
     memset(all, 0, 64 * sizeof(uint32_t));
     for (int rx = 0; rx < cols; rx++) {
-        /* Four interleaved histograms: a flat region repeats the same few differences, and
-         * consecutive increments of one counter would wait on each other. */
 #if defined(NAPA_SSE2) && NAPA_REGION == 64
-        /* NAPA_REGION is 64: at most 8 sampled rows x 8 pairs per lane = 64 <= 255. */
+        /* Max 8 rows * 8 pairs/lane = 64 <= 255. */
         uint8_t h4[4][64];
 #else
         uint32_t h4[4][64];
@@ -158,8 +144,6 @@ typedef struct gather_job {
     int width, stride, lw, lh, s, invert;
 } gather_job;
 
-/* On ARM, ask for the next source row while this one is gathered: on a wide frame each row is a fresh stretch of
- * memory. A prefetch is only a hint; it reads nothing and never faults. */
 #if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(NAPA_NO_SIMD)
 #define ROW_PREFETCH(p, n) do { __builtin_prefetch((p), 0, 0); if ((n) > 64) __builtin_prefetch((p) + 64, 0, 0); } while (0)
 #else
@@ -168,7 +152,7 @@ typedef struct gather_job {
 
 enum { GATHER_ROWS = 64 };
 
-/* Chunk k (64 rows) of the rows the noise floors skipped (all but every 8th); inverted for reversed families. */
+/* Every 8th row was already gathered for floors; still invert all rows. */
 static void gather_rest(void *arg, int k, int worker) {
     (void)worker;
     gather_job *job = (gather_job *)arg;
@@ -176,9 +160,6 @@ static void gather_rest(void *arg, int k, int worker) {
     for (int y = k * GATHER_ROWS; y < y1; y++) {
         uint8_t *row = job->det->level + (size_t)y * job->lw;
 #if defined(NAPA_LINUX_AARCH64) && defined(NAPA_NEON64)
-        /* Stream wide frames (source width times level rows of at least 500000, about a 1 MP frame), prefetching
-         * the level row two ahead, or three when that one is a floor row. gather2 reads 2 * lw source samples, so
-         * only rows with lw <= width / 2. */
         if ((y & 7) && job->s == 2 && (size_t)job->width * (size_t)job->lh >= 500000 && job->lw <= job->width / 2) {
             const int nxt = ((y + 2) & 7) ? y + 2 : y + 3;
             const uint8_t *src = job->img + (size_t)y * 2 * job->stride;
@@ -194,9 +175,7 @@ static void gather_rest(void *arg, int k, int worker) {
     }
 }
 
-/* Gather the next band before labelling this one: its first tile row supplies
- * the threshold halo. Joining the first pair to the preceding band gives the
- * same run order and roots as threshold_rows over the complete level. */
+/* Gather next band before thresholding this one for its lower tile halo. */
 static int threshold_streamed(gather_job *rake) {
     napa_detector *det = rake->det;
     const int lw = rake->lw, lh = rake->lh, bands = (lh + GATHER_ROWS - 1) / GATHER_ROWS;
@@ -219,10 +198,6 @@ static int threshold_streamed(gather_job *rake) {
     return n;
 }
 
-/* contrast_floors_raked's job ry + 1: region row ry's every-8th rows raked, then its floors, then those rows inverted
- * for reversed families. Job 0 rakes the level's other rows in chunks while floor jobs are left, and the threshold's
- * raker carries on from the next chunk (rake_band_job). Where job 0 stops depends only on timing: either way every
- * row is raked before a band reads it. */
 static void floor_rake_job(void *arg, int ry, int worker) {
     floor_job *job = (floor_job *)arg;
     const gather_job *g = job->rake;
@@ -252,18 +227,13 @@ static void floor_rake_job(void *arg, int ry, int worker) {
     if (det->pool != NULL) napa_mutex_unlock(&det->pool->lock);
 }
 
-/* Every regional floor is clamped to the frame's. Once at least half the
- * frame's pairs give the configured minimum, the frame and all its regions
- * have that same floor, regardless of the other differences. */
 static int minimum_frame_floor(const uint8_t *level, int lw, int lh, int minimum, double sigmas, int cap) {
     if (minimum >= cap) return 1;
-    /* floor_from rounds to nearest before applying the minimum. */
     int limit = 0;
     while (limit < 63 && (int)(sigmas * (limit + 1) / NOISE_MEDIAN_SIGMAS + 0.5) <= minimum) limit++;
     const int pairs = lw / 2, rows = (lh + 7) / 8;
     int need = (pairs * rows + 1) / 2;
     for (int r = 0; r < rows; r++) {
-        /* Visit alternating sample rows first so an early decision spans the frame. */
         const int y = r < (rows + 1) / 2 ? 16 * r : 16 * (r - (rows + 1) / 2) + 8;
         const uint8_t *row = level + (size_t)y * lw;
         int n = 0, k = 0;
@@ -283,17 +253,11 @@ static int minimum_frame_floor(const uint8_t *level, int lw, int lh, int minimum
         }
         need -= n;
         if (need <= 0) return 1;
-        /* Little evidence for the minimum in this row: use the full estimator.
-         * This only decides whether to keep looking for the certificate. */
         if (2 * n < pairs) break;
     }
     return 0;
 }
 
-/* Each region's floor into det->floors (from pairs of samples on every 8th row), at most the frame's,
- * which is returned; a region too small to measure takes the frame's. Returns -1 if out of memory. With rake set
- * (threads), the same pool run rakes the every-8th rows and, while floor jobs are left, other rows chunk by chunk,
- * inverted for reversed families; the threshold's raker samples the rest. */
 static int contrast_floors_raked(napa_detector *det, const uint8_t *L, int lw, int lh, int min_contrast, double sigmas,
                                  int cap, const gather_job *rake) {
     int cols = (lw + NAPA_REGION - 1) / NAPA_REGION, rows = (lh + NAPA_REGION - 1) / NAPA_REGION;
@@ -315,10 +279,7 @@ static int contrast_floors_raked(napa_detector *det, const uint8_t *L, int lw, i
         return min_contrast;
     }
     floor_job job = {det, L, lw, lh, cols, min_contrast, cap, sigmas, det->floor_hist, rake};
-    /* Region rows are independent and the frame histogram is a sum, so threads change nothing. */
     if (rake) {
-        /* The floors' rows, and as many of the rest as one job rakes meanwhile; threshold_level rakes the others
-         * alongside its bands (rake_band_job). */
         const int chunks = (lh + RAKE_CHUNK - 1) / RAKE_CHUNK;
         if ((size_t)chunks > det->rake_done_capacity) {
             int *p = (int *)grown(det->rake_done, &det->rake_done_capacity, (size_t)chunks, sizeof(int));
@@ -336,21 +297,15 @@ static int contrast_floors_raked(napa_detector *det, const uint8_t *L, int lw, i
     for (int ry = 0; ry < rows; ry++)
         for (int k = 0; k < 64; k++) all[k] += det->floor_hist[ry][k], n_all += det->floor_hist[ry][k];
     int frame = n_all ? floor_from(all, n_all, min_contrast, sigmas, cap) : min_contrast;
-    /* The boxed cap is for noise across the frame. A wide spread with this many equal neighbours comes from structure,
-     * such as the cells of a dense board of small tags, so the ordinary cap holds; the regions follow the frame below. */
     det->limit_half_cap = n_all && frame > min_contrast && !noise_like(all, n_all);
     if (cap == NAPA_BOXED_FLOOR_CAP && frame > NAPA_FLOOR_CAP && det->limit_half_cap)
         frame = floor_from(all, n_all, min_contrast, sigmas, NAPA_FLOOR_CAP);
     if (cap == NAPA_BOXED_FLOOR_CAP && n_all && frame == cap && min_contrast < cap) {
-        /* The regional floors have saturated. Keep using the measured frame noise to
-         * distinguish a moderately noisy print from its noisier surroundings. */
         int raw = floor_from(all, n_all, 0, sigmas, cap + QUIET_MAX_BUDGET - QUIET_BASE_BUDGET);
         det->quiet_budget = (uint8_t)(QUIET_BASE_BUDGET + raw - cap);
     }
     det->floor_uniform = 1;
     for (int i = 0; i < cols * rows; i++) {
-        /* Never above the frame's: a region only lowers its floor, where it is cleaner than the frame
-         * (a region's estimate, from fewer samples, also varies more). */
         if (det->floors[i] == 0 || det->floors[i] > frame) det->floors[i] = (uint8_t)frame;
         det->floor_uniform &= det->floors[i] == det->floors[0];
     }
@@ -366,7 +321,6 @@ static int contrast_floors(napa_detector *det, const uint8_t *L, int lw, int lh,
     return contrast_floors_raked(det, L, lw, lh, min_contrast, sigmas, cap, NULL);
 }
 
-/* Remember a failed candidate's fitted quad. Best effort: without memory, nothing is remembered. */
 static void remember_failure(napa_detector *det, const vec2 q[4], int s) {
     if (det->failed_n == det->failed_capacity) {
         size_t cap = det->failed_capacity ? 2 * det->failed_capacity : 64;
@@ -379,8 +333,6 @@ static void remember_failure(napa_detector *det, const vec2 q[4], int s) {
     f->s = s;
 }
 
-/* Whether a finer level already rejected this quad: every corner of q within 0.3 pixels of a failed
- * quad's corner, in any cyclic order of the same winding. */
 static int failed_before(const napa_detector *det, const vec2 q[4], int s) {
     const double tol = 0.3;
     for (size_t i = 0; i < det->failed_n; i++) {
@@ -398,7 +350,6 @@ static int failed_before(const napa_detector *det, const vec2 q[4], int s) {
     return 0;
 }
 
-/* Whether the quad of picks is convex and wound positively, with no three corners collinear. */
 static int picks_convex(int pick[4][2]) {
     for (int i = 0; i < 4; i++) {
         int j = (i + 1) & 3, k = (i + 2) & 3;
@@ -409,9 +360,6 @@ static int picks_convex(int pick[4][2]) {
     return 1;
 }
 
-/* A small outline sampled sparsely can have three rough picks at box corners and the fourth along an edge or
- * inside the box: move the fourth to the box corner the other three leave free. Returns 0, leaving pick
- * unchanged, unless the result is convex and wound positively. */
 static int complete_small_outline(int pick[4][2], int minx, int maxx, int miny, int maxy) {
     if (minx >= maxx || miny >= maxy) return 0;
     unsigned seen = 0;
