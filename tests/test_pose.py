@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -50,10 +51,12 @@ def test_basis_constants_are_read_only(constant: np.ndarray) -> None:
 
 def test_single_tag_pose_returns_ippe_solutions_and_distance() -> None:
     profile = example_profile()
+    rvec = np.array([[0.2], [-0.3], [0.4]])
+    tvec = np.array([[0.3], [-0.2], [2.0]])
     corners, _ = cv2.projectPoints(
         tag_object_points(profile.tag_size_m),
-        np.zeros((3, 1), dtype=np.float64),
-        np.array([[0.0], [0.0], [2.0]], dtype=np.float64),
+        rvec,
+        tvec,
         profile.camera.calibration_matrix,
         profile.camera.distortion_coefficients,
     )
@@ -61,7 +64,11 @@ def test_single_tag_pose_returns_ippe_solutions_and_distance() -> None:
     result = SingleTagPoseSolver().solve(observation, profile.camera, profile.tag_size_m)
     assert result is not None
     assert result.pose_1_tvec is not None
-    assert abs(result.distance - 2.0) < 0.05
+    # Exact projections: the best candidate is the true pose to rounding (measured ~1e-14).
+    np.testing.assert_allclose(result.pose_0_tvec, tvec, atol=1e-9)
+    np.testing.assert_allclose(cv2.Rodrigues(result.pose_0_rvec)[0], cv2.Rodrigues(rvec)[0], atol=1e-9)
+    assert result.error_0 < 1e-9
+    assert result.distance == pytest.approx(float(np.linalg.norm(tvec)), abs=1e-9)
 
 
 def test_single_tag_pose_rejects_nonsensical_corners() -> None:
@@ -74,38 +81,56 @@ def test_single_tag_pose_rejects_nonsensical_corners() -> None:
     )
 
 
+def _distorted_camera() -> SimpleNamespace:
+    return SimpleNamespace(
+        calibration_matrix=example_profile().camera.calibration_matrix,
+        distortion_coefficients=np.array([-0.2, 0.05, 0.001, -0.001, 0.0]),
+    )
+
+
 def test_tag_angle_solver_uses_normalized_coordinates_and_wpilib_translation() -> None:
     profile = example_profile()
+    camera = _distorted_camera()
+    object_points = tag_object_points(profile.tag_size_m)
+    tvec = np.array([[0.6], [0.3], [1.5]])
     corners, _ = cv2.projectPoints(
-        tag_object_points(profile.tag_size_m),
-        np.zeros((3, 1), dtype=np.float64),
-        np.array([[1.0], [0.0], [1.0]], dtype=np.float64),
-        profile.camera.calibration_matrix,
-        profile.camera.distortion_coefficients,
+        object_points, np.zeros((3, 1)), tvec, camera.calibration_matrix, camera.distortion_coefficients
     )
     observation = FiducialImageObservation(1, corners.reshape(4, 2))
-    single = SingleTagPoseSolver().solve(observation, profile.camera, profile.tag_size_m)
+    single = SingleTagPoseSolver().solve(observation, camera, profile.tag_size_m)
     assert single is not None
-    angles = TagAngleSolver().solve(observation, profile.camera, single)
-    assert angles.corner_angles.shape == (4, 2)
-    assert angles.center_tx == pytest.approx(math.pi / 4.0, abs=0.01)
-    assert angles.camera_to_tag_translation == pytest.approx([1.0, -1.0, 0.0], abs=0.02)
+    angles = TagAngleSolver().solve(observation, camera, single)
+
+    # Angles of the corners in OpenCV camera axes, so +ty points down. Five undistortion iterations leave ~1e-7 rad.
+    camera_points = object_points + tvec.reshape(3)
+    expected = np.arctan(camera_points[:, :2] / camera_points[:, 2:])
+    np.testing.assert_allclose(angles.corner_angles, expected, atol=1e-6)
+    assert angles.center_tx == pytest.approx(float(expected[:, 0].mean()), abs=1e-6)
+    assert angles.center_ty == pytest.approx(float(expected[:, 1].mean()), abs=1e-6)
+    assert angles.center_ty > 0.0
+    # WPILib camera axes: forward, left, up.
+    assert angles.camera_to_tag_translation == pytest.approx([1.5, -0.6, -0.3], abs=1e-6)
 
 
 def test_tag_angle_solver_batches_corner_undistortion(monkeypatch: pytest.MonkeyPatch) -> None:
     profile = example_profile()
-    corners, _ = cv2.projectPoints(
-        tag_object_points(profile.tag_size_m),
-        np.zeros((3, 1), dtype=np.float64),
-        np.array([[0.0], [0.0], [2.0]], dtype=np.float64),
-        profile.camera.calibration_matrix,
-        profile.camera.distortion_coefficients,
-    )
-    observations = [FiducialImageObservation(tag_id, corners.reshape(4, 2)) for tag_id in (1, 2)]
-    singles = [
-        SingleTagPoseSolver().solve(observation, profile.camera, profile.tag_size_m) for observation in observations
-    ]
+    camera = _distorted_camera()
+    observations = []
+    for tag_id, x in ((1, -0.4), (2, 0.5)):
+        corners, _ = cv2.projectPoints(
+            tag_object_points(profile.tag_size_m),
+            np.zeros((3, 1)),
+            np.array([[x], [0.2], [2.0]]),
+            camera.calibration_matrix,
+            camera.distortion_coefficients,
+        )
+        observations.append(FiducialImageObservation(tag_id, corners.reshape(4, 2)))
+    singles = [SingleTagPoseSolver().solve(observation, camera, profile.tag_size_m) for observation in observations]
     assert all(single is not None for single in singles)
+    one_by_one = [
+        TagAngleSolver().solve(observation, camera, single)  # type: ignore[arg-type]
+        for observation, single in zip(observations, singles, strict=True)
+    ]
     calls = 0
     original = undistorted_corner_angles
 
@@ -116,10 +141,12 @@ def test_tag_angle_solver_batches_corner_undistortion(monkeypatch: pytest.Monkey
 
     monkeypatch.setattr("napa_vision.solvers.undistorted_corner_angles", counted)
 
-    results = TagAngleSolver().solve_many(observations, profile.camera, singles)  # type: ignore[arg-type]
+    results = TagAngleSolver().solve_many(observations, camera, singles)  # type: ignore[arg-type]
 
     assert [result.tag_id for result in results] == [1, 2]
     assert calls == 1
+    for batched, single in zip(results, one_by_one, strict=True):
+        np.testing.assert_allclose(batched.corner_angles, single.corner_angles, rtol=0.0, atol=1e-12)
 
 
 def test_tag_angle_solver_rejects_mismatched_pose_pair() -> None:
@@ -140,17 +167,18 @@ def test_tag_angle_solver_rejects_mismatched_pose_pair() -> None:
         TagAngleSolver().solve_many([observation], profile.camera, [single])
 
 
-def test_calibration_angle_helper_matches_centered_tag() -> None:
-    profile = example_profile()
-    corners = np.array([[600.0, 320.0], [680.0, 320.0], [680.0, 400.0], [600.0, 400.0]])
-    angles = undistorted_corner_angles(
-        corners,
-        profile.camera.calibration_matrix,
-        profile.camera.distortion_coefficients,
+def test_calibration_angle_helper_removes_lens_distortion() -> None:
+    camera = _distorted_camera()
+    points = np.array([[0.4, 0.3, 1.0], [-0.5, 0.2, 1.5], [0.1, -0.35, 1.2], [-0.3, -0.25, 0.9]])
+    corners, _ = cv2.projectPoints(
+        points, np.zeros(3), np.zeros(3), camera.calibration_matrix, camera.distortion_coefficients
     )
-    assert angles.shape == (4, 2)
-    assert float(np.mean(angles[:, 0])) == pytest.approx(0.0, abs=1e-12)
-    assert float(np.mean(angles[:, 1])) == pytest.approx(0.0, abs=1e-12)
+    angles = undistorted_corner_angles(corners.reshape(4, 2), camera.calibration_matrix, camera.distortion_coefficients)
+    pinhole = undistorted_corner_angles(corners.reshape(4, 2), camera.calibration_matrix, np.zeros(5))
+
+    expected = np.arctan(points[:, :2] / points[:, 2:])
+    np.testing.assert_allclose(angles, expected, atol=1e-6)  # five undistortion iterations leave ~1e-7 rad
+    assert np.abs(pinhole - expected).max() > 0.01  # the distortion is large enough to matter
 
 
 def test_coordinate_basis_conversion() -> None:
@@ -160,10 +188,40 @@ def test_coordinate_basis_conversion() -> None:
     assert opencv_translation_to_wpilib(opencv) == pytest.approx(point)
 
 
+@pytest.mark.parametrize(
+    "axis, angle",
+    [
+        ([0.3, -0.2, 0.5], 0.6),  # positive trace
+        ([1.0, 0.3, -0.2], 2.8),  # near half turns, each about a different dominant axis
+        ([0.2, 1.0, 0.4], 2.8),
+        ([-0.3, 0.2, 1.0], 2.8),
+        ([0.0, 0.0, 1.0], math.pi),
+    ],
+)
+def test_quaternion_reproduces_the_rotation(axis: list[float], angle: float) -> None:
+    rotation_vector = np.asarray(axis) / np.linalg.norm(axis) * angle
+    transform = np.eye(4)
+    transform[:3, :3] = cv2.Rodrigues(rotation_vector)[0]
+
+    w, x, y, z = geometry.rotation_matrix_to_quaternion_wxyz(transform)
+
+    # The unit quaternion's rotation matrix, written out independently of the conversion.
+    rebuilt = np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ]
+    )
+    assert math.hypot(w, x, y, z) == pytest.approx(1.0, abs=1e-12)
+    np.testing.assert_allclose(rebuilt, transform[:3, :3], atol=1e-12)
+
+
 def test_single_known_tag_preserves_two_global_camera_poses() -> None:
     profile = example_profile()
-    expected = transform_matrix([4.0, 0.0, 1.0], [0.0, 0.0, math.pi])
-    layout = {1: transform_matrix([2.0, 0.0, 1.0], [0.0, 0.0, math.pi])}
+    # An oblique view, so the two planar candidates are different poses.
+    expected = transform_matrix([0.2, -0.5, 1.0], [0.05, -0.08, 0.25])
+    layout = {1: transform_matrix([2.2, 0.1, 1.1], [0.0, 0.0, math.pi + 0.2])}
     corners = project_field_tag(
         expected,
         layout[1],
@@ -177,16 +235,14 @@ def test_single_known_tag_preserves_two_global_camera_poses() -> None:
     result = CameraPoseSolver().solve([observation], [single], profile.camera, profile.tag_size_m, layout)
     assert result is not None
     assert result.field_to_camera_1 is not None
-    errors = [
-        np.linalg.norm(result.field_to_camera_0[:3, 3] - expected[:3, 3]),
-        np.linalg.norm(result.field_to_camera_1[:3, 3] - expected[:3, 3]),
-    ]
-    assert min(errors) < 0.05
+    np.testing.assert_allclose(result.field_to_camera_0, expected, atol=1e-9)
+    relative = result.field_to_camera_0[:3, :3].T @ result.field_to_camera_1[:3, :3]
+    assert math.degrees(math.acos((np.trace(relative) - 1.0) / 2.0)) > 5.0  # measured 11.8 degrees
 
 
 def test_multi_tag_solver_recovers_wpilib_field_to_camera_pose() -> None:
     profile = example_profile()
-    expected = transform_matrix([0.0, 0.0, 1.0], [0.0, 0.0, 0.0])
+    expected = transform_matrix([0.1, -0.2, 1.0], [0.04, -0.06, 0.12])
     layout = {
         1: transform_matrix([2.0, -0.5, 1.0], [0.0, 0.0, math.pi]),
         2: transform_matrix([2.0, 0.5, 1.0], [0.0, 0.0, math.pi]),
@@ -208,8 +264,9 @@ def test_multi_tag_solver_recovers_wpilib_field_to_camera_pose() -> None:
     assert result is not None
     assert result.field_to_camera_1 is None
     assert set(result.tag_ids) == {1, 2}
-    assert np.linalg.norm(result.field_to_camera_0[:3, 3] - expected[:3, 3]) < 0.05
-    assert result.error_0 < 0.1
+    # Exact projections; the iterative solve stops near 1e-12 m and 1e-10 px.
+    np.testing.assert_allclose(result.field_to_camera_0, expected, atol=1e-6)
+    assert result.error_0 < 1e-6
 
 
 def test_official_artwork_orientation_recovers_real_detector_multi_tag_pose() -> None:

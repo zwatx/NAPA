@@ -54,7 +54,10 @@ def test_image_json_and_annotation(photo: Path, tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     tags = json.loads(result.stdout)
     assert [tag["tag_id"] for tag in tags] == [7]
-    assert np.asarray(tags[0]["corners_px"]).shape == (4, 2)
+    # The black square spans pixels 224-415 and 144-335; pixel centres are integers, so its edges sit on the halves.
+    # Corners follow the official artwork's bottom-right, bottom-left, top-left, top-right.
+    expected = [[415.5, 335.5], [223.5, 335.5], [223.5, 143.5], [415.5, 143.5]]
+    np.testing.assert_allclose(tags[0]["corners_px"], expected, atol=1e-3)  # measured 2e-4 px
     assert not np.array_equal(cv2.imread(str(output)), cv2.imread(str(photo)))
 
 
@@ -116,7 +119,11 @@ def test_pose_candidates_and_resolution_check(photo: Path, tmp_path: Path) -> No
     assert [pose["tag_id"] for pose in data["poses"]] == [7]
     solutions = data["poses"][0]["solutions"]
     assert len(solutions) == 2
-    assert solutions[0]["translation_m"][0] == pytest.approx(500 * 0.1651 / 192, abs=0.01)
+    # The tag is centred half a pixel from the principal point, which moves it 0.4 mm left and up.
+    assert solutions[0]["translation_m"] == pytest.approx([500 * 0.1651 / 192, 0.0, 0.0], abs=2e-3)
+    # Facing the camera: the tag's face normal (+X) points back along the camera's -X, and its +Z stays up.
+    rotation = np.asarray(solutions[0]["camera_to_tag"])[:3, :3]
+    np.testing.assert_allclose(rotation, np.diag([-1.0, -1.0, 1.0]), atol=0.01)
     assert np.asarray(solutions[0]["covariance"]).shape == (6, 6)
     small = tmp_path / "small.png"
     assert cv2.imwrite(str(small), np.zeros((100, 100), np.uint8))

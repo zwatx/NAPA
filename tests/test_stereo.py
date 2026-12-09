@@ -170,6 +170,18 @@ def test_monocular_fallback_on_one_tag_reports_both_candidates():
     assert first < 0.01 < second < solver.max_reprojection_error_px
 
 
+@pytest.mark.parametrize("noise, candidates", [(0.25, 2), (0.05, 1)])
+def test_mirror_candidate_is_weighted_by_its_fit_likelihood(noise, candidates):
+    # One tag on a short baseline: the mirror pose fits 0.16 px RMS worse than the true one. Against 0.25 px of corner
+    # noise that is plausible and reported; against 0.05 px its likelihood is far below 1% of the best fit's.
+    calibration, layout, truth, observations = stereo_scene(tags=1, baseline=0.05)
+    solver = StereoPoseSolver(calibration, layout, TAG_SIZE, max_capture_skew_s=0.01, corner_noise_px=(noise, noise))
+    result = solve(solver, observations)
+    assert result.status == "stereo"
+    assert len(result.poses) == candidates
+    assert result.pose.transform == pytest.approx(truth, abs=1e-6)
+
+
 def test_bad_camera_tag_group_can_be_removed_without_removing_other_view_of_tag():
     calibration, layout, truth, observations = stereo_scene(tags=4)
     observations[0][2].corners += [80.0, -60.0]

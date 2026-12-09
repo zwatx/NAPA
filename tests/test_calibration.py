@@ -112,3 +112,51 @@ def test_loading_reports_bad_provenance_as_a_calibration_error(tmp_path: Path, p
     path.write_text(json.dumps({"camera_matrix": np.eye(3).tolist(), "provenance": provenance}), encoding="utf-8")
     with pytest.raises(CalibrationError, match="provenance"):
         load_calibration_data(path)
+
+
+@pytest.mark.parametrize(
+    "overrides, match",
+    [
+        ({"rms_reprojection_error_px": math.inf}, "rms_reprojection_error_px"),
+        ({"mean_reprojection_error_px": -0.1}, "mean_reprojection_error_px"),
+        ({"distortion_coefficients": np.zeros(3)}, "distortion_coefficients"),
+        ({"views_used": 0}, "views_used"),
+    ],
+)
+def test_calibration_rejects_each_invalid_measurement(overrides: dict, match: str) -> None:
+    with pytest.raises(CalibrationError, match=match):
+        _calibration(**overrides)
+
+
+def _write_calibration_json(tmp_path: Path, **changes: object) -> Path:
+    payload = {
+        "schema_version": 1,
+        "camera_matrix": [[900.0, 0.0, 640.0], [0.0, 900.0, 360.0], [0.0, 0.0, 1.0]],
+        "provenance": {"kind": "measured", "source": "checkerboard run"},
+        **changes,
+    }
+    path = tmp_path / "calibration.json"
+    path.write_text(json.dumps({key: value for key, value in payload.items() if value is not None}), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(
+    "changes, match",
+    [
+        ({"focal_length": 900.0}, "unknown calibration field"),
+        ({"schema_version": 2}, "schema_version"),
+        ({"schema_version": True}, "schema_version"),
+        ({"camera_matrix": None}, "missing camera_matrix"),
+    ],
+)
+def test_loading_rejects_unknown_or_incomplete_files(tmp_path: Path, changes: dict, match: str) -> None:
+    with pytest.raises(CalibrationError, match=match):
+        load_calibration_data(_write_calibration_json(tmp_path, **changes))
+
+
+def test_loading_accepts_an_unversioned_file_with_default_distortion(tmp_path: Path) -> None:
+    loaded = load_calibration_data(_write_calibration_json(tmp_path, schema_version=None))
+    assert loaded.camera_matrix[0, 0] == 900.0
+    assert loaded.distortion_coefficients.tolist() == [0.0] * 5
+    assert loaded.image_size is None
+    assert loaded.provenance.kind is ProvenanceKind.MEASURED

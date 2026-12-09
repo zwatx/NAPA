@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from napa_vision.calibration import CalibrationError, CameraCalibration
-from napa_vision.geometry import OPENCV_TO_WPILIB_BASIS, invert_transform
+from napa_vision.geometry import OPENCV_TO_WPILIB_BASIS, invert_transform, transform_matrix
 from napa_vision.provenance import ArtifactProvenance, ProvenanceKind
 from napa_vision.stereo_calibration import (
     StereoCalibration,
@@ -101,6 +101,31 @@ def test_stereo_artifact_rejects_invalid_ids_transforms_and_provenance() -> None
         unmeasured.require_production()
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"left": _camera(kind=ProvenanceKind.EXAMPLE)},
+        {"right": _camera(kind=ProvenanceKind.EXAMPLE)},
+        {"provenance": ArtifactProvenance(ProvenanceKind.EXAMPLE, "example rig")},
+        {"rms_reprojection_error_px": None},
+        {"views_used": None},
+    ],
+)
+def test_production_stereo_calibration_requires_every_measurement(change: dict) -> None:
+    fields = {
+        "left": _camera(),
+        "right": _camera(),
+        "rig_to_left": np.eye(4),
+        "rig_to_right": transform_matrix([0.0, -0.2, 0.0], [0.0, 0.0, 0.0]),
+        "provenance": ArtifactProvenance(ProvenanceKind.MEASURED, "paired run"),
+        "rms_reprojection_error_px": 0.3,
+        "views_used": 10,
+    }
+    StereoCalibration(**fields).require_production()
+    with pytest.raises(CalibrationError):
+        StereoCalibration(**{**fields, **change}).require_production()
+
+
 @pytest.mark.parametrize("scope", ["rig", "left", "right"])
 def test_stereo_loader_wraps_invalid_provenance_as_calibration_error(tmp_path: Path, scope: str) -> None:
     calibration = StereoCalibration(
@@ -168,6 +193,8 @@ def test_fixed_intrinsic_stereo_fit_recovers_rotated_right_camera_with_distortio
     assert fitted.rig_to_right == pytest.approx(expected_right_pose, abs=3e-4)
     assert fitted.rms_reprojection_error_px == pytest.approx(0.0, abs=2e-4)
     assert fitted.views_used == 6
+    # Independent of the axis conversion above: the fitted rig maps each left corner onto its right epipolar line.
+    assert fitted.epipolar_errors(left_views[0], right_views[0]).max() < 1e-5  # measured 2e-6 px
 
 
 def test_stereo_fit_rejects_unmatched_or_nonfinite_points() -> None:

@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from napa_vision import NapaDetector
-from napa_vision.compat import Detector
+from napa_vision.compat import Detector, _estimate_pose
 from napa_vision.tags import tag_image
 
 FX = FY = 900.0
@@ -55,9 +55,44 @@ def test_pose_matches_the_true_pose(seed: int) -> None:
     assert detection.pose_t.shape == (3, 1) and detection.pose_R.shape == (3, 3)
     np.testing.assert_allclose(detection.pose_R @ detection.pose_R.T, np.eye(3), atol=1e-9)
     assert np.linalg.det(detection.pose_R) == pytest.approx(1.0)
-    np.testing.assert_allclose(detection.pose_t.ravel(), translation, atol=0.01 * distance)
-    np.testing.assert_allclose(detection.pose_R, rotation, atol=0.03)
-    assert 0 <= detection.pose_err < 1e-6
+    # Rendered scenes over these seeds measure at most 6e-4 * distance and 3.2e-3.
+    np.testing.assert_allclose(detection.pose_t.ravel(), translation, atol=3e-3 * distance)
+    np.testing.assert_allclose(detection.pose_R, rotation, atol=1e-2)
+    assert 0 < detection.pose_err < 1e-6
+
+
+def _object_space_error(
+    rotation: np.ndarray, translation: np.ndarray, points: np.ndarray, corners: np.ndarray
+) -> float:
+    """Upstream's pose_err: sum over corners of the 3D point's squared distance from its pixel's line of sight."""
+
+    total = 0.0
+    for point, (u, v) in zip(points, corners, strict=True):
+        ray = np.array([(u - CX) / FX, (v - CY) / FY, 1.0])
+        camera_point = rotation @ point + translation
+        off_ray = camera_point - ray * (ray @ camera_point) / (ray @ ray)
+        total += float(off_ray @ off_ray)
+    return total
+
+
+def test_pose_error_is_the_minimised_object_space_error() -> None:
+    half = TAG_SIZE / 2
+    points = np.array([[-half, half, 0.0], [half, half, 0.0], [half, -half, 0.0], [-half, -half, 0.0]])
+    rotation = cv2.Rodrigues(np.array([0.4, -0.3, 0.2]))[0]
+    camera_points = points @ rotation.T + np.array([0.1, -0.05, 1.0])
+    pixels = camera_points @ CAMERA.T
+    corners = pixels[:, :2] / pixels[:, 2:] + np.random.default_rng(3).normal(0.0, 0.5, (4, 2))
+
+    pose_r, pose_t, error = _estimate_pose(corners, (FX, FY, CX, CY), TAG_SIZE)
+
+    assert error == pytest.approx(_object_space_error(pose_r, pose_t.ravel(), points, corners), rel=1e-9)
+    _, rvecs, tvecs, _ = cv2.solvePnPGeneric(points, corners, CAMERA, None, flags=cv2.SOLVEPNP_IPPE_SQUARE)
+    planar = min(
+        _object_space_error(cv2.Rodrigues(rvec)[0], tvec.ravel(), points, corners)
+        for rvec, tvec in zip(rvecs, tvecs, strict=True)
+    )
+    # Orthogonal iteration refines the planar solution; here it lowers the error by 4%.
+    assert 0.0 < error < 0.98 * planar
 
 
 def test_reads_several_families_and_rejects_unknown_ones() -> None:
@@ -72,14 +107,18 @@ def test_reads_several_families_and_rejects_unknown_ones() -> None:
 
 def test_rejects_missing_pose_inputs() -> None:
     detector = Detector(families="tag36h11", nthreads=4, quad_decimate=1.0, min_tag_px=24)
-    image = np.full((64, 64), 255, np.uint8)
-    assert detector.detect(image) == []
-    with pytest.raises(ValueError, match="camera_params"):
-        detector.detect(image, estimate_tag_pose=True, tag_size=0.1)
-    with pytest.raises(ValueError, match="tag_size"):
-        detector.detect(image, estimate_tag_pose=True, camera_params=(1, 1, 0, 0))
-    with pytest.raises(ValueError):
-        detector.detect(np.zeros((64, 64, 3), np.uint8))
+    try:
+        image = np.full((64, 64), 255, np.uint8)
+        assert detector.detect(image) == []
+        with pytest.raises(ValueError, match="camera_params"):
+            detector.detect(image, estimate_tag_pose=True, tag_size=0.1)
+        with pytest.raises(ValueError, match="tag_size"):
+            detector.detect(image, estimate_tag_pose=True, camera_params=(1, 1, 0, 0))
+        with pytest.raises(ValueError):
+            detector.detect(np.zeros((64, 64, 3), np.uint8))
+    finally:
+        for native in detector._detectors:
+            native.close()
 
 
 @pytest.mark.parametrize("nthreads,options,expected", [(1, {}, 1), (4, {}, 4), (4, {"threads": 2}, 2)])

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import zlib
+from xml.etree import ElementTree
 
 import cv2
 import numpy as np
@@ -69,6 +70,21 @@ def test_svg_prints_the_black_square_at_the_requested_size() -> None:
         tag_svg(7, size_mm=0)
 
 
+def _svg_black_cells(svg: str) -> np.ndarray:
+    root = ElementTree.fromstring(svg)
+    namespace = {"svg": "http://www.w3.org/2000/svg"}
+    side = int(root.get("viewBox").split()[2])
+    black = np.zeros((side, side), dtype=bool)
+    for rect in root.findall("svg:g[@fill='#000']/svg:rect", namespace):
+        x, y, width, height = (int(rect.get(name)) for name in ("x", "y", "width", "height"))
+        black[y : y + height, x : x + width] = True
+    return black
+
+
+def test_svg_draws_the_tag_cells() -> None:
+    np.testing.assert_array_equal(_svg_black_cells(tag_svg(7, label=False)), ~tag_cells(7))
+
+
 @pytest.mark.parametrize("size_mm", [0.0, math.nan, math.inf, True, np.bool_(True), "80"])
 def test_svg_rejects_an_invalid_size(size_mm: float) -> None:
     with pytest.raises(ValueError, match="size_mm"):
@@ -85,15 +101,23 @@ def test_png_round_trips() -> None:
 
 
 def test_tag_command_writes_files(tmp_path) -> None:
-    assert tag_main(["0-2,7", "2", "--format", "png", "--cell-px", "5", "--output", str(tmp_path)]) == 0
+    arguments = ["--format", "png", "--cell-px", "5", "--quiet-zone", "2", "--output", str(tmp_path)]
+    assert tag_main(["0-2,7", "2", *arguments]) == 0
     assert sorted(path.name for path in tmp_path.iterdir()) == [
         "tag36h11-000.png",
         "tag36h11-001.png",
         "tag36h11-002.png",
         "tag36h11-007.png",
     ]
+    written = cv2.imread(str(tmp_path / "tag36h11-007.png"), cv2.IMREAD_GRAYSCALE)
+    np.testing.assert_array_equal(written, tag_image(7, cell_px=5, quiet_zone_cells=2))
     assert tag_main(["586", "--output", str(tmp_path)]) == 0
     assert (tmp_path / "tag36h11-586.svg").read_text().startswith("<?xml")
+    options = ["--family", "tag16h5", "--quiet-zone", "2", "--no-label"]
+    assert tag_main(["0", *options, "--output", str(tmp_path)]) == 0
+    svg = (tmp_path / "tag16h5-00.svg").read_text()
+    assert "<text" not in svg
+    np.testing.assert_array_equal(_svg_black_cells(svg), ~tag_cells(0, family="tag16h5", quiet_zone_cells=2))
     assert tag_main(["587", "--output", str(tmp_path)]) == 2
     with pytest.raises(SystemExit):
         tag_main(["5-2"])
