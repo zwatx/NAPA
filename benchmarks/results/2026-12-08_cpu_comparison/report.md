@@ -1409,8 +1409,8 @@
 
 These synthetic images and single-host timings do not establish real-camera accuracy or a universal winner. This run does not measure multicore throughput or isolated RSS. CPU2 ran between 2188 and 4600 MHz and package temperatures reached 97°C; no throttle counters were captured. See the [measurement audit](audit.md) for monitor observations and limits.
 
-Platform: `Linux-7.0.0-38-generic-x86_64-with-glibc2.43`. Full machine metadata and effective backend versions/settings are in matrix.json. Frame pixel-hash prefixes and annotations were also checked against the original fixed run; the hashes cover 64-bit SHA256 prefixes, not full pixel digests.
+Platform: `Linux-7.0.0-38-generic-x86_64-with-glibc2.43`. Full machine metadata and effective backend versions/settings are in matrix.json.gz. Frame pixel-hash prefixes and annotations were also checked against the original fixed run; the hashes cover 64-bit SHA256 prefixes, not full pixel digests.
 
 Source commit: `614d5c991fb76c5fc464718230bb37b8b83fad96`. NAPA binary SHA256: `fef8d0f57313ae7f2dbab8bee6cfa890c72ca3d5c38bb2b18f34915ed232b949`. Maximum truth/NAPA detections: 35/35, below 64. Source hashes and recorded NAPA settings were checked against protocol.json; peer binary hashes are not a complete inventory of loaded native code. Binary available and hash-verified locally: True.
 
-[Protocol](protocol.json), [raw metadata/settings](matrix.json), [per-frame measurements](matrix.csv.gz), [analysis](analysis.json), [commands](commands.md), [adapter validation](validate.json), [monitor](monitor.tsv).
+[Protocol](protocol.json), [raw metadata/settings](matrix.json.gz), [per-frame measurements](matrix.csv.gz), [analysis](analysis.json.gz), [commands](commands.md), [adapter validation](validate.json.gz), [monitor](monitor.tsv.gz).

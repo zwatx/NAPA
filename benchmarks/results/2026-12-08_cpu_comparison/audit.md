@@ -43,5 +43,5 @@ November; no duplicates. Stress and range had zero NAPA wrong IDs or duplicates.
 Timing percentiles pool all timed calls; speed ratios use medians of paired per-frame median WPILib/detector ratios.
 Conditional corner errors are not an unconditional accuracy metric.
 
-See [report](report.md), [analysis](analysis.json), [raw CSV](matrix.csv.gz), [raw metadata](matrix.json),
-[protocol](protocol.json), [preflight](validate.json) and [monitor](monitor.tsv).
+See [report](report.md), [analysis](analysis.json.gz), [raw CSV](matrix.csv.gz), [raw metadata](matrix.json.gz),
+[protocol](protocol.json), [preflight](validate.json.gz) and [monitor](monitor.tsv.gz).

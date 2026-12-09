@@ -5,7 +5,8 @@ order per call: one warm-up call and 3 timed calls each, and a frame counts the 
 with 1 worker thread, the other uses 4 threads on 4 cores. Settings are `tag36h11`, `split_touching="auto"`,
 `max_detections=1024` and the other public defaults, at `min_tag_px` 22 (default) and 8. `ed3d268`, the next commit,
 refactors `e6e1ddb` without changing its output: a second paired run found identical detections on every frame, with
-geometric-mean time within 0.5%. `summary.json` has every dataset, its means, 99th percentiles and detection counts.
+geometric-mean time within 0.5%. `summary.json.gz` has every dataset, its means, 99th percentiles and detection
+counts.
 
 | Setting | Threads | Datasets | Mean time against 0.6.2, geometric mean | Faster on mean | Faster on p99 |
 | --- | ---: | ---: | ---: | ---: | ---: |

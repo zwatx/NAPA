@@ -44,6 +44,12 @@ def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def read_json(name):
+    """Load one of the gzipped JSON files saved next to this script."""
+    with gzip.open(RESULTS / f"{name}.gz", "rt") as f:
+        return json.load(f)
+
+
 def numbers(row, field, cast=float):
     return [cast(v) for v in row[field].split(";") if v]
 
@@ -192,7 +198,7 @@ def validate(measured, protocol, rows):
 
 def monitor_summary():
     """Minimum, median, p95 and maximum of each monitor column over the run."""
-    with (RESULTS / "monitor.tsv").open(newline="") as f:
+    with gzip.open(RESULTS / "monitor.tsv.gz", "rt", newline="") as f:
         samples = list(csv.DictReader(f, delimiter="\t"))
     require(samples, "Empty monitor")
     columns = [c for c in samples[0] if c != "time"]
@@ -238,7 +244,7 @@ def historical_corpus_audit(rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args()
-    measured = json.loads((RESULTS / "matrix.json").read_text())
+    measured = read_json("matrix.json")
     protocol = json.loads((RESULTS / "protocol.json").read_text())
     csv_path = RESULTS / "matrix.csv"
     if not csv_path.exists():
@@ -272,7 +278,7 @@ def main():
         "median_paired_speedup_vs_wpilib": paired,
         "capacity_audit": audit,
         "historical_corpus_audit": historical_corpus_audit(rows),
-        "files_sha256": {p.name: sha256(p) for p in (RESULTS / "matrix.json", RESULTS / "protocol.json", csv_path)},
+        "files_sha256": {p.name: sha256(p) for p in (RESULTS / "matrix.json.gz", RESULTS / "protocol.json", csv_path)},
     }
     date = measured["started_at_utc"][:10]
     machine = measured["machine"]
@@ -332,18 +338,19 @@ def main():
         "## Provenance and limitations",
         limits,
         f"Platform: `{machine['platform']}`. Full machine metadata and effective backend versions/settings are in "
-        "matrix.json. Frame pixel-hash prefixes and annotations were also checked against the original fixed run; "
+        "matrix.json.gz. Frame pixel-hash prefixes and annotations were also checked against the original fixed run; "
         "the hashes cover 64-bit SHA256 prefixes, not full pixel digests.",
         f"Source commit: `{protocol['source_commit']}`. NAPA binary SHA256: `{protocol['napa_binary_sha256']}`. "
         f"Maximum truth/NAPA detections: {audit['max_truth_per_frame']}/{audit['max_napa_detections']}, below 64. "
         "Source hashes and recorded NAPA settings were checked against protocol.json; peer binary hashes are not "
         "a complete inventory of loaded native code. "
         f"Binary available and hash-verified locally: {audit['binary_verified_locally']}.",
-        "[Protocol](protocol.json), [raw metadata/settings](matrix.json), "
-        f"[per-frame measurements]({csv_path.name}), [analysis](analysis.json), "
-        "[commands](commands.md), [adapter validation](validate.json), [monitor](monitor.tsv).",
+        "[Protocol](protocol.json), [raw metadata/settings](matrix.json.gz), "
+        f"[per-frame measurements]({csv_path.name}), [analysis](analysis.json.gz), "
+        "[commands](commands.md), [adapter validation](validate.json.gz), [monitor](monitor.tsv.gz).",
     ]
-    (RESULTS / "analysis.json").write_text(json.dumps(analysis, indent=2, allow_nan=False) + "\n")
+    text = json.dumps(analysis, indent=2, allow_nan=False) + "\n"
+    (RESULTS / "analysis.json.gz").write_bytes(gzip.compress(text.encode(), mtime=0))
     (RESULTS / "report.md").write_text("\n\n".join(report) + "\n")
     print(f"Regenerated {RESULTS / 'report.md'}")
 

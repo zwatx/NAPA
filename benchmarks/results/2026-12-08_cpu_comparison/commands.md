@@ -15,7 +15,7 @@ detector's output. Main, stress and range are reported separately.
 Use the existing third-party setup described in the
 [original CPU comparison](../2026-10-28_cpu_comparison/commands.md). The measured environment uses Python 3.14.4,
 NumPy 2.5.4, OpenCV 5.0.0, RobotPy AprilTag 2026.2.2, Locus 0.10.0 and RapidTag 0.1.12, plus the AprilTag and
-ArUco Nano native shims. Exact effective settings are retained in `matrix.json`. The NAPA core uses November's
+ArUco Nano native shims. Exact effective settings are retained in `matrix.json.gz`. The NAPA core uses November's
 compiler flags; under `-std=c99` GCC does not contract floating-point operations, as `-ffp-contract=off` ensures
 in the packaged build.
 
@@ -55,18 +55,18 @@ taskset -c 2 "$NAPA_COMPARE_PYTHON" -B benchmarks/cpu_comparison.py latency \
 
 CPU2 was verified as a performance core on the measured i7-12700H; CPU3 is its SMT sibling. Adapt affinity and
 `RAPIDTAG_CORES` to another host rather than assuming those CPU numbers identify equivalent cores everywhere.
-The run's [monitor](monitor.tsv) records CPU2 and CPU3 utilization, frequency and package temperatures every five
+The run's [monitor](monitor.tsv.gz) records CPU2 and CPU3 utilization, frequency and package temperatures every five
 seconds. Background applications and system settings were left as they were.
 
 ## Regenerate tables
 
-After the measurements have completed, regenerate the report from its saved data:
+The saved copies of `validate.json`, `matrix.json` and the monitor log are gzipped. Regenerate the report from them:
 
 ```bash
 "$NAPA_COMPARE_PYTHON" benchmarks/results/2026-12-08_cpu_comparison/make_report.py
 ```
 
 The generator reads the measurements and checks coverage, source hashes, settings and output capacity. It writes
-`report.md` and `analysis.json`; it does not run a detector, rewrite the READMEs or publish a package.
+`report.md` and `analysis.json.gz`; it does not run a detector, rewrite the READMEs or publish a package.
 Keep the measured source files unchanged when regenerating. A reproduction is a separate run and needs its own
 protocol, timestamps and binary hashes; it must not be relabelled as these measurements.

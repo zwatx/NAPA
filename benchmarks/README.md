@@ -169,7 +169,7 @@ percentile, at both settings and both thread counts.
 | ICRA forward renders | 50 | 4,391 / 7,700 | 8.446 | 3.495 |
 
 The rendered rows are matched against corner labels. Unlabelled FRC and robot footage reports outputs only. The Pi
-rows use smaller board subsets. The [summary](results/2026-12-08_pi_release_ab/summary.json) has every dataset's
+rows use smaller board subsets. The [summary](results/2026-12-08_pi_release_ab/summary.json.gz) has every dataset's
 means, 99th percentiles and detection counts for both builds. The
 [14 November Pi results](results/2026-11-14_auto_split/report.md) are from an older build.
 
