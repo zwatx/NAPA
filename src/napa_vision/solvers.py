@@ -465,8 +465,8 @@ class CameraPoseSolver:
             return None
         diagnostics.per_tag_rms_reprojection_error_px[observation.tag_id] = single.error_0
         diagnostics.overall_rms_reprojection_error_px = single.error_0
-        # Only the best candidate is gated: a mirror that fits poorly or lands out of bounds is what makes a
-        # single tag unambiguous, and its low likelihood weight keeps it out of the covariance.
+        # Only the best candidate is gated: a poorly fitting mirror gets negligible likelihood weight in the
+        # covariance, while a well-fitting mirror outside bounds still widens it conservatively.
         if single.error_0 > self.max_reprojection_error_px:
             diagnostics.rejection_reason = (
                 f"single-tag reprojection error {single.error_0:.3f}px exceeds the "

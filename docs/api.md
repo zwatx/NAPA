@@ -310,9 +310,9 @@ The camera's pose in the field, from every accepted tag.
 | `ambiguity` | `error_0 / error_1` for a single-tag pose. `None` for a multi-tag pose. |
 
 With one tag, a pose is reported when the better IPPE solution is within `max_reprojection_error_px` and inside the
-bounds. The mirror solution is kept with its own error, however large. With two or more, NAPA solves all corners
-jointly (SQPnP), falls back to RANSAC when three or more tags disagree, and drops the worst tag and retries until every
-tag is within the limits.
+bounds. The mirror solution is kept with its own error, however large, and may lie outside the bounds or have
+`covariance_1` set to `None`. With two or more, NAPA solves all corners jointly (SQPnP), falls back to RANSAC when three
+or more tags disagree, and drops the worst tag and retries until every tag is within the limits.
 
 **Error units.** Pose errors and rejection limits use the RMS Euclidean distance per corner,
 `sqrt(mean(dx**2 + dy**2))`. Single-tag errors, multi-tag errors, and diagnostics all use it. OpenCV's returned

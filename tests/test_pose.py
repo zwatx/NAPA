@@ -336,6 +336,45 @@ def test_single_tag_camera_pose_keeps_its_covariance_when_the_mirror_has_none() 
         result.field_to_camera(1)
 
 
+def test_single_tag_camera_pose_keeps_its_covariance_when_mirror_jacobian_is_non_finite() -> None:
+    from napa_vision.types import SingleTagPoseObservation
+
+    profile = example_profile()
+    # Rational denominator 1 + k4 * r^2 vanishes at r = 2, producing a non-finite mirror Jacobian.
+    profile.camera.distortion_coefficients = np.array([0.0, 0.0, 0.0, 0.0, 0.0, -0.25, 0.0, 0.0])
+    expected = transform_matrix([0.0, 0.0, 1.0], [0.0, 0.0, 0.0])
+    field_to_tag = transform_matrix([1.0, 0.0, 1.0], [0.0, 0.0, math.pi + math.radians(20.0)])
+    corners = project_field_tag(
+        expected,
+        field_to_tag,
+        profile.tag_size_m,
+        profile.camera.calibration_matrix,
+        profile.camera.distortion_coefficients,
+    )
+    observation = FiducialImageObservation(1, corners)
+    base = SingleTagPoseSolver().solve(observation, profile.camera, profile.tag_size_m)
+    assert base is not None
+    half = profile.tag_size_m / 2.0
+    single = SingleTagPoseObservation(
+        tag_id=1,
+        pose_0_rvec=base.pose_0_rvec,
+        pose_0_tvec=base.pose_0_tvec,
+        error_0=base.error_0,
+        pose_1_rvec=np.zeros((3, 1)),
+        pose_1_tvec=np.array([[2.0 - half], [half], [1.0]]),
+        error_1=1e8,
+        distance=base.distance,
+    )
+
+    result = CameraPoseSolver().solve([observation], [single], profile.camera, profile.tag_size_m, {1: field_to_tag})
+
+    assert result is not None
+    assert result.covariance_1 is None
+    assert np.all(np.isfinite(result.field_to_camera(0).covariance))
+    with pytest.raises(ValueError):
+        result.field_to_camera(1)
+
+
 @pytest.mark.parametrize("limit", [float("nan"), 0.0, -1.0, -float("inf"), True])
 def test_single_tag_solver_rejects_invalid_error_limits(limit: float) -> None:
     with pytest.raises(ValueError, match="max_reprojection_error_px"):
