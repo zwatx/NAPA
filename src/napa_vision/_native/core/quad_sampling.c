@@ -1,0 +1,762 @@
+/* NAPA. Copyright (c) 2026 Zachary Wilson.
+ * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
+ * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
+/* Part of napa_core.c's single translation unit, included there and not compiled on its own:
+ * quad homographies and grid sampling, border and payload bias, and corner refinement. */
+
+static double signed_area(const vec2 q[4]) {
+    double s = 0;
+    for (int k = 0; k < 4; k++) {
+        s += q[k].x * q[(k + 1) & 3].y - q[k].y * q[(k + 1) & 3].x;
+    }
+    return 0.5 * s;
+}
+
+/* Reorders q to wind positively (clockwise with y down), keeping corner 0. */
+static void wind_positive(vec2 q[4]) {
+    if (signed_area(q) < 0) { vec2 swap = q[1]; q[1] = q[3]; q[3] = swap; }
+}
+
+static double mean_side(const vec2 q[4]) {
+    double side = 0;
+    for (int k = 0; k < 4; k++) side += 0.25 * vec_length(q[(k + 1) & 3].x - q[k].x, q[(k + 1) & 3].y - q[k].y);
+    return side;
+}
+
+/* Projective map of the unit square (0..1) onto quad q (Heckbert). A degenerate quad gets the parallelogram on q0, q1
+ * and q3, which doesn't reach q2. */
+static void square_to_quad(const vec2 q[4], double H[9]) {
+    double x0 = q[0].x, y0 = q[0].y, x1 = q[1].x, y1 = q[1].y;
+    double x2 = q[2].x, y2 = q[2].y, x3 = q[3].x, y3 = q[3].y;
+    double sx = x0 - x1 + x2 - x3, sy = y0 - y1 + y2 - y3;
+    double dx1 = x1 - x2, dx2 = x3 - x2, dy1 = y1 - y2, dy2 = y3 - y2;
+    double g = 0, hh = 0;
+    double den = dx1 * dy2 - dx2 * dy1;
+    if (fabs(den) > 1e-12 && (fabs(sx) > 1e-12 || fabs(sy) > 1e-12)) {
+        g = (sx * dy2 - dx2 * sy) / den;
+        hh = (dx1 * sy - sx * dy1) / den;
+    }
+    H[0] = x1 - x0 + g * x1;
+    H[1] = x3 - x0 + hh * x3;
+    H[2] = x0;
+    H[3] = y1 - y0 + g * y1;
+    H[4] = y3 - y0 + hh * y3;
+    H[5] = y0;
+    H[6] = g;
+    H[7] = hh;
+    H[8] = 1;
+}
+
+static inline vec2 project(const double H[9], double u, double v) {
+    double iz = 1.0 / (H[6] * u + H[7] * v + H[8]);
+    vec2 p = {(H[0] * u + H[1] * v + H[2]) * iz, (H[3] * u + H[4] * v + H[5]) * iz};
+    return p;
+}
+
+static inline int project_checked(const double H[9], double u, double v, vec2 *out) {
+    double z = H[6] * u + H[7] * v + H[8];
+    if (!(z > 1e-3)) return 0;
+    double iz = 1.0 / z;
+    double x = (H[0] * u + H[1] * v + H[2]) * iz;
+    double y = (H[3] * u + H[4] * v + H[5]) * iz;
+    if (!isfinite(x) || !isfinite(y)) return 0;
+    out->x = x, out->y = y;
+    return 1;
+}
+
+/* Samples the image at H's projection of n points, two at a time, in sample_bilinear's operation order so the SIMD and scalar paths
+ * give identical values. */
+static void sample_points_impl(const image_view *im, const double H[9], const double *u, const double *v, int n,
+                               double *out, vec2 *rawcoords) {
+    int i = 0;
+#ifdef NAPA_SSE2
+    const __m128d h0 = _mm_set1_pd(H[0]), h1 = _mm_set1_pd(H[1]), h2 = _mm_set1_pd(H[2]), h3 = _mm_set1_pd(H[3]);
+    const __m128d h4 = _mm_set1_pd(H[4]), h5 = _mm_set1_pd(H[5]), h6 = _mm_set1_pd(H[6]), h7 = _mm_set1_pd(H[7]);
+    const __m128d h8 = _mm_set1_pd(H[8]), one = _mm_set1_pd(1.0);
+    const int stride = im->stride, invert = im->invert;
+    enum { SSE2_BATCH_PAIRS = 16 };
+    while (n - i >= 2) {
+        sse2_bilinear_pair samples[SSE2_BATCH_PAIRS];
+        int pairs = (n - i) / 2;
+        if (pairs > SSE2_BATCH_PAIRS) pairs = SSE2_BATCH_PAIRS;
+        for (int j = 0; j < pairs; j++) {
+            const int k = i + 2 * j;
+            __m128d U = _mm_loadu_pd(u + k), V = _mm_loadu_pd(v + k);
+            __m128d iz = _mm_div_pd(one, _mm_add_pd(_mm_add_pd(_mm_mul_pd(h6, U), _mm_mul_pd(h7, V)), h8));
+            __m128d x = _mm_mul_pd(_mm_add_pd(_mm_add_pd(_mm_mul_pd(h0, U), _mm_mul_pd(h1, V)), h2), iz);
+            __m128d y = _mm_mul_pd(_mm_add_pd(_mm_add_pd(_mm_mul_pd(h3, U), _mm_mul_pd(h4, V)), h5), iz);
+            if (rawcoords) {
+                rawcoords[k].x = _mm_cvtsd_f64(x);
+                rawcoords[k].y = _mm_cvtsd_f64(y);
+                rawcoords[k + 1].x = _mm_cvtsd_f64(_mm_unpackhi_pd(x, x));
+                rawcoords[k + 1].y = _mm_cvtsd_f64(_mm_unpackhi_pd(y, y));
+            }
+            samples[j] = prepare_bilinear_pair_sse2(im, x, y);
+        }
+        if (!invert) {
+            for (int j = 0; j < pairs; j++)
+                _mm_storeu_pd(out + i + 2 * j, read_bilinear_pair_sse2(stride, samples[j]));
+        } else {
+            const __m128d c255 = _mm_set1_pd(255.0);
+            for (int j = 0; j < pairs; j++)
+                _mm_storeu_pd(out + i + 2 * j, _mm_sub_pd(c255, read_bilinear_pair_sse2(stride, samples[j])));
+        }
+        i += 2 * pairs;
+    }
+#elif defined(NAPA_NEON64)
+    const float64x2_t h0 = vdupq_n_f64(H[0]), h1 = vdupq_n_f64(H[1]), h2 = vdupq_n_f64(H[2]), h3 = vdupq_n_f64(H[3]);
+    const float64x2_t h4 = vdupq_n_f64(H[4]), h5 = vdupq_n_f64(H[5]), h6 = vdupq_n_f64(H[6]), h7 = vdupq_n_f64(H[7]);
+    const float64x2_t h8 = vdupq_n_f64(H[8]), one = vdupq_n_f64(1.0);
+    /* A border profile projects 32 points after checking its payload sample.
+     * Stage their addresses together on the Pi, then issue the pixel gathers. */
+#ifdef NAPA_LINUX_AARCH64
+    enum { BATCH_PAIRS = 16 };
+#else
+    enum { BATCH_PAIRS = 1 };
+#endif
+    while (n - i >= 2) {
+        bilinear_pair samples[BATCH_PAIRS];
+        int pairs = (n - i) / 2;
+        if (pairs > BATCH_PAIRS) pairs = BATCH_PAIRS;
+        for (int j = 0; j < pairs; j++) {
+            int k = i + 2 * j;
+            const float64x2_t U = vld1q_f64(u + k), V = vld1q_f64(v + k);
+            const float64x2_t iz = vdivq_f64(one, vaddq_f64(vaddq_f64(vmulq_f64(h6, U), vmulq_f64(h7, V)), h8));
+            const float64x2_t x = vmulq_f64(vaddq_f64(vaddq_f64(vmulq_f64(h0, U), vmulq_f64(h1, V)), h2), iz);
+            const float64x2_t y = vmulq_f64(vaddq_f64(vaddq_f64(vmulq_f64(h3, U), vmulq_f64(h4, V)), h5), iz);
+            if (rawcoords) {
+                rawcoords[k].x = vgetq_lane_f64(x, 0);
+                rawcoords[k].y = vgetq_lane_f64(y, 0);
+                rawcoords[k + 1].x = vgetq_lane_f64(x, 1);
+                rawcoords[k + 1].y = vgetq_lane_f64(y, 1);
+            }
+            samples[j] = prepare_bilinear_pair(im, x, y);
+        }
+        for (int j = 0; j < pairs; j++)
+            vst1q_f64(out + i + 2 * j, read_bilinear_pair(im, samples[j]));
+        i += 2 * pairs;
+    }
+#endif
+    for (; i < n; i++) {
+        vec2 q = project(H, u[i], v[i]);
+        if (rawcoords) rawcoords[i] = q;
+        out[i] = sample_bilinear(im, q.x, q.y);
+    }
+}
+
+static void sample_points(const image_view *im, const double H[9], const double *u, const double *v, int n, double *out) {
+    sample_points_impl(im, H, u, v, n, out, NULL);
+}
+
+/* A tag's cell grid in the frame: the homography from the unit square, through the lens when the view has one (the
+ * homography then maps to the plane facing the tag, where the grid is straight). */
+typedef struct {
+    double H[9];
+    int lens;
+    lens_frame f;
+} quad_map;
+
+static void quad_map_init(const image_view *im, const vec2 q[4], quad_map *m) {
+    vec2 plane[4];
+    square_to_quad(q, m->H);
+    m->lens = 0;
+    if (im->lens == NULL || !lens_frame_init(im->lens, q, &m->f, plane, NAPA_LENS_STRAIGHT_PX)) return;
+    /* The readings shift the whole tag's edges alike, so they keep the plain grid wherever the lens moves it by too little
+     * to matter. The sides' bow doesn't tell: fisheye views squeeze a tag's middle while leaving its sides straight. */
+    lens_memo *memo = im->lens->memo;
+    double Hp[9], departure = -1;
+    square_to_quad(plane, Hp);
+    lens_memo *hit = memo != NULL && memo->valid && same_corners(q, memo->key) ? memo : NULL;
+    if (hit != NULL) departure = hit->departure;
+    if (departure < 0) {
+        static const double at[5][2] = {{0.5, 0}, {1, 0.5}, {0.5, 1}, {0, 0.5}, {0.5, 0.5}};
+        departure = 0;
+        for (int k = 0; k < 5; k++) {
+            const vec2 a = project(Hp, at[k][0], at[k][1]), b = project(m->H, at[k][0], at[k][1]);
+            vec2 c;
+            if (!lens_from_plane(&m->f, a.x, a.y, &c)) {
+                departure = HUGE_VAL;
+                break;
+            }
+            departure = fmax(departure, vec_length(c.x - b.x, c.y - b.y));
+        }
+        if (hit != NULL) hit->departure = departure;
+    }
+    if (departure < NAPA_LENS_BIAS_STRAIGHT_PX) return;
+    m->lens = 1;
+    memcpy(m->H, Hp, sizeof Hp);
+}
+
+/* Whether the lens moves this tag off its plain homography by enough to matter, by quad_map_init's test. A tag it
+ * leaves straight reads on the native pixel lattice as it would without a lens. */
+static int lens_bends(const image_view *im, const vec2 q[4]) {
+    if (im->lens == NULL) return 0;
+    quad_map m;
+    quad_map_init(im, q, &m);
+    return m.lens;
+}
+
+static inline vec2 quad_point(const quad_map *m, double u, double v) {
+    vec2 p = project(m->H, u, v);
+    if (m->lens) {
+        vec2 d = {-1, -1}; /* not imaged: read as the frame's corner pixel, like any point outside it */
+        lens_from_plane(&m->f, p.x, p.y, &d);
+        return d;
+    }
+    return p;
+}
+
+/* Cubic coefficients (power basis in s) through the values at s = 0, 1, 2, 3, for x and y. */
+static void cubic_through(const vec2 node[4], vec2 c[4]) {
+    const vec2 d1 = {node[1].x - node[0].x, node[1].y - node[0].y};
+    const vec2 d2 = {node[2].x - 2 * node[1].x + node[0].x, node[2].y - 2 * node[1].y + node[0].y};
+    const vec2 d3 = {node[3].x - 3 * node[2].x + 3 * node[1].x - node[0].x, node[3].y - 3 * node[2].y + 3 * node[1].y - node[0].y};
+    c[0] = node[0];
+    c[1].x = d1.x - d2.x / 2 + d3.x / 3, c[1].y = d1.y - d2.y / 2 + d3.y / 3;
+    c[2].x = (d2.x - d3.x) / 2, c[2].y = (d2.y - d3.y) / 2;
+    c[3].x = d3.x / 6, c[3].y = d3.y / 6;
+}
+
+/* Sample 4 <= n <= 64 points (u, v) of the square, evenly spaced along one line of it. Through a lens, four of them are
+ * projected and the rest follow the cubic through those. Its error grows with the tag: on a border profile of a 200 px
+ * tag it measures 3e-5 px at the edge of a 4K fisheye (k1 = -0.05) and 2e-3 px in the corner of a VGA Brown-Conrady
+ * lens (k1 = -0.32). */
+static void quad_sample_line(const image_view *im, const quad_map *m, const double *u, const double *v, int n, double *out, vec2 *raw) {
+    if (!m->lens) {
+        sample_points_impl(im, m->H, u, v, n, out, raw);
+        return;
+    }
+    vec2 node[4], c[4];
+    for (int k = 0; k < 4; k++) node[k] = quad_point(m, u[0] + (u[n - 1] - u[0]) * k / 3, v[0] + (v[n - 1] - v[0]) * k / 3);
+    cubic_through(node, c);
+    /* The cubic in the sample index (s = 3 i / (n - 1)), stepped by forward differences, then read like a homography's. */
+    const double h = 3.0 / (n - 1), a1x = c[1].x * h, a2x = c[2].x * h * h, a3x = c[3].x * h * h * h;
+    const double a1y = c[1].y * h, a2y = c[2].y * h * h, a3y = c[3].y * h * h * h;
+    double x = c[0].x, y = c[0].y, f1x = a1x + a2x + a3x, f1y = a1y + a2y + a3y, f2x = 2 * a2x + 6 * a3x, f2y = 2 * a2y + 6 * a3y;
+    const double f3x = 6 * a3x, f3y = 6 * a3y;
+    double xs[64], ys[64];
+    for (int i = 0; i < n; i++) {
+        xs[i] = x, ys[i] = y;
+        x += f1x, y += f1y, f1x += f2x, f1y += f2y, f2x += f3x, f2y += f3y;
+    }
+    static const double identity[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    sample_points_impl(im, identity, xs, ys, n, out, raw);
+}
+
+
+/* Non-mutating median of an even number of finite samples, 2 <= n <= 68.
+ * Partition into separate buffers; repeated values occupy the pivot's equal range. */
+static double median_even(const double *v, int n) {
+    double buf[3][68];
+    const double *src = v;
+    int m = n, k = n / 2 - 1, cur = -1;
+    double above = HUGE_VAL; /* the least value dropped above the range so far */
+    for (;;) {
+        const double p = src[m / 2];
+        const int lo_b = cur == 0 ? 1 : 0, hi_b = cur == 2 || cur < 0 ? 1 : 2; /* the buffers src isn't */
+        double *lo = buf[lo_b], *hi = buf[hi_b];
+        int nl = 0, nh = 0;
+        for (int i = 0; i < m; i++) {
+            const double x = src[i];
+            lo[nl] = x, hi[nh] = x;
+            nl += x < p, nh += x > p;
+        }
+        const int ne = m - nl - nh; /* at least 1: the pivot itself */
+        if (k < nl) {
+            above = p, src = lo, m = nl, cur = lo_b;
+        } else if (k < nl + ne) {
+            double next = above;
+            if (k + 1 < nl + ne) next = p;
+            else
+                for (int i = 0; i < nh; i++) next = hi[i] < next ? hi[i] : next;
+            return 0.5 * (p + next);
+        } else {
+            k -= nl + ne, src = hi, m = nh, cur = hi_b;
+        }
+    }
+}
+
+/* Whether the set bits of a code difference (bits as the family's cells) form one 8-connected group. */
+static int errors_connected(const family_layout *L, uint64_t diff) {
+    if (napa_popcount64(diff) <= 1) return 1;
+    uint64_t reached = diff & (~diff + 1), last = 0;
+    while (reached != last) {
+        last = reached;
+        for (int k = 0; k < L->nbits; k++)
+            if (reached >> (L->nbits - 1 - k) & 1) reached |= L->near[k] & diff;
+    }
+    return reached == diff;
+}
+
+/* Centre of mass of the strongest falling (white to black going along the profile) or rising
+ * gradient lobe in prof[from..to], the same estimator fit_sides uses: the lobe ends at 0.05 of its peak, which is
+ * 1/NAPA_LOBE_FLOOR_DIV. Returns -1 if there is none. */
+static double lobe_centroid(const double *prof, int from, int to, int falling) {
+    double g[64], best = 0;
+    int bj = -1;
+    for (int j = from; j <= to; j++) {
+        g[j] = falling ? prof[j - 1] - prof[j + 1] : prof[j + 1] - prof[j - 1];
+        if (g[j] > best) best = g[j], bj = j;
+    }
+    if (bj < 0) return -1;
+    int jl = bj, jr = bj;
+    while (jl > from && g[jl - 1] > 0.05 * best) jl--;
+    while (jr < to && g[jr + 1] > 0.05 * best) jr++;
+    double sg = 0, sj = 0;
+    for (int j = jl; j <= jr; j++) sg += g[j], sj += g[j] * j;
+    return sj / sg;
+}
+
+/* The value at rank k (0-based) in sorted order of a[0..n), without mutating a.
+ * Scratch must hold n doubles. Exact selection: the same element a sort would place there. */
+static double select_kth(const double *a, int n, int k, double *scratch) {
+    memcpy(scratch, a, (size_t)n * sizeof(double));
+    int lo = 0, hi = n - 1;
+    while (lo < hi) {
+        const double p = scratch[(lo + hi) / 2];
+        int i = lo, j = hi;
+        while (i <= j) {
+            while (scratch[i] < p) i++;
+            while (scratch[j] > p) j--;
+            if (i <= j) { const double t = scratch[i]; scratch[i] = scratch[j]; scratch[j] = t; i++; j--; }
+        }
+        if (k <= j) hi = j;
+        else if (k >= i) lo = i;
+        else break;
+    }
+    return scratch[k];
+}
+
+/* The median of a[0..n), n >= 1, without mutating a. Scratch must hold n doubles. */
+static double median_of(const double *a, int n, double *scratch) {
+    const double upper = select_kth(a, n, n / 2, scratch);
+    return n & 1 ? upper : 0.5 * (select_kth(a, n, n / 2 - 1, scratch) + upper);
+}
+
+/* Sample from half a cell outside the outline to the payload centre. Skip dark payloads before
+ * gathering the rest of the profile: they cannot measure the border's inner edge. */
+static int border_profile(const image_view *im, const quad_map *M, const family_layout *L, int side, int c, double mid,
+                          double prof[BORDER_PROFILE_SAMPLES], vec2 pts[BORDER_PROFILE_SAMPLES]) {
+    enum { N = BORDER_PROFILE_SAMPLES };
+    const double *depth = L->border_depth[side == 1 || side == 2];
+    const double along = L->cell_center[L->outer + c + 1];
+    const int horizontal = side == 0 || side == 2;
+    vec2 pc = horizontal ? quad_point(M, along, depth[N - 1]) : quad_point(M, depth[N - 1], along);
+    double payload = sample_bilinear(im, pc.x, pc.y);
+    if (payload < mid) return 0;
+    double fixed[N - 1];
+    for (int j = 0; j < N - 1; j++) fixed[j] = along;
+    quad_sample_line(im, M, horizontal ? fixed : depth, horizontal ? depth : fixed, N - 1, prof, pts);
+    pts[N - 1] = pc;
+    prof[N - 1] = payload;
+    return 1;
+}
+
+/* border_bias reads at most width - 2 cells per side, and init_layout caps the grid at 16 cells. */
+typedef char napa_border_cells_fit[NAPA_BORDER_CELLS_MAX >= 4 * (16 - 2) ? 1 : -1];
+
+/* Clipping (or any symmetric edge bias) shrinks every black region by delta: the outline by delta
+ * per side and the one-cell border by 2 * delta. Measuring the border's width where a white payload
+ * cell lies inside it gives delta = (cell - width) / 1.75 against the measured outline. Returns the
+ * number of border measurements averaged into *delta. *thin_cell is the thinnest border cell it
+ * could have measured, in pixels along its side's normal. */
+static int border_bias(const family_layout *L, const image_view *im, const vec2 q[4], double black, double white,
+                       double *delta, double *disagreement, double *thin_cell) {
+    /* border_depth runs from -0.5 to 1.5 cells: samples a quarter and three quarters along are the outline and one
+     * cell inside it. */
+    enum { N = BORDER_PROFILE_SAMPLES, AT_OUTLINE = (N - 1) / 4, AT_ONE_CELL = 3 * (N - 1) / 4 };
+    double cell_d[NAPA_BORDER_CELLS_MAX], mean_cell = 0;
+    unsigned char cell_side[NAPA_BORDER_CELLS_MAX];
+    quad_map M;
+    double sum = 0, side_sum[4] = {0, 0, 0, 0};
+    int n = 0, side_n[4] = {0, 0, 0, 0};
+    quad_map_init(im, q, &M);
+    double mid = 0.5 * (black + white);
+    *thin_cell = HUGE_VAL;
+    for (int side = 0; side < 4; side++) {
+        /* grow_quad moves sides along their normals; measure border widths in those same units.
+         * A projected cell's direction is generally oblique to its edge under perspective. */
+        double nx = q[side].y - q[(side + 1) & 3].y;
+        double ny = q[(side + 1) & 3].x - q[side].x;
+        double side_len = vec_length(nx, ny);
+        nx /= side_len; ny /= side_len;
+        /* Perspective thins a border steadily along its side, so the thinnest cell is at one end. A lens can thin the
+         * middle instead. */
+        const int step = M.lens ? 1 : L->width - 3;
+        const double *depth = L->border_depth[side == 1 || side == 2];
+        const int horizontal = side == 0 || side == 2;
+        for (int c = 1; c < L->width - 1; c += step) {
+            const double along = L->cell_center[L->outer + c + 1];
+            const vec2 e0 = horizontal ? quad_point(&M, along, depth[AT_OUTLINE]) : quad_point(&M, depth[AT_OUTLINE], along);
+            const vec2 e1 = horizontal ? quad_point(&M, along, depth[AT_ONE_CELL]) : quad_point(&M, depth[AT_ONE_CELL], along);
+            const double cell_px = fabs((e1.x - e0.x) * nx + (e1.y - e0.y) * ny);
+            if (cell_px < *thin_cell) *thin_cell = cell_px;
+        }
+        for (int c = 1; c < L->width - 1; c++) {
+            double prof[N];
+            vec2 pts[N];
+            if (!border_profile(im, &M, L, side, c, mid, prof, pts)) continue;
+            /* Outer edge within half a cell of t = 0, inner edge within half a cell of t = 1. */
+            double jo = lobe_centroid(prof, 1, N / 2 - 1, 1), ji = lobe_centroid(prof, N / 2 + 1, N - 2, 0);
+            if (jo < 0 || ji < 0) continue;
+            vec2 a0 = pts[(int)jo], a1 = pts[(int)jo + 1], b0 = pts[(int)ji], b1 = pts[(int)ji + 1];
+            double fo = jo - (int)jo, fi = ji - (int)ji;
+            double width_px = fabs((b0.x + (b1.x - b0.x) * fi - a0.x - (a1.x - a0.x) * fo) * nx +
+                                   (b0.y + (b1.y - b0.y) * fi - a0.y - (a1.y - a0.y) * fo) * ny);
+            vec2 e0 = pts[AT_OUTLINE], e1 = pts[AT_ONE_CELL];
+            double cell_px = fabs((e1.x - e0.x) * nx + (e1.y - e0.y) * ny);
+            double d = (cell_px - width_px) / 1.75;
+            cell_d[n] = d, cell_side[n] = (unsigned char)side;
+            n++;
+        }
+    }
+    if (!n) return 0;
+    /* Something lying across the border (a cable, a strap) spoils the cells under it by a large part of a cell, while
+     * clipping, gamma and lenses move every cell by nearly the same amount. Leave out cells far from the middle value. */
+    double sorted[NAPA_BORDER_CELLS_MAX];
+    const double middle = median_of(cell_d, n, sorted);
+    for (int k = 0; k < 4; k++) mean_cell += 0.25 * vec_length(q[(k + 1) & 3].x - q[k].x, q[(k + 1) & 3].y - q[k].y) / L->cells;
+    double reach = NAPA_BORDER_CELL_REACH * mean_cell;
+    if (reach < 0.1) reach = 0.1;
+    int kept = 0;
+    for (int i = 0; i < n; i++) {
+        if (fabs(cell_d[i] - middle) > reach) continue;
+        sum += cell_d[i], side_sum[cell_side[i]] += cell_d[i], side_n[cell_side[i]]++, kept++;
+    }
+    n = kept;
+    if (!n) return 0;
+    *delta = sum / n;
+    /* Clipping moves every side alike. Sides that disagree mean the border simply isn't one cell
+     * wide (a rasterised tag whose cells were rounded to whole pixels): leave such a tag alone.
+     * *disagreement is the worst side's distance from the mean, as a share of what is allowed (1 = at the limit). */
+    *disagreement = 0;
+    for (int side = 0; side < 4; side++) {
+        if (!side_n[side]) continue;
+        const double share = fabs(side_sum[side] / side_n[side] - *delta) / ((0.05 + 0.25 * fabs(*delta)) * L->bias_slack);
+        if (share > *disagreement) *disagreement = share;
+    }
+    return n;
+}
+
+/* One line of the square, across fixed and x running along it in cells: (u, v) = (x, across) / cells, or swapped.
+ * Through a lens it is the cubic through four projected points. Over six cells of a 200 px tag its error measures
+ * 2.5e-3 px at the edge of a 4K fisheye (k1 = -0.05) and 0.09 px in the corner of a VGA Brown-Conrady lens
+ * (k1 = -0.32). */
+typedef struct {
+    const quad_map *m;
+    int axis;
+    double across, cells, x0, inv_step;
+    vec2 c[4]; /* the cubic in s = (x - x0) / step */
+} quad_line;
+
+static void quad_line_init(quad_line *l, const quad_map *m, int axis, double across, double cells, double x0, double x1) {
+    const double step = (x1 - x0) / 3;
+    l->m = m, l->axis = axis, l->across = across, l->cells = cells, l->x0 = x0, l->inv_step = 1 / step;
+    if (m->lens) {
+        vec2 node[4];
+        for (int k = 0; k < 4; k++) {
+            const double x = (x0 + k * step) / cells;
+            node[k] = axis ? quad_point(m, across, x) : quad_point(m, x, across);
+        }
+        cubic_through(node, l->c);
+    }
+}
+
+static inline vec2 quad_line_point(const quad_line *l, double x) {
+    if (!l->m->lens) return l->axis ? project(l->m->H, l->across, x / l->cells) : project(l->m->H, x / l->cells, l->across);
+    const double s = (x - l->x0) * l->inv_step;
+    const vec2 p = {l->c[0].x + s * (l->c[1].x + s * (l->c[2].x + s * l->c[3].x)), l->c[0].y + s * (l->c[1].y + s * (l->c[2].y + s * l->c[3].y))};
+    return p;
+}
+
+/* A tone bias (clipping, gamma under blur) moves every black-white edge of the tag alike, payload
+ * edges included. A border that simply is not one cell wide moves only its own inner edge. Measure how far the
+ * payload's own edges sit from the cell grid, signed so + means black regions are smaller, in pixels per edge.
+ * Edges entering and leaving black are averaged separately so a small grid shift cancels. */
+static int payload_bias(const family_layout *L, const image_view *im, const vec2 q[4], double black, double white, double *delta) {
+    enum { PER = 3, MAXC = 16 };
+    quad_map M;
+    double A[2][3][3] = {{{0}}}, B[2][3] = {{0}};
+    int n[2] = {0, 0};
+    quad_map_init(im, q, &M);
+    const double mid = 0.5 * (black + white);
+    const int cells = L->cells, steps = (cells - 3) * PER;
+    for (int axis = 0; axis < 2; axis++)
+        for (int line = 1; line < cells - 1; line++) {
+            double prev = 0, xprev = 0, xs[MAXC], px[MAXC];
+            int dark_after[MAXC], count = 0;
+            const double across = (line + 0.5) / cells;
+            quad_line ln;
+            quad_line_init(&ln, &M, axis, across, cells, 1.0, cells - 1.0);
+            double scan[MAXC * PER + 1], su[MAXC * PER + 1], sv[MAXC * PER + 1];
+            if (!M.lens) { /* the scan's points are plain projections: read them two at a time, the same values */
+                for (int j = 0; j <= steps; j++) {
+                    const double x = 1.5 + (double)j / PER;
+                    su[j] = axis ? across : x / cells, sv[j] = axis ? x / cells : across;
+                }
+                sample_points(im, M.H, su, sv, steps + 1, scan);
+            }
+            for (int j = 0; j <= steps && count < MAXC; j++) {
+                const double x = 1.5 + (double)j / PER;
+                double val;
+                if (M.lens) {
+                    const vec2 p = quad_line_point(&ln, x);
+                    val = sample_bilinear(im, p.x, p.y);
+                } else val = scan[j];
+                if (j > 0 && (prev < mid) != (val < mid)) {
+                    double xa = xprev, xb = x, va = prev, vb = val;
+                    for (int it = 0; it < 5; it++) {
+                        const double xm = 0.5 * (xa + xb);
+                        const vec2 pm = quad_line_point(&ln, xm);
+                        const double vm = sample_bilinear(im, pm.x, pm.y);
+                        if ((vm < mid) == (va < mid)) xa = xm, va = vm; else xb = xm, vb = vm;
+                    }
+                    xs[count] = vb != va ? xa + (mid - va) / (vb - va) * (xb - xa) : 0.5 * (xa + xb);
+                    const vec2 p0 = quad_line_point(&ln, xs[count] - 0.5);
+                    const vec2 p1 = quad_line_point(&ln, xs[count] + 0.5);
+                    px[count] = vec_length(p1.x - p0.x, p1.y - p0.y);
+                    dark_after[count++] = val < mid;
+                }
+                prev = val, xprev = x;
+            }
+            for (int k = 0; k < count; k++) {
+                const double g = floor(xs[k] + 0.5), off = (xs[k] - g) * px[k];
+                if (fabs(xs[k] - g) >= 0.35) continue;
+                /* off = a + b (g - centre) + delta * (+1 entering black, -1 leaving it): a and b absorb a shifted or
+                 * stretched grid, delta is the part that depends only on which side is black. */
+                const double row[3] = {1, g - 0.5 * cells, dark_after[k] ? 1 : -1};
+                for (int i = 0; i < 3; i++) {
+                    for (int j2 = 0; j2 < 3; j2++) A[axis][i][j2] += row[i] * row[j2];
+                    B[axis][i] += row[i] * off;
+                }
+                n[dark_after[k]]++;
+            }
+        }
+    if (n[0] < 6 || n[1] < 6) return 0;
+    double total = 0, weight = 0;
+    for (int axis = 0; axis < 2; axis++) {
+        double (*mat)[3] = A[axis], *r = B[axis];
+        const double det = mat[0][0] * (mat[1][1] * mat[2][2] - mat[1][2] * mat[2][1]) - mat[0][1] * (mat[1][0] * mat[2][2] - mat[1][2] * mat[2][0]) +
+                           mat[0][2] * (mat[1][0] * mat[2][1] - mat[1][1] * mat[2][0]);
+        if (fabs(det) < 1e-6 * mat[0][0] * mat[1][1] * mat[2][2] || mat[0][0] < 6) continue;
+        const double d2 = mat[0][0] * (mat[1][1] * r[2] - r[1] * mat[2][1]) - mat[0][1] * (mat[1][0] * r[2] - r[1] * mat[2][0]) +
+                          r[0] * (mat[1][0] * mat[2][1] - mat[1][1] * mat[2][0]);
+        total += mat[0][0] * d2 / det, weight += mat[0][0];
+    }
+    if (weight <= 0) return 0;
+    *delta = total / weight;
+    return n[0] + n[1];
+}
+
+/* Where the dark-to-light edge crosses half level on a short ray through (x, y), as signed distance along the ray. */
+static int edge_crossing(const image_view *view, double x, double y, double nx, double ny, double *offset) {
+    enum { N = 13 };
+    const double start = -NAPA_LOCAL_EDGE_RADIUS, step = 2.0 * NAPA_LOCAL_EDGE_RADIUS / (N - 1);
+    double v[N], xs[N], ys[N], best = 0;
+    int peak = -1;
+    for (int i = 0; i < N; i++) xs[i] = x + (start + step * i) * nx, ys[i] = y + (start + step * i) * ny;
+    sample_at(view, xs, ys, N, v);
+    for (int i = 2; i < N - 2; i++)
+        if (v[i + 1] - v[i - 1] > best) best = v[i + 1] - v[i - 1], peak = i;
+    if (peak < 0) return 0;
+    double lo = v[peak], hi = v[peak];
+    for (int i = peak > 4 ? peak - 4 : 0; i <= peak; i++) if (v[i] < lo) lo = v[i];
+    for (int i = peak; i < N && i <= peak + 4; i++) if (v[i] > hi) hi = v[i];
+    if (hi - lo < NAPA_LOCAL_EDGE_CONTRAST) return 0;
+    const double half = 0.5 * (lo + hi);
+    int j = peak;
+    while (j > 0 && v[j] > half) j--;
+    while (j < N - 1 && v[j + 1] <= half) j++;
+    if (j >= N - 1 || v[j + 1] == v[j]) return 0;
+    *offset = start + step * j + step * (half - v[j]) / (v[j + 1] - v[j]);
+    return 1;
+}
+
+/* Robust quadratic y = c0 + c1 u + c2 u^2 through a run of edge samples, with u the distance divided by scale. */
+static int fit_edge_run(const double *t, const double *y, int n, double scale, double c[3]) {
+    unsigned char keep[NAPA_LOCAL_EDGE_SAMPLES];
+    memset(keep, 1, (size_t)n);
+    for (int pass = 0; pass < 3; pass++) {
+        double a[3][4] = {{0}};
+        int used = 0;
+        for (int i = 0; i < n; i++) {
+            if (!keep[i]) continue;
+            const double u = t[i] / scale, b[3] = {1, u, u * u};
+            for (int r = 0; r < 3; r++) {
+                for (int q = 0; q < 3; q++) a[r][q] += b[r] * b[q];
+                a[r][3] += b[r] * y[i];
+            }
+            used++;
+        }
+        if (used < 5) return 0;
+        if (!solve_linear((double *)a, 3, c)) return 0;
+        if (pass == 2) break;
+        double residual[NAPA_LOCAL_EDGE_SAMPLES], sorted[NAPA_LOCAL_EDGE_SAMPLES];
+        for (int i = 0; i < n; i++) {
+            const double u = t[i] / scale;
+            residual[i] = fabs(y[i] - (c[0] + u * (c[1] + u * c[2])));
+        }
+        /* Keep samples within 2.5 x (1.5 x the median residual, at least 0.08 px) of the fit. */
+        double cutoff = 1.5 * select_kth(residual, n, n / 2, sorted);
+        if (cutoff < 0.08) cutoff = 0.08;
+        cutoff *= 2.5;
+        for (int i = 0; i < n; i++) keep[i] = residual[i] < cutoff;
+    }
+    return 1;
+}
+
+/* The two sides meeting at corner k: their directions, outward normals, and where along them sampling can begin,
+ * far enough out that the edges don't blur into each other. */
+typedef struct {
+    double ux[2], uy[2], nx[2], ny[2], near_end;
+} corner_sides;
+
+static int measure_corner_sides(const vec2 q[4], int k, double cell, corner_sides *f) {
+    const vec2 c = q[k], ends[2] = {q[(k + 1) & 3], q[(k + 3) & 3]};
+    const double mx = 0.25 * (q[0].x + q[1].x + q[2].x + q[3].x), my = 0.25 * (q[0].y + q[1].y + q[2].y + q[3].y);
+    for (int e = 0; e < 2; e++) {
+        const double len = vec_length(ends[e].x - c.x, ends[e].y - c.y);
+        if (len < 1) return 0;
+        f->ux[e] = (ends[e].x - c.x) / len, f->uy[e] = (ends[e].y - c.y) / len;
+        f->nx[e] = -f->uy[e], f->ny[e] = f->ux[e];
+        if (f->nx[e] * (c.x + 5 * f->ux[e] - mx) + f->ny[e] * (c.y + 5 * f->uy[e] - my) < 0)
+            f->nx[e] = -f->nx[e], f->ny[e] = -f->ny[e];
+    }
+    double dot = f->ux[0] * f->ux[1] + f->uy[0] * f->uy[1];
+    dot = dot > 1 ? 1 : dot < -1 ? -1 : dot;
+    /* Sampling starts 3.5 / wedge px from the corner, with wedge = 2 tan(half the corner's angle), at least 0.2, and
+     * at least 0.45 cell out. */
+    double wedge = 2 * tan(0.5 * acos(dot));
+    if (wedge < 0.2) wedge = 0.2;
+    f->near_end = 3.5 / wedge;
+    if (f->near_end < 0.45 * cell) f->near_end = 0.45 * cell;
+    return 1;
+}
+
+/* 0 below lo, 1 above hi, straight in between: a decision that fades in instead of switching. */
+static inline double fade(double x, double lo, double hi) { return x <= lo ? 0 : x >= hi ? 1 : (x - lo) / (hi - lo); }
+
+/* How far the edges beside the corner sit from where the straight sides say, in pixels (the larger of the two sides). */
+static double corner_sides_offset(const image_view *view, const vec2 c, const corner_sides *f, double cell, double shift) {
+    double worst = 0;
+    for (int e = 0; e < 2; e++) {
+        double sum = 0;
+        int n = 0;
+        for (int i = 0; i < 3; i++) {
+            const double d = f->near_end + 1.5 * cell * i;
+            double offset;
+            if (edge_crossing(view, c.x + d * f->ux[e], c.y + d * f->uy[e], f->nx[e], f->ny[e], &offset))
+                sum += offset + shift, n++;
+        }
+        if (n && fabs(sum / n) > worst) worst = fabs(sum / n);
+    }
+    return worst;
+}
+
+/* Re-find a corner from the two edge runs beside it. A fit along a whole side averages its bow, and a sharp corner
+ * magnifies what's left; short runs follow the edges right where they meet. shift is the sides' measured bias. */
+static int refit_corner(const image_view *view, const vec2 c, const corner_sides *f, double cell, double shift, double edge_width, vec2 *out) {
+    double fits[2][3];
+    const double scale = f->near_end + 3 * cell;
+    double spacing = 3 * cell / NAPA_LOCAL_EDGE_SAMPLES;
+    if (spacing < 1) spacing = 1;
+    for (int e = 0; e < 2; e++) {
+        double t[NAPA_LOCAL_EDGE_SAMPLES], y[NAPA_LOCAL_EDGE_SAMPLES];
+        int n = 0;
+        for (double d = f->near_end; d < scale && n < NAPA_LOCAL_EDGE_SAMPLES; d += spacing) {
+            double offset;
+            if (edge_crossing(view, c.x + d * f->ux[e], c.y + d * f->uy[e], f->nx[e], f->ny[e], &offset))
+                t[n] = d, y[n] = offset, n++;
+        }
+        if (n < 8 || !fit_edge_run(t, y, n, scale, fits[e])) return 0;
+        /* A broad ramp can fill the sampled profile and leave only a few crossings. If their fit
+         * extrapolates outside the profile at the corner, check the prediction
+         * near that end on fresh profiles centered on the fitted edge. The measured crossing should be
+         * closer to the predicted line than to the starting side in at least two of three profiles. */
+        if (edge_width > 2 * NAPA_LOCAL_EDGE_RADIUS && fabs(fits[e][0]) > NAPA_LOCAL_EDGE_RADIUS) {
+            int supported = 0;
+            for (int i = 0; i < 3; i++) {
+                double d = f->near_end + (i + 0.5) * spacing;
+                double u = d / scale, predicted = fits[e][0] + u * (fits[e][1] + u * fits[e][2]);
+                double x = c.x + d * f->ux[e] + predicted * f->nx[e];
+                double y0 = c.y + d * f->uy[e] + predicted * f->ny[e];
+                double offset;
+                if (edge_crossing(view, x, y0, f->nx[e], f->ny[e], &offset) &&
+                    fabs(offset) < fabs(predicted + offset)) supported++;
+            }
+            if (supported < 2) return 0;
+        }
+        fits[e][0] += shift;
+    }
+    double a = 0, b = 0;
+    for (int iter = 0; iter < 10; iter++) {
+        const double ua = a / scale, ub = b / scale;
+        const double ya = fits[0][0] + ua * (fits[0][1] + ua * fits[0][2]), yb = fits[1][0] + ub * (fits[1][1] + ub * fits[1][2]);
+        const double sa = (fits[0][1] + 2 * ua * fits[0][2]) / scale, sb = (fits[1][1] + 2 * ub * fits[1][2]) / scale;
+        const double rx = b * f->ux[1] + yb * f->nx[1] - a * f->ux[0] - ya * f->nx[0];
+        const double ry = b * f->uy[1] + yb * f->ny[1] - a * f->uy[0] - ya * f->ny[0];
+        const double dax = f->ux[0] + sa * f->nx[0], day = f->uy[0] + sa * f->ny[0];
+        const double dbx = f->ux[1] + sb * f->nx[1], dby = f->uy[1] + sb * f->ny[1];
+        const double det = -dax * dby + dbx * day;
+        if (fabs(det) < 1e-6) return 0;
+        const double da = (-rx * dby + dbx * ry) / det, db = (dax * ry - day * rx) / det;
+        a += da, b += db;
+        if (fabs(da) + fabs(db) < 1e-3) break;
+    }
+    const double ua = a / scale, ya = fits[0][0] + ua * (fits[0][1] + ua * fits[0][2]);
+    const double dx = a * f->ux[0] + ya * f->nx[0], dy = a * f->uy[0] + ya * f->ny[0];
+    if (!(fabs(a) < 6 && fabs(b) < 6) || !(vec_length(dx, dy) < 4)) return 0;
+    out->x = c.x + dx, out->y = c.y + dy;
+    return 1;
+}
+
+/* Where a strongly curved tag touches a neighbour at a corner (an X-corner on a board seen through a wide
+ * lens), lines fitted along the whole side miss the corner. Gradients around an X-corner point at it, so
+ * solve for the spot every nearby gradient is orthogonal to the offset from. Returns 1 for a nonsingular fit
+ * that stays within the search window. */
+static int refine_x_corner(const image_view *view, double *x, double *y) {
+    enum { WINDOW = 3 };
+    const double start_x = *x, start_y = *y;
+    double cx = start_x, cy = start_y, weight[2 * WINDOW + 1][2 * WINDOW + 1];
+    for (int j = -WINDOW; j <= WINDOW; j++)
+        for (int i = -WINDOW; i <= WINDOW; i++)
+            weight[j + WINDOW][i + WINDOW] = exp(-(double)(i * i + j * j) / (WINDOW * WINDOW));
+    for (int iter = 0; iter < 20; iter++) {
+        double a = 0, b = 0, c = 0, b1 = 0, b2 = 0;
+        for (int j = -WINDOW; j <= WINDOW; j++) {
+            for (int i = -WINDOW; i <= WINDOW; i++) {
+                double px = cx + i, py = cy + j;
+                double tx = sample_bilinear(view, px + 1, py) - sample_bilinear(view, px - 1, py);
+                double ty = sample_bilinear(view, px, py + 1) - sample_bilinear(view, px, py - 1);
+                double m = weight[j + WINDOW][i + WINDOW];
+                double gxx = tx * tx * m, gxy = tx * ty * m, gyy = ty * ty * m;
+                a += gxx, b += gxy, c += gyy;
+                b1 += gxx * i + gxy * j;
+                b2 += gxy * i + gyy * j;
+            }
+        }
+        double det = a * c - b * b;
+        if (fabs(det) < 1e-6) return 0;
+        double dx = (c * b1 - b * b2) / det, dy = (a * b2 - b * b1) / det;
+        cx += dx, cy += dy;
+        if (fabs(cx - start_x) > WINDOW || fabs(cy - start_y) > WINDOW) return 0;
+        if (dx * dx + dy * dy < 1e-4) break;
+    }
+    *x = cx, *y = cy;
+    return 1;
+}
+
+/* Move every side of a convex quad outward by d pixels. */
+static void grow_quad(const vec2 q[4], double d, vec2 out[4]) {
+    double cx = 0, cy = 0, px[4], py[4], dx[4], dy[4];
+    for (int k = 0; k < 4; k++) cx += 0.25 * q[k].x, cy += 0.25 * q[k].y;
+    for (int k = 0; k < 4; k++) {
+        vec2 a = q[k], b = q[(k + 1) & 3];
+        double ex = b.x - a.x, ey = b.y - a.y, len = vec_length(ex, ey);
+        ex /= len, ey /= len;
+        double nx = ey, ny = -ex;
+        if ((a.x - cx) * nx + (a.y - cy) * ny < 0) nx = -nx, ny = -ny;
+        px[k] = a.x + nx * d, py[k] = a.y + ny * d, dx[k] = ex, dy[k] = ey;
+    }
+    for (int k = 0; k < 4; k++) out[k] = side_corner(px, py, dx, dy, k, side_cross(dx, dy, k));
+}
