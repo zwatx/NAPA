@@ -779,7 +779,6 @@ static void free_index(code_index *ix) {
     for (int b = 0; b < 6; b++) {
         free(ix->start[b]);
         free(ix->list[b]);
-        ix->start[b] = NULL, ix->list[b] = NULL;
     }
 }
 
@@ -1045,16 +1044,14 @@ napa_detector *napa_create_family(const char *family) {
     const napa_family *f = find_family(family);
     if (f == NULL) return NULL;
     napa_detector *det = (napa_detector *)calloc(1, sizeof(napa_detector));
-    if (det != NULL) {
-        if (load_family(&det->fam, f) != 0) {
-            napa_destroy(det);
-            return NULL;
-        }
-        det->threads = 1;
-#ifdef NAPA_SSSE3_DISPATCH
-        cpu_features(&det->ssse3, &det->popcnt);
-#endif
+    if (det == NULL || load_family(&det->fam, f) != 0) {
+        napa_destroy(det);
+        return NULL;
     }
+    det->threads = 1;
+#ifdef NAPA_SSSE3_DISPATCH
+    cpu_features(&det->ssse3, &det->popcnt);
+#endif
     return det;
 }
 
@@ -1171,40 +1168,34 @@ static int scratch_reserve(label_scratch *s, size_t row, size_t tiles) {
         /* Row buffers run 128 bytes past the row: whole tiles plus whole 64-sample mask words. Tile rows hold up to
          * row / 4 + 1 tiles; the rest is room for vector loads past the last tile. */
         uint8_t **bytes[3] = {&s->row_min, &s->row_max, &s->row_thr}, **tile_rows[4] = {&s->nb_lo, &s->nb_hi, &s->nb_t, &s->nb_f};
+        void *p;
         for (int k = 0; k < 3; k++) {
-            uint8_t *p = (uint8_t *)realloc(*bytes[k], row + 128);
-            if (p == NULL) return -1;
+            if ((p = realloc(*bytes[k], row + 128)) == NULL) return -1;
             *bytes[k] = p;
         }
         for (int k = 0; k < 4; k++) {
-            uint8_t *p = (uint8_t *)realloc(*tile_rows[k], row / 4 + 32);
-            if (p == NULL) return -1;
+            if ((p = realloc(*tile_rows[k], row / 4 + 32)) == NULL) return -1;
             *tile_rows[k] = p;
         }
-        uint64_t *bits = (uint64_t *)realloc(s->row_bits, (row / 64 + 2) * sizeof(uint64_t));
-        if (bits == NULL) return -1;
-        s->row_bits = bits;
+        if ((p = realloc(s->row_bits, (row / 64 + 2) * sizeof(uint64_t))) == NULL) return -1;
+        s->row_bits = p;
         /* Every edge of a row (row + 1 at most), plus room for index_pair, which stores edges four at a time. */
-        uint16_t *edges = (uint16_t *)realloc(s->row_edges, (row + 16) * sizeof(uint16_t));
-        if (edges == NULL) return -1;
-        s->row_edges = edges;
-        row_link *rank = (row_link *)realloc(s->pair_rank, 2 * (row / 2 + 2) * sizeof(row_link));
-        if (rank == NULL) return -1;
-        s->pair_rank = rank;
-        uint8_t *half = (uint8_t *)realloc(s->half, HALF_ROWS * half_row_bytes(row));
-        if (half == NULL) return -1;
-        s->half = half;
-        uint8_t *calm = (uint8_t *)realloc(s->calm, 8 * ((row + TILE - 1) / TILE + 1));
-        if (calm == NULL) return -1;
-        s->calm = calm;
+        if ((p = realloc(s->row_edges, (row + 16) * sizeof(uint16_t))) == NULL) return -1;
+        s->row_edges = p;
+        if ((p = realloc(s->pair_rank, 2 * (row / 2 + 2) * sizeof(row_link))) == NULL) return -1;
+        s->pair_rank = p;
+        if ((p = realloc(s->half, HALF_ROWS * half_row_bytes(row))) == NULL) return -1;
+        s->half = p;
+        if ((p = realloc(s->calm, 8 * ((row + TILE - 1) / TILE + 1))) == NULL) return -1;
+        s->calm = p;
         s->row_capacity = row;
     }
     if (tiles > s->tile_capacity) {
-        uint8_t *p;
+        void *p;
         size_t room;
-        if ((p = (uint8_t *)grown(s->tile_min, &room, tiles, 1)) == NULL) return -1;
+        if ((p = grown(s->tile_min, &room, tiles, 1)) == NULL) return -1;
         s->tile_min = p;
-        if ((p = (uint8_t *)grown(s->tile_max, &s->tile_capacity, tiles, 1)) == NULL) return -1;
+        if ((p = grown(s->tile_max, &s->tile_capacity, tiles, 1)) == NULL) return -1;
         s->tile_max = p;
     }
     return 0;
@@ -1639,6 +1630,28 @@ static int napa_clz64(uint64_t x) {
 #define NAPA_RESTRICT restrict
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define NAPA_FORCE_INLINE inline __attribute__((always_inline))
+#define NAPA_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define NAPA_FORCE_INLINE __forceinline
+#define NAPA_NOINLINE __declspec(noinline)
+#else
+#define NAPA_FORCE_INLINE inline
+#define NAPA_NOINLINE
+#endif
+
+/* The lesser and greater of two samples. */
+static NAPA_FORCE_INLINE uint8_t min_u8(uint8_t a, uint8_t b) { return a < b ? a : b; }
+static NAPA_FORCE_INLINE uint8_t max_u8(uint8_t a, uint8_t b) { return a > b ? a : b; }
+/* The least or greatest of rows u, m and d at column x. */
+static NAPA_FORCE_INLINE uint8_t min3_at(const uint8_t *u, const uint8_t *m, const uint8_t *d, int x) {
+    return min_u8(min_u8(m[x], u[x]), d[x]);
+}
+static NAPA_FORCE_INLINE uint8_t max3_at(const uint8_t *u, const uint8_t *m, const uint8_t *d, int x) {
+    return max_u8(max_u8(m[x], u[x]), d[x]);
+}
+
 /* dst[x] = src[2x] for x < n. Coarser levels are every second sample of the level before. Not restrict:
  * building a level in place passes dst == src for the first row, which a forward pass reads before writing. */
 static void gather2(uint8_t *dst, const uint8_t *src, int n) {
@@ -1701,9 +1714,8 @@ static void gather_row(uint8_t *dst, const uint8_t *src, int n, int s, int ssse3
         return;
     }
     if (s == 2) {
-        int safe = n - 1; /* the SIMD loads read src[2x + 1] */
-        gather2(dst, src, safe > 0 ? safe : 0);
-        x = safe > 0 ? safe : 0;
+        x = n > 1 ? n - 1 : 0; /* the SIMD loads read src[2x + 1] */
+        gather2(dst, src, x);
     } else if (s == 3) {
 #ifdef NAPA_SSSE3_DISPATCH
         if (ssse3 && n > 1) x = gather3_ssse3(dst, src, n - 1); /* the loads read up to src[3x + 47] */
@@ -1840,40 +1852,39 @@ static void box_rake(uint8_t *level, int lw, int lh, const uint8_t *img, int w, 
     /* Blocks of a power-of-two width that tile the row are summed along the row first, which reads each pixel once. */
     int shift = 0;
     if (kernel == s && (s == 2 || s == 4 || s == 8 || s == 16)) shift = s == 2 ? 2 : s == 4 ? 4 : s == 8 ? 6 : 8;
+    /* Whole blocks are whole_lo <= x < whole_hi; the rest are clipped by the image edge. */
+    int whole_lo = (half + s - 1) / s, whole_hi = (w - kernel + half) / s + 1;
+    if (whole_hi > lw) whole_hi = lw;
     for (int y = 0; y < lh; y++) {
         int r0 = y * s - half, r1 = r0 + kernel;
         if (r0 < 0) r0 = 0;
         if (r1 > h) r1 = h;
-        if (shift && r1 - r0 == kernel) {
-            int x_lo = (half + s - 1) / s, x_hi = (w - kernel + half) / s + 1;
-            if (x_hi > lw) x_hi = lw;
-            int block_count = x_hi - x_lo;
-            uint8_t *dst = level + (size_t)y * lw;
-            if (block_count > 0) {
-                const size_t first = (size_t)x_lo * s - half;
-                block_sums(img + (size_t)r0 * stride + first, acc, block_count, kernel);
-                for (int r = r0 + 1; r < r1; r++) {
-                    block_sums(img + (size_t)r * stride + first, hs, block_count, kernel);
-                    for (int i = 0; i < block_count; i++) acc[i] = (uint16_t)(acc[i] + hs[i]);
-                }
-                const uint16_t round = (uint16_t)(1u << (shift - 1));
-                uint8_t *whole = dst + x_lo;
-                for (int i = 0; i < block_count; i++) whole[i] = (uint8_t)((uint16_t)(acc[i] + round) >> shift);
-                for (int x = 0; x < lw; x++) {
-                    if (x == x_lo) x = x_hi;
-                    if (x >= lw) break;
-                    int c0 = x * s - half, c1 = c0 + kernel, sum = 0;
-                    if (c0 < 0) c0 = 0;
-                    if (c1 > w) c1 = w;
-                    for (int r = r0; r < r1; r++) {
-                        const uint8_t *p = img + (size_t)r * stride;
-                        for (int c = c0; c < c1; c++) sum += p[c];
-                    }
-                    int cnt = (c1 - c0) * (r1 - r0);
-                    dst[x] = (uint8_t)((sum + cnt / 2) / cnt);
-                }
-                continue;
+        uint8_t *dst = level + (size_t)y * lw;
+        if (shift && r1 - r0 == kernel && whole_hi > whole_lo) {
+            const int block_count = whole_hi - whole_lo;
+            const size_t first = (size_t)whole_lo * s - half;
+            block_sums(img + (size_t)r0 * stride + first, acc, block_count, kernel);
+            for (int r = r0 + 1; r < r1; r++) {
+                block_sums(img + (size_t)r * stride + first, hs, block_count, kernel);
+                for (int i = 0; i < block_count; i++) acc[i] = (uint16_t)(acc[i] + hs[i]);
             }
+            const uint16_t round = (uint16_t)(1u << (shift - 1));
+            uint8_t *whole = dst + whole_lo;
+            for (int i = 0; i < block_count; i++) whole[i] = (uint8_t)((uint16_t)(acc[i] + round) >> shift);
+            for (int x = 0; x < lw; x++) {
+                if (x == whole_lo) x = whole_hi;
+                if (x >= lw) break;
+                int c0 = x * s - half, c1 = c0 + kernel, sum = 0;
+                if (c0 < 0) c0 = 0;
+                if (c1 > w) c1 = w;
+                for (int r = r0; r < r1; r++) {
+                    const uint8_t *p = img + (size_t)r * stride;
+                    for (int c = c0; c < c1; c++) sum += p[c];
+                }
+                int cnt = (c1 - c0) * (r1 - r0);
+                dst[x] = (uint8_t)((sum + cnt / 2) / cnt);
+            }
+            continue;
         }
         const uint8_t *row = img + (size_t)r0 * stride;
         for (int x = 0; x < w; x++) acc[x] = row[x];
@@ -1895,10 +1906,7 @@ static void box_rake(uint8_t *level, int lw, int lh, const uint8_t *img, int w, 
                 span++;
             }
         }
-        uint8_t *dst = level + (size_t)y * lw;
-        /* Whole blocks are x_lo <= x < x_hi; the rest are clipped by the image edge. */
-        int x_lo = (half + s - 1) / s, x_hi = (w - kernel + half) / s + 1;
-        if (x_hi > lw) x_hi = lw;
+        int x_lo = whole_lo, x_hi = whole_hi;
         if (r1 - r0 < kernel) x_lo = x_hi = 0; /* a clipped row band: every block is partial */
         for (int x = x_lo; x < x_hi; x++) dst[x] = (uint8_t)(((hs[x * s - half] + count / 2) * m) >> 32);
         for (int x = 0; x < lw; x++) {
@@ -2031,8 +2039,7 @@ static void dark_bits_half_pair(const uint8_t *NAPA_RESTRICT r0, const uint8_t *
         const uint8_t *p0 = r0 + 64 * w, *p1 = r1 + 64 * w, *ht = hthr + 32 * w;
         uint64_t w0 = 0, w1 = 0;
         const int lim = w == full ? (lw & 63) : 64;
-        int k = 0;
-        for (; k < lim; k++) {
+        for (int k = 0; k < lim; k++) {
             const uint8_t tv = ht[k >> 1];
             w0 |= (uint64_t)(p0[k] < tv) << k;
             w1 |= (uint64_t)(p1[k] < tv) << k;
@@ -2113,51 +2120,66 @@ static void expand2(uint8_t *dst, const uint8_t *src, int n) {
     for (; i < n; i++) dst[2 * i] = dst[2 * i + 1] = src[i];
 }
 
-/* lo[t] = the least of a[2t], a[2t + 1], b[2t], b[2t + 1] and hi[t] = the greatest of the same four of c and d, for
- * t < (n + 1) / 2; an odd n's last pair is its last column alone. With two half rows' minima and maxima this gives
- * the 4x4 tiles' extrema (exactly tile_row_minmax's). */
+#ifdef NAPA_SSE2
+/* Columns i to i + 31's 16 pair extrema: the least of each column pair over rows a and b (*lo) and the greatest over
+ * c and d (*hi). Each sample's min and max down the two rows, then across each 16-bit lane's two bytes, left in its
+ * low byte. */
+static NAPA_FORCE_INLINE void sse2_pair_extrema(const uint8_t *a, const uint8_t *b, const uint8_t *c, const uint8_t *d,
+                                                int i, __m128i *lo, __m128i *hi) {
+    const __m128i low = _mm_set1_epi16(0x00ff);
+    __m128i mn0 = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(a + i)), _mm_loadu_si128((const __m128i *)(b + i)));
+    __m128i mn1 = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(a + i + 16)), _mm_loadu_si128((const __m128i *)(b + i + 16)));
+    __m128i mx0 = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(c + i)), _mm_loadu_si128((const __m128i *)(d + i)));
+    __m128i mx1 = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(c + i + 16)), _mm_loadu_si128((const __m128i *)(d + i + 16)));
+    mn0 = _mm_min_epu8(mn0, _mm_srli_epi16(mn0, 8));
+    mn1 = _mm_min_epu8(mn1, _mm_srli_epi16(mn1, 8));
+    mx0 = _mm_and_si128(_mm_max_epu8(mx0, _mm_srli_epi16(mx0, 8)), low);
+    mx1 = _mm_and_si128(_mm_max_epu8(mx1, _mm_srli_epi16(mx1, 8)), low);
+    *lo = _mm_packus_epi16(mn0, mn1), *hi = _mm_packus_epi16(mx0, mx1);
+}
+#endif
+
+/* lo[t] = the least of a[2t], a[2t + 1], b[2t], b[2t + 1] and hi[t] = the greatest of the same four of c and d, from
+ * the given t up to (n + 1) / 2; an odd n's last pair is its last column alone. With two half rows' minima and maxima
+ * this gives the 4x4 tiles' extrema (exactly tile_row_minmax's). The SIMD kernels below finish their rows with it. */
+static NAPA_FORCE_INLINE void pair_extrema_tail(const uint8_t *a, const uint8_t *b, const uint8_t *c, const uint8_t *d,
+                                                int n, int t, uint8_t *NAPA_RESTRICT lo, uint8_t *NAPA_RESTRICT hi) {
+#if !defined(NAPA_SSE2) && !defined(NAPA_NEON64)
+    /* Whole pairs without the edge clamp, which compilers vectorise; the loop below finishes an odd last column. */
+    for (; t < n / 2; t++) {
+        const int k = 2 * t;
+        lo[t] = min_u8(min_u8(a[k], b[k]), min_u8(a[k + 1], b[k + 1]));
+        hi[t] = max_u8(max_u8(c[k], d[k]), max_u8(c[k + 1], d[k + 1]));
+    }
+#endif
+    for (; 2 * t < n; t++) {
+        const int k = 2 * t, k1 = k + 1 < n ? k + 1 : k;
+        lo[t] = min_u8(min_u8(a[k], b[k]), min_u8(a[k1], b[k1]));
+        hi[t] = max_u8(max_u8(c[k], d[k]), max_u8(c[k1], d[k1]));
+    }
+}
+
+/* pair_extrema_tail from t = 0. */
 static void pair_extrema(const uint8_t *a, const uint8_t *b, const uint8_t *c, const uint8_t *d, int n,
                          uint8_t *NAPA_RESTRICT lo, uint8_t *NAPA_RESTRICT hi) {
     int i = 0;
 #ifdef NAPA_SSE2
-    /* Each sample's min and max down the two rows, then across each 16-bit lane's two bytes, left in its low byte. */
-    const __m128i low = _mm_set1_epi16(0x00ff);
     /* Overlap the first two vectors when a row ends between full blocks.
      * Both stores agree on the overlap; the scalar tail handles partial tiles. */
     const int remainder = n & 30;
     for (int next = remainder ? remainder : 32; i + 32 <= n; i = next, next += 32) {
-        __m128i mn0 = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(a + i)), _mm_loadu_si128((const __m128i *)(b + i)));
-        __m128i mn1 = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(a + i + 16)), _mm_loadu_si128((const __m128i *)(b + i + 16)));
-        __m128i mx0 = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(c + i)), _mm_loadu_si128((const __m128i *)(d + i)));
-        __m128i mx1 = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(c + i + 16)), _mm_loadu_si128((const __m128i *)(d + i + 16)));
-        mn0 = _mm_min_epu8(mn0, _mm_srli_epi16(mn0, 8));
-        mn1 = _mm_min_epu8(mn1, _mm_srli_epi16(mn1, 8));
-        mx0 = _mm_and_si128(_mm_max_epu8(mx0, _mm_srli_epi16(mx0, 8)), low);
-        mx1 = _mm_and_si128(_mm_max_epu8(mx1, _mm_srli_epi16(mx1, 8)), low);
-        _mm_storeu_si128((__m128i *)(lo + i / 2), _mm_packus_epi16(mn0, mn1));
-        _mm_storeu_si128((__m128i *)(hi + i / 2), _mm_packus_epi16(mx0, mx1));
+        __m128i l, h;
+        sse2_pair_extrema(a, b, c, d, i, &l, &h);
+        _mm_storeu_si128((__m128i *)(lo + i / 2), l);
+        _mm_storeu_si128((__m128i *)(hi + i / 2), h);
     }
 #elif defined(NAPA_NEON64)
     for (; i + 32 <= n; i += 32) {
         vst1q_u8(lo + i / 2, vpminq_u8(vminq_u8(vld1q_u8(a + i), vld1q_u8(b + i)), vminq_u8(vld1q_u8(a + i + 16), vld1q_u8(b + i + 16))));
         vst1q_u8(hi + i / 2, vpmaxq_u8(vmaxq_u8(vld1q_u8(c + i), vld1q_u8(d + i)), vmaxq_u8(vld1q_u8(c + i + 16), vld1q_u8(d + i + 16))));
     }
-#else
-    /* Whole pairs without the edge clamp, which compilers vectorise; the loop below finishes an odd last column. */
-    for (int t = 0; t < n / 2; t++) {
-        const int k = 2 * t;
-        uint8_t l = a[k] < b[k] ? a[k] : b[k], l1 = a[k + 1] < b[k + 1] ? a[k + 1] : b[k + 1];
-        uint8_t h = c[k] > d[k] ? c[k] : d[k], h1 = c[k + 1] > d[k + 1] ? c[k + 1] : d[k + 1];
-        lo[t] = l < l1 ? l : l1, hi[t] = h > h1 ? h : h1;
-    }
-    i = n & ~1;
 #endif
-    for (int t = i / 2; 2 * t < n; t++) {
-        const int k = 2 * t, k1 = k + 1 < n ? k + 1 : k;
-        uint8_t l = a[k] < b[k] ? a[k] : b[k], l1 = a[k1] < b[k1] ? a[k1] : b[k1];
-        uint8_t h = c[k] > d[k] ? c[k] : d[k], h1 = c[k1] > d[k1] ? c[k1] : d[k1];
-        lo[t] = l < l1 ? l : l1, hi[t] = h > h1 ? h : h1;
-    }
+    pair_extrema_tail(a, b, c, d, n, i / 2, lo, hi);
 }
 
 /* One tile row's two half rows and its tile extrema together: reads the four level rows once,
@@ -2217,26 +2239,11 @@ static void tile_and_half_row_minmax(const uint8_t *L, int lw, int lh, int ty,
      * Both stores agree on the overlap; the scalar tail handles partial tiles. */
     const int remainder = lw & 28;
     for (int next = remainder ? remainder : 32; i + 32 <= lw; i = next, next += 32) {
-        __m128i r0a = _mm_loadu_si128((const __m128i *)(a0 + i)), r0b = _mm_loadu_si128((const __m128i *)(a0 + i + 16));
-        __m128i r1a = _mm_loadu_si128((const __m128i *)(a1 + i)), r1b = _mm_loadu_si128((const __m128i *)(a1 + i + 16));
-        __m128i mn0a = _mm_min_epu8(r0a, r1a), mn0b = _mm_min_epu8(r0b, r1b);
-        __m128i mx0a = _mm_max_epu8(r0a, r1a), mx0b = _mm_max_epu8(r0b, r1b);
-        mn0a = _mm_min_epu8(mn0a, _mm_srli_epi16(mn0a, 8));
-        mn0b = _mm_min_epu8(mn0b, _mm_srli_epi16(mn0b, 8));
-        mx0a = _mm_and_si128(_mm_max_epu8(mx0a, _mm_srli_epi16(mx0a, 8)), low);
-        mx0b = _mm_and_si128(_mm_max_epu8(mx0b, _mm_srli_epi16(mx0b, 8)), low);
-        __m128i lo0 = _mm_packus_epi16(mn0a, mn0b), hi0 = _mm_packus_epi16(mx0a, mx0b);
+        __m128i lo0, hi0, lo1, hi1;
+        sse2_pair_extrema(a0, a1, a0, a1, i, &lo0, &hi0);
         _mm_storeu_si128((__m128i *)(hlo0 + i / 2), lo0);
         _mm_storeu_si128((__m128i *)(hhi0 + i / 2), hi0);
-        __m128i r2a = _mm_loadu_si128((const __m128i *)(a2 + i)), r2b = _mm_loadu_si128((const __m128i *)(a2 + i + 16));
-        __m128i r3a = _mm_loadu_si128((const __m128i *)(a3 + i)), r3b = _mm_loadu_si128((const __m128i *)(a3 + i + 16));
-        __m128i mn1a = _mm_min_epu8(r2a, r3a), mn1b = _mm_min_epu8(r2b, r3b);
-        __m128i mx1a = _mm_max_epu8(r2a, r3a), mx1b = _mm_max_epu8(r2b, r3b);
-        mn1a = _mm_min_epu8(mn1a, _mm_srli_epi16(mn1a, 8));
-        mn1b = _mm_min_epu8(mn1b, _mm_srli_epi16(mn1b, 8));
-        mx1a = _mm_and_si128(_mm_max_epu8(mx1a, _mm_srli_epi16(mx1a, 8)), low);
-        mx1b = _mm_and_si128(_mm_max_epu8(mx1b, _mm_srli_epi16(mx1b, 8)), low);
-        __m128i lo1 = _mm_packus_epi16(mn1a, mn1b), hi1 = _mm_packus_epi16(mx1a, mx1b);
+        sse2_pair_extrema(a2, a3, a2, a3, i, &lo1, &hi1);
         _mm_storeu_si128((__m128i *)(hlo1 + i / 2), lo1);
         _mm_storeu_si128((__m128i *)(hhi1 + i / 2), hi1);
         __m128i lo01 = _mm_min_epu8(lo0, lo1), hi01 = _mm_max_epu8(hi0, hi1);
@@ -2245,41 +2252,10 @@ static void tile_and_half_row_minmax(const uint8_t *L, int lw, int lh, int ty,
         _mm_storel_epi64((__m128i *)(tmin + i / 4), _mm_packus_epi16(lo01, lo01));
         _mm_storel_epi64((__m128i *)(tmax + i / 4), _mm_packus_epi16(hi01, hi01));
     }
-#else
-    /* Without SIMD: whole sample pairs, then whole half-tile pairs, in loops without the edge clamp so that
-     * compilers vectorise them; the loops below finish an odd last column. */
-    for (int t = 0; t < lw / 2; t++) {
-        const int k = 2 * t;
-        uint8_t l0 = a0[k] < a1[k] ? a0[k] : a1[k], l01 = a0[k + 1] < a1[k + 1] ? a0[k + 1] : a1[k + 1];
-        uint8_t h0 = a0[k] > a1[k] ? a0[k] : a1[k], h01 = a0[k + 1] > a1[k + 1] ? a0[k + 1] : a1[k + 1];
-        hlo0[t] = l0 < l01 ? l0 : l01, hhi0[t] = h0 > h01 ? h0 : h01;
-        uint8_t l1 = a2[k] < a3[k] ? a2[k] : a3[k], l11 = a2[k + 1] < a3[k + 1] ? a2[k + 1] : a3[k + 1];
-        uint8_t h1 = a2[k] > a3[k] ? a2[k] : a3[k], h11 = a2[k + 1] > a3[k + 1] ? a2[k + 1] : a3[k + 1];
-        hlo1[t] = l1 < l11 ? l1 : l11, hhi1[t] = h1 > h11 ? h1 : h11;
-    }
-    i = lw & ~1;
-    for (int t = 0; t < i / 4; t++) {
-        const int k = 2 * t;
-        uint8_t l = hlo0[k] < hlo1[k] ? hlo0[k] : hlo1[k], l1 = hlo0[k + 1] < hlo1[k + 1] ? hlo0[k + 1] : hlo1[k + 1];
-        uint8_t h = hhi0[k] > hhi1[k] ? hhi0[k] : hhi1[k], h1 = hhi0[k + 1] > hhi1[k + 1] ? hhi0[k + 1] : hhi1[k + 1];
-        tmin[t] = l < l1 ? l : l1, tmax[t] = h > h1 ? h : h1;
-    }
 #endif
-    for (int t = i / 2; 2 * t < lw; t++) {
-        const int k = 2 * t, k1 = k + 1 < lw ? k + 1 : k;
-        uint8_t l0 = a0[k] < a1[k] ? a0[k] : a1[k], l01 = a0[k1] < a1[k1] ? a0[k1] : a1[k1];
-        uint8_t h0 = a0[k] > a1[k] ? a0[k] : a1[k], h01 = a0[k1] > a1[k1] ? a0[k1] : a1[k1];
-        hlo0[t] = l0 < l01 ? l0 : l01, hhi0[t] = h0 > h01 ? h0 : h01;
-        uint8_t l1 = a2[k] < a3[k] ? a2[k] : a3[k], l11 = a2[k1] < a3[k1] ? a2[k1] : a3[k1];
-        uint8_t h1 = a2[k] > a3[k] ? a2[k] : a3[k], h11 = a2[k1] > a3[k1] ? a2[k1] : a3[k1];
-        hlo1[t] = l1 < l11 ? l1 : l11, hhi1[t] = h1 > h11 ? h1 : h11;
-    }
-    for (int t = i / 4; 2 * t < hw2; t++) {
-        const int k = 2 * t, k1 = k + 1 < hw2 ? k + 1 : k;
-        uint8_t l = hlo0[k] < hlo1[k] ? hlo0[k] : hlo1[k], l1 = hlo0[k1] < hlo1[k1] ? hlo0[k1] : hlo1[k1];
-        uint8_t h = hhi0[k] > hhi1[k] ? hhi0[k] : hhi1[k], h1 = hhi0[k1] > hhi1[k1] ? hhi0[k1] : hhi1[k1];
-        tmin[t] = l < l1 ? l : l1, tmax[t] = h > h1 ? h : h1;
-    }
+    pair_extrema_tail(a0, a1, a0, a1, lw, i / 2, hlo0, hhi0);
+    pair_extrema_tail(a2, a3, a2, a3, lw, i / 2, hlo1, hhi1);
+    pair_extrema_tail(hlo0, hlo1, hhi0, hhi1, hw2, i / 4, tmin, tmax);
 }
 
 /* Half row r of a level: the extrema of its 2x2 half tiles, over level rows 2r and 2r + 1 (an odd level's last row
@@ -2289,21 +2265,14 @@ static void half_row_minmax(const uint8_t *L, int lw, int lh, int r,
     const uint8_t *a = L + (size_t)(2 * r) * lw, *b = 2 * r + 1 < lh ? a + lw : a;
     int i = 0;
 #ifdef NAPA_SSE2
-    const __m128i low = _mm_set1_epi16(0x00ff);
     /* Overlap the first two vectors when a row ends between full blocks.
      * Both stores agree on the overlap; the scalar tail handles partial tiles. */
     const int remainder = lw & 30;
     for (int next = remainder ? remainder : 32; i + 32 <= lw; i = next, next += 32) {
-        __m128i a0 = _mm_loadu_si128((const __m128i *)(a + i)), b0 = _mm_loadu_si128((const __m128i *)(b + i));
-        __m128i a1 = _mm_loadu_si128((const __m128i *)(a + i + 16)), b1 = _mm_loadu_si128((const __m128i *)(b + i + 16));
-        __m128i mn0 = _mm_min_epu8(a0, b0), mn1 = _mm_min_epu8(a1, b1);
-        __m128i mx0 = _mm_max_epu8(a0, b0), mx1 = _mm_max_epu8(a1, b1);
-        mn0 = _mm_min_epu8(mn0, _mm_srli_epi16(mn0, 8));
-        mn1 = _mm_min_epu8(mn1, _mm_srli_epi16(mn1, 8));
-        mx0 = _mm_and_si128(_mm_max_epu8(mx0, _mm_srli_epi16(mx0, 8)), low);
-        mx1 = _mm_and_si128(_mm_max_epu8(mx1, _mm_srli_epi16(mx1, 8)), low);
-        _mm_storeu_si128((__m128i *)(lo + i / 2), _mm_packus_epi16(mn0, mn1));
-        _mm_storeu_si128((__m128i *)(hi + i / 2), _mm_packus_epi16(mx0, mx1));
+        __m128i l, h;
+        sse2_pair_extrema(a, b, a, b, i, &l, &h);
+        _mm_storeu_si128((__m128i *)(lo + i / 2), l);
+        _mm_storeu_si128((__m128i *)(hi + i / 2), h);
     }
 #elif defined(NAPA_NEON64)
     for (; i + 32 <= lw; i += 32) {
@@ -2312,34 +2281,9 @@ static void half_row_minmax(const uint8_t *L, int lw, int lh, int r,
         vst1q_u8(lo + i / 2, vpminq_u8(vminq_u8(a0, b0), vminq_u8(a1, b1)));
         vst1q_u8(hi + i / 2, vpmaxq_u8(vmaxq_u8(a0, b0), vmaxq_u8(a1, b1)));
     }
-#else
-    /* Whole pairs without the edge clamp, which compilers vectorise; the loop below finishes an odd last column. */
-    for (int t = 0; t < lw / 2; t++) {
-        const int k = 2 * t;
-        uint8_t l = a[k] < b[k] ? a[k] : b[k], l1 = a[k + 1] < b[k + 1] ? a[k + 1] : b[k + 1];
-        uint8_t h = a[k] > b[k] ? a[k] : b[k], h1 = a[k + 1] > b[k + 1] ? a[k + 1] : b[k + 1];
-        lo[t] = l < l1 ? l : l1, hi[t] = h > h1 ? h : h1;
-    }
-    i = lw & ~1;
 #endif
-    for (int t = i / 2; 2 * t < lw; t++) {
-        const int k = 2 * t, k1 = k + 1 < lw ? k + 1 : k;
-        uint8_t l = a[k] < b[k] ? a[k] : b[k], l1 = a[k1] < b[k1] ? a[k1] : b[k1];
-        uint8_t h = a[k] > b[k] ? a[k] : b[k], h1 = a[k1] > b[k1] ? a[k1] : b[k1];
-        lo[t] = l < l1 ? l : l1, hi[t] = h > h1 ? h : h1;
-    }
+    pair_extrema_tail(a, b, a, b, lw, i / 2, lo, hi);
 }
-
-#if defined(__GNUC__) || defined(__clang__)
-#define NAPA_FORCE_INLINE inline __attribute__((always_inline))
-#define NAPA_NOINLINE __attribute__((noinline))
-#elif defined(_MSC_VER)
-#define NAPA_FORCE_INLINE __forceinline
-#define NAPA_NOINLINE __declspec(noinline)
-#else
-#define NAPA_FORCE_INLINE inline
-#define NAPA_NOINLINE
-#endif
 
 static inline int32_t find_root(int32_t *P, int32_t i) {
     while (P[i] != i) {
@@ -2564,10 +2508,8 @@ static void tile_row_minmax(const uint8_t *L, size_t lstride, int lw, int lh, in
     for (int i = n; i < TILE * tiles; i++) vmin[i] = vmin[n - 1], vmax[i] = vmax[n - 1];
     for (int t = 0; t < tiles; t++) {
         const uint8_t *a = vmin + 4 * t, *b = vmax + 4 * t;
-        uint8_t l01 = a[0] < a[1] ? a[0] : a[1], l23 = a[2] < a[3] ? a[2] : a[3];
-        uint8_t h01 = b[0] > b[1] ? b[0] : b[1], h23 = b[2] > b[3] ? b[2] : b[3];
-        tmin[x / TILE + t] = l01 < l23 ? l01 : l23;
-        tmax[x / TILE + t] = h01 > h23 ? h01 : h23;
+        tmin[x / TILE + t] = min_u8(min_u8(a[0], a[1]), min_u8(a[2], a[3]));
+        tmax[x / TILE + t] = max_u8(max_u8(b[0], b[1]), max_u8(b[2], b[3]));
     }
 }
 
@@ -2777,6 +2719,19 @@ static inline void sse2_column_extrema(const uint8_t *a, const uint8_t *b, const
     *hi = _mm_max_epu8(_mm_max_epu8(_mm_loadu_si128((const __m128i *)(d + x)), _mm_loadu_si128((const __m128i *)(e + x))),
                        _mm_loadu_si128((const __m128i *)(f + x)));
 }
+
+/* Column extrema of two half rows' 3x1 neighbourhoods at x, sharing the middle rows (half_column_extrema's twin). */
+static NAPA_FORCE_INLINE void sse2_half_column_extrema(const uint8_t *lu, const uint8_t *lm0, const uint8_t *lm1,
+                                                       const uint8_t *ld, const uint8_t *hu, const uint8_t *hm0,
+                                                       const uint8_t *hm1, const uint8_t *hd, int x, __m128i *l0,
+                                                       __m128i *h0, __m128i *l1, __m128i *h1) {
+    const __m128i ml = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(lm0 + x)), _mm_loadu_si128((const __m128i *)(lm1 + x)));
+    const __m128i mh = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(hm0 + x)), _mm_loadu_si128((const __m128i *)(hm1 + x)));
+    *l0 = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(lu + x)), ml);
+    *l1 = _mm_min_epu8(ml, _mm_loadu_si128((const __m128i *)(ld + x)));
+    *h0 = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(hu + x)), mh);
+    *h1 = _mm_max_epu8(mh, _mm_loadu_si128((const __m128i *)(hd + x)));
+}
 #endif
 
 #if !defined(NAPA_NEON64) && !defined(NAPA_SSE2)
@@ -2828,13 +2783,8 @@ static NAPA_NOINLINE unsigned tile_row_threshold_plain(const uint8_t *NAPA_RESTR
                 nxt_h = vmaxq_u8(vmaxq_u8(vld1q_u8(hi_u + tx + 16), vld1q_u8(hi_m + tx + 16)), vld1q_u8(hi_d + tx + 16));
             } else {
                 const int c1 = tx + 16 < tw ? tx + 16 : tw - 1;
-                uint8_t rl = lo_m[c1], rh = hi_m[c1];
-                if (lo_u[c1] < rl) rl = lo_u[c1];
-                if (lo_d[c1] < rl) rl = lo_d[c1];
-                if (hi_u[c1] > rh) rh = hi_u[c1];
-                if (hi_d[c1] > rh) rh = hi_d[c1];
-                nxt_l = vdupq_n_u8(rl);
-                nxt_h = vdupq_n_u8(rh);
+                nxt_l = vdupq_n_u8(min3_at(lo_u, lo_m, lo_d, c1));
+                nxt_h = vdupq_n_u8(max3_at(hi_u, hi_m, hi_d, c1));
             }
             uint8x16_t l = vminq_u8(vminq_u8(vextq_u8(prev_l, cur_l, 15), cur_l), vextq_u8(cur_l, nxt_l, 1));
             uint8x16_t h = vmaxq_u8(vmaxq_u8(vextq_u8(prev_h, cur_h, 15), cur_h), vextq_u8(cur_h, nxt_h, 1));
@@ -2850,11 +2800,7 @@ static NAPA_NOINLINE unsigned tile_row_threshold_plain(const uint8_t *NAPA_RESTR
         }
         if (tx < tw) {
             const int j = tw - 16, p = j - 1;
-            uint8_t pl = lo_m[p], ph = hi_m[p];
-            if (lo_u[p] < pl) pl = lo_u[p];
-            if (lo_d[p] < pl) pl = lo_d[p];
-            if (hi_u[p] > ph) ph = hi_u[p];
-            if (hi_d[p] > ph) ph = hi_d[p];
+            const uint8_t pl = min3_at(lo_u, lo_m, lo_d, p), ph = max3_at(hi_u, hi_m, hi_d, p);
             uint8x16_t cl = vminq_u8(vminq_u8(vld1q_u8(lo_u + j), vld1q_u8(lo_m + j)), vld1q_u8(lo_d + j));
             uint8x16_t ch = vmaxq_u8(vmaxq_u8(vld1q_u8(hi_u + j), vld1q_u8(hi_m + j)), vld1q_u8(hi_d + j));
             uint8x16_t nl = vdupq_n_u8(vgetq_lane_u8(cl, 15));
@@ -2886,13 +2832,8 @@ static NAPA_NOINLINE unsigned tile_row_threshold_plain(const uint8_t *NAPA_RESTR
             if (tx + 32 <= tw) sse2_column_extrema(lo_u, lo_m, lo_d, hi_u, hi_m, hi_d, tx + 16, &nxt_l, &nxt_h);
             else {
                 const int c1 = tx + 16 < tw ? tx + 16 : tw - 1;
-                uint8_t rl = lo_m[c1], rh = hi_m[c1];
-                if (lo_u[c1] < rl) rl = lo_u[c1];
-                if (lo_d[c1] < rl) rl = lo_d[c1];
-                if (hi_u[c1] > rh) rh = hi_u[c1];
-                if (hi_d[c1] > rh) rh = hi_d[c1];
-                nxt_l = sse2_after(rl);
-                nxt_h = sse2_after(rh);
+                nxt_l = sse2_after(min3_at(lo_u, lo_m, lo_d, c1));
+                nxt_h = sse2_after(max3_at(hi_u, hi_m, hi_d, c1));
             }
             const __m128i fv = _mm_loadu_si128((const __m128i *)(fl + tx));
             const __m128i t = sse2_tile_threshold(sse2_min3_h(prev_l, cur_l, nxt_l), sse2_max3_h(prev_h, cur_h, nxt_h),
@@ -2905,11 +2846,7 @@ static NAPA_NOINLINE unsigned tile_row_threshold_plain(const uint8_t *NAPA_RESTR
         }
         if (tx < tw) {
             const int j = tw - 16, p = j - 1;
-            uint8_t pl = lo_m[p], ph = hi_m[p];
-            if (lo_u[p] < pl) pl = lo_u[p];
-            if (lo_d[p] < pl) pl = lo_d[p];
-            if (hi_u[p] > ph) ph = hi_u[p];
-            if (hi_d[p] > ph) ph = hi_d[p];
+            const uint8_t pl = min3_at(lo_u, lo_m, lo_d, p), ph = max3_at(hi_u, hi_m, hi_d, p);
             __m128i cl, ch;
             sse2_column_extrema(lo_u, lo_m, lo_d, hi_u, hi_m, hi_d, j, &cl, &ch);
             const __m128i fv = _mm_loadu_si128((const __m128i *)(fl + j));
@@ -2935,11 +2872,8 @@ static NAPA_NOINLINE unsigned tile_row_threshold_plain(const uint8_t *NAPA_RESTR
         min3_max3(cl + 1, ch + 1, lo_u + tx, lo_m + tx, lo_d + tx, hi_u + tx, hi_m + tx, hi_d + tx, n);
         min3_max3(cl + n + 1, ch + n + 1, lo_u + x2, lo_m + x2, lo_d + x2, hi_u + x2, hi_m + x2, hi_d + x2, 1);
         for (int i = 0; i < n; i++) {
-            uint8_t l = cl[i + 1], h = ch[i + 1];
-            l = cl[i] < l ? cl[i] : l;
-            l = cl[i + 2] < l ? cl[i + 2] : l;
-            h = ch[i] > h ? ch[i] : h;
-            h = ch[i + 2] > h ? ch[i + 2] : h;
+            const uint8_t l = min_u8(min_u8(cl[i], cl[i + 1]), cl[i + 2]);
+            const uint8_t h = max_u8(max_u8(ch[i], ch[i + 1]), ch[i + 2]);
             uint8_t t = (uint8_t)(h - l) >= fl[tx + i] && (uint8_t)(h - l) >= contrast_min ? (uint8_t)((l + h + 1) >> 1) : 0;
             tt[tx + i] = t;
             any |= t;
@@ -2949,23 +2883,10 @@ static NAPA_NOINLINE unsigned tile_row_threshold_plain(const uint8_t *NAPA_RESTR
 #endif
     for (; tx < tw; tx++) { /* SIMD: rows of fewer than 16 tiles */
         const int x0 = tx > 0 ? tx - 1 : 0, x2 = tx + 1 < tw ? tx + 1 : tw - 1;
-        uint8_t l = lo_m[tx], h = hi_m[tx];
-        if (lo_u[tx] < l) l = lo_u[tx];
-        if (lo_d[tx] < l) l = lo_d[tx];
-        if (lo_u[x0] < l) l = lo_u[x0];
-        if (lo_m[x0] < l) l = lo_m[x0];
-        if (lo_d[x0] < l) l = lo_d[x0];
-        if (lo_u[x2] < l) l = lo_u[x2];
-        if (lo_m[x2] < l) l = lo_m[x2];
-        if (lo_d[x2] < l) l = lo_d[x2];
-        if (hi_u[tx] > h) h = hi_u[tx];
-        if (hi_d[tx] > h) h = hi_d[tx];
-        if (hi_u[x0] > h) h = hi_u[x0];
-        if (hi_m[x0] > h) h = hi_m[x0];
-        if (hi_d[x0] > h) h = hi_d[x0];
-        if (hi_u[x2] > h) h = hi_u[x2];
-        if (hi_m[x2] > h) h = hi_m[x2];
-        if (hi_d[x2] > h) h = hi_d[x2];
+        const uint8_t l = min_u8(min_u8(min3_at(lo_u, lo_m, lo_d, tx), min3_at(lo_u, lo_m, lo_d, x0)),
+                                 min3_at(lo_u, lo_m, lo_d, x2));
+        const uint8_t h = max_u8(max_u8(max3_at(hi_u, hi_m, hi_d, tx), max3_at(hi_u, hi_m, hi_d, x0)),
+                                 max3_at(hi_u, hi_m, hi_d, x2));
         uint8_t t = (uint8_t)(h - l) >= fl[tx] && (uint8_t)(h - l) >= contrast_min ? (uint8_t)((l + h + 1) >> 1) : 0;
         tt[tx] = t;
         any |= t;
@@ -3091,33 +3012,21 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
     /* The NEON loop's twin (see tile_row_threshold_plain's). */
     if (has_two && hw2 >= 16) {
         const __m128i vcmin = _mm_set1_epi8((char)contrast_min), zero = _mm_setzero_si128();
-        __m128i ml, mh;
-        ml = _mm_min_epu8(_mm_loadu_si128((const __m128i *)lm0), _mm_loadu_si128((const __m128i *)lm1));
-        mh = _mm_max_epu8(_mm_loadu_si128((const __m128i *)hm0), _mm_loadu_si128((const __m128i *)hm1));
-        __m128i cur_l0 = _mm_min_epu8(_mm_loadu_si128((const __m128i *)lu), ml);
-        __m128i cur_l1 = _mm_min_epu8(ml, _mm_loadu_si128((const __m128i *)ld));
-        __m128i cur_h0 = _mm_max_epu8(_mm_loadu_si128((const __m128i *)hu), mh);
-        __m128i cur_h1 = _mm_max_epu8(mh, _mm_loadu_si128((const __m128i *)hd));
+        __m128i cur_l0, cur_h0, cur_l1, cur_h1;
+        sse2_half_column_extrema(lu, lm0, lm1, ld, hu, hm0, hm1, hd, 0, &cur_l0, &cur_h0, &cur_l1, &cur_h1);
         __m128i prev_l0 = _mm_slli_si128(cur_l0, 15), prev_l1 = _mm_slli_si128(cur_l1, 15);
         __m128i prev_h0 = _mm_slli_si128(cur_h0, 15), prev_h1 = _mm_slli_si128(cur_h1, 15);
         for (; tx + 16 <= hw2; tx += 16) {
             __m128i nxt_l0, nxt_l1, nxt_h0, nxt_h1;
             if (tx + 32 <= hw2) {
-                __m128i nml, nmh;
-                nml = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(lm0 + tx + 16)), _mm_loadu_si128((const __m128i *)(lm1 + tx + 16)));
-                nmh = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(hm0 + tx + 16)), _mm_loadu_si128((const __m128i *)(hm1 + tx + 16)));
-                nxt_l0 = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(lu + tx + 16)), nml);
-                nxt_l1 = _mm_min_epu8(nml, _mm_loadu_si128((const __m128i *)(ld + tx + 16)));
-                nxt_h0 = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(hu + tx + 16)), nmh);
-                nxt_h1 = _mm_max_epu8(nmh, _mm_loadu_si128((const __m128i *)(hd + tx + 16)));
+                sse2_half_column_extrema(lu, lm0, lm1, ld, hu, hm0, hm1, hd, tx + 16, &nxt_l0, &nxt_h0, &nxt_l1, &nxt_h1);
             } else {
                 const int c1 = tx + 16 < hw2 ? tx + 16 : hw2 - 1;
-                const uint8_t nml = lm0[c1] < lm1[c1] ? lm0[c1] : lm1[c1];
-                const uint8_t nmh = hm0[c1] > hm1[c1] ? hm0[c1] : hm1[c1];
-                nxt_l0 = sse2_after(lu[c1] < nml ? lu[c1] : nml);
-                nxt_l1 = sse2_after(nml < ld[c1] ? nml : ld[c1]);
-                nxt_h0 = sse2_after(hu[c1] > nmh ? hu[c1] : nmh);
-                nxt_h1 = sse2_after(nmh > hd[c1] ? nmh : hd[c1]);
+                const uint8_t nml = min_u8(lm0[c1], lm1[c1]), nmh = max_u8(hm0[c1], hm1[c1]);
+                nxt_l0 = sse2_after(min_u8(lu[c1], nml));
+                nxt_l1 = sse2_after(min_u8(nml, ld[c1]));
+                nxt_h0 = sse2_after(max_u8(hu[c1], nmh));
+                nxt_h1 = sse2_after(max_u8(nmh, hd[c1]));
             }
             uint64_t tt64;
             memcpy(&tt64, tt + (tx >> 1), sizeof tt64);
@@ -3141,19 +3050,14 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
         }
         if ((hw2 & ~1) > tx) {
             const int j = (hw2 & ~1) - 16, p = j - 1, r = j + 16 < hw2 ? j + 16 : hw2 - 1;
-            const uint8_t pml = lm0[p] < lm1[p] ? lm0[p] : lm1[p], pmh = hm0[p] > hm1[p] ? hm0[p] : hm1[p];
-            const uint8_t rml = lm0[r] < lm1[r] ? lm0[r] : lm1[r], rmh = hm0[r] > hm1[r] ? hm0[r] : hm1[r];
-            __m128i cml, cmh;
-            cml = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(lm0 + j)), _mm_loadu_si128((const __m128i *)(lm1 + j)));
-            cmh = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(hm0 + j)), _mm_loadu_si128((const __m128i *)(hm1 + j)));
-            const __m128i cl0 = _mm_min_epu8(_mm_loadu_si128((const __m128i *)(lu + j)), cml);
-            const __m128i cl1 = _mm_min_epu8(cml, _mm_loadu_si128((const __m128i *)(ld + j)));
-            const __m128i ch0 = _mm_max_epu8(_mm_loadu_si128((const __m128i *)(hu + j)), cmh);
-            const __m128i ch1 = _mm_max_epu8(cmh, _mm_loadu_si128((const __m128i *)(hd + j)));
-            const __m128i l0 = sse2_min3_h(sse2_before(lu[p] < pml ? lu[p] : pml), cl0, sse2_after(lu[r] < rml ? lu[r] : rml));
-            const __m128i h0 = sse2_max3_h(sse2_before(hu[p] > pmh ? hu[p] : pmh), ch0, sse2_after(hu[r] > rmh ? hu[r] : rmh));
-            const __m128i l1 = sse2_min3_h(sse2_before(pml < ld[p] ? pml : ld[p]), cl1, sse2_after(rml < ld[r] ? rml : ld[r]));
-            const __m128i h1 = sse2_max3_h(sse2_before(pmh > hd[p] ? pmh : hd[p]), ch1, sse2_after(rmh > hd[r] ? rmh : hd[r]));
+            const uint8_t pml = min_u8(lm0[p], lm1[p]), pmh = max_u8(hm0[p], hm1[p]);
+            const uint8_t rml = min_u8(lm0[r], lm1[r]), rmh = max_u8(hm0[r], hm1[r]);
+            __m128i cl0, ch0, cl1, ch1;
+            sse2_half_column_extrema(lu, lm0, lm1, ld, hu, hm0, hm1, hd, j, &cl0, &ch0, &cl1, &ch1);
+            const __m128i l0 = sse2_min3_h(sse2_before(min_u8(lu[p], pml)), cl0, sse2_after(min_u8(lu[r], rml)));
+            const __m128i h0 = sse2_max3_h(sse2_before(max_u8(hu[p], pmh)), ch0, sse2_after(max_u8(hu[r], rmh)));
+            const __m128i l1 = sse2_min3_h(sse2_before(min_u8(pml, ld[p])), cl1, sse2_after(min_u8(rml, ld[r])));
+            const __m128i h1 = sse2_max3_h(sse2_before(max_u8(pmh, hd[p])), ch1, sse2_after(max_u8(rmh, hd[r])));
             const __m128i tt8 = _mm_loadl_epi64((const __m128i *)(tt + (j >> 1)));
             const __m128i fl8 = _mm_loadl_epi64((const __m128i *)(fl + (j >> 1)));
             const __m128i htile = _mm_unpacklo_epi8(tt8, tt8);
@@ -3180,20 +3084,14 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
             expand2(tv, tt + (tx >> 1), (n + 1) >> 1);
             expand2(fv, fl + (tx >> 1), (n + 1) >> 1);
             for (int i = 0; i < n; i++) {
-                uint8_t l = l0[i + 1], h = h0[i + 1];
-                l = l0[i] < l ? l0[i] : l;
-                l = l0[i + 2] < l ? l0[i + 2] : l;
-                h = h0[i] > h ? h0[i] : h;
-                h = h0[i + 2] > h ? h0[i + 2] : h;
+                const uint8_t l = min_u8(min_u8(l0[i], l0[i + 1]), l0[i + 2]);
+                const uint8_t h = max_u8(max_u8(h0[i], h0[i + 1]), h0[i + 2]);
                 out0[tx + i] = half_threshold(l, h, tv[i], fv[i], contrast_min, limit_half_cap);
             }
             if (has_two)
                 for (int i = 0; i < n; i++) {
-                    uint8_t l = l1[i + 1], h = h1[i + 1];
-                    l = l1[i] < l ? l1[i] : l;
-                    l = l1[i + 2] < l ? l1[i + 2] : l;
-                    h = h1[i] > h ? h1[i] : h;
-                    h = h1[i + 2] > h ? h1[i + 2] : h;
+                    const uint8_t l = min_u8(min_u8(l1[i], l1[i + 1]), l1[i + 2]);
+                    const uint8_t h = max_u8(max_u8(h1[i], h1[i + 1]), h1[i + 2]);
                     out1[tx + i] = half_threshold(l, h, tv[i], fv[i], contrast_min, limit_half_cap);
                 }
         }
@@ -3201,26 +3099,16 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
 #endif
     for (; tx < hw2; tx++) { /* SIMD: a single half row, or fewer than 16 half tiles */
         const int x0 = tx > 0 ? tx - 1 : 0, x2 = tx + 1 < hw2 ? tx + 1 : hw2 - 1;
-        uint8_t ml0 = lm0[x0] < lm1[x0] ? lm0[x0] : lm1[x0], mh0 = hm0[x0] > hm1[x0] ? hm0[x0] : hm1[x0];
-        uint8_t ml1 = lm0[tx] < lm1[tx] ? lm0[tx] : lm1[tx], mh1 = hm0[tx] > hm1[tx] ? hm0[tx] : hm1[tx];
-        uint8_t ml2 = lm0[x2] < lm1[x2] ? lm0[x2] : lm1[x2], mh2 = hm0[x2] > hm1[x2] ? hm0[x2] : hm1[x2];
-        uint8_t l0 = lu[tx] < ml1 ? lu[tx] : ml1, h0 = hu[tx] > mh1 ? hu[tx] : mh1;
-        uint8_t a = lu[x0] < ml0 ? lu[x0] : ml0, b = lu[x2] < ml2 ? lu[x2] : ml2;
-        if (a < l0) l0 = a;
-        if (b < l0) l0 = b;
-        a = hu[x0] > mh0 ? hu[x0] : mh0, b = hu[x2] > mh2 ? hu[x2] : mh2;
-        if (a > h0) h0 = a;
-        if (b > h0) h0 = b;
+        const uint8_t ml0 = min_u8(lm0[x0], lm1[x0]), mh0 = max_u8(hm0[x0], hm1[x0]);
+        const uint8_t ml1 = min_u8(lm0[tx], lm1[tx]), mh1 = max_u8(hm0[tx], hm1[tx]);
+        const uint8_t ml2 = min_u8(lm0[x2], lm1[x2]), mh2 = max_u8(hm0[x2], hm1[x2]);
         const uint8_t fv = fl[tx >> 1], tv = tt[tx >> 1];
+        const uint8_t l0 = min_u8(min_u8(min_u8(lu[tx], ml1), min_u8(lu[x0], ml0)), min_u8(lu[x2], ml2));
+        const uint8_t h0 = max_u8(max_u8(max_u8(hu[tx], mh1), max_u8(hu[x0], mh0)), max_u8(hu[x2], mh2));
         out0[tx] = half_threshold(l0, h0, tv, fv, contrast_min, limit_half_cap);
         if (has_two) {
-            uint8_t l1 = ml1 < ld[tx] ? ml1 : ld[tx], h1 = mh1 > hd[tx] ? mh1 : hd[tx];
-            a = ml0 < ld[x0] ? ml0 : ld[x0], b = ml2 < ld[x2] ? ml2 : ld[x2];
-            if (a < l1) l1 = a;
-            if (b < l1) l1 = b;
-            a = mh0 > hd[x0] ? mh0 : hd[x0], b = mh2 > hd[x2] ? mh2 : hd[x2];
-            if (a > h1) h1 = a;
-            if (b > h1) h1 = b;
+            const uint8_t l1 = min_u8(min_u8(min_u8(ml1, ld[tx]), min_u8(ml0, ld[x0])), min_u8(ml2, ld[x2]));
+            const uint8_t h1 = max_u8(max_u8(max_u8(mh1, hd[tx]), max_u8(mh0, hd[x0])), max_u8(mh2, hd[x2]));
             out1[tx] = half_threshold(l1, h1, tv, fv, contrast_min, limit_half_cap);
         }
     }
