@@ -21,4 +21,4 @@ def test_clipped_oblique_tag_keeps_corners_within_quarter_pixel(recovery: bool) 
         detector.close()
     assert [observation.tag_id for observation in observations] == [tag_id]
     errors = np.linalg.norm(observations[0].corners - expected, axis=1)
-    assert errors.max() < 0.25
+    assert errors.max() < 0.15  # measured 0.062 px

@@ -9,8 +9,10 @@ Two scripts compare NAPA with other detectors on the same generated frames:
 
 Both time detector calls only. Camera delivery, colour conversion, and pose solving sit outside the timed region.
 
-Start with the [15 November laptop comparison](results/2026-11-15_merged_cpu_comparison/report.md) under
-[Latest results](#latest-results). It covers the fixed synthetic corpus. The
+Start with the [8 December laptop comparison](results/2026-12-08_cpu_comparison/report.md) and the
+[8 December Raspberry Pi 5 results](results/2026-12-08_pi_release_ab/report.md) under [Latest results](#latest-results).
+The laptop run covers the fixed synthetic corpus. The
+[15 November laptop comparison](results/2026-11-15_merged_cpu_comparison/report.md), the
 [14 November saved Pi results](results/2026-11-14_auto_split/report.md) and the
 [11 November full comparison](results/2026-11-11_full_benchmark/report.md) are older runs on different builds. The
 October 30 tables below keep their original builds and scope.
@@ -122,49 +124,54 @@ The script prints summary tables and writes two files:
 
 ## Latest results
 
-The [15 November comparison](results/2026-11-15_merged_cpu_comparison/report.md) measured source `2489605` on
-one P-core of an Intel i7-12700H, with one worker per detector. Each frame had one warm-up and ten timed calls,
-with detector order shuffled per frame. Timing includes detector calls and adapter conversion.
+The [8 December comparison](results/2026-12-08_cpu_comparison/report.md) measured source `614d5c9` on one
+P-core of an Intel i7-12700H, with one worker per detector. It repeats the
+[15 November run](results/2026-11-15_merged_cpu_comparison/report.md) on the same host, frames, Python packages and
+peer builds. Each frame had one warm-up and ten timed calls, with detector order shuffled per frame. Timing includes
+detector calls and adapter conversion.
 
 The table shows six of the 16 settings on the 3,000 main frames. NAPA defaults use `min_tag_px=22`,
 `split_touching="auto"`, shadows off, and `max_detections=64`.
 
 | Detector | Median ms | p95 ms | Tags found | Wrong IDs |
 | --- | --- | --- | --- | --- |
-| NAPA defaults (`min_tag_px=22`) | 0.315 | 2.052 | 5519/5521 | 1 |
-| NAPA, `min_tag_px=16` | 0.569 | 3.885 | 5521/5521 | 1 |
-| AprilTag, WPILib defaults | 10.747 | 39.018 | 4759/5521 | 0 |
-| AprilTag, decimate 2 | 14.050 | 48.315 | 5503/5521 | 3 |
-| AprilTag, full resolution | 54.595 | 193.457 | 5517/5521 | 3 |
-| ArUco Nano | 1.803 | 8.020 | 5517/5521 | 0 |
+| NAPA defaults (`min_tag_px=22`) | 0.301 | 1.823 | 5519/5521 | 1 |
+| NAPA, `min_tag_px=16` | 0.490 | 3.209 | 5521/5521 | 1 |
+| AprilTag, WPILib defaults | 10.592 | 38.662 | 4759/5521 | 0 |
+| AprilTag, decimate 2 | 13.915 | 47.833 | 5503/5521 | 3 |
+| AprilTag, full resolution | 54.030 | 191.283 | 5517/5521 | 3 |
+| ArUco Nano | 1.779 | 7.924 | 5517/5521 | 0 |
 
-NAPA defaults found 5,519/5,521 tags in the main corpus, 4,540/4,577 in the 600 stress frames, and 893/900 in
-the range sweep. Across all 4,500 frames, that is 10,952/10,998 tags with one wrong ID. Its median/p95 worst-corner
-error on matched main-corpus tags was 0.017/0.080 px. Matches use IDs without a geometric gate; corner error uses
-the best cyclic or reflected corner ordering and counts only matched tags.
+NAPA defaults found 5,519/5,521 tags in the main corpus, 4,540/4,577 in the 600 stress frames, and 894/900 in
+the range sweep. Across all 4,500 frames, that is 10,953/10,998 tags with one wrong ID. Its median/p95 worst-corner
+error on matched main-corpus tags was 0.017/0.075 px. Matches use IDs without a geometric gate; corner error uses
+the best cyclic or reflected corner ordering and counts only matched tags. Against 15 November, the defaults'
+median time fell 4% and p95 11%, and `min_tag_px=16` fell 14% and 17%; the peer detectors' medians moved by 1.5%
+or less.
 
-The [report](results/2026-11-15_merged_cpu_comparison/report.md) has every setting and scene,
-[protocol](results/2026-11-15_merged_cpu_comparison/protocol.json), and scoring details. The
-[audit](results/2026-11-15_merged_cpu_comparison/audit.md) records coverage and monitor checks, including variable
+The [report](results/2026-12-08_cpu_comparison/report.md) has every setting and scene,
+[protocol](results/2026-12-08_cpu_comparison/protocol.json), and scoring details. The
+[audit](results/2026-12-08_cpu_comparison/audit.md) records coverage and monitor checks, including variable
 CPU frequency and package temperatures up to 97°C. These are synthetic-corpus results on one host; use your own
 footage to measure camera performance.
 
-Saved Raspberry Pi 5 results from [14 November](results/2026-11-14_auto_split/report.md) are older. They were not
-rerun for this code. That run used `min_tag_px=22`, `split_touching="auto"`, shadows off, and
-`max_detections=2048` on one Pi 5 core. The cap was raised there so dense boards were not cut off. The run predates
-the final frame-edge merge on this branch.
+The [8 December Raspberry Pi 5 results](results/2026-12-08_pi_release_ab/report.md) compare this code with release
+0.6.2 in one paired run over 26 datasets, using `min_tag_px=22`, `split_touching="auto"`, shadows off, and
+`max_detections=1024`. Mean time per frame is 13.3% lower on one core and 44.6% lower with four threads (geometric
+means over datasets); at `min_tag_px=8`, 14.8% and 37.2%. Every dataset is faster on its mean and its 99th
+percentile, at both settings and both thread counts.
 
-| Dataset | Frames | Matched tags / labels, or outputs | Median ms, one Pi 5 core |
-| --- | --- | --- | --- |
-| Robot-camera captures | 297 | 684 outputs (no hand truth) | 1.226 |
-| FRC footage | 188 | 346 outputs (no hand truth) | 1.668 |
-| Locus AprilGrid renders | 200 | 2,768 / 2,916 | 5.743 |
-| ICRA forward renders | 50 | 4,258 / 7,700 | 9.882 |
+| Dataset | Frames | Matched tags / labels, or outputs | Median ms, 1 core | Median ms, 4 threads |
+| --- | --- | --- | --- | --- |
+| Robot-camera captures | 297 | 690 outputs (no hand truth) | 1.186 | 0.684 |
+| FRC footage | 188 | 351 outputs (no hand truth) | 1.698 | 0.993 |
+| Locus AprilGrid renders | 200 | 2,767 / 2,916 | 5.134 | 2.662 |
+| ICRA forward renders | 50 | 4,391 / 7,700 | 8.446 | 3.495 |
 
 The rendered rows are matched against corner labels. Unlabelled FRC and robot footage reports outputs only. The Pi
-rows use smaller board subsets. Frame counts are in the table. The
-[saved summary](results/2026-11-14_auto_split/summary.json) keeps all 25 laptop sets and 12 Pi sets, with settings,
-source hashes, timings, and scoring details.
+rows use smaller board subsets. The [summary](results/2026-12-08_pi_release_ab/summary.json.gz) has every dataset's
+means, 99th percentiles and detection counts for both builds. The
+[14 November Pi results](results/2026-11-14_auto_split/report.md) are from an older build.
 
 The [November 11 report](results/2026-11-11_full_benchmark/report.md) is an earlier peer comparison. It predates
 auto splitting. Its tables keep synthetic truth, box matches, consensus, and surveyed-ID sightings apart.

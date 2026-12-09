@@ -68,8 +68,8 @@ the camera. [Uncertainty](#uncertainty) explains how the numbers are computed.
 ```text
 NapaDetector(*, family="tag36h11", min_tag_px=22, max_hamming=None, min_contrast=20, min_border_cells=22,
              sharpening=0.25, max_detections=64, split_touching="auto", recover_shadows=False,
-             shadow_min_tag_px=None, soft_decode=False, align_corners=False, camera_gamma=None, tag_shape=None,
-             regrow_small_tags=False, camera=None, threads=1)
+             shadow_min_tag_px=None, soft_decode=False, align_corners=False, recover_small_tags=False,
+             camera_gamma=None, tag_shape=None, fast_lens_guide=False, regrow_small_tags=False, camera=None, threads=1)
 ```
 
 The native detector for one tag family. [Choosing settings](detection.md#choosing-settings) and
@@ -79,8 +79,8 @@ feature the loaded native library does not have raises `NativeLibraryError`.
 | Parameter | Range | Meaning |
 | --- | --- | --- |
 | `family` | `families()` | The tag family. The default, tag36h11, is the FRC family. One detector per family. |
-| `min_tag_px` | 8 to 30000 | Smallest tag-size square side, in pixels, that the search is guaranteed to sample. Default 22. The value 32 with `recover_shadows=False` runs at about NAPA 0.5.1's speed. |
-| `max_hamming` | `None`, 0 to 3 | Payload bits that may be corrected. `None` uses the family's default (see [Tag families](#tag-families)). Larger values are capped at what the family's code distance allows. Read the value in use from `detector.max_hamming`. |
+| `min_tag_px` | 8 to 30000 | Smallest tag-size square side, in pixels, that the ordinary scan is guaranteed to sample. The guarantee does not apply with `fast_lens_guide=True`. Default 22. The value 32 with `recover_shadows=False` runs at about NAPA 0.5.1's speed. |
+| `max_hamming` | `None`, 0 to 3 | Payload bits that may be corrected. Families with close codes correct some of them only when they read nearest the threshold. `None` uses the family's default (see [Tag families](#tag-families)). Larger values are capped at what the family's code distance allows. Read the value in use from `detector.max_hamming`. |
 | `min_contrast` | 1 to 255 | Smallest grey-level gap between tag black and its white quiet zone |
 | `min_border_cells` | 0 to 28 | Border cells that must read dark before decoding, out of tag36h11's 28. Scaled for other families. |
 | `sharpening` | 0 to 1 | Cell sharpening before decoding |
@@ -90,10 +90,12 @@ feature the loaded native library does not have raises `NativeLibraryError`.
 | `shadow_min_tag_px` | `int` or `None` | Sampling minimum for recovery only, from `min_tag_px` to 30000. Requires `recover_shadows=True`. `None` keeps full sensitivity. |
 | `soft_decode` | `bool` | Experimental, tag36h11 only. Add tiny tags (about 8 to 19 px) read as a whole picture, and tags with a flat patch over part of the payload. They carry `soft_decoded=True` and `hamming=None`. Non-tags can pass. |
 | `align_corners` | `bool` | Experimental, tag36h11 only. Move blurred tags' corners onto their own picture after decoding. Costs time on blurred tags. |
+| `recover_small_tags` | `bool` | Experimental, tag36h11 only. Append guarded reads of undersized candidates from the ordinary scan. Has no effect when the correction budget is below two bits. |
 | `camera_gamma` | `None`, 1 to 4 | Experimental, tag36h11 only. The gamma of a camera that stores gamma-encoded video. Corners are then fitted in linear light. Leave unset for a linear camera. `None` and 1.0 change nothing. |
 | `tag_shape` | `None`, `"tall"`, `"wide"` | `"tall"` halves the rows the search samples, for tags turned about the vertical axis. `"wide"` halves the columns, for a camera on its side. Fitting and decoding read the whole frame. Needs `min_tag_px` of 31 or less for tag36h11. The exact limit depends on the family's width and is reported in the `ValueError`. |
+| `fast_lens_guide` | `bool` | Off by default. Speed up large, sparse lens-calibration frames by searching the rectangle around sampled contrast. It can miss tags between samples or change detections within the cropped search. |
 | `regrow_small_tags` | `bool` | Off by default. Regrow small fragmented candidates (up to about 28 px) at full resolution and try fitting and decoding again, with a budget of 32 attempts per pass. |
-| `camera` | `None`, `CameraCalibration`, `(camera_matrix, distortion)`, `(camera_matrix, distortion, "fisheye")` | The camera's lens. Each tag side is fitted as a straight line through it, so corners on distorted tags land where the lens put them; corners stay in the frame's pixels. OpenCV conventions: the standard model takes 4, 5, 8, 12, or 14 coefficients (tilt terms 0), `"fisheye"` takes `cv2.fisheye`'s 4. A `CameraCalibration` that records `image_size` makes `detect` reject frames of another size. See [Lens distortion](detection.md#lens-distortion). |
+| `camera` | `None`, `CameraCalibration`, `(camera_matrix, distortion)`, `(camera_matrix, distortion, "fisheye")` | The camera's lens. Each tag side is fitted as a straight line through it (a tag the frame cuts is fitted in pixels), so corners on distorted tags land where the lens put them; corners stay in the frame's pixels. OpenCV conventions: the standard model takes 4, 5, 8, 12, or 14 coefficients (tilt terms 0), `"fisheye"` takes `cv2.fisheye`'s 4. A `CameraCalibration` that records `image_size` makes `detect` reject frames of another size. See [Lens distortion](detection.md#lens-distortion). |
 | `threads` | 1 to 16 | Threads one `detect` call may use, the caller's included. Results are identical at every count; only latency changes. See [Threads](detection.md#threads). |
 
 **`detect(image) -> list[FiducialImageObservation]`** detects tags in a `uint8` greyscale (HxW), BGR (HxWx3), or
@@ -108,7 +110,8 @@ raises `MemoryError`.
 One instance reuses buffers between calls. Use one instance per camera stream, and do not call it from two threads
 at once. The native call releases the GIL, so separate instances run in parallel. The settings in force are readable
 as attributes (`family`, `min_tag_px`, `max_hamming`, `split_touching`, `recover_shadows`, `shadow_min_tag_px`,
-`soft_decode`, `align_corners`, `camera_gamma`, `tag_shape`, `regrow_small_tags`, `camera`, `threads`).
+`soft_decode`, `align_corners`, `recover_small_tags`, `camera_gamma`, `tag_shape`, `fast_lens_guide`,
+`regrow_small_tags`, `camera`, `threads`).
 
 ### `FiducialImageObservation`
 
@@ -145,12 +148,12 @@ the tag size to give pose solvers, and `min_tag_px` is measured on it. Corner or
 | Family | Codes | Min distance | Square, cells | Printed, cells | Default `max_hamming` | Notes |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | `tag36h11` | 587 | 11 | 8 | 10 | 3 | FRC since 2024. The default. |
-| `tag16h5` | 30 | 5 | 6 | 8 | 0 | FRC 2023. Codes are close. See below. |
-| `tag25h9` | 35 | 9 | 7 | 9 | 0 | |
-| `tag36h10` | 2320 | 10 | 8 | 10 | 2 | |
+| `tag16h5` | 30 | 5 | 6 | 8 | 2 | FRC 2023. Codes are close. See below. |
+| `tag25h9` | 35 | 9 | 7 | 9 | 3 | |
+| `tag36h10` | 2320 | 10 | 8 | 10 | 3 | |
 | `tagStandard41h12` | 2115 | 12 | 5 | 9 | 3 | Upstream's recommended family |
 | `tagStandard52h13` | 48714 | 13 | 6 | 10 | 3 | |
-| `tagCircle21h7` | 38 | 7 | 5 | 9 | 0 | |
+| `tagCircle21h7` | 38 | 7 | 5 | 9 | 3 | |
 | `tagCircle49h12` | 65535 | 12 | 5 | 11 | 3 | |
 | `tagCustom48h12` | 42211 | 12 | 6 | 10 | 3 | |
 
@@ -159,16 +162,17 @@ payload, with a white quiet zone around it. That square is the tag size. The tag
 families are the reverse: a white square inside a one-cell black frame, with more data cells outside the frame. The
 white square is the tag size. NAPA reads them on the inverted image, where they look like a classic tag.
 
-Each family's default `max_hamming` is the most bits it can correct while a random tag-shaped pattern stays no
-likelier to decode than it is in tag36h11 at 3 bits (about 1 in 10,000 per candidate). Families whose codes sit close
-together get fewer. tag16h5's 30 codes are only 5 bits apart, so correcting even one bit would let about 1 in 30
-random patterns through.
+NAPA corrects bits outright only while a random tag-shaped pattern stays unlikely to decode: at most about 1 in
+10,000 per candidate, which tag36h11 meets at 3 bits. Families whose codes sit close together get fewer. tag16h5's
+30 codes are only 5 bits apart, so correcting even one bit outright would let about 1 in 30 random patterns through;
+even exact codes let about 1 in 550 through.
 
-Those families also get a soft correction. Up to three bits (at most what the code distance allows) may be corrected,
-but only when they are exactly the payload's least certain readings, the samples nearest the black/white threshold,
-as blur and compression leave them. A random pattern's wrong bits are its least certain ones only rarely, so this
-adds about as many false IDs as exact decoding has. This is separate from the experimental `soft_decode` option,
-despite the similar name.
+Past that limit, those families correct bits only when they are exactly the payload's least certain readings, the
+samples nearest the black/white threshold, as blur and compression leave them. A random pattern's wrong bits are its
+least certain ones only rarely, so this adds about as many false IDs as exact decoding has. Their default
+`max_hamming` is the most bits this may fix (up to three, at most what the code distance allows). `max_hamming` caps
+these bits like any others: 0 accepts exact codes only, and bits past the outright limit are corrected only when they
+are the least certain readings, whatever the setting. The experimental `soft_decode` option is unrelated.
 
 ### `estimate_camera_gamma(frames, *, min_frames=30, **detector_options) -> CameraGammaEstimate`
 
@@ -244,7 +248,7 @@ A frozen dataclass. `readout_s` is the time from reading the first line to the l
 Reads a rolling shutter's readout time and direction from `(timestamp, image)` pairs of a moving camera. Without a
 layout, only tags 60 px or more across count. With `tag_layout` (tag ID to field-to-tag transform), it fits one
 camera pose per frame across the layout's tags instead of each tag on its own, which works for small tags. A sighting
-is then a frame. See [Reading the readout from a recording](poses.md#measuring-the-readout).
+is then a frame. See [Measuring the readout](poses.md#measuring-the-readout).
 
 `RollingShutterEstimate` is a frozen dataclass:
 
@@ -678,7 +682,7 @@ Detector(
 ```
 
 `families` is a space-separated list of any of `families()`, as upstream. An unknown family raises `ValueError`. NAPA runs one
-detector per family. `decode_sharpening` sets NAPA's `sharpening`, and `nthreads` sets its worker count (1–16).
+detector per family. `decode_sharpening` sets NAPA's `sharpening`, and `nthreads` sets its worker count (1 to 16).
 The other upstream parameters are kept in `params` but have no effect. `napa_options` go to `NapaDetector`, for example
 `min_tag_px=24`; an explicit `threads` overrides `nthreads`.
 

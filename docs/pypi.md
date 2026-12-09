@@ -47,45 +47,53 @@ from napa_vision.compat import Detector  # was: from pupil_apriltags import Dete
 
 ## How it compares
 
-Single-core performance on an Intel i7-12700H, across 3,000 labelled synthetic images:
+Single-core performance on a 12th-generation laptop CPU (2026-12-08 snapshot), across 3,000 labelled synthetic images:
 
 | Detector | Median ms | p95 ms | Tags found | Wrong IDs |
 | --- | --- | --- | --- | --- |
-| NAPA defaults (`min_tag_px=22`) | 0.315 | 2.052 | 5519/5521 | 1 |
-| NAPA, `min_tag_px=16` | 0.569 | 3.885 | 5521/5521 | 1 |
-| AprilTag, WPILib defaults | 10.747 | 39.018 | 4759/5521 | 0 |
-| AprilTag, decimate 2 | 14.050 | 48.315 | 5503/5521 | 3 |
-| AprilTag, full resolution | 54.595 | 193.457 | 5517/5521 | 3 |
-| ArUco Nano | 1.803 | 8.020 | 5517/5521 | 0 |
+| NAPA defaults (`min_tag_px=22`) | 0.301 | 1.823 | 5519/5521 | 1 |
+| NAPA, `min_tag_px=16` | 0.490 | 3.209 | 5521/5521 | 1 |
+| AprilTag, WPILib defaults | 10.592 | 38.662 | 4759/5521 | 0 |
+| AprilTag, decimate 2 | 13.915 | 47.833 | 5503/5521 | 3 |
+| AprilTag, full resolution | 54.030 | 191.283 | 5517/5521 | 3 |
+| ArUco Nano | 1.779 | 7.924 | 5517/5521 | 0 |
 
 NAPA defaults are `min_tag_px=22`, `split_touching="auto"`, shadows off, and `max_detections=64`. On matched tags
-in the main corpus, its median/p95 worst-corner error was 0.017/0.080 px. Matches are scored by ID; corner error
+in the main corpus, its median/p95 worst-corner error was 0.017/0.075 px. Matches are scored by ID; corner error
 uses the best corner ordering and counts only matched tags.
 
-Including the 600 stress and 900 range frames, NAPA defaults found 10,952 of 10,998 tags, with one wrong ID.
-The [full report](https://github.com/zwatx/NAPA/blob/master/benchmarks/results/2026-11-15_merged_cpu_comparison/report.md) has all 16 settings, per-scene
-results, and the timing method. The [measurement audit](https://github.com/zwatx/NAPA/blob/master/benchmarks/results/2026-11-15_merged_cpu_comparison/audit.md)
+Including the 600 stress and 900 range frames, NAPA defaults found 10,953 of 10,998 tags, with one wrong ID.
+The [full report](https://github.com/zwatx/NAPA/blob/master/benchmarks/results/2026-12-08_cpu_comparison/report.md) has all 16 settings, per-scene
+results, and the timing method. The [measurement audit](https://github.com/zwatx/NAPA/blob/master/benchmarks/results/2026-12-08_cpu_comparison/audit.md)
 covers frequency and temperature variation during the run.
+
+On a Raspberry Pi 5, NAPA takes 13% less time per frame than release 0.6.2 on one core and 45% less with four
+threads, at the default setting across 26 datasets of camera footage and rendered frames. The
+[Pi report](https://github.com/zwatx/NAPA/blob/master/benchmarks/results/2026-12-08_pi_release_ab/report.md) has both settings and thread counts.
 
 The [benchmark guide](https://github.com/zwatx/NAPA/blob/master/benchmarks/README.md#latest-results) has the full method.
 For results on your camera and hardware, [measure your own footage](https://github.com/zwatx/NAPA/blob/master/docs/measuring.md).
 
 ## Documentation
 
-- [Examples](https://github.com/zwatx/NAPA/blob/master/examples/README.md). Runnable scripts, starting with one that
+- [Examples](https://github.com/zwatx/NAPA/blob/master/examples/README.md). Runnable scripts. Start with the one that
   needs no camera.
 - [Detection](https://github.com/zwatx/NAPA/blob/master/docs/detection.md). Choosing settings, tuning, families,
   printing tags, and switching from `pupil_apriltags`.
 - [Poses and filters](https://github.com/zwatx/NAPA/blob/master/docs/poses.md). Metric poses, covariances, WPILib
   pose estimators, and rolling-shutter cameras.
-- [Camera calibration](https://github.com/zwatx/NAPA/blob/master/docs/calibration.md).
+- [Camera calibration](https://github.com/zwatx/NAPA/blob/master/docs/calibration.md). Measuring a camera with a
+  checkerboard.
 - [Stereo rigs](https://github.com/zwatx/NAPA/blob/master/docs/stereo.md). One pose from two calibrated cameras.
 - [Platforms](https://github.com/zwatx/NAPA/blob/master/docs/platforms.md). The C and C++ API, Android and Meta
   Quest, and building from source.
-- [Measuring on your own footage](https://github.com/zwatx/NAPA/blob/master/docs/measuring.md).
+- [Measuring on your own footage](https://github.com/zwatx/NAPA/blob/master/docs/measuring.md). Scoring NAPA on images
+  you label yourself.
 - [How NAPA works](https://github.com/zwatx/NAPA/blob/master/docs/how-it-works.md). The pipeline, obstructions, and
   limits.
 - [API reference](https://github.com/zwatx/NAPA/blob/master/docs/api.md). Every class, method, and field.
+- [Benchmarks](https://github.com/zwatx/NAPA/blob/master/benchmarks/README.md). How the comparison above was built, and
+  every result.
 
 ## Command-line tools
 
@@ -93,7 +101,7 @@ For results on your camera and hardware, [measure your own footage](https://gith
 | --- | --- |
 | `napa-tag` | Write tags to print, as SVG at an exact printed size or as PNG |
 | `napa-calibrate` | Measure camera intrinsics from checkerboard photographs |
-| `napa-benchmark` | Score NAPA on your own labeled images, with optional recall, precision, and latency gates |
+| `napa-benchmark` | Score NAPA on your own labelled images, with optional recall, precision, and latency gates |
 
 ## License
 

@@ -22,6 +22,10 @@ The grid is tiled. Tiles without enough dark-to-bright range cannot contain a ta
 The bar rises with measured sensor noise, region by region, so one noisy patch does not blind the rest of the frame.
 On noisy frames samples average their neighbours, except on the finest grid, where that would erase tiny borders.
 
+A sample is dark when it falls below the midpoint of its neighbourhood, 3x3 tiles of 4x4 samples (24 px on a grid of
+every other pixel). On that grid, a sample in the brightest part of its half-tile neighbourhood (12 px) also stays
+light. That keeps a grey quiet zone light beside the black border even when a brighter scene lies just beyond it.
+
 ## 3. Group dark samples into blobs
 
 Rows are processed with SIMD: one instruction compares 16 samples against their thresholds. Runs of dark samples are
@@ -49,7 +53,12 @@ A few shapes need repairs. Each is kept only if the tag still decodes to the sam
 - **Small fragmented tags**, with `regrow_small_tags=True`: follow the fragment's connected dark pixels at full
   resolution and try its outline again, within a fixed attempt budget.
 - **Grey quiet zone**: if the outline was really the margin, retry at its inner eight tenths.
-- **Side one cell out**: move it in a cell and re-fit.
+- **Side one cell out (or in)**: move it in a cell and re-fit, unless one end still lies on the border (such a side
+  pivoted out from that end, and the next repair moves only the corner that left). If the quiet zone outside a bad side
+  reads dark, the side was fitted one cell inward onto the payload and steps outward a cell instead.
+- **One corner out**: a speck of a grey margin can pull a corner onto the margin's edge, along one side or both. If
+  the border reads white there, step that corner in a cell at a time and re-fit. Keep it only if the ID, the
+  corrected bits and a dark border all hold.
 - **Clipped exposure**: the border must be exactly one cell wide; measure the shrink on the tag and undo it.
 - **Blur and tone curves**: blur on gamma-encoded cameras reads tags a few percent small. NAPA measures blur and tone
   per tag after decoding and shifts sides back. [`camera_gamma`](detection.md#camera-gamma) goes further with a value
@@ -71,8 +80,9 @@ covered) NAPA found 357, WPILib's AprilTag 330.
 
 An obstruction that hides a whole side or corner can prevent the border search from finding the tag. A tag cut by
 the image boundary is a special case: NAPA can use the visible inner border beside decoded white cells to measure
-its missing side. If too much of the border or payload is outside the frame, it is still missed. A calibrated
-lens fit that lacks enough visible outer-edge samples rejects the candidate rather than extrapolating in pixels.
+its missing side. If too much of the border or payload is outside the frame, it is still missed. With a
+calibrated lens, a tag the frame cuts is fitted with straight sides in pixels, as without the lens, so its corners
+get no lens correction.
 
 ## Limits
 
@@ -80,5 +90,7 @@ lens fit that lacks enough visible outer-edge samples rejects the candidate rath
 - Tags need their white quiet zone. Merged into dark texture, they disappear. Steep tilt narrows the margin and makes
   this likelier.
 - Tags under `min_contrast` grey levels of contrast are skipped.
-- Motion blur longer than one cell (⅛ of the tag) is the worst case for corners: 3.4 px worst in the published
-  comparison. A successful decode is not proof of good geometry. Check on your camera.
+- Motion blur longer than one cell (⅛ of the tag) is the worst case for corners. Across every tag in the
+  [2026-12-08 synthetic comparison](../benchmarks/results/2026-12-08_cpu_comparison/report.md) at the default
+  `min_tag_px=22`, the worst corner is 0.764 px off on the main corpus and 1.587 px on the stress set. A successful
+  decode is not proof of good geometry. Check on your camera.

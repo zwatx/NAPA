@@ -1,6 +1,7 @@
 """The soft decoder finds tiny tags, keeps the corner order, and stays out of the way when it's off."""
 
 import ctypes
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -9,7 +10,7 @@ import pytest
 from napa_vision import NapaDetector
 from napa_vision import tags as tag_art
 from napa_vision.napa_detector import _Detection, _library, _Params
-from tests.test_napa_detector import _scene
+from tests._helpers import scene as _scene
 
 RECOVERY = {"min_tag_px": 16, "split_touching": True, "recover_shadows": True}
 
@@ -55,7 +56,7 @@ def test_soft_tags_report_corners_in_the_native_order(quarter_turns: int) -> Non
     for observation in found:
         # The artwork's top-left black corner is the third corner reported, as for an ordinary detection.
         expected = [corners for tag_id, corners in truth if tag_id == observation.tag_id]
-        assert min(np.linalg.norm(observation.corners - np.roll(c, 2, axis=0), axis=1).max() for c in expected) < 1.2
+        assert min(np.linalg.norm(observation.corners - np.roll(c, 2, axis=0), axis=1).max() for c in expected) < 0.35
 
 
 def test_soft_tags_are_marked_and_are_not_exact_matches() -> None:
@@ -67,15 +68,47 @@ def test_soft_tags_are_marked_and_are_not_exact_matches() -> None:
     assert all(o.hamming is not None for o in found if not o.soft_decoded)
 
 
-@pytest.mark.parametrize("options", [{}, RECOVERY, {"min_tag_px": 16}, {"min_tag_px": 22, "recover_shadows": False}])
+@pytest.mark.parametrize(
+    "options", [{}, RECOVERY, {"min_tag_px": 8}, {"min_tag_px": 16}, {"min_tag_px": 22, "recover_shadows": False}]
+)
 def test_ordinary_results_come_first_and_are_unchanged(options: dict) -> None:
     image, _ = _tiny_tags(103, 3, side=14)
     plain = NapaDetector(max_detections=64, **options).detect(image)
     soft = NapaDetector(soft_decode=True, max_detections=64, **options).detect(image)
+    _assert_ordinary_prefix(plain, soft)
+
+
+def test_ordinary_prefix_with_a_small_soft_read() -> None:
+    # The supplied 8 px tag's ordinary sampling grid is too weak for a hard read.
+    # The soft decoder can still read it from the unadjusted fitted quad.
+    fixture = Path(__file__).with_name("fixtures") / "small-soft-read.png"
+    image = cv2.imread(str(fixture), cv2.IMREAD_GRAYSCALE)
+    width = image.shape[1]
+    image = np.pad(image, ((0, 0), (0, 50)), constant_values=image[0, 0])
+    family = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
+    image[10:46, width + 5 : width + 41] = cv2.aruco.generateImageMarker(family, 42, 36)
+    plain = NapaDetector(min_tag_px=8).detect(image)
+    soft = NapaDetector(min_tag_px=8, soft_decode=True).detect(image)
+    assert [(o.tag_id, o.hamming) for o in plain] == [(42, 0)]
+    assert [(o.tag_id, o.hamming) for o in soft] == [(42, 0), (512, None)]
+    _assert_ordinary_prefix(plain, soft)
+
+
+def test_soft_capture_preserves_compact_raster_read() -> None:
+    image = np.full((64, 64), 239, np.uint8)
+    family = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
+    image[25:36, 25:36] = cv2.aruco.generateImageMarker(family, 42, 11)
+    plain = NapaDetector(min_tag_px=8).detect(image)
+    assert [(o.tag_id, o.hamming) for o in plain] == [(42, 0)]
+    _assert_ordinary_prefix(plain, NapaDetector(min_tag_px=8, soft_decode=True).detect(image))
+
+
+def _assert_ordinary_prefix(plain, soft) -> None:
+    assert len(soft) >= len(plain)
     assert not any(o.soft_decoded for o in plain)
     assert not any(o.soft_decoded for o in soft[: len(plain)])
     assert all(o.soft_decoded for o in soft[len(plain) :])
-    for a, b in zip(plain, soft, strict=False):
+    for a, b in zip(plain, soft[: len(plain)], strict=True):
         assert (a.tag_id, a.hamming, a.decision_margin) == (b.tag_id, b.hamming, b.decision_margin)
         assert np.array_equal(a.corners, b.corners)
 

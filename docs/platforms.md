@@ -20,7 +20,8 @@ and `napa_family_code` returns a code for drawing tags. The library uses the C s
 
 Initialise `napa_params` with designated initialisers or zeros, as `examples/c/detect_pgm.c` does. Fields added in
 later versions (such as `split_touching`) then start at 0, which is off. Rebuild against the new header when you
-update the library.
+update the library. When you compile `napa_core.c` yourself, pass `-ffp-contract=off` (as `CMakeLists.txt` does):
+results are bit-identical across platforms only without fused multiply-adds.
 
 Experimental options have separate entry points:
 
@@ -36,6 +37,7 @@ Experimental options have separate entry points:
 | `napa_set_lens` | Corner fitting through the camera's lens (OpenCV's standard or fisheye model) for every later call on the detector. |
 | `napa_set_threads` | Worker threads for every later call on the detector, 1 to 16. Results are identical at every count. |
 | `napa_gray_from_pixels` | Greyscale from BGR or BGRA (OpenCV's `BGR2GRAY` values exactly) or from one byte of each interleaved pixel, such as YUYV's luma, for `napa_detect`. |
+| `napa_border_bias_cells` | Measure a tag's mean border-width bias in cells, used by `estimate_camera_gamma`. |
 
 `napa_params_size()` reports the library's parameter-struct size. Python checks it before detection; older libraries
 without this query can only be used with `split_touching=False`.
@@ -108,7 +110,9 @@ and Windows x64 runners. Android wheels are cross-compiled with the NDK, and the
 publishes them to PyPI through trusted publishing and creates the GitHub release with the Android library attached.
 
 CI runs on Python 3.11 to 3.14 and on OpenCV 4.7 through the current release. It builds the C core on Linux, macOS,
-and Windows, builds it again with CMake and runs the C example, runs a fresh wheel's detector (including BGR
-conversion) without OpenCV installed, and smoke-tests the command-line tools. A sanitizer job fuzzes every C entry
-point (`tests/fuzz/napa_fuzz.c`, with libFuzzer and as a standalone random driver) and runs the detector tests on a
-core built with AddressSanitizer and UndefinedBehaviorSanitizer.
+and Windows, builds and installs it with CMake, links an installed `find_package(napa)` consumer, runs the C example,
+runs a fresh wheel's detector (including BGR conversion) without OpenCV installed, and smoke-tests the command-line
+tools. A sanitizer job compiles the core with strict C99 and GNU17 `-O2 -pedantic -Werror` warnings, fuzzes every C
+entry point (`tests/fuzz/napa_fuzz.c`, with libFuzzer, as a standalone random driver under AddressSanitizer and
+UndefinedBehaviorSanitizer checking bit-identity across SIMD, scalar, and ARM64-Linux paths, and under ThreadSanitizer
+with worker threads), and runs detector tests on a core built with AddressSanitizer and UndefinedBehaviorSanitizer.

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import sys
 import warnings
 
 import cv2
@@ -10,26 +9,8 @@ import pytest
 import napa_vision.napa_detector as napa_detector
 from napa_vision import NapaDetector, VisionProcessor, native_available
 from napa_vision.tags import tag_image
-
-DICTIONARY = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
-
-
-def _scene(tag_id: int, side: int, *, angle_deg: float = 0.0, size: tuple[int, int] = (640, 480)):
-    """Warp an ideal marker into a frame and return it with exact OpenCV-order corners."""
-
-    width, height = size
-    cells = 10
-    marker = cv2.aruco.generateImageMarker(DICTIONARY, tag_id, 8 * cells, borderBits=1)
-    padded = np.full((10 * cells, 10 * cells), 255, np.uint8)
-    padded[cells : 9 * cells, cells : 9 * cells] = marker
-    source = np.array([[cells, cells], [9 * cells, cells], [9 * cells, 9 * cells], [cells, 9 * cells]]) - 0.5
-    angle = np.deg2rad(angle_deg)
-    rotation = np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]])
-    unit = np.array([[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]])
-    corners = unit @ rotation.T * side + [width / 2, height / 2]
-    homography = cv2.getPerspectiveTransform(source.astype(np.float32), corners.astype(np.float32))
-    image = cv2.warpPerspective(padded, homography, (width, height), flags=cv2.INTER_AREA, borderValue=255)
-    return image, corners
+from tests._helpers import DICTIONARY, rot90_corners
+from tests._helpers import scene as _scene
 
 
 @pytest.mark.parametrize("rotation", [0, 1, 2, 3])
@@ -48,7 +29,34 @@ def test_sub_pixel_corners_across_sizes_and_angles(side: int, angle: float) -> N
     image, corners = _scene(42, side, angle_deg=angle)
     observations = NapaDetector().detect(image)
     assert [observation.tag_id for observation in observations] == [42]
-    assert np.abs(observations[0].corners - corners).max() < 0.6
+    assert np.abs(observations[0].corners - corners).max() < 0.25  # measured 0.107 px
+
+
+@pytest.mark.parametrize(("tag_id", "angle", "tolerance"), [(42, 32, 0.5), (83, 0, 0.6)])
+def test_reads_a_tiny_tag_after_pixel_averaging(tag_id: int, angle: int, tolerance: float) -> None:
+    # A nine-pixel print, with optical coverage integrated over each output pixel.
+    image, corners = _scene(tag_id, 9 * 8, angle_deg=angle, size=(512, 512))
+    frame = cv2.resize(image, (64, 64), interpolation=cv2.INTER_AREA)
+    (observation,) = NapaDetector(min_tag_px=8).detect(frame)
+    assert observation.tag_id == tag_id
+    np.testing.assert_allclose(observation.corners, (corners + 0.5) / 8 - 0.5, atol=tolerance)
+
+
+@pytest.mark.parametrize("rotate", [False, True])
+def test_reads_a_sheared_tag_with_a_narrow_border(rotate: bool) -> None:
+    marker = cv2.aruco.generateImageMarker(DICTIONARY, 37, 128)
+    source = np.float32([[0, 0], [128, 0], [128, 128], [0, 128]]) - 0.5
+    corners = np.float32([[60, 30], [72, 70], [72, 170], [60, 130]])
+    # Render at four samples per axis so each native pixel integrates the sheared cells.
+    transform = cv2.getPerspectiveTransform(source, (corners + 0.5) * 4 - 0.5)
+    fine = cv2.warpPerspective(marker, transform, (640, 800), flags=cv2.INTER_NEAREST, borderValue=255)
+    frame = cv2.resize(fine, (160, 200), interpolation=cv2.INTER_AREA)
+    if rotate:
+        corners = rot90_corners(corners, frame.shape[1])
+        frame = np.rot90(frame)
+    (observation,) = NapaDetector(min_tag_px=8).detect(frame)
+    assert (observation.tag_id, observation.hamming) == (37, 0)
+    np.testing.assert_allclose(observation.corners, corners, atol=0.35)  # measured 0.177 px
 
 
 def test_accepts_colour_and_strided_frames() -> None:
@@ -187,6 +195,34 @@ def test_border_bias_binding_does_not_require_regrowth_symbol(monkeypatch) -> No
     assert bound.napa_border_bias_cells.argtypes[:2] == [ctypes.c_void_p, ctypes.c_void_p]
 
 
+@pytest.mark.parametrize(
+    ("call", "options", "handles"),
+    [
+        ("napa_family_info", {}, 0),
+        ("napa_set_camera_gamma", {"camera_gamma": 2.2}, 1),
+        ("napa_set_tag_shape", {"tag_shape": "tall"}, 1),
+        ("napa_set_regrow_small_tags", {"regrow_small_tags": True}, 1),
+    ],
+)
+def test_a_setting_the_native_library_rejects_is_an_error(monkeypatch, call: str, options: dict, handles: int) -> None:
+    library = napa_detector._library()
+    destroyed = []
+
+    class Rejecting:
+        def __getattr__(self, name):
+            return (lambda *args: -1) if name == call else getattr(library, name)
+
+        def napa_destroy(self, handle):
+            destroyed.append(handle)
+            library.napa_destroy(handle)
+
+    monkeypatch.setattr(napa_detector, "_library", lambda: Rejecting())
+    setting = next(iter(options), "family")
+    with pytest.raises(napa_detector.NativeLibraryError, match=rf"rejected {setting} \(status -1\)"):
+        NapaDetector(**options)
+    assert len(destroyed) == handles  # a handle made before the rejection is not leaked
+
+
 def test_native_rejection_reports_invalid_frame_or_settings(monkeypatch) -> None:
     detector = NapaDetector()
     monkeypatch.setattr(detector, "_detect", lambda *args: -1)
@@ -200,15 +236,6 @@ def test_detect_after_close_raises_instead_of_crashing() -> None:
     detector.close()
     with pytest.raises(RuntimeError, match="after close"):
         detector.detect(np.zeros((64, 64), np.uint8))
-
-
-def test_colour_conversion_without_opencv_matches_opencv(monkeypatch) -> None:
-    rng = np.random.default_rng(3)
-    monkeypatch.setitem(sys.modules, "cv2", None)
-    for channels, code in ((3, cv2.COLOR_BGR2GRAY), (4, cv2.COLOR_BGRA2GRAY)):
-        image = rng.integers(0, 256, (61, 83, channels), dtype=np.uint8)
-        expected = cv2.cvtColor(image, code)
-        np.testing.assert_array_equal(napa_detector._bgr_to_gray(image), expected)
 
 
 def test_minimum_size_guarantee_holds_at_every_sampling_phase() -> None:
@@ -418,7 +445,14 @@ def _aprilgrid(ids, *, columns: int, tag_px: int, angle_deg: float, size=(1280, 
 
 @pytest.mark.parametrize(
     ("tag_px", "angle", "min_tag_px", "at_least"),
-    [(48, 0.0, 32, 36), (48, 0.0, 16, 36), (48, 12.0, 16, 33), (36, 8.0, 32, 30), (90, 25.0, 16, 24)],
+    [
+        (48, 0.0, 32, 36),
+        (48, 0.0, 16, 36),
+        (48, 12.0, 16, 33),
+        (48, 12.0, 22, 29),
+        (36, 8.0, 32, 30),
+        (90, 25.0, 16, 24),
+    ],
 )
 def test_split_touching_finds_aprilgrid_tags(tag_px: int, angle: float, min_tag_px: int, at_least: int) -> None:
     ids = list(range(100, 136))
@@ -468,7 +502,7 @@ def test_split_touching_finds_a_tag_touching_one_shape(shape: str, tag_px: int) 
 def test_split_touching_changes_nothing_without_touching_shapes() -> None:
     frames = [_scene(tag_id, side, angle_deg=angle)[0] for tag_id, side, angle in ((3, 40, 10.0), (77, 120, 33.0))]
     frames.append(cv2.GaussianBlur(np.random.default_rng(3).integers(0, 256, (480, 640), dtype=np.uint8), (3, 3), 0))
-    for min_tag_px in (16, 32):
+    for min_tag_px in (16, 22, 32):
         ordinary = NapaDetector(min_tag_px=min_tag_px, split_touching=False)
         split = NapaDetector(min_tag_px=min_tag_px, split_touching=True)
         for frame in frames:
@@ -531,6 +565,23 @@ def test_split_touching_auto_changes_nothing_without_touching_tags() -> None:
             ]
 
 
+@pytest.mark.parametrize("threads", [1, 4])
+def test_split_touching_auto_board_runs_match_fresh_detectors(threads: int) -> None:
+    # After a frame that needed the split pass, a detector replays its ordinary pass's first fits in the split pass.
+    frames = [
+        _aprilgrid(list(range(100, 136)), columns=6, tag_px=tag_px, angle_deg=angle)[0]
+        for tag_px, angle in ((90, 25.0), (90, 25.0), (48, 0.0), (36, 8.0), (90, 25.0))
+    ]
+    frames.insert(2, _scene(3, 40, angle_deg=10.0)[0])
+    kwargs = dict(min_tag_px=16, max_detections=128, split_touching="auto", threads=threads)
+    running = NapaDetector(**kwargs)
+    for frame in frames:
+        fresh = NapaDetector(**kwargs).detect(frame)
+        assert [(o.tag_id, o.hamming, o.decision_margin, o.corners.tolist()) for o in running.detect(frame)] == [
+            (o.tag_id, o.hamming, o.decision_margin, o.corners.tolist()) for o in fresh
+        ]
+
+
 def test_split_touching_auto_gives_the_same_tags_at_any_thread_count() -> None:
     image, _ = _aprilgrid(list(range(100, 136)), columns=6, tag_px=90, angle_deg=25.0)
     one = NapaDetector(min_tag_px=16, max_detections=128, split_touching="auto").detect(image)
@@ -551,10 +602,18 @@ def test_split_touching_must_be_a_bool_or_auto() -> None:
         detector.detect(_scene(1, 100)[0])
 
 
+def _barrel_lens(shape: tuple[int, ...]) -> tuple[np.ndarray, np.ndarray]:
+    """A mild barrel lens, bowed enough at the frame edge that the fit would use the lens plane. The frames aren't
+    rendered through it: it only checks that setting a lens doesn't lose cut tags (test_lens_model measures that)."""
+
+    h, w = shape[:2]
+    matrix = np.array([[0.9 * w, 0, (w - 1) / 2], [0, 0.9 * w, (h - 1) / 2], [0, 0, 1]])
+    return matrix, np.array([-0.05, 0.0, 0.0, 0.0, 0.0])
+
+
 @pytest.mark.parametrize("edges", ["left", "top", "right", "bottom", "top-left", "bottom-right"])
 @pytest.mark.parametrize("cut", [4, 10])
-@pytest.mark.parametrize("threads", [1, 4])
-def test_measures_tags_whose_border_runs_off_the_frame(edges: str, cut: int, threads: int) -> None:
+def test_measures_tags_whose_border_runs_off_the_frame(edges: str, cut: int) -> None:
     """A close tag can fill the frame: its white margin and part of its black border fall outside the image.
 
     The corners outside the frame are measured from the border's inner edge, as accurately as any others.
@@ -564,10 +623,19 @@ def test_measures_tags_whose_border_runs_off_the_frame(edges: str, cut: int, thr
     x0, y0 = (240 + cut if "left" in edges else 0), (160 + cut if "top" in edges else 0)
     x1, y1 = (401 - cut if "right" in edges else 640), (321 - cut if "bottom" in edges else 480)
     frame = np.ascontiguousarray(image[y0:y1, x0:x1])
-    for detector in (NapaDetector(threads=threads), NapaDetector(min_tag_px=16, threads=threads)):
-        [observation] = detector.detect(frame)
-        assert observation.tag_id == 42
-        assert np.abs(observation.corners - (corners - [x0, y0])).max() < 0.1
+    lens = _barrel_lens(frame.shape)
+    for kwargs in ({}, {"min_tag_px": 16}, {"camera": lens}):
+        results = []
+        for threads in (1, 4):
+            detector = NapaDetector(threads=threads, **kwargs)
+            try:
+                [observation] = detector.detect(frame)
+            finally:
+                detector.close()
+            assert observation.tag_id == 42
+            assert np.abs(observation.corners - (corners - [x0, y0])).max() < 0.1
+            results.append((observation.hamming, observation.decision_margin, observation.corners.tobytes()))
+        assert results[0] == results[1]
 
 
 def test_measures_a_tilted_tag_cut_at_a_frame_corner() -> None:
@@ -581,7 +649,7 @@ def test_measures_a_tilted_tag_cut_at_a_frame_corner() -> None:
     corners = np.array([[-7.8, -8.9], [208.7, 1.4], [178.2, 210.2], [-8.7, 194.1]])
     homography = cv2.getPerspectiveTransform(source.astype(np.float32), corners.astype(np.float32))
     frame = cv2.warpPerspective(padded, homography, (544, 503), flags=cv2.INTER_AREA, borderValue=255)
-    for detector in (NapaDetector(), NapaDetector(min_tag_px=16)):
+    for detector in (NapaDetector(), NapaDetector(min_tag_px=16), NapaDetector(camera=_barrel_lens(frame.shape))):
         [observation] = detector.detect(frame)
         assert observation.tag_id == 521
         assert np.abs(observation.corners - corners).max() < 0.1

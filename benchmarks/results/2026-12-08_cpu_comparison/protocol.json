@@ -1,0 +1,123 @@
+{
+  "selection": "Every frame from the fixed existing corpus; no output-dependent selection or exclusions.",
+  "main": {
+    "scenarios": 20,
+    "frames_per_scenario_per_resolution": 50,
+    "frames": 3000
+  },
+  "stress": {
+    "scenarios": 4,
+    "frames_per_scenario_per_resolution": 50,
+    "frames": 600
+  },
+  "range": {
+    "sizes_px": [
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      28,
+      32,
+      36,
+      40,
+      48,
+      56,
+      64,
+      72,
+      80,
+      88,
+      96
+    ],
+    "frames_per_size": 50,
+    "frames": 900
+  },
+  "total_frames": 4500,
+  "seed": 2468,
+  "order_seed": 2468,
+  "resolutions": [
+    "640x480",
+    "1280x720",
+    "1920x1080"
+  ],
+  "warmup_per_frame": 1,
+  "timed_repetitions": 10,
+  "threads": 1,
+  "cpus": [
+    2
+  ],
+  "recorded_before_measurement_utc": "2026-12-08T22:59:28.574379+00:00",
+  "source_commit": "614d5c991fb76c5fc464718230bb37b8b83fad96",
+  "source_sha256": {
+    "src/napa_vision/_native/napa_core.c": "79b05b365955aefd5417d2de259d411219368e56edae7e830197db71acc1380f",
+    "src/napa_vision/_native/napa_core.h": "293c4e3d9ea5dfb92c9f540e6a509d73e0e7e332848b314b3b41990241d43114",
+    "src/napa_vision/napa_detector.py": "7d86e26fcf073724e7c92c639ea3631e760bac8af4f4ea5c6d87ad47c390cca7",
+    "benchmarks/cpu_backends.py": "bbe591c489ce9bdcae52542f351c26267b7aef7cf84c9d19d642db434360c33d",
+    "benchmarks/cpu_comparison.py": "236bacbbe9e1dfa8cec61ac78b4e380efe8c3983a7628afb26a92c4032384c30",
+    "benchmarks/performance_matrix.py": "be6d6e0e223a8c08cba3f424c995f03c7be5d7a78e0156f55b81e14bd45e8102"
+  },
+  "napa_binary_sha256": "fef8d0f57313ae7f2dbab8bee6cfa890c72ca3d5c38bb2b18f34915ed232b949",
+  "compiler": "cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0",
+  "compiler_flags": [
+    "-O3",
+    "-std=c99",
+    "-fvisibility=hidden",
+    "-fno-wrapv",
+    "-pthread",
+    "-fPIC",
+    "-shared",
+    "-Isrc/napa_vision/_native",
+    "src/napa_vision/_native/napa_core.c",
+    "-lm"
+  ],
+  "backends": [
+    "napa",
+    "napa-mtp16",
+    "napa-mtp32",
+    "wpilib-d2",
+    "apriltag3-d2",
+    "apriltag3-d1",
+    "locus",
+    "locus-d2",
+    "opencv",
+    "opencv-subpix",
+    "opencv-aruco3",
+    "opencv-aruco3-min32",
+    "opencv-aruco3-half16",
+    "aruco-nano",
+    "rapidtag",
+    "rapidtag-subpix"
+  ],
+  "peer_binary_sha256": {
+    "libapriltag_shim.so": "935e81e5cd45b62d86a56368d879c5c5f5cab04d021ee75e63b88ac8b2d58931",
+    "libaruco_nano_shim.so": "8d6c8aa9dcc90501a836ce9147790a9910f97b49c1e40f0d8d930ae6596b2937"
+  },
+  "expected_backend_settings": {
+    "napa": {
+      "min_tag_px": 22,
+      "split_touching": "auto",
+      "recover_shadows": false,
+      "regrow_small_tags": false,
+      "threads": 1,
+      "max_detections": 64
+    },
+    "napa-mtp16": {
+      "min_tag_px": 16,
+      "split_touching": "auto",
+      "recover_shadows": false,
+      "regrow_small_tags": false,
+      "threads": 1,
+      "max_detections": 64
+    },
+    "napa-mtp32": {
+      "min_tag_px": 32,
+      "split_touching": "auto",
+      "recover_shadows": false,
+      "regrow_small_tags": false,
+      "threads": 1,
+      "max_detections": 64
+    }
+  }
+}

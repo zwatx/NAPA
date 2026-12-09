@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from napa_vision import NapaDetector
-from tests.test_napa_detector import DICTIONARY
+from tests._helpers import DICTIONARY, rot90_corners
 
 
 @pytest.mark.parametrize("minimum", [16, 32])
@@ -26,9 +26,9 @@ def test_nearby_oblique_tags_keep_both_physical_detections(minimum, ids, turns):
         width = image.shape[1]
         image = np.rot90(image).copy()
         singles = [np.rot90(single).copy() for single in singles]
-        corners = [np.column_stack((q[:, 1], width - 1 - q[:, 0])) for q in corners]
+        corners = [rot90_corners(q, width) for q in corners]
     before = image.copy()
-    detector = NapaDetector(min_tag_px=minimum)
+    detector = NapaDetector(min_tag_px=minimum, split_touching=False)
     try:
         for single, tag_id, q in zip(singles, ids, corners, strict=True):
             observations = detector.detect(single)

@@ -18,7 +18,7 @@ jobs:
         with:
           python-version: "3.14"
           cache: pip
-      - run: python -m pip install -e '.[headless,test]' ruff
+      - run: python -m pip install -e '.[headless,dev]'
       - run: ruff format --check .
       - run: ruff check .
       - run: pytest --cov=napa_vision
@@ -75,10 +75,11 @@ jobs:
             os: ubuntu-latest
           - name: windows-msvc
             os: windows-latest
-          # clang-cl compiles the SIMD dispatch the way clang does but links MSVC's runtime
+          # clang-cl compiles the SIMD dispatch the way clang does but links MSVC's runtime. Ninja builds one
+          # configuration, and CMake's own default for it with an MSVC-style compiler is Debug.
           - name: windows-clang-cl
             os: windows-latest
-            cmake-flags: -G Ninja -DCMAKE_C_COMPILER=clang-cl
+            cmake-flags: -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=Release
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -88,10 +89,38 @@ jobs:
       - run: cmake -S . -B build -DNAPA_BUILD_EXAMPLES=ON ${{ matrix.cmake-flags }}
       - run: cmake --build build --config Release
       - run: cmake --install build --config Release --prefix install
+      - name: Installed CMake package links a consumer
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix=$(python -c 'import os; print(os.path.abspath("install").replace("\\", "/"))')
+          mkdir -p consumer
+          cat > consumer/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.15)
+          project(consumer LANGUAGES C)
+          find_package(napa REQUIRED)
+          add_executable(consumer main.c)
+          target_link_libraries(consumer PRIVATE napa::napa)
+          EOF
+          cat > consumer/main.c <<'EOF'
+          #include <napa_core.h>
+          int main(void) {
+              napa_detector *d = napa_create();
+              if (!d) return 1;
+              napa_destroy(d);
+              return 0;
+          }
+          EOF
+          cmake -S consumer -B consumer-build -DCMAKE_PREFIX_PATH="$prefix" ${{ matrix.cmake-flags }}
+          cmake --build consumer-build --config Release
+          consumer_bin=$(find consumer-build -name 'consumer*' -type f | grep -E '/consumer(\.exe)?$' | head -1)
+          test -n "$consumer_bin"
+          "$consumer_bin"
       - run: python -m pip install -e .
       - name: The C example finds a drawn tag
         shell: bash
         run: |
+          set -euo pipefail
           python -c "
           import numpy as np
           from napa_vision.tags import tag_image
@@ -99,7 +128,8 @@ jobs:
           image[40:160, 60:180] = tag_image(7, cell_px=12)
           open('tag.pgm', 'wb').write(b'P5 320 240 255\n' + image.tobytes())
           "
-          example=$(find build -name 'napa_detect_pgm*' -type f | grep -E 'napa_detect_pgm(\.exe)?$' | head -1)
+          example=$(find build -name 'napa_detect_pgm*' -type f | grep -E '/napa_detect_pgm(\.exe)?$' | head -1)
+          test -n "$example"
           "$example" tag.pgm | tee found.txt
           grep -q '^id 7 hamming 0 ' found.txt
 
@@ -108,28 +138,53 @@ jobs:
     # AddressSanitizer and UndefinedBehaviorSanitizer, with the SIMD paths and the scalar fallbacks.
     runs-on: ubuntu-latest
     env:
-      SAN_FLAGS: -std=c99 -g -O1 -pthread -fno-wrapv -fno-omit-frame-pointer -fno-sanitize-recover=undefined
+      SAN_COMMON: -std=c99 -g -O1 -pthread -fno-wrapv -ffp-contract=off -fno-omit-frame-pointer
+      SAN_FLAGS: -std=c99 -g -O1 -pthread -fno-wrapv -ffp-contract=off -fno-omit-frame-pointer -fno-sanitize-recover=undefined
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
           cache: pip
-      - name: Strict compile at C99 and C17 (-pedantic -Werror), as projects that vendor the core build it
+      - name: Strict compile at C99 and GNU17 (-O2 -pedantic -Werror), as projects that vendor the core build it
         run: |
           for std in c99 gnu17; do
-            for simd in "" "-DNAPA_NO_SIMD"; do
-              gcc -std=$std $simd -pedantic -Werror -Wall -Wextra -Wformat=2 -pthread -fsyntax-only \
-                src/napa_vision/_native/napa_core.c
+            for simd in "" "-DNAPA_NO_SIMD" "-DNAPA_LINUX_AARCH64=1"; do
+              gcc -O2 -std=$std $simd -pedantic -Werror -Wall -Wextra -Wformat=2 -Wundef \
+                -Wredundant-decls -Wstrict-prototypes -Wshadow -Wwrite-strings -Wcast-qual \
+                -pthread -c src/napa_vision/_native/napa_core.c -o /dev/null
             done
           done
-      - name: Random fuzz driver, SIMD and scalar (gcc, ASan + UBSan)
+      - name: Random fuzz driver bit-identity across SIMD, scalar, and ARM64-Linux paths (gcc, ASan + UBSan)
         run: |
-          for simd in "" "-DNAPA_NO_SIMD"; do
+          set -o pipefail
+          for simd in "" "-DNAPA_NO_SIMD" "-DNAPA_LINUX_AARCH64=1"; do
             gcc $SAN_FLAGS -fsanitize=address,undefined $simd tests/fuzz/napa_fuzz.c src/napa_vision/_native/napa_core.c \
               -lm -o napa_fuzz_driver
-            ./napa_fuzz_driver 3000
+            ./napa_fuzz_driver 3000 | tee fuzz_out.txt
+            if [ -z "$simd" ]; then
+              cp fuzz_out.txt fuzz_ref.txt
+            else
+              # Native SIMD, scalar fallback, and ARM64-Linux non-NEON paths must agree bit-for-bit on every seed.
+              diff -u fuzz_ref.txt fuzz_out.txt
+            fi
           done
+      - name: Random fuzz driver with worker threads (gcc, ThreadSanitizer)
+        run: |
+          # The runner's address-space randomization is wider than ThreadSanitizer's shadow memory allows.
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          gcc $SAN_COMMON -fsanitize=thread tests/fuzz/napa_fuzz.c \
+            src/napa_vision/_native/napa_core.c -lm -o napa_fuzz_tsan
+          TSAN_OPTIONS=halt_on_error=1 ./napa_fuzz_tsan 500
+          # Frames three times larger, always threaded: the paths only large frames take (raking alongside the
+          # threshold bands, the terminal level's pre-pass joining a running pool job).
+          gcc $SAN_COMMON -fsanitize=thread -DNAPA_FUZZ_SCALE=3 tests/fuzz/napa_fuzz.c \
+            src/napa_vision/_native/napa_core.c -lm -o napa_fuzz_tsan_large
+          TSAN_OPTIONS=halt_on_error=1 ./napa_fuzz_tsan_large 300
+          # Exercise the ARM64 Linux non-NEON paths (narrow-frame deferred rake, border sampling, thread threshold) on x86.
+          gcc $SAN_COMMON -fsanitize=thread -DNAPA_LINUX_AARCH64=1 -DNAPA_FUZZ_SCALE=3 \
+            tests/fuzz/napa_fuzz.c src/napa_vision/_native/napa_core.c -lm -o napa_fuzz_tsan_arm64
+          TSAN_OPTIONS=halt_on_error=1 ./napa_fuzz_tsan_arm64 200
       - name: libFuzzer, two minutes (clang, ASan + UBSan)
         run: |
           clang $SAN_FLAGS -fsanitize=fuzzer,address,undefined -DNAPA_LIBFUZZER tests/fuzz/napa_fuzz.c \
@@ -140,8 +195,13 @@ jobs:
           python -m pip install -e ".[headless,test]"
           gcc $SAN_FLAGS -fsanitize=address,undefined -fvisibility=hidden -fPIC -shared -Isrc/napa_vision/_native \
             src/napa_vision/_native/napa_core.c -lm -o napa_asan.so
+          # detect_leaks=0 suppresses CPython's own allocations under LD_PRELOAD.
           LD_PRELOAD="$(gcc -print-file-name=libasan.so) $(gcc -print-file-name=libubsan.so)" \
-            ASAN_OPTIONS=detect_leaks=0 NAPA_CORE_LIBRARY="$PWD/napa_asan.so" pytest tests/test_napa_detector.py
+            ASAN_OPTIONS=detect_leaks=0 NAPA_CORE_LIBRARY="$PWD/napa_asan.so" pytest \
+            tests/test_napa_detector.py tests/test_tiny_geometry.py tests/test_camera_gamma.py \
+            tests/test_fast_lens_guide.py tests/test_lens_model.py tests/test_soft_decode.py \
+            tests/test_families.py tests/test_threads.py tests/test_shadow_recovery.py \
+            tests/test_small_tag_regrowth.py tests/test_tag_shape.py tests/test_input_formats.py
 
   package-smoke:
     runs-on: ubuntu-latest
@@ -161,11 +221,15 @@ jobs:
           metadata=email.message_from_bytes(archive.read(next(name for name in archive.namelist() if name.endswith("METADATA"))));
           assert {"gui", "headless"} <= set(metadata.get_all("Provides-Extra", []))'
       - run: python -m venv /tmp/napa-wheel
-      # The detector itself needs only numpy: check it before OpenCV is installed.
+      # The detector itself needs only numpy: check BGR conversion and detection before OpenCV is installed.
       - run: /tmp/napa-wheel/bin/python -m pip install dist/*.whl
       - run: >-
           cd /tmp && /tmp/napa-wheel/bin/python -c 'import sys, numpy as np; sys.modules["cv2"] = None;
-          from napa_vision import NapaDetector; assert NapaDetector().detect(np.zeros((64, 64, 3), np.uint8)) == []'
+          from napa_vision import NapaDetector; from napa_vision.tags import tag_image;
+          gray = np.full((240, 320), 255, np.uint8); gray[40:160, 60:180] = tag_image(7, cell_px=12);
+          bgr = np.repeat(gray[:, :, None], 3, axis=2);
+          found = NapaDetector().detect(bgr);
+          assert [t.tag_id for t in found] == [7], found'
       - run: /tmp/napa-wheel/bin/python -m pip install opencv-python-headless
       - run: cd /tmp && /tmp/napa-wheel/bin/napa-benchmark --help
       - run: cd /tmp && /tmp/napa-wheel/bin/napa-calibrate --help
@@ -174,7 +238,13 @@ jobs:
       - run: /tmp/napa-sdist/bin/python -m pip install --no-deps dist/*.tar.gz
       - run: /tmp/napa-sdist/bin/python -c 'import importlib.metadata; assert importlib.metadata.version("napa-vision")'
       - run: /tmp/napa-sdist/bin/python -m pip install numpy
-      - run: cd /tmp && /tmp/napa-sdist/bin/python -c 'import napa_vision; assert napa_vision.native_available()'
+      - run: >-
+          cd /tmp && /tmp/napa-sdist/bin/python -c 'import numpy as np;
+          from napa_vision import NapaDetector, native_available; from napa_vision.tags import tag_image;
+          assert native_available();
+          gray = np.full((240, 320), 255, np.uint8); gray[40:160, 60:180] = tag_image(7, cell_px=12);
+          found = NapaDetector().detect(gray);
+          assert [t.tag_id for t in found] == [7], found'
       - uses: actions/upload-artifact@v4
         with:
           name: napa-vision-dist

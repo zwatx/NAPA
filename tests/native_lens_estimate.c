@@ -3,6 +3,9 @@
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
 /* shared_lens_quad on known geometry: four straight sides drawn through the radial map F(x) = c + (x - c)(1 + k |x - c|^2
  * / s^2), pixel noise, one corner past the frame. Straight sides must never yield a lens; real ones must give the corners. */
+#ifdef NDEBUG
+#error "Assertions required"
+#endif
 #include "../src/napa_vision/_native/napa_core.c"
 #include <assert.h>
 #include <stdio.h>
@@ -85,7 +88,7 @@ static int run(uint64_t seed, int trials, double k, double smin, double smax, do
 
 int main(void) {
     double worst;
-    /* Straight sides: noise on small and mid-size tags once passed for a lens and moved corners by up to 70 px. */
+    /* Straight sides: noise on small and mid-size tags must never yield a lens estimate. */
     const double sigmas[3] = {0.05, 0.1, 0.2};
     for (int i = 0; i < 3; i++) {
         assert(run(21 + i, 400, 0, 20, 40, sigmas[i], &worst) == 0);

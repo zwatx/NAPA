@@ -5,20 +5,21 @@ import pytest
 
 from napa_vision import NapaDetector
 from napa_vision.tags import tag_image
-from tests.test_napa_detector import _aprilgrid, _scene
+from tests._helpers import rot90_corners, scene
+from tests.test_napa_detector import _aprilgrid
 
 
 @pytest.mark.parametrize("minimum", [16, 32])
 @pytest.mark.parametrize("tag_id", [137, 586])
 @pytest.mark.parametrize("turns", [0, 1, 2, 3])
 def test_ordinary_tag_touching_a_filled_corner(minimum, tag_id, turns):
-    image, corners = _scene(tag_id, 96)
+    image, corners = scene(tag_id, 96)
     image[144:193, 224:273] = 0
     for _ in range(turns):
         width = image.shape[1]
         image = np.rot90(image).copy()
-        corners = np.column_stack((corners[:, 1], width - 1 - corners[:, 0]))
-    detector = NapaDetector(min_tag_px=minimum)
+        corners = rot90_corners(corners, width)
+    detector = NapaDetector(min_tag_px=minimum, split_touching=False)
     try:
         observations = detector.detect(image)
     finally:
@@ -60,7 +61,4 @@ def test_recovery_preserves_ordinary_board_prefix(minimum, angle, capacity):
                 after.hamming,
                 after.decision_margin,
             )
-            if shadow:  # recovery may find a tag from a coarser level, shifting its corners slightly
-                np.testing.assert_allclose(before.corners, after.corners, atol=0.1)
-            else:
-                np.testing.assert_array_equal(before.corners, after.corners)
+            np.testing.assert_array_equal(before.corners, after.corners)

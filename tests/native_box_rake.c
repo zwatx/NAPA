@@ -1,3 +1,6 @@
+/* NAPA. Copyright (c) 2026 Zachary Wilson.
+ * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
+ * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
 /* box_rake against its definition: the rounded mean of each block, clipped to the image. */
 #include "../src/napa_vision/_native/napa_core.c"
 
@@ -40,7 +43,7 @@ int main(void) {
         }
     }
     for (int trial = 0; trial < 6000; trial++) {
-        int w = 16 + (int)(rnd() % 200), h = 16 + (int)(rnd() % 80), stride = w + (rnd() % 3 ? 0 : (int)(rnd() % 9));
+        int w = 16 + (int)(rnd() % 200), h = 16 + (int)(rnd() % 144), stride = w + (rnd() % 3 ? 0 : (int)(rnd() % 9));
         int s = 2 + (int)(rnd() % 15), kernel = s == 2 && rnd() % 2 ? 3 : s, mode = (int)(rnd() % 3);
         int lw = (w + s - 1) / s, lh = (h + s - 1) / s;
         /* The last row ends at the allocation, so a sanitizer or a crash shows any read past the image. */
@@ -55,6 +58,19 @@ int main(void) {
                     printf("box_rake differs: w %d h %d stride %d s %d kernel %d at %d,%d\n", w, h, stride, s, kernel, x, y);
                     return 1;
                 }
+#if defined(NAPA_LINUX_AARCH64) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+        if (s == 2 && kernel == 2) {
+            uint8_t *parallel = malloc((size_t)lw * lh);
+            if (parallel == NULL) return 1;
+            box_rake2_job job = {parallel, img, lw, lh, w, h, stride};
+            for (int k = (lh - 1) / BOX_RAKE_ROWS; k >= 0; k--) box_rake2_part(&job, k, 0);
+            if (memcmp(parallel, level, (size_t)lw * lh) != 0) {
+                printf("2x2 NEON box differs: w %d h %d stride %d\n", w, h, stride);
+                return 1;
+            }
+            free(parallel);
+        }
+#endif
         free(img), free(level), free(rows);
     }
     printf("6000 box_rake cases match the block-mean definition\n");

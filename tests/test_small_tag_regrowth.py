@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from napa_vision import NapaDetector
-from tests.test_napa_detector import _scene
+from tests._helpers import scene as _scene
 
 
 def _blurred_small_tag(tag_id: int, side: int, angle: float, quality: int) -> tuple[np.ndarray, np.ndarray]:
@@ -25,16 +25,23 @@ def _blurred_small_tag(tag_id: int, side: int, angle: float, quality: int) -> tu
 @pytest.mark.parametrize(
     ("tag_id", "side", "angle", "quality"), [(7, 20, 25, 95), (137, 24, 12, 60), (300, 22, 12, 95)]
 )
-@pytest.mark.parametrize("threads", [1, 4])
 def test_small_tags_that_come_apart_are_read_in_the_same_pass(
-    tag_id: int, side: int, angle: float, quality: int, threads: int
+    tag_id: int, side: int, angle: float, quality: int
 ) -> None:
     image, _ = _blurred_small_tag(tag_id, side, angle, quality)
-    found = NapaDetector(min_tag_px=22, threads=threads, regrow_small_tags=True).detect(image)
-    assert [o.tag_id for o in found] == [tag_id]
-    # Corners as close as sampling every pixel gets them.
     whole = NapaDetector(min_tag_px=16).detect(image)
-    np.testing.assert_allclose(found[0].corners, whole[0].corners, atol=0.05)
+    results = []
+    for threads in (1, 4):
+        detector = NapaDetector(min_tag_px=22, threads=threads, regrow_small_tags=True)
+        try:
+            found = detector.detect(image)
+        finally:
+            detector.close()
+        assert [o.tag_id for o in found] == [tag_id]
+        # Corners as close as sampling every pixel gets them.
+        np.testing.assert_allclose(found[0].corners, whole[0].corners, atol=0.05)
+        results.append((found[0].hamming, found[0].decision_margin, found[0].corners.tobytes()))
+    assert results[0] == results[1]
 
 
 def test_regrowth_finds_nothing_in_noise_or_checkers() -> None:

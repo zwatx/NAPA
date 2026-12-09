@@ -81,7 +81,7 @@ for poses.
 
 | Parameter | Default | Effect |
 | --- | ---: | --- |
-| `min_tag_px` | 22 | Smallest tag square the search is guaranteed to sample. Lower for distant tags. Cost grows ~1/`min_tag_px`². |
+| `min_tag_px` | 22 | Smallest tag square the ordinary scan is guaranteed to sample. The guarantee does not apply with `fast_lens_guide=True`. Lower for distant tags. Cost grows ~1/`min_tag_px`². |
 | `max_hamming` | Family's (3) | Bits the decoder may correct, 0-3. A third bit needs the three wrong cells to touch. |
 | `min_contrast` | 20 | Smallest black-to-white grey gap. NAPA raises it in noise. Lowering finds fainter tags, slower. |
 | `min_border_cells` | 22 | Of 28 border cells (tag36h11), how many must read dark before decoding. |
@@ -92,15 +92,21 @@ for poses.
 | `shadow_min_tag_px` | `None` | Sampling floor for that search only. Bigger = faster, less sensitive. |
 | `soft_decode` | `False` | Read tiny or patched-over tags as whole pictures. tag36h11, experimental. |
 | `align_corners` | `False` | Re-fit blurred tags' corners onto their picture. tag36h11, experimental. |
+| `recover_small_tags` | `False` | Retry undersized fits and append guarded tag36h11 detections. Experimental. |
 | `camera_gamma` | `None` | Fit corners in linear light for gamma-encoded cameras. tag36h11 only. |
 | `tag_shape` | `None` | `"tall"`/`"wide"`: halve sampled rows/columns for turned tags. Needs `min_tag_px` ≤ 31. |
+| `fast_lens_guide` | `False` | Crop large, sparse frames to a contrast-guided search rectangle. Can miss tags. See [Fast lens guide](#fast-lens-guide). |
 | `regrow_small_tags` | `False` | Regrow small fragmented candidates at full resolution and try them again. Bounded to 32 attempts per pass. |
 | `camera` | `None` | The lens, from the camera's calibration: corners follow distortion. See [Lens distortion](#lens-distortion). |
 | `threads` | 1 | Threads per `detect` call, for lower latency. Same results. See [Threads](#threads). |
 
-`min_tag_px` sets the sampling step, nothing more. Values giving the same step behave identically (for tag36h11:
-16-21, 22-31, 32-42, …). It does not guarantee detection, does not reject smaller tags, and results need not nest
-when you change it.
+`min_tag_px` sets the proposal sampling step. For tag36h11 and tag36h10, values from 8 through 15 also
+use cubic interpolation to read prints with fewer than 1.8 pixels per cell across their narrower dimension.
+For strongly foreshortened tags in that band, the detector can measure the border on native scanlines
+and use pixels along the longer dimension to resolve neighbouring payload cells.
+Values in each band (8-15, 16-21, 22-31, 32-42, ...) behave identically for these families. Detection still
+depends on contrast, blur and perspective. Smaller tags can be detected, and changing bands can change which
+tags are found.
 
 Tag size always means the square whose corners are reported: the black square on classic families, the white square
 inside the frame on tagStandard, tagCircle, and tagCustom. That side is also what pose solvers take.
@@ -120,9 +126,10 @@ Split tags come after ordinary ones. tag16h5 and tagCircle21h7 never split (thei
 often). With `True`, cost is +15-30% on frames with no touching tags and 2.5-3x on boards at `min_tag_px=16`.
 Auto keeps the ordinary results when no cue is found; `False` disables splitting.
 
-On the [Locus AprilGrid renders](../benchmarks/results/2026-10-31_split_touching/report.md) this found 96.9% of tags
-(AprilTag full resolution: 98.0%), 96.2% vs 96.1% under distortion at a fifth of the time, and 80% vs 94% on fisheye.
-Use `True` when auto misses a board; otherwise leave the default.
+On the [Locus AprilGrid renders](../benchmarks/results/2026-10-31_split_touching/report.md) (single-threaded on a
+12th-generation laptop CPU, `min_tag_px=16`, `split_touching=True`), this found 96.9% of tags (AprilTag full
+resolution: 98.0%), 96.2% vs 96.1% under Brown-Conrady distortion at a fifth of the time (15.2 vs 76 ms median), and
+80.5% vs 94.1% on fisheye. Use `True` when auto misses a board; otherwise leave the default.
 
 ## Lens distortion
 
@@ -151,18 +158,28 @@ detection got faster.
 ## Threads
 
 `NapaDetector(threads=4)` lets one `detect` call use four threads, the caller's included, for lower latency on each
-frame. The detections are identical at every thread count. The search is split into horizontal bands that are joined
-exactly, so the gain grows with the search's share of the work: smaller `min_tag_px`, larger frames.
+frame. The detections are identical at every thread count. Each level is labelled in horizontal bands, taller ones first
+so the threads finish together, that are joined exactly. On the finest search level, one thread reads the frame a strip at
+a time while the others measure the noise floors and then label the bands, each band starting once the strips around it
+are read. On a Raspberry Pi 5, one thread reads a frame from memory about as fast as several, so the labelling runs
+alongside the reading rather than after it. Each candidate's extremes, decode and refinement also run ahead on every
+thread, and the candidates are then taken in their usual order, so a frame with several tags refines them in parallel.
+A level followed by another also works out ahead the blobs it sets aside to try last. Meanwhile the next
+level is sampled and labelled, and when that is the coarsest level, its candidates are found and fitted too; once this
+level's tags are known, the candidates they cover are dropped and the rest are decoded across the threads.
 
-On a Raspberry Pi 5 with 1280x800 frames, four threads took the default from 0.97 to 0.85 ms per frame and
-`min_tag_px=16` from 2.57 to 1.87 ms. Search levels below about 100,000 samples, and `split_touching`'s labelling, run
-on one thread. With several cameras already keeping the cores busy, leave it at 1 and run one detector per camera instead.
+On a Raspberry Pi 5 across 500 mixed-resolution FRC frames (mostly 1920x1080, with 640x360 to 1280x720 clips), four
+threads took the default (`min_tag_px=22`) from 1.43 to 0.71 ms per frame (mean) and `min_tag_px=8` from 2.86 to
+1.49 ms. Labelling runs on one thread in the `split_touching` pass.
+It also runs on one thread below about 50,000 samples on 64-bit ARM Linux and 100,000 samples on other builds.
+Decoding ahead is off with `camera_gamma` or `soft_decode`, and with `regrow_small_tags` until the frame's regrowth
+budget is spent. With several cameras already keeping the cores busy, leave it at 1 and run one detector per camera instead.
 
 ## Tag families
 
 One detector reads one family: `NapaDetector(family="tagStandard41h12")`. `napa_vision.families()` lists all nine.
-Use one detector per family to read several. Families with close-together codes correct fewer bits by default, so
-random patterns stay as unlikely to decode as in tag36h11. Sizes and defaults:
+Use one detector per family to read several. Families with close-together codes correct fewer bits outright and the rest only
+where they read nearest the threshold, so correcting adds few false IDs. Sizes and defaults:
 [API reference](api.md#tag-families).
 
 ## Tall or wide tags
@@ -186,8 +203,12 @@ vs 100% at plain `min_tag_px=16`.
 
 ## Experimental options
 
-All four are off by default, tag36h11-oriented, and leave ordinary detections first and unchanged. Each can also go
-wrong in ways ordinary detection cannot. Test on your footage before relying on one.
+All six are off by default. `soft_decode`, `recover_small_tags`, `align_corners`, and `camera_gamma` are calibrated
+for tag36h11 only; `recover_shadows` runs on all families except tag16h5 and tagCircle21h7, and `fast_lens_guide` runs
+on any family. The three recovery options (`recover_shadows`, `soft_decode`, `recover_small_tags`) append detections
+after ordinary ones, leaving ordinary detections first and unchanged; `align_corners` refits blurred tags' corners,
+`camera_gamma` fits corners in linear light, and `fast_lens_guide` crops the ordinary scan so it can miss or change
+detections. Each can also go wrong in ways ordinary detection cannot. Test on your footage before relying on one.
 
 ### Shadow recovery
 
@@ -216,6 +237,23 @@ But it can invent tags: 1 and 4 false reports across two sets of ~70,000 random-
 It also reads tags with a flat patch over part of the payload, at any size (43% → 62% found on patched renders; a
 pattern built to fool it still produced ~7 false tags per 100,000 squares). Real-camera corner accuracy is unmeasured.
 Typical cost under 0.1 ms/frame, up to ~56 ms on frames full of tiny tags.
+
+### Fast lens guide
+
+`fast_lens_guide=True` speeds up large, mostly empty frames such as lens-calibration shots. On frames of at least two
+megapixels with `min_tag_px` 22 to 31 (for tag36h11) and no `tag_shape`, the ordinary pass samples every eighth column
+on every sixteenth row for contrast and searches only a padded rectangle around the edges found. Tags between those
+samples can be missed, including every tag in a frame, and cropping can shift adaptive thresholds and pyramid depth.
+Fitting and decoding still read the full image, and `recover_shadows` still runs over the whole frame.
+
+### Recover undersized tags
+
+`recover_small_tags=True` retries undersized tag36h11 candidates that reached a first fit in the ordinary search.
+It leaves the detections from the other enabled modes intact and appends non-overlapping recoveries.
+For a corrected read, at least one of four sharpening and threshold combinations must match, and every matching
+combination must return the same ID and orientation. Corrected reads also need a strong dark border. Strongly
+slanted corrected reads require two nearby detections of similar size and aspect. Exact reads skip these extra checks.
+The retry runs only when `max_hamming` allows at least two corrections, and it may add incorrect IDs.
 
 ### Corner alignment
 
@@ -259,7 +297,7 @@ detections = detector.detect(gray, estimate_tag_pose=True, camera_params=(fx, fy
 ```
 
 Same constructor, same `Detection` attributes, upstream conventions (corner order, +0.5 px origin, `pose_R/t/err`).
-`decode_sharpening` works, and `nthreads` sets the worker count (1–16). `quad_decimate`, `quad_sigma`, `refine_edges`,
+`decode_sharpening` works, and `nthreads` sets the worker count (1 to 16). `quad_decimate`, `quad_sigma`, `refine_edges`,
 `debug`, and `searchpath` are accepted and ignored. Extra keyword arguments go to `NapaDetector`; an explicit `threads`
 overrides `nthreads`. Poses need OpenCV and ignore lens distortion, as upstream does.
 

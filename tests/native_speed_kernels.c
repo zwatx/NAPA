@@ -4,6 +4,9 @@
 /* Standalone exact-oracle tests for private speed kernels. The legacy threshold/median
  * below deliberately retain the pre-optimization algorithms as independent oracles.
  * Run through test_native_speed_kernels.py; no packaged library is modified. */
+#ifdef NDEBUG
+#error "Assertions required"
+#endif
 #include "../src/napa_vision/_native/napa_core.c"
 #include "native_row_pairs.h"
 #include <stdio.h>
@@ -18,6 +21,8 @@ static int threshold_legacy(napa_detector *det, int lw, int lh, int factor, cons
     det->diag_n = det->neck_n = 0;
     int tw = (lw + TILE - 1) / TILE;
     int th = (lh + TILE - 1) / TILE;
+    /* The literal reference materializes the whole level before computing its thresholds. */
+    if (scratch_reserve(&det->scratch, (size_t)lw, (size_t)tw * th)) return -1;
     uint8_t *vmin = det->scratch.row_min, *vmax = det->scratch.row_max, *trow = det->scratch.row_thr;
 
     /* Tile min/max: a vertical pass over each band of TILE rows (contiguous, so it vectorises),
@@ -121,9 +126,9 @@ static int threshold_legacy(napa_detector *det, int lw, int lh, int factor, cons
                     det->neck_root = p;
                     det->neck_capacity = cap;
                 }
-                if (split == 2) join_rows(&ctx, &contacts, R, P, prev_start, prev_end, start, n, 2, lw, lh, factor, shadow);
-                else if (split) join_rows(&ctx, &contacts, R, P, prev_start, prev_end, start, n, 1, lw, lh, factor, shadow);
-                else join_rows(&ctx, &contacts, R, P, prev_start, prev_end, start, n, 0, lw, lh, factor, shadow);
+                if (split == 2) join_rows(&ctx, &contacts, prev_start, prev_end, start, n, 2, lw, lh, factor, shadow);
+                else if (split) join_rows(&ctx, &contacts, prev_start, prev_end, start, n, 1, lw, lh, factor, shadow);
+                else join_rows(&ctx, &contacts, prev_start, prev_end, start, n, 0, lw, lh, factor, shadow);
             }
             prev_y = y, prev_start = start, prev_end = n;
         }
@@ -333,7 +338,7 @@ int main(void) {
         int k=t&1?11:15;
         int32_t x=(20<<16)+(rnd()&65535), y=(20<<16)+(rnd()&65535);
         int32_t dx=(int32_t)(rnd()%131071)-65535, dy=(int32_t)(rnd()%131071)-65535;
-        int64_t p[16]; profile_fixed(im,71,x,y,dx,dy,k,p);
+        uint32_t p[16]; profile_fixed(im,71,x,y,dx,dy,k,p);
         for(int j=0;j<k;j++,x+=dx,y+=dy) {
             const uint8_t *q=im+(y>>16)*71+(x>>16);
             int fx=(x>>4)&4095,fy=(y>>4)&4095;

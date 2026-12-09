@@ -6,6 +6,7 @@ import pytest
 
 from napa_vision import NapaDetector, families
 from napa_vision.tags import family_layout, tag_cells, tag_image
+from tests._helpers import rot90_corners
 
 # AprilRobotics' official images for ID 0 ("#" black; blank cells of the circle tag are white paper).
 # The three large families use code 0 and bit coordinates from AprilTag b7c0ebe9, independently of Napa's tables.
@@ -133,7 +134,7 @@ def test_detects_every_family_with_napa_corner_order(family: str) -> None:
             width = image.shape[1]
             turned = expected.copy()
             for _ in range(turns):
-                turned = np.column_stack([turned[:, 1], width - 1 - turned[:, 0]])
+                turned = rot90_corners(turned, width)
                 width = image.shape[0] if width == image.shape[1] else image.shape[1]
             np.testing.assert_allclose(observation.corners, turned, atol=0.15)
 
@@ -142,12 +143,12 @@ def test_detects_every_family_with_napa_corner_order(family: str) -> None:
     ("family", "recommended", "maximum"),
     [
         ("tag36h11", 3, 3),
-        ("tag16h5", 0, 2),
-        ("tag25h9", 0, 3),
-        ("tag36h10", 2, 3),
+        ("tag16h5", 2, 2),
+        ("tag25h9", 3, 3),
+        ("tag36h10", 3, 3),
         ("tagStandard41h12", 3, 3),
         ("tagStandard52h13", 3, 3),
-        ("tagCircle21h7", 0, 3),
+        ("tagCircle21h7", 3, 3),
         ("tagCircle49h12", 3, 3),
         ("tagCustom48h12", 3, 3),
     ],
@@ -159,6 +160,65 @@ def test_family_correction_limits(family: str, recommended: int, maximum: int) -
     detector = NapaDetector(family=family, max_hamming=3)
     assert detector.max_hamming == maximum
     detector.close()
+
+
+def _tag_with_wrong_cells(family: str, wrong: int, level: int) -> np.ndarray:
+    """Tag 3, 12 px per cell, with `wrong` touching payload cells misread: white ones painted `level` and black ones
+    255 - `level` (white is 235 and black 20)."""
+
+    layout = family_layout(family)
+    cells = tag_cells(3, family=family, quiet_zone_cells=1)
+    # tag_cells turns the core's grid 180 degrees; reversed families keep the ring that classic ones trim.
+    last, offset = cells.shape[0] - 1, (layout.total_width - layout.width) // 2 + layout.reversed
+    payload = [(last - y - offset, last - x - offset) for x, y in layout.cells]
+    chosen = payload[:1]
+
+    def touches(cell: tuple[int, int]) -> bool:
+        return cell not in chosen and any(max(abs(cell[0] - y), abs(cell[1] - x)) == 1 for y, x in chosen)
+
+    while len(chosen) < wrong:  # three corrected bits must touch
+        chosen.append(next(cell for cell in payload if touches(cell)))
+    image = np.where(cells, 235, 20).astype(np.uint8)
+    for spot in chosen:
+        image[spot] = level if cells[spot] else 255 - level
+    return np.pad(np.repeat(np.repeat(image, 12, 0), 12, 1), 40, constant_values=235)
+
+
+def _read(image: np.ndarray, family: str, **options) -> list[tuple[int, int]]:
+    detector = NapaDetector(family=family, **options)
+    try:
+        return [(observation.tag_id, observation.hamming) for observation in detector.detect(image)]
+    finally:
+        detector.close()
+
+
+@pytest.mark.parametrize(("family", "default"), [("tag16h5", 2), ("tag25h9", 3), ("tag36h10", 3), ("tagCircle21h7", 3)])
+def test_max_hamming_caps_corrections_of_uncertain_bits(family: str, default: int) -> None:
+    """Close-code families correct up to their default number of bits that read nearest the threshold, and
+    max_hamming caps that count like any other: 0 accepts exact codes only."""
+
+    # With the default sharpening, a cell about 57 levels from the threshold still reads wrong among black cells.
+    image = _tag_with_wrong_cells(family, 1, 70)
+    assert _read(image, family) == [(3, 1)]
+    assert _read(image, family, max_hamming=0) == []
+    # Without sharpening, cells about 27 levels from the threshold are plainly the least certain readings.
+    for wrong in range(1, default + 1):
+        image = _tag_with_wrong_cells(family, wrong, 100)
+        assert _read(image, family, sharpening=0) == [(3, wrong)]
+        assert _read(image, family, sharpening=0, max_hamming=wrong - 1) == []
+
+
+@pytest.mark.parametrize(
+    ("family", "outright"), [("tag16h5", 0), ("tag25h9", 0), ("tag36h10", 2), ("tagCircle21h7", 0)]
+)
+def test_close_code_families_correct_confident_errors_only_up_to_the_outright_limit(family: str, outright: int) -> None:
+    """A cell read confidently wrong is corrected only within the outright limit, whatever max_hamming says."""
+
+    # Without sharpening every wrong cell reads as certain as the right ones, so none is the least certain reading.
+    if outright:
+        image = _tag_with_wrong_cells(family, outright, 20)
+        assert _read(image, family, max_hamming=3, sharpening=0) == [(3, outright)]
+    assert _read(_tag_with_wrong_cells(family, outright + 1, 20), family, max_hamming=3, sharpening=0) == []
 
 
 def test_tag16h5_rejects_random_patterns() -> None:
@@ -216,7 +276,7 @@ def test_split_touching_finds_grids_of_classic_families(family: str) -> None:
     ids = list(range(1, 13))
     for angle in (0.0, 10.0):
         image = _grid(family, ids, angle_deg=angle)
-        ordinary = NapaDetector(family=family, min_tag_px=16, max_detections=64).detect(image)
+        ordinary = NapaDetector(family=family, min_tag_px=16, max_detections=64, split_touching=False).detect(image)
         if angle == 0.0:
             assert {o.tag_id for o in ordinary} == set(ids)
         found = NapaDetector(family=family, min_tag_px=16, max_detections=64, split_touching=True).detect(image)
@@ -224,6 +284,8 @@ def test_split_touching_finds_grids_of_classic_families(family: str) -> None:
             (o.tag_id, o.corners.tolist()) for o in ordinary
         ]
         assert {observation.tag_id for observation in found} <= set(ids)
+        if angle != 0.0:
+            assert len(found) > len(ordinary)
         assert len(found) >= (12 if angle == 0.0 else 9)
 
 
@@ -234,7 +296,7 @@ def test_split_touching_skips_tag16h5_whose_short_codes_match_pieces() -> None:
     rng = np.random.default_rng(5)
     noisy = np.clip(image + rng.normal(0, 6, image.shape), 0, 255).astype(np.uint8)
     for frame in (image, noisy):
-        ordinary = NapaDetector(family="tag16h5", min_tag_px=16).detect(frame)
+        ordinary = NapaDetector(family="tag16h5", min_tag_px=16, split_touching=False).detect(frame)
         split = NapaDetector(family="tag16h5", min_tag_px=16, split_touching=True).detect(frame)
         assert {o.tag_id for o in ordinary} <= set(range(1, 13))
         if frame is image:
@@ -249,7 +311,7 @@ def test_split_touching_leaves_isolated_tags_unchanged(family: str) -> None:
     image = np.full((art.shape[0] + 60, art.shape[1] + 80), 255, np.uint8)
     image[30 : 30 + art.shape[0], 40 : 40 + art.shape[1]] = art
     for min_tag_px in (16, 32):
-        ordinary = NapaDetector(family=family, min_tag_px=min_tag_px).detect(image)
+        ordinary = NapaDetector(family=family, min_tag_px=min_tag_px, split_touching=False).detect(image)
         split = NapaDetector(family=family, min_tag_px=min_tag_px, split_touching=True).detect(image)
         assert [(o.tag_id, o.corners.tolist()) for o in split] == [(o.tag_id, o.corners.tolist()) for o in ordinary]
         assert [o.tag_id for o in ordinary] == [layout.ncodes // 3]

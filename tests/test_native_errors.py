@@ -10,8 +10,8 @@ import numpy as np
 import pytest
 
 from napa_vision import NapaDetector, napa_detector
-from tests.test_camera_gamma import _streaked
-from tests.test_napa_detector import _scene
+from tests._helpers import scene, streaked_scene
+from tests.conftest import NATIVE_CFLAGS
 from tests.test_small_tag_regrowth import _blurred_small_tag
 
 
@@ -22,7 +22,7 @@ from tests.test_small_tag_regrowth import _blurred_small_tag
 @pytest.mark.parametrize("capacity", [-1, 0, 1])
 @pytest.mark.parametrize("tagged", [False, True])
 def test_native_null_output_is_valid_only_at_zero_capacity(entry, capacity, tagged):
-    image = _scene(42, 96)[0] if tagged else np.zeros((32, 32), np.uint8)
+    image = scene(42, 96)[0] if tagged else np.zeros((32, 32), np.uint8)
     detector = NapaDetector()
     extra = {
         "napa_detect": (),
@@ -48,6 +48,39 @@ def test_native_null_output_is_valid_only_at_zero_capacity(entry, capacity, tagg
         detector.close()
 
 
+@pytest.mark.parametrize(
+    "entry",
+    ["napa_detect", "napa_detect_shadows", "napa_detect_shadows_configured", "napa_detect_soft", "napa_detect_options"],
+)
+@pytest.mark.parametrize("dims", [(-10, -10, -10), (0, 0, 0), (0, 100, 0), (100, -5, 100), (-5, 100, 0)])
+def test_native_rejects_non_positive_dimensions(entry, dims):
+    image = np.zeros((32, 32), np.uint8)
+    width, height, stride = dims
+    detector = NapaDetector()
+    extra = {
+        "napa_detect": (),
+        "napa_detect_shadows": (),
+        "napa_detect_shadows_configured": (0,),
+        "napa_detect_soft": (0, 0),
+        "napa_detect_options": (0, 0, 0),
+    }[entry]
+    try:
+        status = getattr(detector._library, entry)(
+            detector._handle,
+            image.ctypes.data,
+            width,
+            height,
+            stride,
+            ctypes.byref(detector._params),
+            detector._results,
+            len(detector._results),
+            *extra,
+        )
+        assert status == -1
+    finally:
+        detector.close()
+
+
 @pytest.fixture(scope="module")
 def fault_library(tmp_path_factory):
     compiler = shutil.which("cc")
@@ -58,10 +91,7 @@ def fault_library(tmp_path_factory):
     subprocess.run(
         [
             compiler,
-            "-std=c99",
-            "-O2",
-            "-pthread",
-            "-fno-wrapv",
+            *NATIVE_CFLAGS,
             "-shared",
             "-fPIC",
             str(root / "tests/native_allocation_failures.c"),
@@ -92,7 +122,7 @@ def test_behavior_allocations_fail_explicitly_and_can_retry(fault_library, monke
         library.napa_test_allocation_hits.restype = ctypes.c_int
         gamma = case.startswith("gamma")
         image = (
-            _streaked(24 if case == "tone-table" else 80, 20, 0.9, 25, 2.2)[0]
+            streaked_scene(24 if case == "tone-table" else 80, 20, 0.9, 25, 2.2)[0]
             if gamma or case == "tone-table"
             else _blurred_small_tag(7, 20, 25, 95)[0]
         )
@@ -126,7 +156,7 @@ def test_behavior_allocations_fail_explicitly_and_can_retry(fault_library, monke
                 ctypes.byref(detector._params),
                 detector._results,
                 len(detector._results),
-                *detector._shadow_args,
+                *detector._extra_args,
             )
             assert library.napa_test_allocation_hits() == 1
             assert status == -2

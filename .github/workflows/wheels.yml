@@ -1,6 +1,6 @@
 name: Wheels
 
-# Prebuilt wheels, so installing Napa needs no C compiler. Each wheel is py3-none-<platform> (the
+# Prebuilt wheels, so installing NAPA needs no C compiler. Each wheel is py3-none-<platform> (the
 # library is loaded with ctypes), so one build per platform serves every Python 3. The sdist still
 # builds from source.
 #
@@ -56,6 +56,7 @@ jobs:
       - name: Build
         run: |
           version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' src/napa_vision/_version.py)
+          test -n "$version"
           name=napa-$version-android-arm64-v8a
           cmake -S . -B build-android \
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake" \
@@ -96,9 +97,14 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: wheels-*
           path: dist
           merge-multiple: true
-      - run: rm -f dist/*.zip && ls -l dist # the Android library goes to the GitHub release, not PyPI
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist
+      - run: ls -l dist
       - uses: pypa/gh-action-pypi-publish@release/v1
 
   release:

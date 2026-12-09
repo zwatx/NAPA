@@ -41,7 +41,7 @@ def _busy_frame(family: str = "tag36h11", seed: int = 7, size: tuple[int, int] =
 
 
 def _results(detector: NapaDetector, image: np.ndarray) -> list[tuple]:
-    return [(o.tag_id, o.hamming, o.corners.tobytes()) for o in detector.detect(image)]
+    return [(o.tag_id, o.hamming, o.decision_margin, o.corners.tobytes()) for o in detector.detect(image)]
 
 
 @pytest.mark.parametrize(
@@ -67,9 +67,31 @@ def test_threads_give_identical_results(options: dict) -> None:
         try:
             for _ in range(2):  # the second call reuses the detector's band buffers
                 assert _results(detector, image) == expected
-            assert _results(detector, image[:300, :500]) == _results(NapaDetector(**options), image[:300, :500])
+            assert _results(detector, image[:300, :500]) == _results(
+                NapaDetector(max_detections=256, **options), image[:300, :500]
+            )
         finally:
             detector.close()  # joins its worker threads now rather than at garbage collection
+
+
+def test_calibrated_replay_survives_worker_pool_resize() -> None:
+    camera = (
+        np.array([[600.0, 0.0, 319.5], [0.0, 600.0, 239.5], [0.0, 0.0, 1.0]]),
+        np.array([-0.3, 0.1, 0.0, 0.0, 0.0]),
+    )
+    frames = [_busy_frame(seed=seed, size=(640, 480)) for seed in (7, 11)]
+    serial = NapaDetector(camera=camera)
+    threaded = NapaDetector(camera=camera, threads=4)
+    try:
+        for count in (4, 2, 1, 8, 4):
+            assert threaded._library.napa_set_threads(threaded._handle, count) == 0
+            for frame in frames:
+                expected = _results(serial, frame)
+                assert len(expected) >= 5
+                assert _results(threaded, frame) == expected
+    finally:
+        threaded.close()
+        serial.close()
 
 
 def test_threads_across_detectors_running_at_once() -> None:
@@ -103,3 +125,16 @@ def test_threads_must_be_a_count_from_1_to_16(threads) -> None:
 def test_threads_attribute() -> None:
     assert NapaDetector().threads == 1
     assert NapaDetector(threads=4).threads == 4
+
+
+def test_narrow_tall_frame_threaded() -> None:
+    # Narrow tall frames (width < 64 after downsampling) exercise the deferred-rake row bound under the 48k ARM64
+    # Linux threaded threshold (covered under TSan in CI via -DNAPA_LINUX_AARCH64=1).
+    image = np.zeros((30000, 16), dtype=np.uint8)
+    image[::2, :] = 255
+    for threads in (1, 2, 4):
+        detector = NapaDetector(min_tag_px=32, threads=threads)
+        try:
+            assert detector.detect(image) == []
+        finally:
+            detector.close()

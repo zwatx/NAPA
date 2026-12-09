@@ -1,7 +1,13 @@
+/* NAPA. Copyright (c) 2026 Zachary Wilson.
+ * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
+ * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
 /* Recovery reuses the ordinary pass's tile extrema only where both passes sampled the same values. On a noisy frame
  * the passes box-average different levels, so each recovery level must threshold exactly as it does without the
  * saved extrema, while steps both passes sampled the same way must still be reused. Includes the core for its
  * private sampling loop. Run through test_native_speed_kernels.py. */
+#ifdef NDEBUG
+#error "Assertions required"
+#endif
 #include "../src/napa_vision/_native/napa_core.c"
 #include <assert.h>
 #include <stdio.h>
@@ -73,13 +79,12 @@ static int recovery_levels(napa_detector *det, const uint8_t *image, const napa_
                                 .pw = W, .ph = H, .pstride = W, .base = base, .shadow = 1};
     pass_outputs outputs = {0};
     level_sampling sampling = {NULL, 0, base, recovery->min_contrast, 0};
-    pass_timer timer;
     int n = 0;
     for (int s = base;; s *= 2) {
         candidate_level level = {0};
         level.s = s, level.lw = (W + s - 1) / s, level.lh = (H + s - 1) / s;
         level.last = level.lw < NAPA_LAST * cells / 8 || level.lh < NAPA_LAST * cells / 8;
-        assert(n < MAX_LEVELS && sample_threshold_level(det, &config, &outputs, &sampling, &level, &timer) == 0);
+        assert(n < MAX_LEVELS && sample_threshold_level(det, &config, &outputs, &sampling, &level, NULL) == 0);
         uint64_t hash = 1469598103934665603u;
         for (int i = 0; i < level.nruns; i++) {
             const napa_run *r = &det->runs[i];
@@ -127,7 +132,7 @@ static int check_case(napa_detector *det, const uint8_t *image, int min_px, int 
     for (int k = 0; k < levels; k++) {
         assert(same_level(with[k], without[k]));
         saved_extrema *saved = &det->saved[with[k].s];
-        assert(saved->valid); /* every recovery step here was an ordinary step too */
+        assert(saved->valid);
         /* Full-range extrema threshold every tile at mid-grey: a level that reads them labels other runs. */
         const int lw = (W + with[k].s - 1) / with[k].s, lh = (H + with[k].s - 1) / with[k].s;
         const size_t tiles = (size_t)((lw + TILE - 1) / TILE) * ((lh + TILE - 1) / TILE);

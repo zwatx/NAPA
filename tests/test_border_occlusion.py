@@ -5,13 +5,13 @@ import numpy as np
 import pytest
 
 from napa_vision import NapaDetector
-from tests.test_napa_detector import _scene
+from tests._helpers import scene, worst_corner_error
 
 
 def _crossed(side: int, angle: float, corner: int, level: float, reach: float) -> tuple[np.ndarray, np.ndarray]:
     """A tag with a bar, like a cable, lying across one corner: it covers part of the border on two sides."""
 
-    image, corners = _scene(42, side, angle_deg=angle)
+    image, corners = scene(42, side, angle_deg=angle)
     centre = corners.mean(0)
     start = centre + (corners[corner] - centre) * 1.08
     end = centre + (corners[corner] - centre) * reach
@@ -37,11 +37,8 @@ def test_a_bar_across_the_border_leaves_the_corners_in_place(level: float) -> No
                     image, expected = _crossed(side, 17.0, corner, level, reach)
                     found = [o for o in detector.detect(image) if o.tag_id == 42]
                     if found:
-                        shifts = (
-                            np.linalg.norm(np.roll(found[0].corners, s, 0) - expected, axis=1).max() for s in range(4)
-                        )
-                        errors.append(min(shifts))
+                        errors.append(worst_corner_error(found[0].corners, expected))
     finally:
         detector.close()
-    assert len(errors) >= 8
-    assert max(errors) < 0.15
+    assert len(errors) == 16
+    assert max(errors) < 0.08  # measured 0.019-0.035 px across bar levels

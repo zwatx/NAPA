@@ -9,6 +9,8 @@ import numpy as np
 
 from napa_vision.geometry import invert_transform, tag_field_corners, transform_points, wpilib_points_to_opencv
 
+NATIVE_CFLAGS = ("-std=c99", "-O2", "-fno-wrapv", "-ffp-contract=off", "-pthread")
+
 
 def example_profile() -> SimpleNamespace:
     """A distortion-free 1280x720 camera (900 px focal length) and a 16.51 cm tag."""
