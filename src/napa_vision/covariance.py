@@ -479,9 +479,12 @@ def _reprojection_terms(
 def _covariances_from_jacobians(jacobians: np.ndarray, corner_noise_px: float) -> tuple[np.ndarray, np.ndarray]:
     """Stacked covariances and whether each is defined (the corners constrain all six degrees of freedom)."""
 
-    information = np.swapaxes(jacobians, 1, 2) @ jacobians
-    eigenvalues, eigenvectors = np.linalg.eigh(information)
-    valid = eigenvalues[:, 0] > 1e-12 * eigenvalues[:, -1]
+    finite = np.all(np.isfinite(jacobians), axis=(1, 2))
+    clean = np.where(finite[:, None, None], jacobians, 0.0)
+    information = np.swapaxes(clean, 1, 2) @ clean
+    finite &= np.all(np.isfinite(information), axis=(1, 2))
+    eigenvalues, eigenvectors = np.linalg.eigh(np.where(finite[:, None, None], information, np.eye(6)))
+    valid = finite & (eigenvalues[:, 0] > 1e-12 * eigenvalues[:, -1])
     scale = corner_noise_px * corner_noise_px / np.where(valid[:, None], eigenvalues, 1.0)
     return (eigenvectors * scale[:, None, :]) @ eigenvectors.transpose(0, 2, 1), valid
 

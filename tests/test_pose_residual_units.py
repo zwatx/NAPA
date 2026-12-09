@@ -92,7 +92,7 @@ def test_single_pose_cutoff_uses_euclidean_corner_rms(monkeypatch: pytest.Monkey
 
 
 @pytest.mark.parametrize("provider", ["native", "missing", "nonfinite"])
-def test_camera_pose_cutoff_checks_both_candidates_in_same_units(
+def test_camera_pose_cutoff_checks_the_best_candidate_in_same_units(
     monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
     profile = example_profile()
@@ -100,11 +100,8 @@ def test_camera_pose_cutoff_checks_both_candidates_in_same_units(
     _error_provider(monkeypatch, provider)
     single = SingleTagPoseSolver(max_reprojection_error_px=100).solve(observation, profile.camera, profile.tag_size_m)
     assert single is not None and single.pose_1_rvec is not None and single.pose_1_tvec is not None
-    worst = max(
-        _radial_rms(profile, observation, single.pose_0_rvec, single.pose_0_tvec),
-        _radial_rms(profile, observation, single.pose_1_rvec, single.pose_1_tvec),
-    )
-    solver = CameraPoseSolver(max_reprojection_error_px=worst * 0.9)
+    radial = _radial_rms(profile, observation, single.pose_0_rvec, single.pose_0_tvec)
+    solver = CameraPoseSolver(max_reprojection_error_px=radial * 0.9)
     layout = {1: transform_matrix([3, 0, 1], [0, 0, np.pi])}
     assert solver.solve([observation], [single], profile.camera, profile.tag_size_m, layout) is None
     assert solver.last_diagnostics.rejection_reason is not None

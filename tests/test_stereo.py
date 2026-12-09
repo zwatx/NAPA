@@ -334,3 +334,19 @@ def test_held_out_epipolar_check_detects_bad_mount_orientation():
     coincident = replace(calibration, rig_to_right=calibration.rig_to_left)
     with pytest.raises(ValueError, match="distinct camera centers"):
         coincident.epipolar_errors(left, right)
+
+
+def test_monocular_fallback_leaves_out_a_mirror_beyond_the_reprojection_limit():
+    calibration, _, truth, _ = stereo_scene()
+    # One tag half a metre ahead of the left camera, turned 20 degrees: its mirror fits far worse than the limit.
+    field_to_camera = truth @ calibration.rig_to_left
+    layout = {0: field_to_camera @ transform_matrix([0.5, 0.0, 0.0], [0.0, 0.0, math.pi + math.radians(20.0)])}
+    left = calibration.left
+    corners = project_field_tag(field_to_camera, layout[0], TAG_SIZE, left.camera_matrix, left.distortion_coefficients)
+    solver = StereoPoseSolver(calibration, layout, TAG_SIZE, max_capture_skew_s=0.01)
+
+    result = solve(solver, ([FiducialImageObservation(0, corners)], []), fallback=True)
+
+    assert result.status == "monocular", result.diagnostics
+    assert len(result.poses) == 1
+    assert result.pose.transform == pytest.approx(truth, abs=1e-5)

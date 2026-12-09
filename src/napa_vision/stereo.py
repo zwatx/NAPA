@@ -430,7 +430,13 @@ class StereoPoseSolver:
                 continue
             camera_to_rig = invert_transform(view.rig_to_camera)
             poses = [mono.field_to_camera().transform_by(camera_to_rig)]
-            if mono.field_to_camera_1 is not None and mono.covariance_1 is not None:
+            # As in the joint solve, a single tag's mirror is a candidate only while it fits within the limit.
+            if (
+                mono.field_to_camera_1 is not None
+                and mono.covariance_1 is not None
+                and mono.error_1 is not None
+                and mono.error_1 <= self.max_reprojection_error_px
+            ):
                 poses.append(mono.field_to_camera(1).transform_by(camera_to_rig))
             diagnostics.fallback_reason = diagnostics.rejection_reason
             diagnostics.rejection_reason = None
