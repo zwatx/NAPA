@@ -195,6 +195,47 @@ def test_a_tag_without_history_is_left_out_of_the_multi_tag_pose() -> None:
     assert 3 in [pose.tag_id for pose in second.single_tag_poses]  # still solved on its own
 
 
+def test_a_corrected_tag_outside_the_layout_does_not_drop_uncorrected_layout_tags() -> None:
+    layout, corners = _layout_and_corners()
+    stray = corners[2] + np.array([0.0, 120.0])
+    detector = Scripted()
+    detector.frames = [
+        [FiducialImageObservation(99, stray)],
+        [
+            FiducialImageObservation(99, stray),
+            FiducialImageObservation(1, corners[1]),
+            FiducialImageObservation(2, corners[2]),
+        ],
+    ]
+    processor = _processor(detector, RollingShutter(READOUT), layout)
+    processor.process(IMAGE, timestamp=0.0)
+    result = processor.process(IMAGE, timestamp=DT)
+
+    # Only tag 99 has history, but it is not in the layout, so the layout tags are all the pose has.
+    assert result.uncorrected_tag_ids == (1, 2)
+    assert result.camera_pose is not None and sorted(result.camera_pose.tag_ids) == [1, 2]
+
+
+def test_an_uncorrected_tag_in_another_family_does_not_drop_a_corrected_tag_with_its_id() -> None:
+    layout, corners = _layout_and_corners()
+    other = corners[3] + np.array([0.0, 120.0])
+    detector = Scripted()
+    detector.frames = [
+        [FiducialImageObservation(1, corners[1]), FiducialImageObservation(2, corners[2])],
+        [
+            FiducialImageObservation(1, corners[1]),
+            FiducialImageObservation(2, corners[2]),
+            FiducialImageObservation(2, other, family="tag16h5"),
+        ],
+    ]
+    processor = _processor(detector, RollingShutter(READOUT), layout)
+    processor.process(IMAGE, timestamp=0.0)
+    result = processor.process(IMAGE, timestamp=DT)
+
+    assert result.uncorrected_tag_ids == (2,)
+    assert result.camera_pose is not None and sorted(result.camera_pose.tag_ids) == [1, 2]
+
+
 def test_unset_passes_the_detections_straight_to_the_solvers(monkeypatch) -> None:
     rolled, _ = _sequence("top_to_bottom", np.array([900.0, 0.0]))
     detector = Scripted()

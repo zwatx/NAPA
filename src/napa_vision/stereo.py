@@ -434,9 +434,17 @@ class StereoPoseSolver:
             diagnostics.fallback_reason = diagnostics.rejection_reason
             diagnostics.rejection_reason = None
             diagnostics.accepted_groups = [(view.camera_id, tag_id) for tag_id in mono.tag_ids]
+            # The groups the joint fit dropped may be the ones this camera's own pose is built from.
+            for group in diagnostics.accepted_groups:
+                diagnostics.rejected_group_reasons.pop(group, None)
+            diagnostics.rejected_group_reasons.update(
+                ((view.camera_id, tag_id), reason)
+                for tag_id, reason in solver.last_diagnostics.rejected_tag_reasons.items()
+            )
             diagnostics.per_group_rms_px.update(
                 ((view.camera_id, tag_id), error)
                 for tag_id, error in solver.last_diagnostics.per_tag_rms_reprojection_error_px.items()
             )
+            diagnostics.candidate_rms_px = (mono.error_0,) if len(poses) == 1 else (mono.error_0, mono.error_1)
             return StereoPoseResult(times[side], "monocular", tuple(poses), diagnostics)
         return StereoPoseResult(times[0] / 2 + times[1] / 2, "rejected", (), diagnostics)

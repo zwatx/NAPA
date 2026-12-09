@@ -68,6 +68,34 @@ def test_multi_tag_solver_rejects_corrupted_tag_and_recovers_pose() -> None:
     assert result.diagnostics.per_tag_rms_reprojection_error_px[4] > 100.0
 
 
+def test_multi_tag_solver_drops_a_misread_tag_whose_layout_is_behind_the_camera() -> None:
+    profile, expected, layout, observations = _scene()
+    # A misread ID: its corners sit in the image, but its layout pose is behind the camera.
+    layout[9] = transform_matrix([-2.0, 1.0, 1.0], [0.0, 0.0, 0.0])
+    observations[-1] = FiducialImageObservation(9, observations[-1].corners + np.array([40.0, -30.0]))
+    solver = CameraPoseSolver(max_reprojection_error_px=2.0, max_tag_reprojection_error_px=3.0)
+
+    result = solver.solve(observations, [], profile.camera, profile.tag_size_m, layout)
+
+    assert result is not None, solver.last_diagnostics.rejection_reason
+    assert result.tag_ids == [1, 2, 3]
+    assert result.field_to_camera_0[:3, 3] == pytest.approx(expected[:3, 3], abs=0.02)
+    assert solver.last_diagnostics.rejected_tag_reasons[9] == "corners lie behind the camera"
+    assert math.isinf(solver.last_diagnostics.per_tag_rms_reprojection_error_px[9])
+
+
+def test_multi_tag_solver_names_a_tag_behind_the_camera_when_it_may_not_drop_it() -> None:
+    profile, _, layout, observations = _scene()
+    layout[9] = transform_matrix([-2.0, 1.0, 1.0], [0.0, 0.0, 0.0])
+    observations[-1] = FiducialImageObservation(9, observations[-1].corners + np.array([40.0, -30.0]))
+    solver = CameraPoseSolver(
+        max_reprojection_error_px=2.0, max_tag_reprojection_error_px=3.0, max_outlier_iterations=0
+    )
+
+    assert solver.solve(observations, [], profile.camera, profile.tag_size_m, layout) is None
+    assert solver.last_diagnostics.rejection_reason == "tag 9 has corners behind the camera"
+
+
 def test_multi_tag_solver_reports_bounds_rejection() -> None:
     profile, _, layout, observations = _scene()
     solver = CameraPoseSolver(

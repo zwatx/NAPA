@@ -598,8 +598,12 @@ class CameraPoseSolver:
             camera.calibration_matrix,
             camera.distortion_coefficients,
         )
-        squared = np.sum((projected.reshape(-1, 2) - image_points) ** 2, axis=1)
-        tag_errors = np.sqrt(squared.reshape(-1, 4).mean(axis=1)).tolist()
+        squared = np.sum((projected.reshape(-1, 2) - image_points) ** 2, axis=1).reshape(-1, 4)
+        # Points behind the camera project mirrored, so a tag with any of them cannot fit.
+        rotation, _ = cv2.Rodrigues(rvec)
+        depth = (object_points @ rotation[2]) + float(np.asarray(tvec).reshape(3)[2])
+        squared[np.any(depth.reshape(-1, 4) <= 0.0, axis=1)] = math.inf
+        tag_errors = np.sqrt(squared.mean(axis=1)).tolist()
         per_tag = {observation.tag_id: error for observation, error in zip(observations, tag_errors, strict=True)}
         return per_tag, float(np.sqrt(squared.mean()))
 
@@ -671,7 +675,9 @@ class CameraPoseSolver:
             inlier_counts[int(point_index) // 4] += 1
         if sum(count >= 3 for count in inlier_counts) < 2:
             return None
-        if not _valid_solution(rvec, tvec, 0.0, float("inf")) or not self._points_in_front(object_points, rvec, tvec):
+        # Outliers may be misread IDs whose layout pose lies behind the camera; only the inliers must be in front.
+        inlier_points = object_points[np.asarray(inliers).reshape(-1)]
+        if not _valid_solution(rvec, tvec, 0.0, float("inf")) or not self._points_in_front(inlier_points, rvec, tvec):
             return None
         return rvec, tvec
 
@@ -758,13 +764,18 @@ class CameraPoseSolver:
                 )
                 return result
 
+            behind = math.isinf(worst_error)
             if len(active) <= 2 or outlier_iterations >= self.max_outlier_iterations:
                 diagnostics.rejection_reason = (
-                    f"multi-tag reprojection error is {error:.3f}px overall; worst tag {worst_tag_id} "
+                    f"tag {worst_tag_id} has corners behind the camera"
+                    if behind
+                    else f"multi-tag reprojection error is {error:.3f}px overall; worst tag {worst_tag_id} "
                     f"is {worst_error:.3f}px"
                 )
                 return None
-            if worst_error > self.max_tag_reprojection_error_px:
+            if behind:
+                reason = "corners lie behind the camera"
+            elif worst_error > self.max_tag_reprojection_error_px:
                 reason = (
                     f"reprojection residual {worst_error:.3f}px exceeded {self.max_tag_reprojection_error_px:.3f}px"
                 )
