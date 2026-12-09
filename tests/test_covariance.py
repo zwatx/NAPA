@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import math
+import pickle
 from types import SimpleNamespace
 
 import cv2
@@ -379,6 +381,34 @@ def test_local_std_devs_follow_the_heading() -> None:
     assert facing_left.std_devs() == pytest.approx([0.2, 0.1, 0.05])
     # Facing +Y, the robot's forward axis is the field's Y and its left axis the field's -X.
     assert facing_left.local_std_devs() == pytest.approx([0.1, 0.2, 0.05])
+
+
+def test_planar_pose_keeps_a_read_only_copy_of_its_covariance() -> None:
+    covariance = np.diag([0.04, 0.01, 0.0025])
+    pose = Pose2dWithCovariance(1.0, 2.0, 0.5, covariance)
+    covariance[0, 0] = 9.0
+    assert pose.covariance[0, 0] == 0.04
+    with pytest.raises(ValueError, match="read-only"):
+        pose.covariance[0, 0] = 1.0
+    for copied in (copy.deepcopy(pose), pickle.loads(pickle.dumps(pose))):
+        assert (copied.x, copied.y, copied.yaw) == (1.0, 2.0, 0.5)
+        np.testing.assert_array_equal(copied.covariance, pose.covariance)
+        assert not copied.covariance.flags.writeable
+
+
+@pytest.mark.parametrize(
+    ("values", "match"),
+    [
+        ((math.nan, 0.0, 0.0, np.eye(3)), "x must be"),
+        ((0.0, math.inf, 0.0, np.eye(3)), "y must be"),
+        ((0.0, 0.0, True, np.eye(3)), "yaw must be"),
+        ((0.0, 0.0, 0.0, np.eye(6)), "3x3"),
+        ((0.0, 0.0, 0.0, np.full((3, 3), math.nan)), "3x3"),
+    ],
+)
+def test_planar_pose_rejects_invalid_values(values: tuple, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        Pose2dWithCovariance(*values)
 
 
 def test_processor_attaches_covariances_and_validates_noise() -> None:

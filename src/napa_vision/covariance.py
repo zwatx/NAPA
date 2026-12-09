@@ -14,6 +14,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from numbers import Real
 from typing import NamedTuple
 
 import numpy as np
@@ -175,6 +176,20 @@ class Pose2dWithCovariance:
     y: float
     yaw: float
     covariance: np.ndarray
+
+    def __post_init__(self) -> None:
+        for value, name in ((self.x, "x"), (self.y, "y"), (self.yaw, "yaw")):
+            if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value):
+                raise ValueError(f"{name} must be a finite number")
+        covariance = np.array(self.covariance, dtype=np.float64)
+        if covariance.shape != (3, 3) or not np.all(np.isfinite(covariance)):
+            raise ValueError("covariance must be a finite 3x3 array")
+        covariance.setflags(write=False)
+        object.__setattr__(self, "covariance", covariance)
+
+    def __reduce__(self) -> tuple:
+        # Rebuild through the constructor, so copies and unpickled poses keep a read-only covariance.
+        return Pose2dWithCovariance, (self.x, self.y, self.yaw, np.array(self.covariance))
 
     def std_devs(self) -> np.ndarray:
         """Standard deviations of ``(x, y, yaw)``, with x and y along the parent frame's axes."""

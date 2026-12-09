@@ -16,9 +16,9 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any
 
-import cv2
 import numpy as np
 
+from . import _import_cv2
 from .napa_detector import NapaDetector
 from .types import FiducialDetector
 
@@ -214,6 +214,7 @@ def _run_replay_benchmark(
     *,
     corpus_sha256: str | None,
 ) -> dict[str, Any]:
+    cv2 = _import_cv2()
     for _ in range(options.warmup_passes):
         for frame in manifest.frames:
             detector.detect(_decode_image(frame))
@@ -404,6 +405,7 @@ def _verify_corpus(manifest: CorpusManifest) -> str:
 
 
 def _decode_image(frame: CorpusFrame) -> np.ndarray:
+    cv2 = _import_cv2()
     image = cv2.imread(str(frame.path), cv2.IMREAD_COLOR)
     if image is None:
         raise CorpusManifestError(f"Could not decode corpus frame {frame.relative_path}")
@@ -450,8 +452,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-verify-integrity", action="store_true", help="Skip file hashing and declared SHA checks")
     parser.add_argument("--output", help="Atomically write the JSON summary to this path")
     parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON instead of compact output")
-    parser.add_argument("--min-recall", type=_ratio, help="Fail when measured recall is below this 0–1 value")
-    parser.add_argument("--min-precision", type=_ratio, help="Fail when measured precision is below this 0–1 value")
+    parser.add_argument("--min-recall", type=_ratio, help="Fail when measured recall is below this 0-1 value")
+    parser.add_argument("--min-precision", type=_ratio, help="Fail when measured precision is below this 0-1 value")
     parser.add_argument(
         "--max-p95-total-ms",
         type=_positive_float,

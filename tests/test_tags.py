@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import zlib
 
 import cv2
@@ -68,6 +69,12 @@ def test_svg_prints_the_black_square_at_the_requested_size() -> None:
         tag_svg(7, size_mm=0)
 
 
+@pytest.mark.parametrize("size_mm", [0.0, math.nan, math.inf, True, np.bool_(True), "80"])
+def test_svg_rejects_an_invalid_size(size_mm: float) -> None:
+    with pytest.raises(ValueError, match="size_mm"):
+        tag_svg(0, size_mm=size_mm)
+
+
 def test_png_round_trips() -> None:
     image = tag_image(12, cell_px=4)
     data = png_bytes(image)
@@ -90,6 +97,28 @@ def test_tag_command_writes_files(tmp_path) -> None:
     assert tag_main(["587", "--output", str(tmp_path)]) == 2
     with pytest.raises(SystemExit):
         tag_main(["5-2"])
+
+
+@pytest.mark.parametrize("arguments", [["0", "--family", "bogus"], ["0", "1", "600"], ["0", "--quiet-zone", "-1"]])
+def test_tag_command_writes_nothing_when_any_tag_is_invalid(tmp_path, arguments: list[str]) -> None:
+    output = tmp_path / "tags"
+    assert tag_main([*arguments, "--output", str(output)]) == 2
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("size", ["nan", "inf"])
+def test_tag_command_rejects_a_non_finite_size(tmp_path, size: str) -> None:
+    with pytest.raises(SystemExit):
+        tag_main(["0", "--size-mm", size, "--output", str(tmp_path)])
+
+
+def test_tag_command_reports_a_missing_native_core(tmp_path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    def missing(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("the Napa core is not available")
+
+    monkeypatch.setattr("napa_vision.tags.family_layout", missing)
+    assert tag_main(["0", "--output", str(tmp_path)]) == 2
+    assert "napa-tag: error: the Napa core is not available" in capsys.readouterr().err
 
 
 def test_a_printed_tag_in_the_field_yields_the_field_layout_corners() -> None:

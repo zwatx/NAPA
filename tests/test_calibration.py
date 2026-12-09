@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 
@@ -64,6 +65,34 @@ def test_calibration_rejects_invalid_intrinsics() -> None:
         )
 
 
+def _calibration(**overrides: object) -> CameraCalibration:
+    fields: dict[str, object] = {
+        "camera_matrix": np.array([[900.0, 0.0, 640.0], [0.0, 900.0, 360.0], [0.0, 0.0, 1.0]]),
+        "distortion_coefficients": np.zeros(5),
+        "image_size": (1280, 720),
+        "provenance": ArtifactProvenance(ProvenanceKind.EXAMPLE, "validation test"),
+    }
+    return CameraCalibration(**{**fields, **overrides})
+
+
+def test_calibration_requires_an_exact_pinhole_bottom_row() -> None:
+    matrix = np.array([[900.0, 0.0, 640.0], [0.0, 900.0, 360.0], [0.0, 0.0, 1.000009]])
+    with pytest.raises(CalibrationError, match="canonical pinhole"):
+        _calibration(camera_matrix=matrix)
+
+
+def test_calibration_stores_a_listed_image_size_as_a_tuple() -> None:
+    calibration = _calibration(image_size=[1280, 720])
+    assert calibration.image_size == (1280, 720)
+    calibration.validate_for_image_size(1280, 720)
+
+
+@pytest.mark.parametrize("image_size", [1280, (1280, 720, 3), "1280x720"])
+def test_calibration_rejects_an_image_size_without_two_values(image_size: object) -> None:
+    with pytest.raises(CalibrationError, match="image_size"):
+        _calibration(image_size=image_size)
+
+
 def test_production_gate_requires_measured_calibration() -> None:
     calibration = CameraCalibration(
         camera_matrix=np.array([[900.0, 0.0, 640.0], [0.0, 900.0, 360.0], [0.0, 0.0, 1.0]]),
@@ -75,3 +104,11 @@ def test_production_gate_requires_measured_calibration() -> None:
     )
     with pytest.raises(CalibrationError, match="measured"):
         calibration.require_production()
+
+
+@pytest.mark.parametrize("provenance", ["measured", {"kind": "guessed"}, {"kind": "measured", "source": " "}])
+def test_loading_reports_bad_provenance_as_a_calibration_error(tmp_path: Path, provenance: object) -> None:
+    path = tmp_path / "calibration.json"
+    path.write_text(json.dumps({"camera_matrix": np.eye(3).tolist(), "provenance": provenance}), encoding="utf-8")
+    with pytest.raises(CalibrationError, match="provenance"):
+        load_calibration_data(path)

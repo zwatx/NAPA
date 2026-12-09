@@ -29,7 +29,7 @@ def main() -> None:
     if image is None:
         parser.error(f"could not read image: {args.image}")
 
-    detector = NapaDetector(family=args.family, min_tag_px=args.min_tag_px)
+    detector = NapaDetector(family=args.family, min_tag_px=args.min_tag_px, camera=calibration)
     try:
         processor = VisionProcessor(detector=detector, calibration=calibration, tag_size_m=args.tag_size_m)
         # A photo has no capture time, so 0.0 stands in. On a robot, pass each frame's exposure timestamp.

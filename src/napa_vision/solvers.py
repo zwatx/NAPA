@@ -7,9 +7,9 @@ from functools import partial
 from numbers import Real
 from typing import Protocol
 
-import cv2
 import numpy as np
 
+from . import _import_cv2
 from .calibration import undistorted_corner_angles
 from .covariance import (
     DEFAULT_CORNER_NOISE_PX,
@@ -29,6 +29,7 @@ from .covariance import (
 )
 from .geometry import (
     WPILIB_TO_OPENCV_ROTATION,
+    _check_tag_size,
     invert_transform,
     opencv_pose_to_wpilib_transform,
     opencv_translation_to_wpilib,
@@ -232,6 +233,7 @@ def _solution_error(
     tvec: np.ndarray,
     camera: CameraGeometry,
 ) -> float:
+    cv2 = _import_cv2()
     if errors is not None and index < len(errors):
         value = float(np.asarray(errors[index]).reshape(-1)[0])
         if np.isfinite(value):
@@ -294,9 +296,9 @@ class SingleTagPoseSolver:
         Covariances are deferred: the first one read computes every tag's in one batch.
         """
 
+        object_points = tag_object_points(tag_size_m)
         if not observations:
             return []
-        object_points = tag_object_points(tag_size_m)
         solved = [self._ippe_solutions(observation, camera, object_points) for observation in observations]
         covariances = _SingleTagCovariances(
             [[(np.array(rvec), np.array(tvec)) for rvec, tvec, _ in solutions] for solutions in solved],
@@ -334,6 +336,7 @@ class SingleTagPoseSolver:
     ) -> list[tuple[np.ndarray, np.ndarray, float]]:
         """Up to two valid IPPE solutions, best first; empty when the tag can't be solved."""
 
+        cv2 = _import_cv2()
         corners = np.asarray(observation.corners, dtype=np.float64)
         if corners.shape != (4, 2) or not np.all(np.isfinite(corners)):
             return []
@@ -374,12 +377,22 @@ class CameraPoseSolver:
         ransac_iterations: int = 100,
         corner_noise_px: float = DEFAULT_CORNER_NOISE_PX,
     ) -> None:
-        if not np.isfinite(max_reprojection_error_px) or max_reprojection_error_px <= 0.0:
+        if (
+            isinstance(max_reprojection_error_px, bool)
+            or not isinstance(max_reprojection_error_px, Real)
+            or not np.isfinite(max_reprojection_error_px)
+            or max_reprojection_error_px <= 0.0
+        ):
             raise ValueError("max_reprojection_error_px must be finite and greater than zero")
         tag_limit = (
             max_reprojection_error_px if max_tag_reprojection_error_px is None else max_tag_reprojection_error_px
         )
-        if not np.isfinite(tag_limit) or tag_limit <= 0.0:
+        if (
+            isinstance(tag_limit, bool)
+            or not isinstance(tag_limit, Real)
+            or not np.isfinite(tag_limit)
+            or tag_limit <= 0.0
+        ):
             raise ValueError("max_tag_reprojection_error_px must be finite and greater than zero")
         if (
             isinstance(max_outlier_iterations, bool)
@@ -406,6 +419,7 @@ class CameraPoseSolver:
         tag_size_m: float,
         tag_layout: dict[int, np.ndarray],
     ) -> CameraPoseObservation | None:
+        _check_tag_size(tag_size_m)
         diagnostics = PoseSolveDiagnostics(attempted_tag_ids=[observation.tag_id for observation in observations])
         self.last_diagnostics = diagnostics
         known: list[FiducialImageObservation] = []
@@ -517,6 +531,7 @@ class CameraPoseSolver:
         points.
         """
 
+        cv2 = _import_cv2()
         centroid = object_points.mean(axis=0)
         _, singular_values, plane = np.linalg.svd(object_points - centroid, full_matrices=False)
         if singular_values[2] > 0.25 * singular_values[0]:
@@ -542,7 +557,7 @@ class CameraPoseSolver:
                 continue
             if not CameraPoseSolver._points_in_front(object_points, candidate_rvec, candidate_tvec):
                 continue
-            relative = cv2.Rodrigues(candidate_rvec)[0] @ rotation.T
+            relative = candidate_rotation @ rotation.T
             angle = float(np.arccos(np.clip((np.trace(relative) - 1.0) / 2.0, -1.0, 1.0)))
             if best is None or angle > best[0]:
                 best = (angle, candidate_rvec, candidate_tvec)
@@ -578,6 +593,7 @@ class CameraPoseSolver:
 
     @staticmethod
     def _points_in_front(object_points: np.ndarray, rvec: np.ndarray, tvec: np.ndarray) -> bool:
+        cv2 = _import_cv2()
         rotation, _ = cv2.Rodrigues(rvec)
         camera_points = (rotation @ object_points.T).T + np.asarray(tvec).reshape(1, 3)
         return bool(np.all(camera_points[:, 2] > 0.0))
@@ -591,6 +607,7 @@ class CameraPoseSolver:
         tvec: np.ndarray,
         camera: CameraGeometry,
     ) -> tuple[dict[int, float], float]:
+        cv2 = _import_cv2()
         projected, _ = cv2.projectPoints(
             object_points,
             rvec,
@@ -613,14 +630,14 @@ class CameraPoseSolver:
         image_points: np.ndarray,
         camera: CameraGeometry,
     ) -> tuple[np.ndarray, np.ndarray] | None:
-        flags = cv2.SOLVEPNP_SQPNP if hasattr(cv2, "SOLVEPNP_SQPNP") else cv2.SOLVEPNP_ITERATIVE
+        cv2 = _import_cv2()
         try:
             ok, rvecs, tvecs, errors = cv2.solvePnPGeneric(
                 object_points,
                 image_points,
                 camera.calibration_matrix,
                 camera.distortion_coefficients,
-                flags=flags,
+                flags=cv2.SOLVEPNP_SQPNP,
             )
         except cv2.error:
             return None
@@ -653,6 +670,7 @@ class CameraPoseSolver:
         image_points: np.ndarray,
         camera: CameraGeometry,
     ) -> tuple[np.ndarray, np.ndarray] | None:
+        cv2 = _import_cv2()
         if len(observations) < 3:
             return None
         try:
@@ -694,9 +712,6 @@ class CameraPoseSolver:
         while len(active) >= 2:
             diagnostics.iterations += 1
             object_points, image_points = self._multi_points(active, tag_size_m, tag_layout)
-            if not np.all(np.isfinite(image_points)):
-                diagnostics.rejection_reason = "one or more tag corners are non-finite"
-                return None
 
             candidate = self._generic_candidate(object_points, image_points, camera)
             used_ransac_candidate = False

@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from conftest import example_profile, project_field_tag
 
-from napa_vision import CameraPoseSolver, NapaDetector, SingleTagPoseSolver, TagAngleSolver
+from napa_vision import CameraPoseSolver, NapaDetector, SingleTagPoseSolver, TagAngleSolver, geometry
 from napa_vision.calibration import undistorted_corner_angles
 from napa_vision.geometry import (
     opencv_translation_to_wpilib,
@@ -37,6 +37,15 @@ def test_transform_points_matches_homogeneous_coordinates(count: int) -> None:
     np.testing.assert_array_equal(points, before)
     assert not np.shares_memory(transformed, points)
     assert not np.shares_memory(transformed, transform)
+
+
+@pytest.mark.parametrize(
+    "constant",
+    [geometry.WPILIB_TO_OPENCV_ROTATION, geometry.OPENCV_TO_WPILIB_ROTATION, geometry.OPENCV_TO_WPILIB_BASIS],
+)
+def test_basis_constants_are_read_only(constant: np.ndarray) -> None:
+    with pytest.raises(ValueError, match="read-only"):
+        constant[0, 0] = 1.0
 
 
 def test_single_tag_pose_returns_ippe_solutions_and_distance() -> None:
@@ -258,6 +267,40 @@ def test_single_tag_solver_rejects_invalid_error_limits(limit: float) -> None:
 def test_single_tag_solver_allows_an_unlimited_seed_search() -> None:
     # Stereo seeds both planar alternatives before applying its joint acceptance gate.
     assert SingleTagPoseSolver(max_reprojection_error_px=math.inf).max_reprojection_error_px == math.inf
+
+
+@pytest.mark.parametrize("name", ["max_reprojection_error_px", "max_tag_reprojection_error_px"])
+@pytest.mark.parametrize("limit", [True, np.bool_(True), "5"])
+def test_camera_pose_solver_rejects_a_non_numeric_error_limit(name: str, limit: object) -> None:
+    with pytest.raises(ValueError, match=name):
+        CameraPoseSolver(**{name: limit})
+
+
+@pytest.mark.parametrize("size", [0.0, -0.1651, math.nan, math.inf, True])
+def test_pose_solvers_reject_an_invalid_tag_size(size: float) -> None:
+    profile = example_profile()
+    corners = project_field_tag(
+        transform_matrix([0.0, 0.0, 1.0], [0.0, 0.0, 0.0]),
+        transform_matrix([2.0, 0.0, 1.0], [0.0, 0.0, math.pi]),
+        profile.tag_size_m,
+        profile.camera.calibration_matrix,
+        profile.camera.distortion_coefficients,
+    )
+    observation = FiducialImageObservation(1, corners)
+    with pytest.raises(ValueError, match="tag_size_m"):
+        SingleTagPoseSolver().solve(observation, profile.camera, size)
+    with pytest.raises(ValueError, match="tag_size_m"):
+        CameraPoseSolver().solve([observation], [], profile.camera, size, {})
+    with pytest.raises(ValueError, match="tag_size_m"):
+        SingleTagPoseSolver().solve_many([], profile.camera, size)
+    with pytest.raises(ValueError, match="tag_size_m"):
+        tag_object_points(size)
+
+
+def test_tag_object_points_checks_true_after_one_is_cached() -> None:
+    tag_object_points(1.0)  # True == 1.0, so an untyped cache would answer True from this entry
+    with pytest.raises(ValueError, match="tag_size_m"):
+        tag_object_points(True)
 
 
 @pytest.mark.parametrize("name", ["max_outlier_iterations", "ransac_iterations"])

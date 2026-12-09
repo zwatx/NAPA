@@ -146,6 +146,7 @@ class RollingShutterEstimate:
 _SHUTTER_LIMIT_S = 0.05
 _SHUTTER_GRID = np.linspace(-_SHUTTER_LIMIT_S, _SHUTTER_LIMIT_S, 41)
 _SHUTTER_MIN_RATE = 0.3  # radians per second across the read axis, below which a tag's shear says little
+_SHUTTER_REFERENCE_READOUT_S = 0.015  # the readout the shear floor is measured at
 _SHUTTER_MIN_SHEAR_PX = 0.3  # shear across a tag at a 15 ms readout: less is lost in the fit's residual on real footage
 _SHUTTER_MIN_TAG_PX = 60.0  # mean side: smaller tags read 10 to 20% off with a narrow range in simulation
 _SHUTTER_GLOBAL_S = 0.0025  # a shorter readout can't be told from a global shutter, and hardly matters
@@ -211,7 +212,6 @@ def estimate_rolling_shutter(
     tracker = _ShutterCorrector(RollingShutter(1.0, max_frame_gap_s=max_frame_gap_s), per_corner=layout is None)
     matrix, distortion = calibration.camera_matrix, calibration.distortion_coefficients
     points = tag_object_points(tag_size_m)
-    focal = float(matrix[0, 0])
     width, height = calibration.image_size
     moving: dict[int, list[tuple]] = {0: [], 1: []}
     for timestamp, image in frames:
@@ -233,7 +233,8 @@ def estimate_rolling_shutter(
                 continue
             for axis, across in ((1, 0), (0, 1)):
                 rate = float(np.mean(np.abs(speeds[:, across])))
-                if rate >= _SHUTTER_MIN_RATE * focal and rate * spread[axis] * 0.015 >= _SHUTTER_MIN_SHEAR_PX:
+                shear = rate * spread[axis] * _SHUTTER_REFERENCE_READOUT_S
+                if rate >= _SHUTTER_MIN_RATE * matrix[across, across] and shear >= _SHUTTER_MIN_SHEAR_PX:
                     moving[axis].append((timestamp, tags, speeds, world))
             continue
         for observation, velocity in zip(observations, velocities, strict=True):
@@ -246,8 +247,8 @@ def estimate_rolling_shutter(
             # Motion along a read axis only stretches the tag, which a tilt can imitate; motion across it shears.
             for axis, across in ((1, 0), (0, 1)):
                 lines = height if axis == 1 else width
-                shear = abs(speed[across]) * float(np.ptp(corners[:, axis])) / lines * 0.015
-                if abs(speed[across]) >= _SHUTTER_MIN_RATE * focal and shear >= _SHUTTER_MIN_SHEAR_PX:
+                shear = abs(speed[across]) * float(np.ptp(corners[:, axis])) / lines * _SHUTTER_REFERENCE_READOUT_S
+                if abs(speed[across]) >= _SHUTTER_MIN_RATE * matrix[across, across] and shear >= _SHUTTER_MIN_SHEAR_PX:
                     moving[axis].append((timestamp, corners, velocity))
 
     def residual(corners: np.ndarray) -> float:

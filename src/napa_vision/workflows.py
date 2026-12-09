@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -16,8 +17,8 @@ def _positive_int(value: str) -> int:
 
 def _positive_float(value: str) -> float:
     parsed = float(value)
-    if parsed <= 0:
-        raise argparse.ArgumentTypeError("must be greater than zero")
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise argparse.ArgumentTypeError("must be finite and greater than zero")
     return parsed
 
 
@@ -52,7 +53,7 @@ def calibration_main(argv: Sequence[str] | None = None) -> int:
             minimum_views=args.minimum_views,
         )
         save_calibration_data(args.output, calibration)
-    except (CalibrationError, OSError, ValueError) as exc:
+    except (CalibrationError, OSError, RuntimeError, ValueError) as exc:
         print(f"napa-calibrate: error: {exc}", file=sys.stderr)
         return 2
     summary = {
@@ -85,7 +86,7 @@ def _tag_ids(value: str) -> list[int]:
 
 def tag_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Write tag36h11 tags to print, as SVG (exact printed size) or PNG files",
+        description="Write AprilTags to print, as SVG (exact printed size) or PNG files",
         epilog="Example: napa-tag 0-7 --size-mm 165.1 --output tags/",
     )
     parser.add_argument("ids", type=_tag_ids, nargs="+", help="Tag IDs or ranges, e.g. 3 or 0-9 or 1,4,7-8")
@@ -93,10 +94,13 @@ def tag_parser() -> argparse.ArgumentParser:
     parser.add_argument("--family", default="tag36h11", help="Tag family (default: tag36h11, the FRC family)")
     parser.add_argument("--format", choices=("svg", "png"), default="svg", help="File format (default: svg)")
     parser.add_argument(
-        "--size-mm", type=_positive_float, default=165.1, help="SVG: printed black-square side (default: 165.1, FRC)"
+        "--size-mm",
+        type=_positive_float,
+        default=165.1,
+        help="SVG: printed tag-size square side in mm (default: 165.1, FRC)",
     )
     parser.add_argument("--cell-px", type=_positive_int, default=40, help="PNG: pixels per cell (default: 40)")
-    parser.add_argument("--quiet-zone", type=int, default=1, help="White cells around the black square (default: 1)")
+    parser.add_argument("--quiet-zone", type=int, default=1, help="White cells around the printed tag (default: 1)")
     parser.add_argument("--no-label", action="store_true", help="SVG: leave out the ID caption")
     return parser
 
@@ -108,26 +112,30 @@ def tag_main(argv: Sequence[str] | None = None) -> int:
     output = Path(args.output).expanduser()
     written = []
     try:
-        output.mkdir(parents=True, exist_ok=True)
+        # Draw every tag before touching the disk, so an invalid ID or option leaves nothing behind.
         digits = len(str(family_layout(args.family).ncodes - 1))
+        files: dict[Path, str | bytes] = {}
         for tag_id in dict.fromkeys(tag_id for group in args.ids for tag_id in group):
             path = output / f"{args.family}-{tag_id:0{digits}d}.{args.format}"
             if args.format == "svg":
-                path.write_text(
-                    tag_svg(
-                        tag_id,
-                        family=args.family,
-                        size_mm=args.size_mm,
-                        quiet_zone_cells=args.quiet_zone,
-                        label=not args.no_label,
-                    ),
-                    encoding="utf-8",
+                files[path] = tag_svg(
+                    tag_id,
+                    family=args.family,
+                    size_mm=args.size_mm,
+                    quiet_zone_cells=args.quiet_zone,
+                    label=not args.no_label,
                 )
             else:
                 image = tag_image(tag_id, family=args.family, cell_px=args.cell_px, quiet_zone_cells=args.quiet_zone)
-                path.write_bytes(png_bytes(image))
+                files[path] = png_bytes(image)
+        output.mkdir(parents=True, exist_ok=True)
+        for path, content in files.items():
+            if isinstance(content, str):
+                path.write_text(content, encoding="utf-8")
+            else:
+                path.write_bytes(content)
             written.append(str(path))
-    except (OSError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         print(f"napa-tag: error: {exc}", file=sys.stderr)
         return 2
     print(json.dumps({"written": written}, separators=(",", ":")))
