@@ -1972,8 +1972,8 @@ static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *
     }
 }
 
-/* Threshold two adjacent level rows against a single half-tile threshold row hthr (2 samples per hthr byte,
- * zero-padded by 32 bytes past (lw + 1) / 2), avoiding expanding hthr into trow and reading hthr once per pair. */
+/* dark_bits for two adjacent level rows against one half-tile threshold row hthr (2 samples per hthr byte,
+ * zero-padded by 32 bytes past (lw + 1) / 2), read once for both. */
 static void dark_bits_half_pair(const uint8_t *NAPA_RESTRICT r0, const uint8_t *NAPA_RESTRICT r1,
                                 const uint8_t *NAPA_RESTRICT hthr, int lw,
                                 uint64_t *NAPA_RESTRICT b0, uint64_t *NAPA_RESTRICT b1) {
@@ -2182,9 +2182,8 @@ static void pair_extrema(const uint8_t *a, const uint8_t *b, const uint8_t *c, c
     pair_extrema_tail(a, b, c, d, n, i / 2, lo, hi);
 }
 
-/* One tile row's two half rows and its tile extrema together: reads the four level rows once,
- * writes both half rows' 2x2 extrema (hlo0/hhi0 and hlo1/hhi1), and reduces them in registers to
- * the 4x4 tile extrema (tmin/tmax), avoiding a second pass over the half-row buffers. */
+/* One tile row's two half rows' 2x2 extrema (hlo0/hhi0 and hlo1/hhi1) and its 4x4 tile extrema (tmin/tmax) in one
+ * pass over its four level rows. */
 static void tile_and_half_row_minmax(const uint8_t *L, int lw, int lh, int ty,
                                      uint8_t *NAPA_RESTRICT hlo0, uint8_t *NAPA_RESTRICT hhi0,
                                      uint8_t *NAPA_RESTRICT hlo1, uint8_t *NAPA_RESTRICT hhi1,
@@ -2235,8 +2234,7 @@ static void tile_and_half_row_minmax(const uint8_t *L, int lw, int lh, int ty,
     }
 #elif defined(NAPA_SSE2)
     const __m128i low = _mm_set1_epi16(0x00ff);
-    /* Overlap the first two vectors when a row ends between full blocks.
-     * Both stores agree on the overlap; the scalar tail handles partial tiles. */
+    /* The first two blocks overlap as in pair_extrema's loop. */
     const int remainder = lw & 28;
     for (int next = remainder ? remainder : 32; i + 32 <= lw; i = next, next += 32) {
         __m128i lo0, hi0, lo1, hi1;
@@ -2265,8 +2263,7 @@ static void half_row_minmax(const uint8_t *L, int lw, int lh, int r,
     const uint8_t *a = L + (size_t)(2 * r) * lw, *b = 2 * r + 1 < lh ? a + lw : a;
     int i = 0;
 #ifdef NAPA_SSE2
-    /* Overlap the first two vectors when a row ends between full blocks.
-     * Both stores agree on the overlap; the scalar tail handles partial tiles. */
+    /* The first two blocks overlap as in pair_extrema's loop. */
     const int remainder = lw & 30;
     for (int next = remainder ? remainder : 32; i + 32 <= lw; i = next, next += 32) {
         __m128i l, h;
@@ -2451,8 +2448,7 @@ static void tile_row_minmax(const uint8_t *L, size_t lstride, int lw, int lh, in
     const uint8_t *row[TILE];
     for (int k = 0; k < TILE; k++) row[k] = L + (size_t)(y0 + (y0 + k < y1 ? k : 0)) * lstride;
     const __m128i low = _mm_set1_epi32(0xff);
-    /* Overlap the first two vectors when a row ends between full blocks.
-     * Both stores agree on the overlap; the scalar tail handles partial tiles. */
+    /* The first two blocks overlap as in pair_extrema's loop. */
     const int remainder = lw & 60;
     for (int next = remainder ? remainder : 64; x + 64 <= lw; x = next, next += 64) {
         __m128i lo[4], hi[4];
@@ -2754,9 +2750,8 @@ static void half_column_extrema(const uint8_t *NAPA_RESTRICT lu, const uint8_t *
 }
 #endif
 
-/* Fused 3x3 tile thresholds for one tile row (ordinary non-shadow mode), reading the three tile extrema
- * rows directly with register-shifted horizontal neighbours (no nlo/nhi scratch round-trip). Writes
- * tt[0..tw-1] and returns (any != 0) | ((high_floor != 0) << 1). */
+/* 3x3 tile thresholds for one tile row (ordinary, not shadow) straight from the three tile extrema rows. Writes
+ * tt[0..tw-1]; returns bit 0 if any is nonzero, bit 1 if any floor is above rfloor. */
 static NAPA_NOINLINE unsigned tile_row_threshold_plain(const uint8_t *NAPA_RESTRICT lo_u,
                                                        const uint8_t *NAPA_RESTRICT lo_m,
                                                        const uint8_t *NAPA_RESTRICT lo_d,
@@ -2924,9 +2919,8 @@ static inline uint8_t half_threshold(uint8_t lo, uint8_t hi, uint8_t tile, uint8
     return cap < tile ? cap : tile;
 }
 
-/* Fused 3x3 half-tile threshold caps for both half rows of a tile row (when has_two != 0), reading
- * the four half-row extrema rows directly without a min3_max3 scratch buffer, sharing the two middle
- * rows' extrema and tt/fl loads across both outputs, and zero-padding 32 bytes past hw2. */
+/* 3x3 half-tile threshold caps for a tile row's half rows (the second only with has_two), sharing the two middle
+ * half rows' extrema and the tile thresholds and floors between them. Zero-pads 32 bytes past hw2. */
 static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, const uint8_t *NAPA_RESTRICT lm0,
                                               const uint8_t *NAPA_RESTRICT lm1, const uint8_t *NAPA_RESTRICT ld,
                                               const uint8_t *NAPA_RESTRICT hu, const uint8_t *NAPA_RESTRICT hm0,
@@ -3211,11 +3205,11 @@ static NAPA_FORCE_INLINE void boundary_windows(const label_context *ctx, int lw,
 }
 
 /* One pass over a pair's words (has_bottom: whether row y + 1 is in it): emit its union's edge positions as
- * index_edges; at each run's end + 1, whether the run holds top-row (ft) or bottom-row (fb) samples (a
- * row's dark bits lie inside the union's runs, so adding them to the union carries out of exactly the
- * runs holding one); and, given the row above (up), the boundary windows, as boundary_windows. Returns
- * the number of edges, or -1 when the pair's rows meet only diagonally somewhere single-row labelling keeps apart: the pair then
- * keeps single rows, and the windows are incomplete. */
+ * index_edges; at each run's end + 1, whether the run holds top-row (ft) or bottom-row (fb) samples (a row's dark
+ * bits lie inside the union's runs, so adding them to the union carries out of exactly the runs holding one); and,
+ * given the row above (up), the boundary windows, as boundary_windows. Returns the number of edges, or -1 when the
+ * rows meet only diagonally somewhere single-row labelling keeps apart: the pair then keeps single rows, and the
+ * windows are incomplete. */
 static NAPA_FORCE_INLINE int index_pair(const label_context *ctx, int lw, int lh, int factor, const uint64_t *up,
                                         const uint64_t *top, const uint64_t *bot, int has_bottom, int words, int y,
                                         uint16_t *edges, uint64_t *ft, uint64_t *fb,
@@ -3278,9 +3272,8 @@ static NAPA_FORCE_INLINE int index_pair(const label_context *ctx, int lw, int lh
     return count;
 }
 
-/* Both rows arrive left to right. Keep a cursor on the first older run
- * that can reach the new one. Its saved representative remains in the same
- * component even if another run has since linked it to an earlier root. */
+/* Both rows arrive left to right. Keep a cursor on the first older run that can reach the new one. Its saved
+ * representative remains in the same component even if another run has since linked it to an earlier root. */
 static NAPA_FORCE_INLINE int join_above(const label_context *ctx, int c, int parent, const row_link **cursor,
                                          const uint64_t *junction) {
     const int x0 = ctx->runs[c].x0, x1 = ctx->runs[c].x1;
@@ -3325,12 +3318,11 @@ static NAPA_FORCE_INLINE int label_single_rows(const label_context *ctx, int lw,
     return n;
 }
 
-/* Label row pair y (has_bottom: whether row y + 1 is in it), whose dark bits are in ctx->level_bits, against
- * the pair above's touchable runs (prank is NULL when the rows are not adjacent). Runs are stored in
- * single-row labelling's order (see above): top-row runs first, then the rest. This pair's touchable runs go to
- * rank, left to right, and their
- * end sentinel follows the final run. The scratch rows hold the union's run flags and the fallback
- * single-row edges. ctx->scratch->row_bits holds the boundary windows. The POPCNT kernels use label_row_pair_x86. */
+/* Label row pair y (has_bottom: whether row y + 1 is in it), whose dark bits are in ctx->level_bits, against the pair
+ * above's touchable runs (prank is NULL when the rows are not adjacent). Runs are stored in single-row labelling's order
+ * (see above): top-row runs first, then the rest. This pair's touchable runs go to rank, left to right, then an end
+ * sentinel. The scratch rows hold the union's run flags and the fallback single-row edges; ctx->scratch->row_bits
+ * holds the boundary windows. The POPCNT kernels use label_row_pair_x86 instead. */
 static NAPA_FORCE_INLINE int label_row_pair(const label_context *ctx, int lw, int lh, int factor, int y, int has_bottom, int n,
                                             const row_link *prank, row_link *rank, uint64_t *mask, int32_t *prefix, uint64_t *scratch[3],
                                             int32_t *tprefix) {
@@ -3344,9 +3336,8 @@ static NAPA_FORCE_INLINE int label_row_pair(const label_context *ctx, int lw, in
     int top_runs;
     int ne = index_pair(ctx, lw, lh, factor, up, top, bot, has_bottom, words, y, edge, ft, fb, junction, &top_runs, 0);
     if (ne >= 0) {
-        /* Top-bearing runs precede bottom-only runs in raster order. The
-         * carry at each union run's end already counted the top-bearing runs,
-         * so both groups can go straight to their final slots. */
+        /* Top-bearing runs precede bottom-only runs in raster order. The carry at each union run's end already counted
+         * the top-bearing runs, so both groups can go straight to their final slots. */
         int bottom_slot = n + top_runs;
         if (ne & 1) edge[ne++] = (uint16_t)lw;
         for (int k = 0; k < ne; k += 2) {
@@ -3872,9 +3863,9 @@ static NAPA_NOINLINE int rescue_calm_tiles(const uint8_t *L, int lw, int lh, int
     return rescued;
 }
 
-/* A 2x2 mixed difference cancels a constant, a ramp or an axis-aligned edge. Its
- * expected magnitude for independent Gaussian noise is sqrt(8/pi) times sigma.
- * The baseline admits about seven levels of noise on the print, the ceiling about 23. */
+/* A 2x2 mixed difference cancels a constant, a ramp or an axis-aligned edge. Its expected magnitude for independent
+ * Gaussian noise is sqrt(8/pi) times sigma. The baseline admits about seven levels of noise on the print, the ceiling
+ * about 23. */
 enum { QUIET_BASE_BUDGET = 11, QUIET_MAX_BUDGET = 36 };
 /* A quiet patch's evidence. The tile threshold (24 px window) tolerates a moderately noisy patch; the half-tile one
  * (12 px) needs a quieter patch so it doesn't shrink a faint border. */
@@ -3933,8 +3924,8 @@ static uint8_t quiet_patch(unsigned first, unsigned total, unsigned strip_limit,
 
 static NAPA_NOINLINE int native_quiet_row(const image_view *src, int ty, int tw, uint8_t *quiet, unsigned budget) {
     const unsigned strip_limit = quiet_strip_limit(budget), patch_limit = 16 * budget;
-    /* The half-width neighbourhood covers a quarter of the area. Give it a
-     * quarter of the extra noise allowance, leaving the baseline budget intact. */
+    /* The half-width neighbourhood covers a quarter of the area: a quarter of the extra noise allowance, on top of the
+     * baseline budget. */
     const unsigned half_budget = QUIET_BASE_BUDGET + (budget - QUIET_BASE_BUDGET) / 4;
     const int y = 8 * ty, whole = src->w / 8;
     memset(quiet, 0, (size_t)tw);
@@ -4412,8 +4403,7 @@ static void invert_bytes(uint8_t *p, size_t n);
 enum { RAKE_CHUNK = 32 }; /* rows the raker marks done at a time */
 enum { RAKE_PREFETCH_BYTES = 6 * 64 }; /* at most six cache lines of the row after next are prefetched */
 
-/* Rows [y0, y1) of the level that contrast_floors_raked left (all but every 8th), raked and inverted as it would
- * have. */
+/* Rows [y0, y1) that contrast_floors_raked left (all but every 8th), raked and inverted as it would have. */
 static void rake_rows(napa_detector *det, int lw, int y0, int y1) {
     for (int y = y0; y < y1; y++) {
         if (!(y & 7)) continue;
@@ -4615,9 +4605,8 @@ static NAPA_PROFILE_INLINE void profile_fixed(const uint8_t *img, int stride, in
         _mm_storeu_si128((__m128i *)(prof + g), v);
     }
 #elif defined(NAPA_NEON64_LE)
-    /* The scalar formula four samples at a time, all in exact integer arithmetic. Byte pairs move
-     * to the NEON registers as two packed words (little-endian: low byte left) instead of through
-     * memory, and positions are running sums, as in the SSE2 path above. */
+    /* The scalar formula four samples at a time, in exact integer arithmetic. Byte pairs move to the NEON registers as
+     * two packed words (little-endian: low byte left), and positions are running sums, as in the SSE2 path above. */
     static const int32_t lanes[4] = {0, 1, 2, 3};
     const int32x4_t frac = vdupq_n_s32(4095);
     int32x4_t px = vaddq_s32(vdupq_n_s32(fxp), vmulq_s32(vdupq_n_s32(ixp), vld1q_s32(lanes)));
@@ -4739,19 +4728,17 @@ static NAPA_NOINLINE int frame_side(const image_view *im, vec2 a, vec2 b, double
     return 1;
 }
 
-/* The native pixels that a compact rim selects on the sensor: the pixel of
- * each expected transition, the samples along both pairs of sides, the box
- * around the print and the order in which the quad reads its cells. Quads
- * that select the same pixels measure the same rim and the same cells. */
+/* The native pixels that a compact rim selects on the sensor: the pixel of each expected transition, the samples along
+ * both pairs of sides, the box around the print and the order in which the quad reads its cells. Quads that select the
+ * same pixels measure the same rim and the same cells. */
 typedef struct {
     const uint8_t *pixels;
     int width, height, stride, order, min_contrast, sharpening;
     int centre[4], first[2], last[2], box[4];
 } compact_frame;
 
-/* One measurement of that rim: its four transitions, the ink and paper
- * levels, and the payload cells relative to the decision threshold before
- * and after the shared-mixture refinement, in the quad's reading order. */
+/* One measurement of that rim: its four transitions, the ink and paper levels, and the payload cells relative to the
+ * decision threshold before and after the shared-mixture refinement, in the quad's reading order. */
 typedef struct {
     compact_frame frame;
     double edge[4], upper_midpoint;
@@ -4841,12 +4828,10 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
     return 1;
 }
 
-/* When the window ends between the first and second cells, the falling edge
- * beyond a white payload cell is only partially observed. Profiles on that
- * edge and on the confirmed rim can put the TLS line between them with neither
- * edge represented: on a compact side (six profiles) with equal support, or
- * with the rim in the majority when the payload profiles tilt the line enough
- * for its outlier pass to reject a rim profile and keep a payload one. */
+/* When the window ends between the first and second cells, the falling edge beyond a white payload cell is only
+ * partially observed. Profiles on that edge and on the confirmed rim can put the TLS line between them with neither
+ * edge represented: on a compact side (six profiles) with equal support, or with the rim in the majority when the
+ * payload profiles tilt the line enough for its outlier pass to reject a rim profile and keep a payload one. */
 static NAPA_NOINLINE int fit_unresolved_side(double px[], double py[], double wt[], int good, double reach,
                                              vec2 a, vec2 b, double nx, double ny, double cell,
                                              double *lx, double *ly, double *dx, double *dy) {
@@ -4869,13 +4854,11 @@ static NAPA_NOINLINE int fit_unresolved_side(double px[], double py[], double wt
     const double da = ((*lx - a.x) * -(*dy) + (*ly - a.y) * *dx) * alignment;
     const double db = ((*lx - b.x) * -(*dy) + (*ly - b.y) * *dx) * alignment;
     if (good == INITIAL_SIDE_POINTS && 2 * kept == good) {
-        /* Only move a line that misses the seed inward along its entire
-         * length. A line crossing the seed can describe a genuine tilt. */
+        /* Only move a line that misses the seed inward along its entire length: one crossing it can be a real tilt. */
         if (da > 0.5 && db > 0.5) return fit_side_line(x, y, w, kept, reach, lx, ly, dx, dy);
     } else if (2 * kept > good && kept < good && (fabs(da) > 0.5 || fabs(db) > 0.5)) {
-        /* A line that leaves the seed is a real correction unless it treats a
-         * rim profile as an outlier while still passing through a payload one
-         * (fit_side_line's outlier distance). */
+        /* A line that leaves the seed is a real correction unless it treats a rim profile as an outlier while still
+         * passing through a payload one (fit_side_line's outlier distance). */
         const double limit = 1.0 + 0.1 * reach;
         int rim_out = 0, payload_in = 0;
         for (int i = 0; i < kept; i++) rim_out |= fabs((x[i] - *lx) * -(*dy) + (y[i] - *ly) * *dx) > limit;
@@ -4885,8 +4868,8 @@ static NAPA_NOINLINE int fit_unresolved_side(double px[], double py[], double wt
     return 1;
 }
 
-/* Wide profiles can cross a nearby cell. Require a majority within half a
- * native pixel of a line through two samples before discarding a crossing. */
+/* Wide profiles can cross a nearby cell. Require a majority within half a native pixel of a line through two samples
+ * before discarding a crossing. */
 static int fit_profile_majority(const double px[], const double py[], const double wt[], int n, double reach,
                                 double *lx, double *ly, double *dx, double *dy) {
     int mask = 0, count = n / 2;
@@ -5713,10 +5696,9 @@ static int initial_plateau_peak(const uint32_t *prof, int K, double min_drop) {
     for (int j = 0; j < K; j++) total += prof[j];
     double best_score = 0;
     int split = -1;
-    /* Splits j and K-j have the same divisor. Only the larger positive drop
-     * can win, with the earlier split winning ties. At eleven 8.24 samples
-     * these integer drops are below 2^40, so distinct positive drops still
-     * have distinct squared scores when divided by the same product. */
+    /* Splits j and K-j have the same divisor. Only the larger positive drop can win, with the earlier split winning
+     * ties. At eleven 8.24 samples these integer drops are below 2^40, so distinct positive drops still have distinct
+     * squared scores when divided by the same product. */
     for (int j = 1; j <= K / 2; j++) {
         left += prof[j - 1];
         right += prof[K - j];
@@ -5867,8 +5849,8 @@ static NAPA_FORCE_INLINE void prefer_strong_line(const double *px0, const double
                         near_outlier |= sd_ <= 1.0 + 0.1 * reach;
                     }
                     const double ld_ = fabs((px0[i] - *lx) * (-*dy) + (py0[i] - *ly) * *dx);
-                    /* At native resolution the threshold outline independently measures the
-                     * side direction. Keep its corroborated line if squaring discards a strong inlier. */
+                    /* At native resolution the threshold outline independently measures the side direction. Keep its
+                     * corroborated line if squaring discards a strong inlier. */
                     if (r_out <= NAPA_NATIVE_REACH && wt0[i] >= 0.5 * whi && ld_ <= 1.0 + 0.1 * reach &&
                         sd_ > 1.0 + 0.1 * reach &&
                         fabs(ex * *dy - ey * *dx) < fabs(ex * strong_dy - ey * strong_dx))
@@ -5883,9 +5865,8 @@ static NAPA_FORCE_INLINE void prefer_strong_line(const double *px0, const double
             const int line_majority = s_tight * 2 > good && outlier_sides != 0 && outlier_sides != 3 && !near_outlier;
             if (!loses_inlier && s_tight >= 3 && s_hi >= 2 && l_sum >= 2.0 * s_sum &&
                 (unequal_strength || line_majority)) {
-                /* A strong neighbouring edge can pull the fit beyond the
-                 * profile window. Keep the native outline when it agrees
-                 * with the ordinary line and most of the measured points. */
+                /* A strong neighbouring edge can pull the fit beyond the profile window. Keep the native outline when
+                 * it agrees with the ordinary line and most of the measured points. */
                 int linear_tight = 0;
                 if (r_out <= NAPA_NATIVE_REACH && fabs(ex * *dy - ey * *dx) * len <= 1 &&
                     fabs(ex * strong_dy - ey * strong_dx) * len > r_out + r_in) {
@@ -5916,8 +5897,7 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
     enum { MAXP = NAPA_SIDE_SAMPLES, KMAX = REFINEMENT_PROFILE_POINTS };
     const int initial = pass != FIT_REFINE, coarse = pass == FIT_INITIAL_COARSE;
     const int dense = max_points > 24; /* the final pass: NAPA_FINAL_POINTS profiles */
-    /* The initial fit only has to land within a fraction of a cell for the early decode, so it uses a shorter
-     * profile. */
+    /* The initial fit only has to land within a fraction of a cell for the early decode: a shorter profile does. */
     const int K = initial ? INITIAL_PROFILE_POINTS : KMAX;
     vec2 cen = {0, 0};
     for (int k = 0; k < 4; k++) {
@@ -5926,9 +5906,8 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
     }
     double lx[4], ly[4], dx[4], dy[4];
     double slx[4], sly[4], sdx[4], sdy[4];
-    /* With coarse native sampling, the threshold outline can move a side
-     * onto a neighbouring edge. Keep both line estimates from these same
-     * profiles until the complete quadrilaterals can be compared. */
+    /* With coarse native sampling, the threshold outline can move a side onto a neighbouring edge. Keep both line
+     * estimates from these same profiles until the complete quadrilaterals can be compared. */
     double alx[4], aly[4], adx[4], ady[4];
     double clx[4], cly[4], cdx[4], cdy[4];
     int any_alternate = 0, any_crossed = 0;
@@ -6020,15 +5999,15 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
         if (!(step > 0.0 && step < 16384.0)) return 0;
         double ixd = nx * step * 65536.0, iyd = ny * step * 65536.0;
         int32_t ixp = (int32_t)(ixd < 0 ? ixd - 0.5 : ixd + 0.5), iyp = (int32_t)(iyd < 0 ? iyd - 0.5 : iyd + 0.5);
-        /* With a pixel to spare at both ends, rounding the fixed-point profile step
-         * (at most K/2 units of 16.16) cannot leave the bilinear sampling domain. */
+        /* With a pixel to spare at both ends, rounding the 16.16 profile step (at most K/2 units) can't leave the
+         * bilinear sampling domain. */
         const double guard = profile_reach + 2;
         const int interior = !use_lens && a.x >= guard && b.x >= guard && a.y >= guard && b.y >= guard &&
                              a.x <= w - guard && b.x <= w - guard && a.y <= h - guard && b.y <= h - guard;
         unsigned char zone[MAXP]; /* 0: the middle of the side; 1, 2: the ends the coarse passes leave out */
         int tried[3] = {0, 0, 0}, got[3] = {0, 0, 0}, retaken = 0;
-        /* Adjacent samples of a straight, uniform edge can have identical fixed-point
-         * profiles. Only the lobe calculation depends exclusively on those samples. */
+        /* Adjacent samples of a straight, uniform edge can have identical fixed-point profiles. Only the lobe
+         * calculation depends on the profile alone, so it is reused. */
         uint32_t profiles[2][(KMAX + 3) & ~3];
         int previous = 0, cached_left = 0, cached_right = 0;
         uint32_t cached_peak = 0;
@@ -6099,9 +6078,8 @@ retake:
                 uint32_t g[KMAX];
                 best = 0;
 #ifdef NAPA_NEON64
-                /* K is 11 or 15. Cover every positive central difference with a
-                 * four-lane saturating subtract; the last vector overlaps the prior
-                 * one so both of its pixel loads stay inside the actual profile. */
+                /* K is 11 or 15. Cover every positive central difference with a four-lane saturating subtract; the
+                 * last vector overlaps the prior one so both of its loads stay inside the profile. */
                 uint32x4_t max_g = vdupq_n_u32(0);
                 for (int j = 1; j <= K - 5; j += 4) {
                     uint32x4_t gradient = vqsubq_u32(vld1q_u32(prof + j - 1), vld1q_u32(prof + j + 1));
@@ -6117,8 +6095,8 @@ retake:
                 else
 #endif
                 {
-                /* The NEON block's twin. Flip the sign bits for unsigned
-                 * comparisons; a lane's difference is kept only when positive. */
+                /* The NEON block's twin. Flip the sign bits for unsigned comparisons; a lane's difference is kept only
+                 * when positive. */
                 const __m128i sign = _mm_set1_epi32(INT32_MIN);
                 __m128i max_g = sign;
                 for (int j = 1;; j += 4) {
@@ -6285,11 +6263,10 @@ retake:
             if (frame_side(im, a, b, r_out, &lx[k], &ly[k], &dx[k], &dy[k])) {
                 *frame_sides |= 1 << k;
             } else {
-                /* A projected vertex, or an outline spanning the entire frame,
-                 * can leave fewer than three observations on a real ink edge.
-                 * Keep its seed direction through a measured point if available.
-                 * A component ending at just one frame corner can still restore
-                 * its clipped extreme from the other contour points. */
+                /* A projected vertex, or an outline spanning the entire frame, can leave fewer than three
+                 * observations on a real ink edge. Keep its seed direction through a measured point if available. A
+                 * component ending at just one frame corner can still restore its clipped extreme from the other
+                 * contour points. */
                 if (!initial || !clipped_seed || (inside_frame(im, a) && inside_frame(im, b))) return 0;
                 int projected = 0, left = 0, right = 0, top = 0, bottom = 0;
                 for (int j = 0; j < 4; j++) {
@@ -6395,9 +6372,8 @@ retake:
         }
         double mv = fabs(out[k].x - in[k].x) + fabs(out[k].y - in[k].y);
         if (mv > corner_reach(reach)) {
-            /* At a clipped edge the last pixel centre stands in for the
-             * boundary halfway to the next pixel. Include that half-pixel
-             * allowance only along a cut axis on the initial fit. */
+            /* At a clipped edge the last pixel centre stands in for the boundary halfway to the next pixel. Include
+             * that half-pixel allowance only along a cut axis on the initial fit. */
             if (initial && clipped_seed) {
                 if ((in[k].x == 0 && out[k].x < 0) || (in[k].x == w - 1 && out[k].x > w - 1))
                     mv -= fmin(0.5, fabs(out[k].x - in[k].x));
@@ -6406,8 +6382,8 @@ retake:
                 if (mv <= corner_reach(reach)) continue;
             }
             if (!initial || !clipped_seed || sample_is_observed(im, in[k].x, in[k].y)) return 0;
-            /* Extrapolating a short visible span can move the intersection far
-             * outside the sensor. Keep the proposed vertex for the initial read. */
+            /* Extrapolating a short visible span can move the intersection far outside the sensor. Keep the proposed
+             * vertex for the initial read. */
             out[k] = in[k];
         }
     }
@@ -6562,7 +6538,6 @@ static void wind_positive(vec2 q[4]) {
     if (signed_area(q) < 0) { vec2 swap = q[1]; q[1] = q[3]; q[3] = swap; }
 }
 
-/* The mean length of q's four sides. */
 static double mean_side(const vec2 q[4]) {
     double side = 0;
     for (int k = 0; k < 4; k++) side += 0.25 * vec_length(q[(k + 1) & 3].x - q[k].x, q[(k + 1) & 3].y - q[k].y);
@@ -7138,7 +7113,7 @@ static int fit_edge_run(const double *t, const double *y, int n, double scale, d
         if (!solve_3x3(a, c)) return 0;
         if (pass == 2) break;
         double residual[NAPA_LOCAL_EDGE_SAMPLES], sorted[NAPA_LOCAL_EDGE_SAMPLES];
-        for (int i = 0; i < n; i++) { /* only the middle residual is read: select it, don't sort */
+        for (int i = 0; i < n; i++) {
             const double u = t[i] / scale;
             residual[i] = fabs(y[i] - (c[0] + u * (c[1] + u * c[2])));
         }
@@ -7433,9 +7408,8 @@ static int prefer_coarse_grid(const image_view *im, const vec2 first[4], const v
             weak[v] += fabs(z - midpoint[v]) < contrast[v] / 8;
         }
     }
-    /* A corrected word tolerates few ambiguous cells. Require both a more
-     * complete rim and fewer payload centres in the middle quarter of its
-     * measured light range before replacing the ordinary line geometry. */
+    /* A corrected word tolerates few ambiguous cells: also require fewer payload centres in the middle quarter of
+     * the measured light range. */
     return weak[1] < weak[0] && weak[1] <= 2;
 }
 
@@ -10040,8 +10014,8 @@ static int join_pairs(napa_detector *det, int32_t *E, size_t *n_pairs, int n, in
  * such a corner instead. Join the necks, then the corners, proposing the pieces on either side of each
  * before it is joined: the finest pieces separate tags at necks, the next keep a tag whole where its own
  * thin border has necks. Supported filled-corner edges were never recorded, so afterwards the boxes
- * are the same blobs as ordinary detection. Returns the number of pieces,
- * neck-stage pieces first (*fine of them), or -1 when out of memory. */
+ * are the same blobs as ordinary detection. Returns the number of pieces, neck-stage pieces first (*fine of
+ * them), or -1 when out of memory. */
 static int split_pieces(napa_detector *det, int lo, int hi, int dense, int *fine) {
     int n = join_pairs(det, det->neck, &det->neck_n, 0, lo, hi, dense);
     if (n < 0) return -1;
@@ -10053,8 +10027,8 @@ static int split_pieces(napa_detector *det, int lo, int hi, int dense, int *fine
 
 /* Whether a found tag touches dark shapes at its corners, as grid tags do: just outside at least three corners,
  * diagonally, the image is darker than halfway between the tag's border there and its quiet zone. (A tag lying on
- * grass or against an edge has dark beyond one or two corners.) Families with
- * data cells outside the border have them where these samples fall, so their boards may not be recognised. */
+ * grass or against an edge has dark beyond one or two corners.) Families with data cells outside the border have them
+ * where these samples fall, so their boards may not be recognised. */
 static int corners_touch(const image_view *view, const napa_detection *d, double cells) {
     const double *c = d->corners;
     int dark = 0;
@@ -10179,7 +10153,7 @@ static int hist_median(const uint32_t hist[64], uint32_t n) {
 /* Tile contrast floor from a histogram of neighbouring-sample differences (clamped to 63): `sigmas`
  * times the noise. The median absolute difference of neighbouring samples is about 0.95 sigma for
  * Gaussian noise, and a flat noisy tile neighbourhood spans about 5.5 sigma, so a floor of 6 sigma
- * keeps noise from forming dark networks. The caller supplies the cap for this grid. */
+ * keeps noise from forming dark networks. */
 static int floor_from(const uint32_t hist[64], uint32_t n, int min_contrast, double sigmas, int cap) {
     const int median = hist_median(hist, n);
     int level = (int)(sigmas * median / NOISE_MEDIAN_SIGMAS + 0.5);
@@ -10489,7 +10463,7 @@ static int contrast_floors_raked(napa_detector *det, const uint8_t *L, int lw, i
         det->rake_img = rake->img, det->rake_width = rake->width, det->rake_stride = rake->stride, det->rake_s = rake->s, det->rake_invert = rake->invert;
         det->rake_next = 0, det->rake_floors_left = rows;
         det->rake_deferred = 1;
-        pool_run(det->pool, floor_rake_job, &job, rows + 1); /* index 0 rakes ahead (floor_rake_job) */
+        pool_run(det->pool, floor_rake_job, &job, rows + 1);
     }
     else pool_run(pool_for(det, (size_t)lw * lh), floor_row_regions, &job, rows);
     uint32_t all[64] = {0}, n_all = 0;
@@ -11452,13 +11426,12 @@ static int restore_rough_corner(const component *comp, int pick[4][2], double st
     return 0;
 }
 
-/* Sparse paired border samples, before the expensive edge profiles: whether the rough quad (grown by `grow`) has a
- * quiet zone brighter than its border on three sides, and over all four on average when `strict`. */
-/* The quiet-zone screen: a side passes when its contrast sum reaches QUIET_SIDE_SHARE of min_contrast, and the strict
- * screen also needs the four sides' sum to reach QUIET_STRICT_SUM times it. */
 #define QUIET_SIDE_SHARE 0.25
 #define QUIET_STRICT_SUM(shadow) ((shadow) ? 6.0 : 4.8)
 
+/* Sparse paired border samples, before the expensive edge profiles: whether the rough quad (grown by `grow`) has a
+ * quiet zone brighter than its border on three sides (each side's contrast sum reaching QUIET_SIDE_SHARE of
+ * min_contrast), and when `strict` the four sides' sum reaching QUIET_STRICT_SUM times min_contrast. */
 static NAPA_NOINLINE int quiet_zone_passes(const image_view *view, const vec2 rough[4], double grow, double cells,
                                            int min_contrast, int strict, int shadow) {
     vec2 q[4];
@@ -12573,7 +12546,7 @@ static void memo_candidates(void *ctx, int index, int worker) {
         vec2 rough[4];
         rough_corners(m->pick, j->s, j->sx, j->sy, j->offx, j->offy, rough);
         memo_first_fit(j, m, rough, 0, undersized_whole);
-        if (j->ahead && m->fit > 0) /* decoding ahead implies one detector per pool thread */
+        if (j->ahead && m->fit > 0)
             decode_ahead(j, thread_detector(det, worker), m, comp, bw, bh, best_area, perim_q, rough);
     }
 }
@@ -14008,8 +13981,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     }
     refined_quad q = chosen.q;
     *fit = chosen.fit;
-    /* Once an undersized tag decodes exact (0 corrected bits), tighten its policy back to exact so downstream
-     * repairs cannot drift to a 1-bit match (including on an ID that differed from the first fit). */
+    /* An undersized tag read exactly stays exact: no later repair may settle for a one-bit match, on any ID. */
     if (policy->bit_limit == 1 && q.d.hamming == 0) {
         one_bit.max_hamming = 0;
         one_bit_policy.bit_limit = 0;
@@ -14711,7 +14683,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     if (paired && !level->extremes_deferred) {
         const uint64_t *bits = det->level_bits;
         const int stride = bit_row_words(level->lw);
-        /* The candidates' runs, gathered without a branch per run into the blob boxes' storage (no longer read
+        /* The candidates' runs, gathered without a branch per run into the blob boxes' storage (unread from here
          * without splitting), then added in the same order. */
         int32_t *list = (int32_t *)(void *)B;
         int nl = 0;
@@ -14816,10 +14788,6 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
         if (!lookahead || fit->early.hamming <= ordinary + 2) return 1;
         reserve = *fit;
     }
-    /* The blob can include the white quiet zone when that margin is darker than the
-     * background around it (a grey card on a bright wall): then this quad is the margin's
-     * outline and the black square is its inner 8/10. Refit there and decode once more. */
-    int rescue_sides = 0;
     /* A small candidate may be a fragment of a tag sampled every other pixel (or row): regrow it at full
      * resolution, fit that, and read again. */
     if (regrow_extent > 0) {
@@ -14837,6 +14805,10 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
             if (fit->lv.final_raster) return 0;
         }
     }
+    /* The blob can include the white quiet zone when that margin is darker than the
+     * background around it (a grey card on a bright wall): then this quad is the margin's
+     * outline and the black square is its inner 8/10. Refit there and decode once more. */
+    int rescue_sides = 0;
     double perim = 0;
     for (int k = 0; k < 4; k++) perim += vec_length(fit->fine[(k + 1) & 3].x - fit->fine[k].x, fit->fine[(k + 1) & 3].y - fit->fine[k].y);
     double r = 0.45 * perim / (4.0 * (W + 2)); /* 0.45 of a cell, if the quad spans W + 2 cells */
