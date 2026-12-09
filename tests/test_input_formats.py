@@ -29,7 +29,7 @@ def test_colour_matches_opencv_exactly(channels: int, layout: str, threads: int)
     elif layout == "reversed":
         image = image[::-1, ::-1]
     elif layout == "bgra-as-bgr":
-        image = _frame(4)[:, :, :3]  # four bytes per pixel, the last row ending before its final alpha byte
+        image = _frame(4)[:, :, :3]
     elif layout == "odd-width":
         image = image[:, :17]
     before = image.copy()
@@ -48,10 +48,10 @@ def test_strided_grey_and_yuyv_planes(step: int) -> None:
     view = base[:, ::step]
     np.testing.assert_array_equal(_grayscale(view), np.ascontiguousarray(view))
     yuyv = np.random.default_rng(6).integers(0, 256, (48, 70, 2), dtype=np.uint8)
-    np.testing.assert_array_equal(_grayscale(yuyv[..., 0]), yuyv[..., 0])  # YUYV luma
-    np.testing.assert_array_equal(_grayscale(yuyv[..., 1]), yuyv[..., 1])  # UYVY luma
+    np.testing.assert_array_equal(_grayscale(yuyv[..., 0]), yuyv[..., 0])
+    np.testing.assert_array_equal(_grayscale(yuyv[..., 1]), yuyv[..., 1])
     with pytest.raises(ValueError, match="grayscale"):
-        _grayscale(yuyv)  # the layout is ambiguous: the caller picks the luma plane
+        _grayscale(yuyv)
 
 
 def test_rejects_invalid_native_arguments() -> None:
@@ -59,9 +59,9 @@ def test_rejects_invalid_native_arguments() -> None:
     src = (ctypes.c_uint8 * 64)()
     dst = (ctypes.c_uint8 * 64)()
     assert library.napa_gray_from_pixels(None, src, 4, 4, 12, 3, 1, dst, 4) == 0
-    assert library.napa_gray_from_pixels(None, src, 4, 4, 11, 3, 1, dst, 4) == -1  # rows overlap
-    assert library.napa_gray_from_pixels(None, src, 4, 4, 8, 2, 1, dst, 4) == -1  # colour needs 3+ bytes
-    assert library.napa_gray_from_pixels(None, src, 4, 4, 4, 1, 0, dst, 3) == -1  # destination too narrow
+    assert library.napa_gray_from_pixels(None, src, 4, 4, 11, 3, 1, dst, 4) == -1
+    assert library.napa_gray_from_pixels(None, src, 4, 4, 8, 2, 1, dst, 4) == -1
+    assert library.napa_gray_from_pixels(None, src, 4, 4, 4, 1, 0, dst, 3) == -1
     assert library.napa_gray_from_pixels(None, None, 4, 4, 4, 1, 0, dst, 4) == -1
 
 
@@ -73,11 +73,11 @@ def test_same_detections_from_every_format(form: str) -> None:
         gray[y : y + tile.shape[0], x : x + tile.shape[1]] = tile
     gray = cv2.GaussianBlur(gray, (3, 3), 0.8)
     if form == "yuyv":
-        frame = np.dstack([gray, np.full_like(gray, 128)])[..., 0]  # the luma plane of a YUYV frame, as a view
+        frame = np.dstack([gray, np.full_like(gray, 128)])[..., 0]
         reference = gray
     else:
         frame = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGRA if form == "bgra" else cv2.COLOR_GRAY2BGR)
-        frame[..., 0] = np.clip(frame[..., 0].astype(int) + 7, 0, 255)  # not a pure grey: weights matter
+        frame[..., 0] = np.clip(frame[..., 0].astype(int) + 7, 0, 255)
         reference = cv2.cvtColor(frame, cv2.COLOR_BGRA2GRAY if form == "bgra" else cv2.COLOR_BGR2GRAY)
     detector = NapaDetector()
     expected = [(o.tag_id, o.corners.tobytes()) for o in detector.detect(reference)]
@@ -112,8 +112,7 @@ def test_oversized_colour_is_rejected_before_conversion(monkeypatch):
 @pytest.mark.parametrize("channels", [1, 3])
 @pytest.mark.parametrize("stride", [2**31, 2**32 + 48])
 def test_stride_outside_native_int_range_is_copied(monkeypatch, channels, stride):
-    # The synthetic view has no backing storage at its later rows. Intercept the copy before it reads them.
-    # Its wrapped C stride would read only the real backing buffer, so a regression also fails safely.
+    # synthetic stride has no backing past row 0; intercept copy before it reads
     base = np.full((16, 16, channels), 255, np.uint8)
     shape = (16, 16) if channels == 1 else base.shape
     strides = (stride, 1) if channels == 1 else (stride, channels, 1)
@@ -145,7 +144,6 @@ def test_singleton_strides_are_normalized_before_native_conversion(channels, axi
     base = np.full(shape, 255, np.uint8)
     strides = list(base.strides)
     strides[axis] = stride
-    # A singleton axis never advances its pointer, so this view is entirely backed by base.
     view = np.ndarray(shape, np.uint8, buffer=base, strides=strides)
     assert view.flags.c_contiguous
     np.testing.assert_array_equal(_grayscale(view), base if channels == 1 else base[..., 0])

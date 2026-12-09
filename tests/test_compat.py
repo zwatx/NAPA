@@ -12,15 +12,13 @@ FX = FY = 900.0
 CX, CY = 639.5, 359.5
 CAMERA = np.array([[FX, 0, CX], [0, FY, CY], [0, 0, 1]])
 TAG_SIZE = 0.1651
-# The official artwork's corners (top-left, top-right, bottom-right, bottom-left) in upstream's tag frame:
-# +x right and +y down on the artwork, +z into the tag.
 ARTWORK_CORNERS = np.array([[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]], float) * TAG_SIZE / 2
 
 
 def _scene(tag_id: int, rotation: np.ndarray, translation: np.ndarray) -> np.ndarray:
     projected = (CAMERA @ (ARTWORK_CORNERS @ rotation.T + translation).T).T
     projected = projected[:, :2] / projected[:, 2:]
-    artwork = tag_image(tag_id, cell_px=40)  # black square from 40 to 360
+    artwork = tag_image(tag_id, cell_px=40)
     source = np.array([[40, 40], [360, 40], [360, 360], [40, 360]], np.float32) - 0.5
     warp = cv2.getPerspectiveTransform(source, projected.astype(np.float32))
     return cv2.warpPerspective(artwork, warp, (1280, 720), flags=cv2.INTER_AREA, borderValue=255)
@@ -33,7 +31,6 @@ def test_matches_upstream_conventions() -> None:
     [native] = NapaDetector().detect(image)
     assert detection.tag_family == b"tag36h11" and detection.tag_id == 77
     assert detection.hamming == 0 and detection.decision_margin > 50
-    # Upstream order is Napa's p[1], p[0], p[3], p[2], half a pixel further along each axis.
     np.testing.assert_allclose(detection.corners, native.corners[[1, 0, 3, 2]] + 0.5)
     np.testing.assert_allclose(detection.center, native.center + 0.5)
     tag_points = np.array([[-1, 1, 1], [1, 1, 1], [1, -1, 1], [-1, -1, 1]], float)
@@ -55,7 +52,7 @@ def test_pose_matches_the_true_pose(seed: int) -> None:
     assert detection.pose_t.shape == (3, 1) and detection.pose_R.shape == (3, 3)
     np.testing.assert_allclose(detection.pose_R @ detection.pose_R.T, np.eye(3), atol=1e-9)
     assert np.linalg.det(detection.pose_R) == pytest.approx(1.0)
-    # Rendered scenes over these seeds measure at most 6e-4 * distance and 3.2e-3.
+    # measured <= 6e-4 * distance (t) and 3.2e-3 (R)
     np.testing.assert_allclose(detection.pose_t.ravel(), translation, atol=3e-3 * distance)
     np.testing.assert_allclose(detection.pose_R, rotation, atol=1e-2)
     assert 0 < detection.pose_err < 1e-6
@@ -91,7 +88,6 @@ def test_pose_error_is_the_minimised_object_space_error() -> None:
         _object_space_error(cv2.Rodrigues(rvec)[0], tvec.ravel(), points, corners)
         for rvec, tvec in zip(rvecs, tvecs, strict=True)
     )
-    # Orthogonal iteration refines the planar solution; here it lowers the error by 4%.
     assert 0.0 < error < 0.98 * planar
 
 

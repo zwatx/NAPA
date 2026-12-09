@@ -1,8 +1,6 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* shared_lens_quad on known geometry: four straight sides drawn through the radial map F(x) = c + (x - c)(1 + k |x - c|^2
- * / s^2), pixel noise, one corner past the frame. Straight sides must never yield a lens; real ones must give the corners. */
 #ifdef NDEBUG
 #error "Assertions required"
 #endif
@@ -21,7 +19,6 @@ static double gauss(void) {
     const double u = uni(), v = uni();
     return sqrt(-2 * log(u > 1e-300 ? u : 1e-300)) * cos(6.283185307179586 * v);
 }
-/* The pixel F maps to p, by bisection where r (1 + k r^2 / s^2) rises. */
 static vec2 unbend(vec2 p, double k) {
     const double qx = p.x - CX, qy = p.y - CY, rq = hypot(qx, qy);
     double lo = 0, hi = k < 0 ? S / sqrt(-3 * k) : rq;
@@ -34,7 +31,6 @@ static vec2 unbend(vec2 p, double k) {
 }
 static int inside(vec2 p) { return p.x >= 0 && p.y >= 0 && p.x <= W - 1 && p.y <= H - 1; }
 
-/* Returns how many of `trials` tags gave a lens; *worst is the largest corner error among them. */
 static int run(uint64_t seed, int trials, double k, double smin, double smax, double sigma, double *worst) {
     const image_view im = {.w = W, .h = H, .stride = W};
     int accepted = 0;
@@ -45,7 +41,6 @@ static int run(uint64_t seed, int trials, double k, double smin, double smax, do
         const double over = 0.3 + 1.7 * uni(), along = 0.35 + 0.3 * uni();
         const int edge = (int)(uni() * 4);
         vec2 flat[4] = {{0, 0}, {side * c, side * s}, {side * (c - s), side * (s + c)}, {-side * s, side * c}}, truth[4], in[4];
-        /* Shift the straightened square until its extreme pixel corner overhangs the chosen frame edge by `over`. */
         double sx = along * W - 0.5 * side * (c - s), sy = along * H - 0.5 * side * (s + c);
         for (int it = 0; it < 30; it++) {
             double lo = HUGE_VAL, hi = -HUGE_VAL;
@@ -88,13 +83,11 @@ static int run(uint64_t seed, int trials, double k, double smin, double smax, do
 
 int main(void) {
     double worst;
-    /* Straight sides: noise on small and mid-size tags must never yield a lens estimate. */
     const double sigmas[3] = {0.05, 0.1, 0.2};
     for (int i = 0; i < 3; i++) {
         assert(run(21 + i, 400, 0, 20, 40, sigmas[i], &worst) == 0);
         assert(run(31 + i, 400, 0, 40, 80, sigmas[i], &worst) == 0);
     }
-    /* Barrel and pincushion bows on large tags: most give a lens, and every one puts the corners where the lens does. */
     const double bows[3] = {0.2, 0.1, -0.1};
     for (int i = 0; i < 3; i++) {
         const int accepted = run(41 + i, 200, bows[i], 120, 136, 0.08, &worst);

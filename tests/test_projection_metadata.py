@@ -32,7 +32,6 @@ def test_replay_preserves_pixels_randomness_and_projects_canonical_corners(name)
     for tag, original in zip(frame.tags, baseline.tags, strict=True):
         assert np.array_equal(tag.corners, original.corners)
         p = export.projection_for_tag(tag.corners, poses)
-        # Independent OpenCV projection of the recorded camera and rigid pose.
         import cv2
 
         rvec, _ = cv2.Rodrigues(np.asarray(p["rotation_matrix"]))

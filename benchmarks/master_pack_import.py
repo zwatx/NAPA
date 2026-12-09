@@ -14,7 +14,6 @@ def _read_payload(fmt, wrapper=bytes):
         if size <= 65536:
             unpickler.append(wrapper(unpickler.read(size)))
             return
-        # Keep the original memo structure and consume buffers in bounded chunks.
         remaining = size
         while remaining:
             block = unpickler.read(min(remaining, 1024 * 1024))

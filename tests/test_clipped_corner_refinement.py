@@ -8,8 +8,6 @@ from napa_vision import NapaDetector
 
 @pytest.mark.parametrize("recovery", [False, True])
 def test_clipped_oblique_tag_keeps_corners_within_quarter_pixel(recovery: bool) -> None:
-    # Own area-sampled tag rendering, projected corners, and 1.5x exposure clipped to uint8.
-    # The oblique cell direction differs from the perpendicular direction used to move the edges.
     with np.load(Path(__file__).parent / "fixtures" / "oblique-clipped-24.npz") as fixture:
         image = fixture["image"]
         expected = fixture["corners"]

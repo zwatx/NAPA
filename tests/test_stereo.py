@@ -132,7 +132,6 @@ def test_monocular_fallback_is_opt_in_and_uses_available_camera_capture_time():
 
 def test_monocular_fallback_reports_the_groups_and_candidates_it_used():
     calibration, layout, _, observations = stereo_scene(tags=3)
-    # The right camera's view disagrees with the left one, so the joint fit drops right groups before giving up.
     for observation in observations[1]:
         observation.corners = observation.corners + [15.0, 0.0]
     solver = StereoPoseSolver(calibration, layout, TAG_SIZE, max_capture_skew_s=0.01)
@@ -143,7 +142,7 @@ def test_monocular_fallback_reports_the_groups_and_candidates_it_used():
     assert diagnostics.accepted_groups == [("right", 0), ("right", 1), ("right", 2)]
     assert not set(diagnostics.accepted_groups) & set(diagnostics.rejected_group_reasons)
     assert len(diagnostics.candidate_rms_px) == len(result.poses)
-    assert diagnostics.candidate_rms_px[0] < 0.1  # the shifted view still fits one camera pose closely
+    assert diagnostics.candidate_rms_px[0] < 0.1
 
 
 def test_monocular_fallback_reports_the_tags_its_own_solve_dropped():
@@ -172,8 +171,6 @@ def test_monocular_fallback_on_one_tag_reports_both_candidates():
 
 @pytest.mark.parametrize("noise, candidates", [(0.25, 2), (0.05, 1)])
 def test_mirror_candidate_is_weighted_by_its_fit_likelihood(noise, candidates):
-    # One tag on a short baseline: the mirror pose fits 0.16 px RMS worse than the true one. Against 0.25 px of corner
-    # noise that is plausible and reported; against 0.05 px its likelihood is far below 1% of the best fit's.
     calibration, layout, truth, observations = stereo_scene(tags=1, baseline=0.05)
     solver = StereoPoseSolver(calibration, layout, TAG_SIZE, max_capture_skew_s=0.01, corner_noise_px=(noise, noise))
     result = solve(solver, observations)
@@ -315,7 +312,6 @@ def test_weak_baseline_retains_distinct_modes_without_duplicate_seed_weight(base
     assert len(result.poses) == len(result.diagnostics.candidate_rms_px) == 2
     delta = pose_difference(result.poses[0].transform, result.poses[1].transform)
     assert np.linalg.norm(delta[3:]) > 0.05
-    # Seeding the same local minimum twice must not change its mixture weight.
     views = [solver._view(side, obs, StereoSolveDiagnostics(0)) for side, obs in enumerate(observations)]
     fits = solver._fits(views)
     doubled, _ = solver._poses([fits[0], *fits])
@@ -338,7 +334,6 @@ def test_held_out_epipolar_check_detects_bad_mount_orientation():
 
 def test_monocular_fallback_leaves_out_a_mirror_beyond_the_reprojection_limit():
     calibration, _, truth, _ = stereo_scene()
-    # One tag half a metre ahead of the left camera, turned 20 degrees: its mirror fits far worse than the limit.
     field_to_camera = truth @ calibration.rig_to_left
     layout = {0: field_to_camera @ transform_matrix([0.5, 0.0, 0.0], [0.0, 0.0, math.pi + math.radians(20.0)])}
     left = calibration.left

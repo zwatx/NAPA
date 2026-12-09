@@ -112,7 +112,6 @@ def tag_main(argv: Sequence[str] | None = None) -> int:
     output = Path(args.output).expanduser()
     written = []
     try:
-        # Draw every tag before touching the disk, so an invalid ID or option leaves nothing behind.
         digits = len(str(family_layout(args.family).ncodes - 1))
         files: dict[Path, str | bytes] = {}
         for tag_id in dict.fromkeys(tag_id for group in args.ids for tag_id in group):

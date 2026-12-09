@@ -10,8 +10,6 @@ from napa_vision.solvers import CameraPoseSolver, SingleTagPoseSolver
 
 
 def test_blurred_oblique_tag_preserves_camera_pose() -> None:
-    # Crop of rendered metric scene 176: 4m, 25 degrees, sigma1.6, dim light.
-    # Keep calibration, tag map and camera truth frozen, never select using truth.
     with np.load(Path(__file__).parent / "fixtures" / "photometric-oblique-pose.npz") as fixture:
         image = fixture["image"]
         camera = SimpleNamespace(
@@ -34,7 +32,6 @@ def test_blurred_oblique_tag_preserves_camera_pose() -> None:
         observations, [s for s in singles if s is not None], camera, size, layout
     )
     assert result is not None
-    # The production residual policy chooses primary; truth only scores it here.
     estimate = result.field_to_camera_0
     assert np.linalg.norm(estimate[:3, 3] - expected[:3, 3]) < 0.1
     cosine = np.clip((np.trace(estimate[:3, :3].T @ expected[:3, :3]) - 1) / 2, -1, 1)

@@ -92,7 +92,7 @@ class _SingleTagCovariances:
         self._results: list[Distributions] = []
 
     def __call__(self, index: int) -> Distributions:
-        # Read the inputs once: another thread may consume them meanwhile. Results are published before inputs clear.
+        # Read inputs once and publish _results before clearing _inputs for lock-free concurrent reads.
         inputs = self._inputs
         if inputs is not None:
             self._results = self._compute(*inputs)
@@ -126,7 +126,6 @@ class _SingleTagCovariances:
             corner_noise_px,
         )
         firsts = np.cumsum([0, *counts[:-1]])
-        # Both solutions defined: each one's pose covers the other. Otherwise a lone defined first solution is plain.
         paired = [tag for tag, count in enumerate(counts) if count == 2 and valid[firsts[tag] : firsts[tag] + 2].all()]
         alone = [tag for tag, count in enumerate(counts) if count and valid[firsts[tag]] and tag not in paired]
         if paired:
@@ -150,7 +149,7 @@ class _CenterAngleCovariances:
         self._results = np.empty((0, 2, 2))
 
     def __call__(self, index: int) -> np.ndarray:
-        inputs = self._inputs  # read once, as in _SingleTagCovariances
+        inputs = self._inputs
         if inputs is not None:
             corner_angles, camera, corner_noise_px = inputs
             results = center_angle_covariances(
@@ -169,10 +168,7 @@ def _single_tag_camera_distributions(
     camera: CameraGeometry,
     corner_noise_px: float,
 ) -> Distributions:
-    """The camera's two poses in the field, each covering the other; solutions are inverted exactly before mixing.
-
-    When only the first solution's covariance is defined, it stands alone, as for a tag's own pose.
-    """
+    """Return the camera's two field poses, inverted exactly before mixture covariance."""
 
     field_to_camera = np.stack(field_to_cameras)
     camera_to_field = _invert_transforms(field_to_camera)
@@ -479,8 +475,6 @@ class CameraPoseSolver:
             return None
         diagnostics.per_tag_rms_reprojection_error_px[observation.tag_id] = single.error_0
         diagnostics.overall_rms_reprojection_error_px = single.error_0
-        # Only the best candidate is gated: a poorly fitting mirror gets negligible likelihood weight in the
-        # covariance, while a well-fitting mirror outside bounds still widens it conservatively.
         if single.error_0 > self.max_reprojection_error_px:
             diagnostics.rejection_reason = (
                 f"single-tag reprojection error {single.error_0:.3f}px exceeds the "
@@ -531,19 +525,13 @@ class CameraPoseSolver:
         tvec: np.ndarray,
         camera: CameraGeometry,
     ) -> tuple[np.ndarray, np.ndarray] | None:
-        """The mirror solution of a (nearly) planar target's pose, as an OpenCV ``rvec``/``tvec``.
-
-        Tags on one wall form one plane, which has the same two-fold ambiguity as a single tag. IPPE on the
-        flattened points gives both candidates, and the one farther from the solved pose is returned. It is only a
-        rough guide to where the mirror lies: ``mirror_path_pose`` re-solves the path toward it against the true
-        points.
-        """
+        """Approximate mirror solution (rvec, tvec) of a nearly planar multi-tag target via flattened IPPE."""
 
         cv2 = _import_cv2()
         centroid = object_points.mean(axis=0)
         _, singular_values, plane = np.linalg.svd(object_points - centroid, full_matrices=False)
         if singular_values[2] > 0.25 * singular_values[0]:
-            return None  # Depth across the target breaks the ambiguity.
+            return None
         if np.linalg.det(plane) < 0.0:
             plane[2] *= -1.0
         plane_points = (object_points - centroid) @ plane.T
@@ -624,7 +612,6 @@ class CameraPoseSolver:
             camera.distortion_coefficients,
         )
         squared = np.sum((projected.reshape(-1, 2) - image_points) ** 2, axis=1).reshape(-1, 4)
-        # Points behind the camera project mirrored, so a tag with any of them cannot fit.
         rotation, _ = cv2.Rodrigues(rvec)
         depth = (object_points @ rotation[2]) + float(np.asarray(tvec).reshape(3)[2])
         squared[np.any(depth.reshape(-1, 4) <= 0.0, axis=1)] = math.inf
@@ -701,7 +688,6 @@ class CameraPoseSolver:
             inlier_counts[int(point_index) // 4] += 1
         if sum(count >= 3 for count in inlier_counts) < 2:
             return None
-        # Outliers may be misread IDs whose layout pose lies behind the camera; only the inliers must be in front.
         inlier_points = object_points[np.asarray(inliers).reshape(-1)]
         if not _valid_solution(rvec, tvec, 0.0, float("inf")) or not self._points_in_front(inlier_points, rvec, tvec):
             return None
@@ -733,9 +719,6 @@ class CameraPoseSolver:
             rvec, tvec = candidate
             per_tag, error = self._residuals(active, object_points, image_points, rvec, tvec, camera)
 
-            # Clean frames need only the all-corner generic solve. If it does
-            # not meet the acceptance thresholds, use RANSAC to identify a
-            # coherent subset before choosing which tag to remove.
             if not used_ransac_candidate and (
                 max(per_tag.values()) > self.max_tag_reprojection_error_px or error > self.max_reprojection_error_px
             ):

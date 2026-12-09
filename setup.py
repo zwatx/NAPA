@@ -17,12 +17,7 @@ class BuildNative(build_ext):
             if self.compiler.compiler_type == "msvc":
                 extension.extra_compile_args = ["/O2"]
             else:
-                # Python's own CFLAGS can carry -fwrapv or -fno-strict-overflow (wrapping signed
-                # arithmetic), which costs the core's loops several percent; the core doesn't rely on it.
-                # -pthread for the optional worker threads (napa_set_threads); older glibc keeps them in libpthread.
-                # -ffp-contract=off: Clang, and GCC outside ISO mode, fuse a * b + c into one rounding where the CPU
-                # has a multiply-add (every ARM64), so detections would differ between builds and machines.
-                # -g0: Python's CFLAGS usually carry -g, which more than doubles the shipped library.
+                # -ffp-contract=off keeps FP deterministic across CPUs; -fno-wrapv and -g0 override Python CFLAGS.
                 extension.extra_compile_args = [
                     "-O3",
                     "-g0",
@@ -37,8 +32,7 @@ class BuildNative(build_ext):
         super().build_extensions()
 
     def get_libraries(self, ext: Extension) -> list[str]:
-        # The core never calls Python's C API. Android's Python would link it to libpython3.X, tying the
-        # py3-none wheel to one Python version.
+        # Avoid linking libpython3.X (e.g. Android) so py3-none wheels stay version-independent.
         return list(ext.libraries)
 
 
@@ -54,7 +48,6 @@ setup(
         Extension(
             "napa_vision._native._napa_core",
             sources=[f"{NATIVE}/napa_core.c"],
-            # napa_core.c #includes its parts from core/: a change to any of them rebuilds the library.
             depends=[
                 f"{NATIVE}/napa_core.h",
                 f"{NATIVE}/families.h",
@@ -62,7 +55,6 @@ setup(
                 *sorted(glob(f"{NATIVE}/families/*.h")),
             ],
             include_dirs=[NATIVE],
-            # Napa is the C core: installing without a C compiler fails rather than shipping no detector.
             optional=False,
         )
     ],

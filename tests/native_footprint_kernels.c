@@ -1,7 +1,6 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Integer triangle areas independently classify convex footprints and their queries. */
 #include "../src/napa_vision/_native/napa_core.c"
 #include <stdio.h>
 
@@ -9,9 +8,7 @@ static uint32_t state = 219;
 static uint32_t random_word(void) { return state = state * 1664525u + 1013904223u; }
 static int64_t absolute(int64_t x) { return x < 0 ? -x : x; }
 
-/* Vertices have half-pixel coordinates; centroids can have eighth-pixel coordinates.
- * A point belongs to a convex polygon iff its unsigned edge-triangle areas sum
- * to the polygon area. This does not reuse the production sign test. */
+/* 8x scaling makes half-pixel vertices and eighth-pixel centroids exact integers. */
 static int reference_contains(const napa_detection *d, double x, double y) {
     int64_t px = (int64_t)(8*x), py = (int64_t)(8*y), area = 0, triangles = 0;
     for (int k = 0; k < 4; k++) {
@@ -86,8 +83,8 @@ int main(void) {
     CHECK(!covered_footprint(pair,near,1,2,0,10));
     CHECK(covered_footprint(pair,near,2,2,0,10));
     CHECK(covered_footprint(pair+1,near+1,1,2,0,10));
-    CHECK(covered_footprint(pair,near,1,1,0,2)); /* Footprint edge is included. */
-    CHECK(!covered_footprint(pair,near,1,1,0,1)); /* Distance threshold is strict. */
+    CHECK(covered_footprint(pair,near,1,1,0,2));
+    CHECK(!covered_footprint(pair,near,1,1,0,1));
     CHECK(!already_found_footprint(pair,near,1,&pair[1]));
     CHECK(already_found_footprint(pair,near,2,&pair[1]));
     for (t = 0; t < 30000; t++) {

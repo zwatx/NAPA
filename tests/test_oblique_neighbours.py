@@ -42,7 +42,6 @@ def test_nearby_oblique_tags_keep_both_physical_detections(minimum, ids, turns):
             observation = remaining.pop(nearest)
             assert (observation.tag_id, observation.hamming) == (tag_id, 0)
             np.testing.assert_allclose(observation.corners, q, atol=0.05)
-        # Reuse after two outputs must not retain a stale second footprint.
         assert [o.tag_id for o in detector.detect(singles[0])] == [ids[0]]
     finally:
         detector.close()

@@ -32,7 +32,6 @@ def main() -> None:
     detector = NapaDetector(family=args.family, min_tag_px=args.min_tag_px, camera=calibration)
     try:
         processor = VisionProcessor(detector=detector, calibration=calibration, tag_size_m=args.tag_size_m)
-        # A photo has no capture time, so 0.0 stands in. On a robot, pass each frame's exposure timestamp.
         result = processor.process(image, timestamp=0.0)
     finally:
         detector.close()
@@ -43,7 +42,6 @@ def main() -> None:
         for index, error in enumerate((single.error_0, single.error_1)):
             if error is None:
                 continue
-            # camera_to_tag() converts from OpenCV axes to WPILib camera axes (forward, left, up).
             pose = single.camera_to_tag(index)
             solutions.append(
                 {

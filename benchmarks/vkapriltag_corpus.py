@@ -85,7 +85,7 @@ def detector(name: str, family: str) -> Callable[[np.ndarray], Found] | None:
     if name in VULKAN:
         backend = cb.vkapriltag_backend(name, VULKAN[name], family)
     elif family != "tag36h11":
-        return None  # the other adapters are tag36h11 only
+        return None
     else:
         backends, skipped = cb.build_backends([name], 1)
         if not backends:
@@ -105,7 +105,7 @@ def evaluate(root: Path, name: str, *, settings: dict | None = None) -> dict[str
     if len(scenarios) != SCENARIOS:
         raise ValueError(f"expected {SCENARIOS} scenarios, found {len(scenarios)}")
     out, frames, main_tags = {}, 0, 0
-    detectors: dict[str, Callable[[np.ndarray], Found] | None] = {}  # one per family: vkapriltag's is a process
+    detectors: dict[str, Callable[[np.ndarray], Found] | None] = {}
     with ExitStack() as cleanup:
         for scenario in scenarios:
             family = "tag16h5" if scenario == SHORT_FAMILY_SET else "tag36h11"
@@ -169,7 +169,7 @@ def main() -> None:
         )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     record = {
-        "source_commit": COMMIT,  # upstream dataset, retained for existing result readers
+        "source_commit": COMMIT,
         "repository_commit": cb._git_head(ROOT),
         "settings": settings,
         "input_sha256": input_sha256,

@@ -20,14 +20,13 @@ def _crossed(side: int, angle: float, corner: int, level: float, reach: float) -
     bar = np.array([start - across, end - across, end + across, start + across])
     frame = image.astype(np.float32)
     cv2.fillConvexPoly(frame, np.int32(np.round(bar * 16)), level, cv2.LINE_AA, 4)
-    frame = 30 + cv2.GaussianBlur(frame, (0, 0), 0.6) * (190 / 255)  # print and lighting: black 30, white 220
+    frame = 30 + cv2.GaussianBlur(frame, (0, 0), 0.6) * (190 / 255)
     noise = np.random.default_rng(side + corner).normal(0, 1.5, frame.shape)
     return np.clip(frame + noise, 0, 255).astype(np.uint8), corners
 
 
 @pytest.mark.parametrize("level", [0.0, 128.0, 255.0])
 def test_a_bar_across_the_border_leaves_the_corners_in_place(level: float) -> None:
-    # The cells under the bar misread the border's width by much of a cell; they mustn't push the corners out.
     detector = NapaDetector()
     errors = []
     try:
@@ -41,4 +40,4 @@ def test_a_bar_across_the_border_leaves_the_corners_in_place(level: float) -> No
     finally:
         detector.close()
     assert len(errors) == 16
-    assert max(errors) < 0.08  # measured 0.019-0.035 px across bar levels
+    assert max(errors) < 0.08  # measured 0.019-0.035 px

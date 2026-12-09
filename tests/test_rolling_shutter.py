@@ -45,7 +45,6 @@ def _corners(tvec: tuple[float, float, float]) -> np.ndarray:
 
 
 def _rolled(sharp: np.ndarray, velocity: np.ndarray, direction: str) -> np.ndarray:
-    # Each corner sits where the tag was when its line was read, relative to the moment of the middle line.
     axis, sign = DIRECTIONS[direction]
     lines = (WIDTH, HEIGHT)[axis]
     read_after_middle = sign * (sharp[:, axis] - (lines - 1) / 2) / lines * READOUT
@@ -92,12 +91,10 @@ def test_sheared_corners_solve_as_if_read_at_the_middle_line(direction: str) -> 
     assert results[0].uncorrected_tag_ids == (42,)
     assert results[1].uncorrected_tag_ids == results[2].uncorrected_tag_ids == ()
     assert np.linalg.norm(_tvec(results[2]) - _tvec(ideal)) < 1.5e-3
-    # The detections themselves are reported as they were found.
     np.testing.assert_array_equal(results[2].image_observations[0].corners, rolled[2])
 
 
 def test_uses_the_last_steps_acceleration() -> None:
-    # Velocity grows each frame; two earlier sightings extrapolate to the current frame's speed.
     sharp = _corners((0.0, 0.0, 2.0))
     speeds = np.array([[600.0, 0.0], [800.0, 0.0], [1000.0, 0.0]])
     positions = [sharp, sharp + 0.5 * (speeds[0] + speeds[1]) * DT]
@@ -188,11 +185,10 @@ def test_a_tag_without_history_is_left_out_of_the_multi_tag_pose() -> None:
     first = processor.process(IMAGE, timestamp=0.0)
     second = processor.process(IMAGE, timestamp=DT)
 
-    # With nothing corrected yet, every tag is used, as without the setting.
     assert sorted(first.camera_pose.tag_ids) == [1, 2]
     assert second.uncorrected_tag_ids == (3,)
     assert sorted(second.camera_pose.tag_ids) == [1, 2]
-    assert 3 in [pose.tag_id for pose in second.single_tag_poses]  # still solved on its own
+    assert 3 in [pose.tag_id for pose in second.single_tag_poses]
 
 
 def test_a_corrected_tag_outside_the_layout_does_not_drop_uncorrected_layout_tags() -> None:
@@ -211,7 +207,6 @@ def test_a_corrected_tag_outside_the_layout_does_not_drop_uncorrected_layout_tag
     processor.process(IMAGE, timestamp=0.0)
     result = processor.process(IMAGE, timestamp=DT)
 
-    # Only tag 99 has history, but it is not in the layout, so the layout tags are all the pose has.
     assert result.uncorrected_tag_ids == (1, 2)
     assert result.camera_pose is not None and sorted(result.camera_pose.tag_ids) == [1, 2]
 
@@ -292,14 +287,13 @@ class _Corners:
 def _recording(
     direction: str, readout: float, yaw: float, pitch: float, sequences: int = 40, distance: tuple = (0.9, 1.4)
 ):
-    # Each corner solved for the time its own line is read; three consecutive frames per tag.
     axis, sign = DIRECTIONS[direction]
     lines = (WIDTH, HEIGHT)[axis]
     rng = np.random.default_rng(20261110)
     matrix = CALIBRATION.camera_matrix
     frames, detector, start = [], _Corners(), 0.0
     for _ in range(sequences):
-        z = rng.uniform(*distance)  # 0.9 to 1.4 m is 70 to 110 px across
+        z = rng.uniform(*distance)
         tvec = np.array([rng.uniform(-0.2, 0.2) * z, rng.uniform(-0.12, 0.12) * z, z])
         rvec = np.array([rng.uniform(-0.4, 0.4), rng.uniform(-0.6, 0.6), rng.uniform(-0.4, 0.4)])
         rotation = cv2.Rodrigues(rvec)[0]
@@ -354,7 +348,6 @@ def test_readout_estimation_rejects_a_frame_at_the_wrong_resolution(valid_frames
     with pytest.raises(CalibrationError, match="calibration was measured at 640x480, not"):
         estimate_rolling_shutter(frames, calibration=CALIBRATION, tag_size_m=SIZE, detector=detector)
 
-    # Valid earlier frames were consumed, but detection never saw the mismatched one.
     assert len(detector.frames) == 1
 
 
@@ -369,14 +362,12 @@ def test_a_recording_without_motion_says_nothing() -> None:
 
 
 def test_small_slow_tags_say_nothing() -> None:
-    # Moving enough to pass the speed limit, but the shear across a tag this small is lost in the pose fit's residual.
     frames, detector = _recording("top_to_bottom", 0.03, 0.35, 0.0, distance=(4.0, 5.0))
     estimate = estimate_rolling_shutter(frames, calibration=CALIBRATION, tag_size_m=SIZE, detector=detector)
     assert estimate.readout_s is None and estimate.rolling_shutter is None
 
 
 def test_tags_under_the_size_floor_say_nothing() -> None:
-    # About 40 to 50 px across and moving fast: enough shear, but such tags read 10 to 20% off with a narrow range.
     frames, detector = _recording("top_to_bottom", 0.015, 2.0, 0.0, distance=(2.0, 2.5))
     estimate = estimate_rolling_shutter(frames, calibration=CALIBRATION, tag_size_m=SIZE, detector=detector)
     assert estimate.readout_s is None and estimate.sightings == 0
@@ -407,7 +398,6 @@ def test_a_minimum_at_either_end_of_the_search_is_not_an_answer() -> None:
 
 
 def _wall(columns: int, rows: int, distance: float = 6.0) -> dict[int, np.ndarray]:
-    # Tags about 17 px across, facing the camera from `distance` along the field's +X.
     layout = {}
     for k in range(columns * rows):
         field_to_tag = np.eye(4)
@@ -479,7 +469,6 @@ def test_a_layout_reads_a_global_shutter_as_one() -> None:
 
 
 def test_tags_along_one_line_say_nothing() -> None:
-    # A column of tags lets the pose roll to take up the shear, so no frame of it counts.
     estimate = _layout_estimate(_wall(1, 3), "top_to_bottom", 0.02, 1.0, 0.0)
     assert estimate.readout_s is None and estimate.sightings == 0
 
@@ -490,7 +479,6 @@ def test_rejects_an_invalid_layout() -> None:
 
 
 def test_off_centre_corners_are_corrected_with_their_own_speeds() -> None:
-    # Away from the centre a turn moves a tag's corners at different speeds; one speed for the tag would leave ~0.2 px.
     from napa_vision.processing import _ShutterCorrector
 
     points = tag_object_points(SIZE) @ cv2.Rodrigues(np.array([0.2, -0.4, 0.1]))[0].T + np.array([0.6, 0.1, 1.4])

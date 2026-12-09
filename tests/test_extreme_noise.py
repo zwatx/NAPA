@@ -11,9 +11,6 @@ from tests._helpers import scene as _scene
 
 @pytest.mark.parametrize("seed", [1, 2])
 def test_extreme_noise(seed):
-    # Sigma 35 is past the stride-two noise floor's ordinary cap. The raised cap after box averaging must still read a
-    # strong tag in it and find nothing in noise alone. (Its point, not making a candidate of every noise blob, shows as
-    # speed, which a test can't check reliably.)
     rng = np.random.default_rng(seed)
     image, corners = _scene(137, 240, angle_deg=20.0, size=(1920, 1080))
     tagged = np.clip(image.astype(np.float64) * 0.8 + 25 + rng.normal(0, 35, image.shape), 0, 255).astype(np.uint8)
@@ -30,8 +27,6 @@ def test_extreme_noise(seed):
 
 @pytest.mark.parametrize(("size", "seed", "blurred"), [(25, 42, False), (30, 42, False), (27, 5, True)])
 def test_clean_tag_on_extreme_noisy_background(size, seed, blurred):
-    # A clean small tag embedded inside an extreme-noise background (sigma 55) must still be rescued even though the
-    # surrounding region's boxed noise floor exceeds NAPA_FLOOR_CAP, and threaded runs must match single-threaded.
     rng = np.random.default_rng(seed)
     background = 128.0 + rng.normal(0, 55, (241, 321))
     cells = tag_cells(7, quiet_zone_cells=1).astype(float)
@@ -71,8 +66,6 @@ def test_noisy_tag_on_noisier_background(seed):
 
 
 def test_calm_rescue_banded_large_frame_thread_identity():
-    # Odd-width frame exceeding 98,304 stride-two samples (351 x 301 = 105,651) crosses both x86 and ARM64
-    # banded-threading thresholds; a tag spanning a band boundary must match bit-for-bit across thread counts.
     rng = np.random.default_rng(99)
     background = 128.0 + rng.normal(0, 55, (601, 701))
     cells = tag_cells(19, quiet_zone_cells=1).astype(float)
@@ -92,8 +85,6 @@ def test_calm_rescue_banded_large_frame_thread_identity():
 
 
 def test_calm_rescue_min_contrast_base_one_and_clipped_dark():
-    # Calm-tile rescue must respect caller min_contrast > NAPA_FLOOR_CAP, stay calibrated for base-one 3x3 box raking
-    # (min_tag_px=8), and stay quiet on clipped dark noise.
     rng = np.random.default_rng(123)
     cells = tag_cells(11, quiet_zone_cells=1).astype(float)
     tile = cv2.resize(cells, (30, 30), interpolation=cv2.INTER_AREA)
@@ -110,7 +101,6 @@ def test_calm_rescue_min_contrast_base_one_and_clipped_dark():
     finally:
         detector.close()
 
-    # Base-one overlapping 3x3 box rake (min_tag_px=8): blank sigma-40 noise must stay empty, clean tag rescued.
     blank_b1 = np.clip(128.0 + rng.normal(0, 40, (240, 320)), 0, 255).astype(np.uint8)
     clipped_dark = np.clip(20.0 + rng.normal(0, 50, (240, 320)), 0, 255).astype(np.uint8)
     bg_b1 = 128.0 + rng.normal(0, 45, (240, 320))
@@ -132,7 +122,6 @@ def test_calm_rescue_min_contrast_base_one_and_clipped_dark():
 
 
 def _dense_board(seed):
-    # A board of 9-20 px tags 1-8 px apart, each cell exactly side / 8 px, area-integrated from an 8x canvas.
     dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
     rng = np.random.default_rng([seed, 5])
     n, gap, kind = float(rng.uniform(9, 20)), float(rng.uniform(1, 8)), seed % 3
@@ -159,9 +148,6 @@ def _dense_board(seed):
 
 @pytest.mark.parametrize(("seed", "min_tag_px", "least"), [(9600075, 22, 330), (9600286, 32, 200)])
 def test_dense_board_of_small_tags_is_not_extreme_noise(seed, min_tag_px, least):
-    # The cell edges of a full-frame board give its sample differences a spread as wide as extreme noise, but it has
-    # far more equal neighbours. The boxed floor must keep the ordinary cap here (these read 242 of 364 and 52 of 270
-    # tags under the extreme-noise cap).
     image, centers, ids = _dense_board(seed)
     detector = NapaDetector(min_tag_px=min_tag_px, max_detections=4096)
     try:
@@ -180,7 +166,6 @@ def test_dense_board_of_small_tags_is_not_extreme_noise(seed, min_tag_px, least)
 
 
 def test_recover_small_tags_with_small_shadow_min_tag_px():
-    # Probing recover_small_tags at construction must not fail when shadow_min_tag_px < 22.
     detector = NapaDetector(min_tag_px=12, recover_shadows=True, shadow_min_tag_px=16, recover_small_tags=True)
     try:
         assert detector.detect(np.zeros((64, 64), dtype=np.uint8)) == []

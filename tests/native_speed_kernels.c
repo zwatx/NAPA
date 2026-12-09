@@ -1,9 +1,6 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Standalone exact-oracle tests for private speed kernels. The legacy threshold/median
- * below deliberately retain the pre-optimization algorithms as independent oracles.
- * Run through test_native_speed_kernels.py; no packaged library is modified. */
 #ifdef NDEBUG
 #error "Assertions required"
 #endif
@@ -21,12 +18,9 @@ static int threshold_legacy(napa_detector *det, int lw, int lh, int factor, cons
     det->diag_n = det->neck_n = 0;
     int tw = (lw + TILE - 1) / TILE;
     int th = (lh + TILE - 1) / TILE;
-    /* The literal reference materializes the whole level before computing its thresholds. */
     if (scratch_reserve(&det->scratch, (size_t)lw, (size_t)tw * th)) return -1;
     uint8_t *vmin = det->scratch.row_min, *vmax = det->scratch.row_max, *trow = det->scratch.row_thr;
 
-    /* Tile min/max: a vertical pass over each band of TILE rows (contiguous, so it vectorises),
-     * then a short horizontal pass over the band's TILE-wide groups. */
     for (int ty = 0; ty < th; ty++) {
         int y0 = ty * TILE;
         int y1 = y0 + TILE < lh ? y0 + TILE : lh;
@@ -42,7 +36,6 @@ static int threshold_legacy(napa_detector *det, int lw, int lh, int factor, cons
         }
         uint8_t *tmin = det->scratch.tile_min + (size_t)ty * tw;
         uint8_t *tmax = det->scratch.tile_max + (size_t)ty * tw;
-        /* Rows are padded past lw by repeating the last sample, so every tile reads four. */
         for (int x = lw; x < 4 * tw; x++) vmin[x] = vmin[lw - 1], vmax[x] = vmax[lw - 1];
         for (int tx = 0; tx < tw; tx++) {
             const uint8_t *a = vmin + 4 * tx, *b = vmax + 4 * tx;
@@ -52,10 +45,7 @@ static int threshold_legacy(napa_detector *det, int lw, int lh, int factor, cons
             tmax[tx] = h01 > h23 ? h01 : h23;
         }
     }
-    /* 3x3 tile neighbourhood, separably and without branches so the loops vectorise: vertically
-     * into a row padded by one tile at each end (repeating the edge tile), then horizontally. */
     uint8_t *nlo = det->scratch.nb_lo, *nhi = det->scratch.nb_hi, *tt = det->scratch.nb_t, *fl = det->scratch.nb_f;
-    /* A tile spans 4 * factor samples of the grid where the floors were measured. */
     int rows = det->floor_rows, cols = det->floor_cols;
     if (det->floor_uniform) memset(fl, det->floors[0], (size_t)tw);
     for (int ty = 0; ty < th; ty++) {
@@ -88,17 +78,15 @@ static int threshold_legacy(napa_detector *det, int lw, int lh, int factor, cons
             l = nlo[tx + 2] < l ? nlo[tx + 2] : l;
             h = nhi[tx] > h ? nhi[tx] : h;
             h = nhi[tx + 2] > h ? nhi[tx + 2] : h;
-            /* Boyer-Moore-style skip: a flat neighbourhood cannot hold a tag edge, so its
-             * threshold is 0 and no sample can fall below it. */
             uint8_t t = (uint8_t)(h - l) >= fl[tx] ? (uint8_t)(shadow ? l + ((h - l + 2) >> 2) : (l + h + 1) >> 1) : 0;
             tt[tx] = t;
             any |= t;
         }
         int y0 = ty * TILE;
         int y1 = y0 + TILE < lh ? y0 + TILE : lh;
-        if (!any) continue; /* no contrast anywhere in this band: no dark samples, no runs */
+        if (!any) continue;
         expand4(trow, tt, tw);
-        memset(trow + lw, 0, (size_t)(4 * tw + 64 - lw)); /* nothing past the row is dark */
+        memset(trow + lw, 0, (size_t)(4 * tw + 64 - lw));
         uint64_t *bits = det->scratch.row_bits;
         for (int y = y0; y < y1; y++) {
             dark_bits(L + (size_t)y * lw, trow, lw, bits);
@@ -106,7 +94,6 @@ static int threshold_legacy(napa_detector *det, int lw, int lh, int factor, cons
             n = extract_runs(bits, lw, y, R, n);
             for (int i = start; i < n; i++) P[i] = i;
             if (prev_y == y - 1) {
-                /* Two adjacent rows touch at most once per run of either. */
                 size_t most = 2 * ((size_t)(prev_end - prev_start) + (size_t)(n - start));
                 if (split && det->diag_n + most > det->diag_capacity) {
                     size_t cap = det->diag_capacity ? 2 * det->diag_capacity : 4096;
@@ -158,8 +145,6 @@ static double median_legacy(double *v, int n) {
     return 0.5 * (v[k] + upper);
 }
 
-/* These oracles retain literal byte arithmetic and sorted samples, independent of
- * production interpolation tables, pair_diffs and histogram accumulation. */
 static double sample_literal(const image_view *im, double x, double y) {
     if (!(x >= 0)) x = 0;
     if (!(y >= 0)) y = 0;
@@ -272,7 +257,7 @@ static void independent_floors(void) {
             assert(contrast_floors(&det, image, w, h, settings[s].minimum, settings[s].sigmas, settings[s].cap) == frame);
             assert(det.floor_cols == cols && det.floor_rows == rows && det.floor_uniform == uniform);
             assert(memcmp(det.floors, want, (size_t)total) == 0);
-            free(det.floor_hist); /* contrast_floors' per-row histograms */
+            free(det.floor_hist);
             det.floor_hist = NULL, det.floor_hist_rows = 0;
             for (int i = 0; i < (int)sizeof guarded; i++) if (i < 19 || i >= 19 + total) assert(guarded[i] == 0xa7);
             assert(memcmp(owner, copy, pixels + 38) == 0);
@@ -301,7 +286,6 @@ int main(void) {
         napa_run *runs=malloc((n+1)*sizeof(napa_run)); int32_t *roots=malloc((n+1)*sizeof(int32_t));
         memcpy(runs,d->runs,n*sizeof(napa_run));
         for (int i=0;i<n;i++) roots[i]=find_root(d->parent,i);
-        /* Ordinary labelling stores row-pair runs: expand them against the legacy runs' samples. */
         uint8_t *mask=calloc((size_t)w*h,1); napa_run *pr=malloc((size_t)(w*h+1)*sizeof(napa_run));
         int32_t *proots=malloc((size_t)(w*h+1)*sizeof(int32_t));
         for (int i=0;i<n;i++) memset(mask+(size_t)runs[i].y*w+runs[i].x0,1,(size_t)(runs[i].x1-runs[i].x0+1));
@@ -322,9 +306,7 @@ int main(void) {
             if(nn!=n) return 10;
             for (int i=0;i<n;i++) {
                 int root = caseid&1 ? find_root(d->parent,i) : proots[i];
-                /* Thresholds and raster runs stay exact. Ordinary supported-corner cuts may
-                 * partition an old component; shadow retains the original eight-connected graph.
-                 * native_contact_kernels.c independently checks the new graph with pixel BFS. */
+                /* Ordinary corner cuts may split a legacy component; shadow keeps exact 8-connectivity. */
                 if(runs[i].x0!=got[i].x0 || runs[i].x1!=got[i].x1 || runs[i].y!=got[i].y ||
                    root < 0 || root > i || roots[root] != roots[i] || ((caseid&1) && roots[i]!=root)) {
                     printf("label failure %d %d\n",caseid,i);return 11;

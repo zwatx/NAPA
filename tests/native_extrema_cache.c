@@ -1,10 +1,6 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Recovery reuses the ordinary pass's tile extrema only where both passes sampled the same values. On a noisy frame
- * the passes box-average different levels, so each recovery level must threshold exactly as it does without the
- * saved extrema, while steps both passes sampled the same way must still be reused. Includes the core for its
- * private sampling loop. Run through test_native_speed_kernels.py. */
 #ifdef NDEBUG
 #error "Assertions required"
 #endif
@@ -19,8 +15,6 @@ static uint32_t next_value(uint32_t *state) {
     return *state >> 8;
 }
 
-/* 48 low-contrast tag36h11 tags of 16-80 pixels on a dim gradient. The noise is the sum of four uniform values,
- * with a standard deviation of about `noise` grey levels, in fixed-width integers so every platform draws it alike. */
 static void noisy_frame(uint8_t *image, int noise, uint32_t seed) {
     napa_family_layout layout;
     assert(napa_family_info("tag36h11", &layout) == 0);
@@ -40,7 +34,7 @@ static void noisy_frame(uint8_t *image, int noise, uint32_t seed) {
             }
         }
     }
-    const int a = (7 * noise + 4) / 8; /* four uniform values in [-a, a] have a standard deviation of about 1.15 a */
+    const int a = (7 * noise + 4) / 8;
     for (int i = 0; i < W * H; i++) {
         int v = image[i];
         for (int k = 0; k < 4; k++) v += (int)(next_value(&seed) % (uint32_t)(2 * a + 1)) - a;
@@ -55,7 +49,6 @@ static napa_params recovery_params(const napa_params *params, int shadow_px) {
     return recovery;
 }
 
-/* napa_detect_shadows_configured with nothing saved for recovery to reuse. */
 static int detect_uncached(napa_detector *det, const uint8_t *image, const napa_params *params, int shadow_px,
                            napa_detection *out) {
     int n = napa_detect(det, image, W, H, W, params, out, MAX_OUT);
@@ -70,7 +63,6 @@ typedef struct {
     uint64_t hash;
 } level_digest;
 
-/* Sample and threshold every recovery level as detect_pass does, recording each level's dark runs. */
 static int recovery_levels(napa_detector *det, const uint8_t *image, const napa_params *recovery, level_digest *digest) {
     const int cells = det->fam.width;
     int base = recovery->min_tag_px * 3 / (4 * cells);
@@ -110,7 +102,6 @@ static void same_detections(const napa_detection *a, int na, const napa_detectio
 
 typedef enum { REUSE_ALL, REUSE_NONE } reuse_expected;
 
-/* Returns the number of recovery levels that read saved extrema. */
 static int check_case(napa_detector *det, const uint8_t *image, int min_px, int shadow_px, reuse_expected expected) {
     static napa_detection cached[MAX_OUT], fresh[MAX_OUT];
     const napa_params params = {min_px, 2, 20, 22, 25, 0};
@@ -118,7 +109,6 @@ static int check_case(napa_detector *det, const uint8_t *image, int min_px, int 
     int nf = detect_uncached(det, image, &params, shadow_px, fresh);
     same_detections(cached, nc, fresh, nf);
 
-    /* Saved again by an ordinary pass, then every recovery level with, without, and with poisoned saved extrema. */
     assert(napa_detect_shadows_configured(det, image, W, H, W, &params, cached, MAX_OUT, shadow_px) == nc);
     const napa_params recovery = recovery_params(&params, shadow_px);
     level_digest with[MAX_LEVELS], without[MAX_LEVELS], poisoned[MAX_LEVELS];
@@ -126,14 +116,12 @@ static int check_case(napa_detector *det, const uint8_t *image, int min_px, int 
     det->extrema_ready = 0;
     assert(recovery_levels(det, image, &recovery, without) == levels);
     det->extrema_ready = 1;
-    /* Where reuse would be wrong, recovery averages from its first step on: its samples differ at every step. */
     assert(expected == REUSE_ALL || with[0].boxed);
     int reused = 0;
     for (int k = 0; k < levels; k++) {
         assert(same_level(with[k], without[k]));
         saved_extrema *saved = &det->saved[with[k].s];
         assert(saved->valid);
-        /* Full-range extrema threshold every tile at mid-grey: a level that reads them labels other runs. */
         const int lw = (W + with[k].s - 1) / with[k].s, lh = (H + with[k].s - 1) / with[k].s;
         const size_t tiles = (size_t)((lw + TILE - 1) / TILE) * ((lh + TILE - 1) / TILE);
         uint8_t *copy = (uint8_t *)malloc(2 * tiles);
@@ -160,17 +148,14 @@ int main(void) {
     for (int threads = 1; threads <= 4; threads += 3) {
         napa_detector *det = napa_create();
         assert(det != NULL && napa_set_threads(det, threads) == 0);
-        /* The same first step repeats every boxing decision, including the box-averaged step two itself. */
         reused += check_case(det, noisy, 16, 0, REUSE_ALL);
         assert(det->saved[2].boxed && !det->saved[1].boxed && det->saved[4].boxed);
         reused += check_case(det, noisy, 22, 0, REUSE_ALL);
         assert(det->saved[2].boxed);
-        /* Steps one and two against two: the ordinary pass averages 3x3 blocks at step two, recovery 2x2 blocks. */
+        /* Different base steps box-average different block sizes on noisy frames, preventing reuse. */
         reused += check_case(det, noisy, 16, 22, REUSE_NONE);
         reused += check_case(det, noisy, 8, 22, REUSE_NONE);
-        /* Steps two and four, each averaging its own blocks. */
         reused += check_case(det, noisy, 22, 43, REUSE_NONE);
-        /* Nothing averaged: both passes took every s-th pixel, so the shared steps are reused. */
         reused += check_case(det, clean, 16, 22, REUSE_ALL);
         assert(!det->saved[1].boxed && !det->saved[2].boxed);
         reused += check_case(det, clean, 22, 43, REUSE_ALL);

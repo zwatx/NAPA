@@ -64,7 +64,6 @@ def test_single_tag_pose_returns_ippe_solutions_and_distance() -> None:
     result = SingleTagPoseSolver().solve(observation, profile.camera, profile.tag_size_m)
     assert result is not None
     assert result.pose_1_tvec is not None
-    # Exact projections: the best candidate is the true pose to rounding (measured ~1e-14).
     np.testing.assert_allclose(result.pose_0_tvec, tvec, atol=1e-9)
     np.testing.assert_allclose(cv2.Rodrigues(result.pose_0_rvec)[0], cv2.Rodrigues(rvec)[0], atol=1e-9)
     assert result.error_0 < 1e-9
@@ -101,14 +100,12 @@ def test_tag_angle_solver_uses_normalized_coordinates_and_wpilib_translation() -
     assert single is not None
     angles = TagAngleSolver().solve(observation, camera, single)
 
-    # Angles of the corners in OpenCV camera axes, so +ty points down. Five undistortion iterations leave ~1e-7 rad.
     camera_points = object_points + tvec.reshape(3)
     expected = np.arctan(camera_points[:, :2] / camera_points[:, 2:])
     np.testing.assert_allclose(angles.corner_angles, expected, atol=1e-6)
     assert angles.center_tx == pytest.approx(float(expected[:, 0].mean()), abs=1e-6)
     assert angles.center_ty == pytest.approx(float(expected[:, 1].mean()), abs=1e-6)
     assert angles.center_ty > 0.0
-    # WPILib camera axes: forward, left, up.
     assert angles.camera_to_tag_translation == pytest.approx([1.5, -0.6, -0.3], abs=1e-6)
 
 
@@ -177,8 +174,8 @@ def test_calibration_angle_helper_removes_lens_distortion() -> None:
     pinhole = undistorted_corner_angles(corners.reshape(4, 2), camera.calibration_matrix, np.zeros(5))
 
     expected = np.arctan(points[:, :2] / points[:, 2:])
-    np.testing.assert_allclose(angles, expected, atol=1e-6)  # five undistortion iterations leave ~1e-7 rad
-    assert np.abs(pinhole - expected).max() > 0.01  # the distortion is large enough to matter
+    np.testing.assert_allclose(angles, expected, atol=1e-6)  # measured ~1e-7 rad (5 undistortion iterations)
+    assert np.abs(pinhole - expected).max() > 0.01
 
 
 def test_coordinate_basis_conversion() -> None:
@@ -191,8 +188,8 @@ def test_coordinate_basis_conversion() -> None:
 @pytest.mark.parametrize(
     "axis, angle",
     [
-        ([0.3, -0.2, 0.5], 0.6),  # positive trace
-        ([1.0, 0.3, -0.2], 2.8),  # near half turns, each about a different dominant axis
+        ([0.3, -0.2, 0.5], 0.6),
+        ([1.0, 0.3, -0.2], 2.8),
         ([0.2, 1.0, 0.4], 2.8),
         ([-0.3, 0.2, 1.0], 2.8),
         ([0.0, 0.0, 1.0], math.pi),
@@ -205,7 +202,6 @@ def test_quaternion_reproduces_the_rotation(axis: list[float], angle: float) -> 
 
     w, x, y, z = geometry.rotation_matrix_to_quaternion_wxyz(transform)
 
-    # The unit quaternion's rotation matrix, written out independently of the conversion.
     rebuilt = np.array(
         [
             [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
@@ -219,7 +215,6 @@ def test_quaternion_reproduces_the_rotation(axis: list[float], angle: float) -> 
 
 def test_single_known_tag_preserves_two_global_camera_poses() -> None:
     profile = example_profile()
-    # An oblique view, so the two planar candidates are different poses.
     expected = transform_matrix([0.2, -0.5, 1.0], [0.05, -0.08, 0.25])
     layout = {1: transform_matrix([2.2, 0.1, 1.1], [0.0, 0.0, math.pi + 0.2])}
     corners = project_field_tag(
@@ -237,7 +232,7 @@ def test_single_known_tag_preserves_two_global_camera_poses() -> None:
     assert result.field_to_camera_1 is not None
     np.testing.assert_allclose(result.field_to_camera_0, expected, atol=1e-9)
     relative = result.field_to_camera_0[:3, :3].T @ result.field_to_camera_1[:3, :3]
-    assert math.degrees(math.acos((np.trace(relative) - 1.0) / 2.0)) > 5.0  # measured 11.8 degrees
+    assert math.degrees(math.acos((np.trace(relative) - 1.0) / 2.0)) > 5.0
 
 
 def test_multi_tag_solver_recovers_wpilib_field_to_camera_pose() -> None:
@@ -264,7 +259,6 @@ def test_multi_tag_solver_recovers_wpilib_field_to_camera_pose() -> None:
     assert result is not None
     assert result.field_to_camera_1 is None
     assert set(result.tag_ids) == {1, 2}
-    # Exact projections; the iterative solve stops near 1e-12 m and 1e-10 px.
     np.testing.assert_allclose(result.field_to_camera_0, expected, atol=1e-6)
     assert result.error_0 < 1e-6
 
@@ -301,15 +295,11 @@ def test_single_tag_camera_pose_keeps_both_ippe_candidates_and_suppresses_a_bad_
     assert single is not None and single.pose_1_rvec is not None
     layout = {1: transform_matrix([2.0, 0.0, 1.0], [0.0, 0.0, math.pi])}
 
-    # A fronto-parallel tag is ambiguous: when both candidates fit, both are reported. (Which one
-    # fits better is decided by sub-pixel noise here, so the errors are set explicitly.)
     single.error_1 = 0.5
     result = CameraPoseSolver().solve([observation], [single], profile.camera, profile.tag_size_m, layout)
     assert result is not None and result.field_to_camera_1 is not None
     assert result.field_to_camera_0[:3, 3] == pytest.approx([0.0, 0.0, 1.0], abs=0.02)
 
-    # A poorly fitting mirror candidate only makes the pose less ambiguous; a poorly fitting best
-    # candidate suppresses the single-tag camera pose.
     single.error_1 = profile.max_reprojection_error_px + 1.0
     result = CameraPoseSolver().solve([observation], [single], profile.camera, profile.tag_size_m, layout)
     assert result is not None and result.error_1 == single.error_1
@@ -377,7 +367,6 @@ def test_single_tag_camera_pose_applies_bounds_to_the_best_candidate() -> None:
 
 
 def test_single_tag_camera_pose_keeps_its_covariance_when_the_mirror_has_none() -> None:
-    # Under this lens the mirror of a very close, steep tag is so far off that its corners no longer constrain it.
     profile = example_profile()
     profile.camera.distortion_coefficients = np.array([-0.25, 0.08, 0.0, 0.0, 0.0])
     expected = transform_matrix([0.0, 0.0, 1.0], [0.0, 0.0, 0.0])
@@ -406,7 +395,7 @@ def test_single_tag_camera_pose_keeps_its_covariance_when_mirror_jacobian_is_non
     from napa_vision.types import SingleTagPoseObservation
 
     profile = example_profile()
-    # Rational denominator 1 + k4 * r^2 vanishes at r = 2, producing a non-finite mirror Jacobian.
+    # rational denominator 1 + k4*r^2 vanishes at r = 2
     profile.camera.distortion_coefficients = np.array([0.0, 0.0, 0.0, 0.0, 0.0, -0.25, 0.0, 0.0])
     expected = transform_matrix([0.0, 0.0, 1.0], [0.0, 0.0, 0.0])
     field_to_tag = transform_matrix([1.0, 0.0, 1.0], [0.0, 0.0, math.pi + math.radians(20.0)])
@@ -448,7 +437,6 @@ def test_single_tag_solver_rejects_invalid_error_limits(limit: float) -> None:
 
 
 def test_single_tag_solver_allows_an_unlimited_seed_search() -> None:
-    # Stereo seeds both planar alternatives before applying its joint acceptance gate.
     assert SingleTagPoseSolver(max_reprojection_error_px=math.inf).max_reprojection_error_px == math.inf
 
 
@@ -481,7 +469,7 @@ def test_pose_solvers_reject_an_invalid_tag_size(size: float) -> None:
 
 
 def test_tag_object_points_checks_true_after_one_is_cached() -> None:
-    tag_object_points(1.0)  # True == 1.0, so an untyped cache would answer True from this entry
+    tag_object_points(1.0)
     with pytest.raises(ValueError, match="tag_size_m"):
         tag_object_points(True)
 

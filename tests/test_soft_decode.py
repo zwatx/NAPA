@@ -54,7 +54,6 @@ def test_soft_tags_report_corners_in_the_native_order(quarter_turns: int) -> Non
     found = [o for o in NapaDetector(soft_decode=True, max_detections=64, **RECOVERY).detect(image) if o.soft_decoded]
     assert found
     for observation in found:
-        # The artwork's top-left black corner is the third corner reported, as for an ordinary detection.
         expected = [corners for tag_id, corners in truth if tag_id == observation.tag_id]
         assert min(np.linalg.norm(observation.corners - np.roll(c, 2, axis=0), axis=1).max() for c in expected) < 0.35
 
@@ -79,8 +78,6 @@ def test_ordinary_results_come_first_and_are_unchanged(options: dict) -> None:
 
 
 def test_ordinary_prefix_with_a_small_soft_read() -> None:
-    # The supplied 8 px tag's ordinary sampling grid is too weak for a hard read.
-    # The soft decoder can still read it from the unadjusted fitted quad.
     fixture = Path(__file__).with_name("fixtures") / "small-soft-read.png"
     image = cv2.imread(str(fixture), cv2.IMREAD_GRAYSCALE)
     width = image.shape[1]
@@ -165,7 +162,6 @@ def _random_pattern_squares(seed: int) -> np.ndarray:
 
 @pytest.mark.parametrize("seed", [3, 21, 29, 31, 42])
 def test_random_patterns_in_dark_squares_are_not_soft_tags(seed: int) -> None:
-    # Each of these frames has a square whose picture scores like a code, but whose freely fitted cells contradict it.
     found = NapaDetector(soft_decode=True, max_detections=128, **RECOVERY).detect(_random_pattern_squares(seed))
     assert not [o for o in found if o.soft_decoded]
 

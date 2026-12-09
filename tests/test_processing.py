@@ -122,7 +122,6 @@ def test_optional_field_solving_preserves_prior_results() -> None:
         tag_layout={42: layout},
     )
     expected_layout = layout.copy()
-    # The processor snapshots caller-supplied geometry, so another stream cannot alter it.
     layout[0, 3] = 100.0
     image = np.full((480, 640), 255, dtype=np.uint8)
     first = processor.process(image, timestamp=1.0)

@@ -1,15 +1,6 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Fuzz target for the C core: every public detection entry point on frames built from the input.
- *
- * Built with clang and libFuzzer (-DNAPA_LIBFUZZER), or as a self-contained random driver with any C compiler:
- * `./napa_fuzz 2000` runs 2000 random inputs, `./napa_fuzz FILE...` replays inputs such as libFuzzer crash
- * reproducers. CI's native-sanitizers job (.github/workflows/ci.yml) has the exact build flags.
- *
- * The first bytes choose the frame size, stride, family, parameters, entry point and how many real tag
- * codes to draw; the rest is texture. Frames are allocated at exactly stride * height bytes, so a sanitizer
- * reports any read past the caller's buffer. Every result is checked against the API contract. */
 #include "../../src/napa_vision/_native/napa_core.h"
 
 #include <math.h>
@@ -19,7 +10,7 @@
 
 #define MAX_OUT 80
 
-static long detections_seen; /* reported by the random driver: the drawn tags must reach decoding */
+static long detections_seen;
 static long threaded_comparisons, nonempty_comparisons;
 static uint64_t output_hash = 14695981039346656037ull;
 
@@ -40,13 +31,12 @@ static void hash_detections(int n, const napa_detection *out) {
 
 static uint8_t byte_at(const uint8_t *data, size_t size, size_t i) { return size ? data[i % size] : (uint8_t)(i * 37); }
 
-/* Draw a family code as a tag: border, payload and quiet ring, `cell` pixels per cell, with a per-row shear. */
 static void draw_tag(uint8_t *img, int w, int h, int stride, const napa_family_layout *L, uint64_t code, int x0, int y0,
                      int cell, int shear, uint8_t dark, uint8_t light) {
     const int total = L->total_width, pad = (total - L->width) / 2;
     for (int cy = 0; cy < total; cy++)
         for (int cx = 0; cx < total; cx++) {
-            int sx = cx - pad, sy = cy - pad; /* cells from the detected square's top-left */
+            int sx = cx - pad, sy = cy - pad;
             int in_sq = sx >= 0 && sy >= 0 && sx < L->width && sy < L->width;
             int border = in_sq && (sx == 0 || sy == 0 || sx == L->width - 1 || sy == L->width - 1);
             int frame = !in_sq && sx >= -1 && sy >= -1 && sx <= L->width && sy <= L->width;
@@ -82,7 +72,7 @@ static void configure(napa_detector *det, const char *family, const uint8_t *dat
     check(napa_set_regrow_small_tags(det, (data[20] >> 3) & 1) == 0, "regrow small tags");
     check(napa_set_fast_lens_guide(det, (data[20] >> 4) & 1) == 0, "fast lens guide");
     check(napa_set_threads(det, threads) == 0, "threads");
-    if (data[23] % 3) { /* a lens model, mild to extreme, centred anywhere */
+    if (data[23] % 3) {
         const double f = 0.4 * w + 4.0 * (byte_at(data, size, 24) % 200);
         const double intrinsics[5] = {f, f * (0.9 + (byte_at(data, size, 25) % 21) / 100.0),
                                       (byte_at(data, size, 26) / 255.0) * w, (byte_at(data, size, 27) / 255.0) * h, 0};
@@ -130,7 +120,6 @@ static void validate(int n, const napa_detection *out, int max_out, int ncodes, 
 }
 
 static void compare(int n, const napa_detection *out, int nr, const napa_detection *reference, int threads) {
-    /* Independent allocations may fail under different memory pressure. Successful calls must agree. */
     if (n == -2 || nr == -2) return;
     check(n == nr, "threaded count matches single-thread count");
     for (int i = 0; i < n; i++) {
@@ -147,13 +136,11 @@ static void compare(int n, const napa_detection *out, int nr, const napa_detecti
     }
 }
 
-/* Frame size multiplier. Above 1, every input also uses threads and may have a smooth, quiet texture, so CI's
- * ThreadSanitizer run reaches what only large frames thread (NAPA_THREAD_MIN_SAMPLES): banded labelling on coarser
- * levels and, on a quiet frame, the finest level's rows raked alongside its threshold bands. */
+/* >1 forces threaded large/quiet frames to hit NAPA_THREAD_MIN_SAMPLES paths under TSan. */
 #ifndef NAPA_FUZZ_SCALE
 #define NAPA_FUZZ_SCALE 1
 #endif
-static long large_threaded; /* inputs at least that large, with threads */
+static long large_threaded;
 
 static int fuzz_one(const uint8_t *data, size_t size) {
     if (size < 24) return 0;
@@ -162,7 +149,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
     const int stride = w + data[4] % 9;
     const int family = data[5] % napa_family_count();
     napa_params p;
-    p.min_tag_px = NAPA_FUZZ_SCALE > 1 ? 22 + data[6] % 24 : 8 + data[6] % 72; /* scaled: finest strides 2-4 */
+    p.min_tag_px = NAPA_FUZZ_SCALE > 1 ? 22 + data[6] % 24 : 8 + data[6] % 72;
     p.max_hamming = data[7] % 4;
     p.min_contrast = 1 + data[8] % 120;
     p.min_border_cells = data[9] % 29;
@@ -171,7 +158,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
     const int mode = data[12] % 6, ntags = data[13] % 7, max_out = data[14] % MAX_OUT;
     const int shape = data[15] % 3, texture = NAPA_FUZZ_SCALE > 1 && data[16] & 1 ? 4 : data[16] % 4;
 
-    uint8_t *img = (uint8_t *)malloc((size_t)stride * h); /* exact size: no padding to hide overreads */
+    uint8_t *img = (uint8_t *)malloc((size_t)stride * h);
     if (img == NULL) return 0;
     for (int y = 0; y < h; y++)
         for (int x = 0; x < stride; x++) {
@@ -207,7 +194,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
     configure(det, name, data, size, w, h, shape, threads);
     configure(reference, name, data, size, w, h, shape, 1);
     napa_detection out[MAX_OUT], expected[MAX_OUT];
-    for (int round = 0; round < 3; round++) { /* repeat calls reuse grown buffers and same-size split replay */
+    for (int round = 0; round < 3; round++) {
         int n = detect(det, img, w, h, stride, &p, out, max_out, mode, data, size);
         int nr = detect(reference, img, w, h, stride, &p, expected, max_out, mode, data, size);
         validate(n, out, max_out, L.ncodes, mode);
@@ -215,7 +202,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
         compare(n, out, nr, expected, threads);
         hash_detections(n, out);
         if (n > 0) detections_seen += n;
-        if (round == 0 && w > 32 && h > 32) { /* then a smaller frame: buffers must not assume the larger size */
+        if (round == 0 && w > 32 && h > 32) {
             napa_detection small[4], expected_small[4];
             int m = napa_detect(det, img, w / 2, h / 2, stride, &p, small, 4);
             int mr = napa_detect(reference, img, w / 2, h / 2, stride, &p, expected_small, 4);
@@ -224,7 +211,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
             compare(m, small, mr, expected_small, threads);
         }
     }
-    if (data[20] & 2) { /* the colour conversion: a BGR copy of the frame must convert back to OpenCV's grey */
+    if (data[20] & 2) {
         const int pixel = 3 + (data[20] & 4 ? 1 : 0), cstride = w * pixel + data[4] % 5;
         uint8_t *colour = (uint8_t *)malloc((size_t)cstride * h), *grey = (uint8_t *)malloc((size_t)w * h);
         if (colour != NULL && grey != NULL) {
@@ -260,7 +247,6 @@ static uint8_t next_byte(void) {
 }
 
 static void check_deterministic_cases(void) {
-    /* Deterministic non-empty threaded comparison for every family (including outer-payload families). */
     for (int f = 0; f < napa_family_count(); f++) {
         const char *name = napa_family_name(f);
         napa_family_layout L;
@@ -286,8 +272,8 @@ static void check_deterministic_cases(void) {
         napa_destroy(ref);
         free(img);
     }
-    /* Narrow tall frame crossing the 48k ARM64-Linux banded threshold (exercised on x86 via -DNAPA_LINUX_AARCH64=1). */
     {
+        /* Crosses the 48k ARM64-Linux banded threshold (tested on x86 with -DNAPA_LINUX_AARCH64=1). */
         const int w = 16, h = 30000;
         uint8_t *img = (uint8_t *)malloc((size_t)w * h);
         check(img != NULL, "narrow alloc");
@@ -312,8 +298,6 @@ int main(int argc, char **argv) {
         check_deterministic_cases();
         long iterations = strtol(argv[1], NULL, 10);
         for (long it = 0; it < iterations; it++) {
-            /* Every fourth input is a short one (24-39 bytes). Each is allocated at its exact size, so AddressSanitizer
-             * catches a read past the input as libFuzzer's exactly sized inputs would. */
             size_t size = it % 4 == 0 ? 24 + (size_t)(it / 4 % 16) : 24 + (size_t)next_byte() * 16;
             uint8_t *buf = (uint8_t *)malloc(size);
             if (buf == NULL) return 2;
@@ -326,7 +310,7 @@ int main(int argc, char **argv) {
                nonempty_comparisons, large_threaded, (unsigned long long)output_hash);
         return 0;
     }
-    for (int a = 1; a < argc; a++) { /* replay files, e.g. libFuzzer crash reproducers */
+    for (int a = 1; a < argc; a++) {
         FILE *f = fopen(argv[a], "rb");
         if (f == NULL) return 2;
         static uint8_t buf[1 << 20];

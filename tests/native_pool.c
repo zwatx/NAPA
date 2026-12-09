@@ -1,9 +1,6 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* The worker pool behind napa_set_threads: every index runs exactly once per job, on a thread numbered from 0
- * (the caller) to the pool's worker count, across many back-to-back jobs, thread counts, resizes and teardown. Banded labelling gives the serial pass's runs and components at
- * every thread count, row pairs included. */
 #ifdef NDEBUG
 #error "The pool checks require assertions"
 #endif
@@ -13,17 +10,17 @@
 
 typedef struct {
     int hits[512];
-    int worker[512]; /* the thread that ran each index */
+    int worker[512];
     long long sum;
     napa_mutex_t lock;
 } tally;
 
 static void count(void *ctx, int index, int worker) {
     tally *t = (tally *)ctx;
-    t->hits[index]++; /* each index is owned by exactly one runner: no race if the pool is right */
+    t->hits[index]++;
     t->worker[index] = worker;
     volatile long long spin = 0;
-    for (int k = 0; k < (index * 7919) % 2000; k++) spin += k; /* uneven work */
+    for (int k = 0; k < (index * 7919) % 2000; k++) spin += k;
     napa_mutex_lock(&t->lock);
     t->sum += index;
     napa_mutex_unlock(&t->lock);
@@ -32,8 +29,6 @@ static void count(void *ctx, int index, int worker) {
 static uint32_t seed = 1291;
 static uint32_t rnd(void) { return seed = seed * 1664525u + 1013904223u; }
 
-/* Fill the level: random bytes, sparse or dense dark specks (many diagonal contacts, so many row pairs kept
- * as single rows), or blocks of specks on flat ground. */
 static void fill_level(uint8_t *level, int w, int h, int mode) {
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++) {
@@ -46,8 +41,6 @@ static void fill_level(uint8_t *level, int w, int h, int mode) {
         }
 }
 
-/* Banded threshold_level at 2-8 threads against the serial pass (threshold_rows): ordinary, shadow, and ordinary with
- * half tiles (level_half). */
 static void check_banded_labels(void) {
     static const int sizes[][2] = {{320, 320}, {385, 257}, {640, 160}, {129, 777}, {1000, 101}, {64, 1601}};
     long cases = 0, boundaries = 0, single_above = 0, single_below = 0, joined = 0;
@@ -111,8 +104,6 @@ static void check_banded_labels(void) {
            "single rows above, %ld below)\n", cases, boundaries, joined, single_above, single_below);
 }
 
-/* Two threads driving one pool at once (a detector misused from two threads): neither may hang, and each
- * job still runs every one of its indices exactly once (the second caller runs alone). */
 typedef struct {
     napa_pool *pool;
     tally t;
@@ -186,13 +177,13 @@ int main(void) {
     for (int k = 1; k <= NAPA_MAX_THREADS; k++) {
         assert(napa_set_threads(det, k) == 0);
         assert(det->threads == k && (k == 1 ? det->pool == NULL : det->pool->workers == k - 1));
-        assert(det->worker_count == k - 1); /* one detector per pool thread, for decoding ahead */
+        assert(det->worker_count == k - 1);
         memset(t.hits, 0, sizeof t.hits);
         pool_run(det->pool, count, &t, 64);
         for (int i = 0; i < 64; i++) assert(t.hits[i] == 1);
     }
     assert(napa_set_threads(det, 3) == 0 && napa_set_threads(det, 3) == 0 && det->pool->workers == 2);
-    napa_destroy(det); /* joins the workers */
+    napa_destroy(det);
     napa_mutex_destroy(&t.lock);
     assert(contended_runs() == 0);
     printf("%ld pool jobs at 1-8 threads, %d thread settings, 800 contended jobs passed\n", jobs, NAPA_MAX_THREADS);
