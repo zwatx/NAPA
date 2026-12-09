@@ -16,11 +16,11 @@ _NATIVE = Path(__file__).resolve().parents[1] / "src" / "napa_vision" / "_native
 
 @pytest.fixture(scope="module")
 def c_constants() -> dict[str, int]:
-    """Every integer ``#define NAPA_...`` in the core's header and source."""
+    """Every integer ``#define NAPA_...`` in the core's header and source, with the parts napa_core.c includes."""
 
     constants: dict[str, int] = {}
-    for name in ("napa_core.h", "napa_core.c"):
-        source = (_NATIVE / name).read_text(encoding="utf-8")
+    for path in (_NATIVE / "napa_core.h", _NATIVE / "napa_core.c", *sorted((_NATIVE / "core").glob("*.c"))):
+        source = path.read_text(encoding="utf-8")
         for macro, value in re.findall(r"^#define (NAPA_\w+) (\d+)u?(?=\s|$)", source, re.MULTILINE):
             assert constants.setdefault(macro, int(value)) == int(value), f"{macro} has two different definitions"
     return constants

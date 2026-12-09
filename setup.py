@@ -54,7 +54,13 @@ setup(
         Extension(
             "napa_vision._native._napa_core",
             sources=[f"{NATIVE}/napa_core.c"],
-            depends=[f"{NATIVE}/napa_core.h", f"{NATIVE}/families.h", *sorted(glob(f"{NATIVE}/families/*.h"))],
+            # napa_core.c #includes its parts from core/: a change to any of them rebuilds the library.
+            depends=[
+                f"{NATIVE}/napa_core.h",
+                f"{NATIVE}/families.h",
+                *sorted(glob(f"{NATIVE}/core/*.c")),
+                *sorted(glob(f"{NATIVE}/families/*.h")),
+            ],
             include_dirs=[NATIVE],
             # Napa is the C core: installing without a C compiler fails rather than shipping no detector.
             optional=False,

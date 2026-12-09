@@ -20,8 +20,9 @@ and `napa_family_code` returns a code for drawing tags. The library uses the C s
 
 Initialise `napa_params` with designated initialisers or zeros, as `examples/c/detect_pgm.c` does. Fields added in
 later versions (such as `split_touching`) then start at 0, which is off. Rebuild against the new header when you
-update the library. When you compile `napa_core.c` yourself, pass `-ffp-contract=off` (as `CMakeLists.txt` does):
-results are bit-identical across platforms only without fused multiply-adds.
+update the library. When you compile `napa_core.c` yourself, keep the `core/` directory beside it (the file
+`#include`s its parts from there, so it is still the only file to compile), and pass `-ffp-contract=off` (as
+`CMakeLists.txt` does): results are bit-identical across platforms only without fused multiply-adds.
 
 Experimental options have separate entry points:
 
