@@ -1,15 +1,7 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Part of napa_core.c's single translation unit, included there and not compiled on its own:
- * the lens model: distortion, rays, and the tag-plane frame and its memo. */
 
-/* ---------------------------------------------------------------- lens */
-
-/* Brown-Conrady distortion of the normalized point (a, b): the distorted point (x, y) and, with J, its derivatives
- * (J[0]: dx/da, dx/db; J[1]: dy/da, dy/db). Returns 0 where the rational terms' denominator isn't positive.
- * The flags only skip work: napa_set_lens sets rational or prism whenever those coefficients aren't all zero,
- * so the Jacobian's prism terms, left ungated, are zero without them. */
 static NAPA_FORCE_INLINE int bc_distort(const napa_lens *L, double a, double b, double *x, double *y, double J[2][2]) {
     const double *k = L->k, r2 = a * a + b * b;
     double num = 1 + r2 * (k[0] + r2 * (k[1] + r2 * k[4])), den = 1, radial = num;
@@ -19,7 +11,7 @@ static NAPA_FORCE_INLINE int bc_distort(const napa_lens *L, double a, double b, 
     if (L->prism) *x += r2 * (k[8] + r2 * k[9]), *y += r2 * (k[10] + r2 * k[11]);
     if (J != NULL) {
         const double dnum = k[0] + r2 * (2 * k[1] + 3 * r2 * k[4]), dden = k[5] + r2 * (2 * k[6] + 3 * r2 * k[7]);
-        const double dR = L->rational ? (dnum * den - num * dden) / (den * den) : dnum; /* d radial / d r2 */
+        const double dR = L->rational ? (dnum * den - num * dden) / (den * den) : dnum;
         const double dsu = k[8] + 2 * r2 * k[9], dsv = k[10] + 2 * r2 * k[11];
         J[0][0] = radial + 2 * a * a * dR + 2 * k[2] * b + 6 * k[3] * a + 2 * a * dsu;
         J[0][1] = 2 * a * b * dR + 2 * k[2] * a + 2 * k[3] * b + 2 * b * dsu;
@@ -29,8 +21,6 @@ static NAPA_FORCE_INLINE int bc_distort(const napa_lens *L, double a, double b, 
     return den > 0;
 }
 
-/* The pixel where the lens images a camera ray (any length, pointing into the scene); 0 if it can't. With D, also the
- * pixel's derivatives by the ray (d pixel x / d r, then d pixel y / d r). */
 static NAPA_FORCE_INLINE int lens_project_d(const napa_lens *L, const double r[3], vec2 *p, double D[2][3]) {
     const double *k = L->k;
     double x = 0, y = 0;
@@ -38,7 +28,7 @@ static NAPA_FORCE_INLINE int lens_project_d(const napa_lens *L, const double r[3
         const double rho = sqrt(r[0] * r[0] + r[1] * r[1]);
         double g, dg[3];
         if (D != NULL && r[2] > 0 && rho < 1e-4 * r[2]) {
-            /* Near the axis, g = td / rho = (1 + (k1 - 1/3) rho^2 / z^2) / z to within (rho / z)^4. */
+            /* Small-angle expansion of atan2(rho, z)/rho avoids 0/0 in derivatives near the optical axis. */
             const double iz = 1 / r[2], c1 = k[0] - 1.0 / 3, u = rho * rho * iz * iz;
             g = iz * (1 + c1 * u);
             dg[0] = 2 * c1 * r[0] * iz * iz * iz, dg[1] = 2 * c1 * r[1] * iz * iz * iz, dg[2] = -iz * iz * (1 + 3 * c1 * u);
@@ -47,7 +37,6 @@ static NAPA_FORCE_INLINE int lens_project_d(const napa_lens *L, const double r[3
             const double td = t * (1 + t2 * (k[0] + t2 * (k[1] + t2 * (k[2] + t2 * k[3]))));
             g = td / rho;
             if (D != NULL) {
-                /* theta = atan2(rho, z): d theta = (z d rho - rho dz) / (rho^2 + z^2) */
                 const double dtd = 1 + t2 * (3 * k[0] + t2 * (5 * k[1] + t2 * (7 * k[2] + t2 * 9 * k[3])));
                 const double n2 = rho * rho + r[2] * r[2], a = dtd / (rho * rho * n2), c = td / (rho * rho * rho);
                 dg[0] = r[0] * (a * r[2] - c), dg[1] = r[1] * (a * r[2] - c), dg[2] = -a * rho * rho;
@@ -66,13 +55,11 @@ static NAPA_FORCE_INLINE int lens_project_d(const napa_lens *L, const double r[3
     } else {
         if (!(r[2] > 0)) return 0;
         const double iz = 1 / r[2], a = r[0] * iz, b = r[1] * iz;
-        if (!(a * a + b * b < 1e12)) return 0; /* rays within 1e-6 rad of the image plane are not imaged */
+        if (!(a * a + b * b < 1e12)) return 0;
         double J[2][2];
-        /* Projection keeps OpenCV's value even where the rational terms' denominator isn't positive; only lens_ray,
-         * inverting the lens, rejects such points. */
+        /* Match OpenCV forward projection even when den <= 0; only lens_ray rejects it. */
         (void)bc_distort(L, a, b, &x, &y, D != NULL ? J : NULL);
         if (D != NULL) {
-            /* The derivatives by (a, b), then (a, b) by the ray. */
             const double px_a = L->fx * J[0][0] + L->skew * J[1][0], px_b = L->fx * J[0][1] + L->skew * J[1][1];
             const double py_a = L->fy * J[1][0], py_b = L->fy * J[1][1];
             D[0][0] = px_a * iz, D[0][1] = px_b * iz, D[0][2] = -(px_a * a + px_b * b) * iz;
@@ -85,7 +72,6 @@ static NAPA_FORCE_INLINE int lens_project_d(const napa_lens *L, const double r[3
     return 1;
 }
 
-/* The camera ray a pixel sees, by Newton's method from the distorted point; 0 if it doesn't settle or the lens folds there. */
 static int lens_ray(const napa_lens *L, vec2 p, double r[3]) {
     const double *k = L->k, yd = (p.y - L->cy) / L->fy, xd = (p.x - L->cx - L->skew * yd) / L->fx;
     if (L->model == NAPA_LENS_FISHEYE) {
@@ -127,7 +113,6 @@ static int lens_ray(const napa_lens *L, vec2 p, double r[3]) {
     return 1;
 }
 
-/* Where the ray meets the tag view's plane; 0 for a ray more than acos(0.05), about 87 degrees, off the view axis. */
 static int lens_to_plane(const lens_frame *f, const double r[3], vec2 *q) {
     const double z = r[0] * f->e[2][0] + r[1] * f->e[2][1] + r[2] * f->e[2][2];
     if (!(z > 0.05 * sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]))) return 0;
@@ -142,7 +127,6 @@ static int lens_from_plane(const lens_frame *f, double x, double y, vec2 *p) {
     return lens_project_d(f->L, r, p, NULL);
 }
 
-/* The same with the pixel's derivatives by the plane: x by x, x by y, y by x, y by y. */
 static int lens_from_plane_d(const lens_frame *f, double x, double y, vec2 *p, double J[4]) {
     double r[3], D[2][3];
     for (int i = 0; i < 3; i++) r[i] = f->e[2][i] + (x * f->e[0][i] + y * f->e[1][i]) * f->inv_scale;
@@ -184,7 +168,6 @@ static int lens_frame_build(const napa_lens *L, const vec2 in[4], lens_frame *f,
     return 1;
 }
 
-/* How far the lens bows the sides between the corners `in` (pixels, at the middle of the side); -1 if it can't image one. */
 static double lens_bow(const lens_frame *f, const vec2 in[4], const vec2 plane[4]) {
     double bow = 0;
     for (int k = 0; k < 4; k++) {
@@ -199,8 +182,6 @@ static double lens_bow(const lens_frame *f, const vec2 in[4], const vec2 plane[4
 
 static int same_corners(const vec2 a[4], const vec2 b[4]) { return memcmp(a, b, 4 * sizeof(vec2)) == 0; }
 
-/* Whether corners close to the memo's key share its "straight enough" verdict: only when its sides bowed less than half
- * the asked limit. */
 static int lens_memo_near(const lens_memo *m, const vec2 in[4], double straight) {
     if (!(m->bow < 0.5 * straight)) return 0;
     double moved = 0;
@@ -208,10 +189,6 @@ static int lens_memo_near(const lens_memo *m, const vec2 in[4], double straight)
     return moved < NAPA_LENS_MEMO_NEAR_PX;
 }
 
-/* The tag view for corners `in`, with their places in its plane. Returns 0 where the lens leaves every side straight to
- * within `straight` pixels: pixels serve as well there and cost less. The detector's memo answers the questions a
- * candidate's steps ask in turn: the same corners again, the corners the last lens fit returned (already in its plane),
- * and nearly the same corners where the sides were far straighter than this asks. */
 static int lens_frame_init(const napa_lens *L, const vec2 in[4], lens_frame *f, vec2 plane[4], double straight) {
     lens_query *replay = L->replay;
     if (replay != NULL && !replay->queried) {
@@ -227,7 +204,6 @@ static int lens_frame_init(const napa_lens *L, const vec2 in[4], lens_frame *f, 
                 m->valid = 0;
                 return 0;
             }
-            /* The fit's result becomes the memo's key, in the same view; quad_map_init's departure is redone. */
             memcpy(m->key, in, sizeof m->key);
             memcpy(m->plane, m->next_plane, sizeof m->plane);
             m->bow = bow;
@@ -263,7 +239,6 @@ static int lens_frame_init(const napa_lens *L, const vec2 in[4], lens_frame *f, 
     return 1;
 }
 
-/* After a lens fit from corners `in` in view f: its result, already in f's plane, for the next step to start from. */
 static void lens_memo_chain(const lens_frame *f, const vec2 in[4], const vec2 out[4], const vec2 plane_out[4]) {
     lens_memo *m = f->L->memo;
     if (m == NULL || !m->valid || !same_corners(in, m->key)) return;

@@ -1,23 +1,17 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Part of napa_core.c's single translation unit, included there and not compiled on its own:
- * bilinear image sampling. */
 
-/* ---------------------------------------------------------------- sampling */
-
-/* The frame as the detector reads it. Reversed families read it inverted, one sample at a time, so the
- * frame is never copied. */
 typedef struct image_view {
     const uint8_t *p;
     int w, h, stride, invert;
-    const napa_lens *lens; /* NULL: fit straight sides in pixels */
+    const napa_lens *lens;
 } image_view;
 
 static inline double sample_bilinear(const image_view *im, double x, double y) {
     const uint8_t *img = im->p;
     const int w = im->w, h = im->h, stride = im->stride;
-    /* Negated compares also clamp NaN (from a degenerate homography) instead of reading out of bounds. */
+    /* Negated compares clamp NaN to 0 instead of reading out of bounds. */
     if (!(x >= 0)) x = 0;
     if (!(y >= 0)) y = 0;
     if (!(x <= w - 1.001)) x = w - 1.001;
@@ -34,7 +28,6 @@ static inline double sample_bilinear(const image_view *im, double x, double y) {
 }
 
 #ifdef NAPA_SSE2
-/* Lanes of a where mask is set, of b elsewhere. */
 static inline __m128i sse2_select(__m128i mask, __m128i a, __m128i b) {
     return _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b));
 }
@@ -44,13 +37,11 @@ typedef struct {
     __m128d fx, fy;
 } sse2_bilinear_pair;
 
-/* Separate clamping and address calculation from pixel loads so batched calls
- * overlap divisions and memory reads. Uses the scalar NaN-safe clamp order. */
 static inline sse2_bilinear_pair prepare_bilinear_pair_sse2(const image_view *im, __m128d x, __m128d y) {
     const uint8_t *img = im->p;
     const int stride = im->stride;
     const __m128d zero = _mm_setzero_pd(), xmax = _mm_set1_pd(im->w - 1.001), ymax = _mm_set1_pd(im->h - 1.001);
-    /* MAXPD selects its second operand for NaN, matching the scalar zero clamp. */
+    /* Operand order matters: MAXPD returns its second operand on NaN. */
     x = _mm_min_pd(_mm_max_pd(x, zero), xmax);
     y = _mm_min_pd(_mm_max_pd(y, zero), ymax);
     __m128i xi = _mm_cvttpd_epi32(x), yi = _mm_cvttpd_epi32(y);
@@ -86,8 +77,6 @@ static inline __m128d read_bilinear_pair_sse2(int stride, sse2_bilinear_pair pai
     return _mm_add_pd(a, _mm_mul_pd(_mm_sub_pd(b, a), pair.fy));
 }
 #elif defined(NAPA_NEON64)
-/* Separating the clamp and address calculation lets projected samples finish their
- * divisions before the dependent pixel gathers. Each lane describes one sample. */
 typedef struct {
     int64x2_t offset;
     float64x2_t fx, fy;
@@ -95,13 +84,11 @@ typedef struct {
 
 static inline bilinear_pair prepare_bilinear_pair(const image_view *im, float64x2_t x, float64x2_t y) {
     const float64x2_t zero = vdupq_n_f64(0), xmax = vdupq_n_f64(im->w - 1.001), ymax = vdupq_n_f64(im->h - 1.001);
-    x = vmaxnmq_f64(x, zero); /* numeric maximum also clamps NaNs to zero */
+    x = vmaxnmq_f64(x, zero);
     y = vmaxnmq_f64(y, zero);
     x = vminq_f64(x, xmax);
     y = vminq_f64(y, ymax);
     const int64x2_t xi = vcvtq_s64_f64(x), yi = vcvtq_s64_f64(y);
-    /* Integer image dimensions bound each row index to 32 bits. The byte offset
-     * can be larger, so multiply the row by the stride with a widening multiply. */
     bilinear_pair pair = {
         vmlal_n_s32(xi, vmovn_s64(yi), im->stride),
         vsubq_f64(x, vcvtq_f64_s64(xi)),
@@ -139,7 +126,6 @@ static inline float64x2_t sample_bilinear_pair(const image_view *im, float64x2_t
 }
 #endif
 
-/* sample_bilinear at n pixel positions, two at a time where the CPU allows. */
 static void sample_at(const image_view *im, const double *x, const double *y, int n, double *out) {
     int i = 0;
 #ifdef NAPA_SSE2

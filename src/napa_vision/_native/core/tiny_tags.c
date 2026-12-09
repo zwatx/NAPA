@@ -1,12 +1,7 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Part of napa_core.c's single translation unit, included there and not compiled on its own:
- * reading tiny (about a pixel per cell) and compact 8-cell tags. */
 
-/* Near one pixel per cell, bilinear interpolation suppresses alternating bits. Cubic
- * interpolation retains more contrast. Apply the requested sharpening on the pixel
- * lattice as well, before the samples are unevenly spaced on the projected tag. */
 static double tiny_cubic(double a, double b, double c, double d, double t, double gain) {
     double cubic = b + 0.5 * t * (c - a + t * (2 * a - 5 * b + 4 * c - d + t * (3 * (b - c) + d - a)));
     double left = 2 * b - a - c, right = 2 * c - b - d;
@@ -26,11 +21,7 @@ static double sample_tiny_cell(const image_view *im, vec2 p, double gain) {
     return im->invert ? 255 - value : value;
 }
 
-/* Area divided by the longest edge estimates the least-resolved dimension of a
- * tilted print. If both diagonal midpoints are within a pixel, the perspective
- * term is poorly determined. Project the four corners onto a parallelogram for
- * sampling only, preserving the fitted corners for reporting and refinement.
- * With `sampling`, q must be positively wound. */
+/* Requires positive winding of q when sampling != 0 (longest2 < 4 * area uses signed area). */
 static int tiny_sampling_quad(const vec2 q[4], vec2 sample[4], int *oblique, int initial, int sampling) {
     double area = signed_area(q), longest2 = 0;
     for (int k = 0; k < 4; k++) {
@@ -42,16 +33,10 @@ static int tiny_sampling_quad(const vec2 q[4], vec2 sample[4], int *oblique, int
     if (!(area * area < narrow * narrow * longest2)) return 0;
     double dx = q[0].x - q[1].x + q[2].x - q[3].x, dy = q[0].y - q[1].y + q[2].y - q[3].y;
     *oblique = longest2 > 2 * fabs(area);
-    /* A foreshortened cell whose narrow span covers a native pixel can be
-     * sampled directly on its fitted grid. Reserve the anisotropic pixel
-     * reconstruction for subpixel pitches with at least fourfold elongation. */
     if (sampling && *oblique && (area * area >= 64 * longest2 || longest2 < 4 * area)) {
         *oblique = 0;
         return 0;
     }
-    /* On the preliminary fit, all four sides can have less than a pixel
-     * of measurable tilt. Pool both endpoints of each such side to keep
-     * a noisy slope estimate from shifting an entire row of payload bits. */
     if (initial && !*oblique) {
         int vertical[4], aligned = 1;
         double edge[4];
@@ -69,9 +54,6 @@ static int tiny_sampling_quad(const vec2 q[4], vec2 sample[4], int *oblique, int
             return 1;
         }
     }
-    /* If an edge stays within one pixel row or column, keep the measured
-     * projective grid: averaging its corners can move a whole row of bits
-     * across a pixel boundary. */
     int independent = 1;
     for (int k = 0; k < 4; k++) {
         vec2 a = q[k], b = q[(k + 1) & 3];
@@ -89,15 +71,11 @@ static int tiny_sampling_quad(const vec2 q[4], vec2 sample[4], int *oblique, int
     return 1;
 }
 
-/* The quiet ring is often brighter than a white bit surrounded by dark neighbours.
- * Estimate the two payload levels from the same samples, seeded by the rim midpoint. */
 static double payload_midpoint(const family_layout *family, const double *grid, double midpoint, int compact) {
     double black = 0, white = 0;
     int dark = 0, light = 0;
     for (int k = 0; k < family->nbits; k++) {
         double v = grid[family->cell[k]];
-        /* A sharpened compact cell can overshoot the sensor range. Keep the
-         * class means physical without clipping the actual bit margins. */
         if (compact) v = fmin(255, fmax(0, v));
         if (v > midpoint) white += v, light++;
         else black += v, dark++;
@@ -105,10 +83,6 @@ static double payload_midpoint(const family_layout *family, const double *grid, 
     return dark && light ? 0.5 * (black / dark + white / light) : midpoint;
 }
 
-/* Measure the outer black rim where it crosses native rows or columns. Across
- * a white-to-black transition the intensity sum estimates the white coverage
- * of two adjacent pixels. Fit a line per side before intersecting the four
- * lines. Very acute intersections amplify small normal errors. */
 static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 measured[4], int reporting) {
     double nx[4], ny[4], intercept[4], confidence[4];
     for (int side = 0; side < 4; side++) {
@@ -118,7 +92,6 @@ static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 meas
         double z0 = vertical ? a.x : a.y, z1 = vertical ? b.x : b.y;
         double span = t1 - t0;
         int along_limit = vertical ? im->h : im->w, across_limit = vertical ? im->w : im->h;
-        /* The side's length along its major axis, in pixels: 4 to 256. */
         if (!(fabs(span) >= 4 && fabs(span) <= 256 &&
               (reporting || (t0 >= 0 && t1 >= 0 && t0 < along_limit && t1 < along_limit)))) return 0;
         int direction = ((span > 0) != vertical) ? 1 : -1;
@@ -138,8 +111,6 @@ static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 meas
         for (int t = first; t <= last; t++) {
             double weight = 1;
             if (reporting) {
-                /* A pixel within half a pixel of an adjoining side can straddle
-                 * both edges. Its full three-pixel profile is clear at distance 3. */
                 double clearance = fmin(fabs(t - t0) * clearance0, fabs(t - t1) * clearance1);
                 if (clearance <= 0.5) continue;
                 double fraction = fmin(1, (clearance - 0.5) / 2.5);
@@ -155,14 +126,12 @@ static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 meas
             int v[7];
             for (int k = 0; k < 7; k++) v[k] = p[(int64_t)(k - 3) * step] ^ (im->invert ? 255 : 0);
             double white = fmax(v[0], fmax(v[1], v[2])), black = fmin(v[3], fmin(v[4], v[5]));
-            if (white - black < 20) continue; /* grey levels: too flat a step to locate */
+            if (white - black < 20) continue;
             double mid = 0.5 * (white + black);
             int k = 1;
             while (k < 5 && v[k + 1] > mid) k++;
             if (v[k] < mid || v[k + 1] > mid || v[k] == v[k + 1]) continue;
             if (reporting) {
-                /* Coverage divides by contrast, so the inverse variance of the
-                 * crossing position is proportional to squared contrast. */
                 weight *= (white - black) * (white - black);
                 strength += weight * (v[k] - v[k + 1]) / (white - black);
             }
@@ -186,18 +155,12 @@ static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 meas
     for (int i = 0; i < 4; i++) {
         int j = (i + 3) & 3;
         double det = nx[i] * ny[j] - nx[j] * ny[i];
-        /* det is the sine of the angle between the two lines times the lengths of their normals (each 1 or more). */
         if (fabs(det) < 0.1) return 0;
         measured[i].x = (intercept[i] * ny[j] - intercept[j] * ny[i]) / det;
         measured[i].y = (nx[i] * intercept[j] - nx[j] * intercept[i]) / det;
-        /* At a projected corner the two lines extrapolate from inside the
-         * frame; allow the full profile width in the normal direction: the
-         * profile reaches 3 pixels either side of the rim. */
         double reach = reporting && !sample_is_observed(im, quad[i].x, quad[i].y) ? 3.0 : 1.5;
         if (!(hypot(measured[i].x - quad[i].x, measured[i].y - quad[i].y) * fabs(det) <= reach)) return 0;
         if (reporting) {
-            /* Spread-out transitions carry less information about the crossing.
-             * Attenuate the corner displacement using the less certain side. */
             double w = sqrt(fmin(1, fmin(confidence[i], confidence[j])));
             measured[i].x = quad[i].x + w * (measured[i].x - quad[i].x);
             measured[i].y = quad[i].y + w * (measured[i].y - quad[i].y);
@@ -206,14 +169,10 @@ static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 meas
     return 1;
 }
 
-/* When the border is narrower than two pixels, the payload bleeds into the
- * inner edge samples. A nearly axis-aligned side still covers a common
- * fraction of the outer pixel along its length. Measure that coverage
- * only if the exterior row is light and the border row is uniform. */
 static int compact_raster_quad(const image_view *im, const vec2 prior[4], vec2 out[4],
                                double black, double white) {
     const double contrast = white - black;
-    if (contrast < 20) return 0; /* grey levels */
+    if (contrast < 20) return 0;
     memcpy(out, prior, 4 * sizeof *out);
     int axes = 0;
     for (int k = 0; k < 4; k++) {
@@ -231,8 +190,6 @@ static int compact_raster_quad(const image_view *im, const vec2 prior[4], vec2 o
             z < 3 || z >= (vertical ? im->w : im->h) - 3) return 0;
         int step = dir * (vertical ? 1 : im->stride);
         double side = 0;
-        /* The outermost substantially inked row can be either neighbour of
-         * the rounded prior. Its adjacent exterior must be a quiet zone. */
         int found = 0;
         for (int i = -1; i <= 1 && !found; i++) {
             int pos = z + i * dir;
@@ -246,8 +203,6 @@ static int compact_raster_quad(const image_view *im, const vec2 prior[4], vec2 o
                 if (o < outside) outside = o;
                 if (n < inside) inside = n;
             }
-            /* As fractions of the contrast: the exterior within 0.1 of white, the row uniform within 0.1 with its
-             * darkest pixel at least 0.1 below white, and the interior within 0.2 of black. */
             if (outside < white - 0.1 * contrast || hi - lo > 0.1 * contrast ||
                 lo > white - 0.1 * contrast || inside > black + 0.2 * contrast) continue;
             side = pos + dir * (fmin(1, fmax(0, (lo - black) / contrast)) - 0.5);
@@ -260,10 +215,6 @@ static int compact_raster_quad(const image_view *im, const vec2 prior[4], vec2 o
     return axes == 5 || axes == 10;
 }
 
-/* Recover cell levels from the original pixels of an under-resolved grid. A pixel
- * sees a bilinear mixture of four cell centres. Accumulate its least-squares
- * normal equations locally: each centre couples only to its eight neighbours.
- * The ordinary interpolated read seeds cells without enough native support. */
 static NAPA_NOINLINE void unmix_tiny_payload(const image_view *im, const double H[9], double grid[64],
                                              int compact, double black, double white, const family_layout *family,
                                              const uint64_t *measured_code, double *binary_threshold) {
@@ -271,7 +222,6 @@ static NAPA_NOINLINE void unmix_tiny_payload(const image_view *im, const double 
     vec2 c = project(H, 0, 0.5), d = project(H, 1, 0.5);
     double dv = (b.x-a.x)*(b.x-a.x) + (b.y-a.y)*(b.y-a.y);
     double du = (d.x-c.x)*(d.x-c.x) + (d.y-c.y)*(d.y-c.y);
-    /* du and dv are squared: unless compact, one cell axis must be at least twice the other. */
     if (!compact && fmax(du, dv) < 4 * fmin(du, dv)) return;
     double x0 = im->w, y0 = im->h, x1 = 0, y1 = 0;
     for (int k = 0; k < 4; k++) {
@@ -279,7 +229,6 @@ static NAPA_NOINLINE void unmix_tiny_payload(const image_view *im, const double 
         x0 = fmin(x0, p.x), x1 = fmax(x1, p.x);
         y0 = fmin(y0, p.y), y1 = fmax(y1, p.y);
     }
-    /* The bounding box must be inside the image and under 8192 pixels. */
     if (!(x0 >= 0 && x1 < im->w && y0 >= 0 && y1 < im->h &&
           (x1 - x0 + 1) * (y1 - y0 + 1) < 8192)) return;
     double normal[64][9] = {{0}}, observations[64] = {0};
@@ -306,9 +255,7 @@ static NAPA_NOINLINE void unmix_tiny_payload(const image_view *im, const double 
             }
         }
     }
-    /* The four interpolation weights sum to one, so summing a normal-matrix
-     * row gives the fractional number of pixels supporting that cell. Fill
-     * only a missing fraction of one native sample with the measured rim ink. */
+    /* Bilinear weights sum to 1, so row sum equals pixel support; pad undersampled rim cells with black. */
     if (compact) {
         for (int cell = 0; cell < 64; cell++) {
             if (cell >= 8 && cell < 56 && cell % 8 != 0 && cell % 8 != 7) continue;
@@ -319,35 +266,24 @@ static NAPA_NOINLINE void unmix_tiny_payload(const image_view *im, const double 
             observations[cell] += missing * black;
         }
     }
-    /* Alternate sweep directions so the solution propagates across the grid
-     * from both ends. Nonzero off-diagonals always refer to in-grid neighbours. */
     for (int pass = 0; pass < 4; pass++) {
         for (int n = 0; n < 64; n++) {
             int cell = (pass & 1) ? 63 - n : n;
-            /* The diagonal sums the squared weights of this cell's pixels, plus any filled rim: below 0.01 the
-             * cell has almost no support. */
             if (normal[cell][4] < 0.01) continue;
             double rhs = observations[cell];
             for (int k = 0; k < 9; k++)
                 if (k != 4 && normal[cell][k] != 0)
                     rhs -= normal[cell][k] * grid[cell + 8 * (k / 3 - 1) + k % 3 - 1];
-            /* Constrain this radiance estimate before it contributes to adjacent cells. */
             grid[cell] = fmin(255, fmax(0, rhs / normal[cell][4]));
         }
     }
     if (binary_threshold != NULL) {
-        /* Weak preliminary labels cannot supply the final ink pattern. With
-         * native pixel weights fixed, minimize the residual for each cell over
-         * the two measured levels, keeping its neighbours at their last bit. */
         double ink = 255, paper = 0, measured[64];
         memcpy(measured, grid, sizeof measured);
         for (int k = 0; k < 64; k++) {
             ink = fmin(ink, grid[k]);
             paper = fmax(paper, grid[k]);
         }
-        /* A single unmixed cell can overshoot the paper brightness. When raw
-         * preliminary bits are available, use the brighter of the quiet ring
-         * and the mean radiance of the cells originally read as white. */
         if (measured_code != NULL) {
             double sum = 0;
             int count = 0;
@@ -378,22 +314,16 @@ static NAPA_NOINLINE void unmix_tiny_payload(const image_view *im, const double 
             }
             if (!changed) break;
         }
-        /* Report photometric margins from the measurements that chose each bit. */
+        /* Return continuous pre-quantization margins while keeping binary neighbours during sweeps. */
         memcpy(grid, measured, sizeof measured);
     }
 }
 
-/* A compact cell spans at most two native pixels in area. Model its sampled
- * intensity as background + gain * bit + spill * sum(neighbouring bits).
- * The first fit supplies the provisional print orientation. Only neighbours
- * are subtracted from a final sample; the centre bit is measured anew. */
 static NAPA_NOINLINE double compact_threshold(const family_layout *family, uint64_t prior, uint64_t uncertain,
                                               const double samples[64], double grid[64],
                                               double black, double white, int min_contrast) {
     int light[64] = {0};
     double estimate[64] = {0};
-    /* An uncertain label supplies neither a calibration point nor a known
-     * neighbour level. Its expected contribution is half of a light cell. */
     for (int k = 0; k < 36; k++) {
         int i = family->cell[k];
         light[i] = (int)((prior >> (35 - k)) & 1);
@@ -410,14 +340,7 @@ static NAPA_NOINLINE double compact_threshold(const family_layout *family, uint6
             for (int c = 0; c < 4; c++) normal[r][c] += row[r] * row[c];
     }
     double center = 0.5 * (black + white);
-    /* A physical 2D separable blur has non-negative dark radiance (allowing two
-     * grey levels of quantization), white radiance at most ten grey levels above
-     * 255 (allowing illumination slope across a bright tag), and cardinal neighbour
-     * spill at most half the centre cell gain (3-tap kernel b <= 1/4). Require at
-     * least 12 certain payload cells and mean squared residual below half the
-     * squared bit-decision margin (0.5 * coeff[1])^2; a quad pulled onto an inner
-     * border fails this fit and keeps the unbiased rim midpoint instead of fitting
-     * a split to the prior. */
+    /* Physical 3-tap blur bounds: spill <= gain/2, dark/white in [-2, 265], MSE <= half squared bit margin. */
     if (!(solve_linear((double *)normal, 3, coeff) && coeff[0] >= -2 && coeff[1] > min_contrast &&
           coeff[0] + coeff[1] <= 265 && coeff[2] >= 0 && 2 * coeff[2] <= coeff[1]))
         return center;
@@ -437,9 +360,6 @@ static NAPA_NOINLINE double compact_threshold(const family_layout *family, uint6
         grid[i] = samples[i] - coeff[2] * neighbours[k];
     }
 
-    /* Only move the threshold into a measured gap if it better separates the
-     * two provisional classes. Bound the adjustment by half the distance
-     * from the rim midpoint to either class. Keep the nominal threshold on ties. */
     struct { double value; int light; } ordered[36];
     int errors = 0, best = 0, count = 0;
     for (int k = 0; k < 36; k++) {
@@ -447,7 +367,7 @@ static NAPA_NOINLINE double compact_threshold(const family_layout *family, uint6
         const double value = grid[i];
         if (uncertain >> (35 - k) & 1) continue;
         best += (value > center) != light[i];
-        errors += !light[i]; /* every cell is light with the threshold below all samples */
+        errors += !light[i];
         int j = count++;
         while (j > 0 && ordered[j - 1].value > value) {
             ordered[j] = ordered[j - 1];
@@ -470,9 +390,6 @@ static NAPA_NOINLINE double compact_threshold(const family_layout *family, uint6
     return threshold;
 }
 
-/* Along a compact print aligned with the sensor axes, all pixels in a column
- * mix the same two cell columns. The same holds for rows. Estimate the two
- * separable mixtures from the pixels before looking up any dictionary word. */
 enum { COMPACT_SAMPLES = 24 };
 typedef struct {
     int count, first, cell[COMPACT_SAMPLES];
@@ -497,8 +414,6 @@ static int compact_axis_samples(double start, double end, int extent, compact_ax
     return axis->count >= 6;
 }
 
-/* With the opposite axis and ink pattern fixed, the least-squares mixture for
- * a column (or row) is a single projection. Flat profiles provide no slope. */
 static void estimate_axis_fractions(compact_axis *along, const compact_axis *across, int column,
                                     const double bits[64], double pixels[][COMPACT_SAMPLES]) {
     int step = column ? 1 : 8, other_step = column ? 8 : 1;
@@ -520,9 +435,6 @@ static void estimate_axis_fractions(compact_axis *along, const compact_axis *acr
     }
 }
 
-/* Native pixels between the payload cell centres of an axis-aligned compact
- * grid, scaled from the darkest sample to paper, with the two cells that each
- * pixel column and row mixes. */
 typedef struct {
     compact_axis cols, rows;
     double pixels[COMPACT_SAMPLES][COMPACT_SAMPLES], black, white, upper_midpoint;
@@ -552,8 +464,6 @@ static int aligned_mixture_samples(const image_view *im, const vec2 q[4], double
     }
     if (paper <= black) return 0;
     white = fmax(white, paper);
-    /* Shared-fraction estimation needs actual mixed pixels. A digital crop
-     * with ambiguous rim geometry cannot supply subpixel fractions. */
     const double band = fmin(min_contrast, 0.25 * (paper - black));
     int mixed = 0;
     for (int y = 0; y < rows->count; y++) {
@@ -565,16 +475,10 @@ static int aligned_mixture_samples(const image_view *im, const vec2 q[4], double
     }
     if (!mixed) return 0;
     m->black = black, m->white = white;
-    /* Pooling a tilted rim can erase a change of pixel phase along an edge.
-     * Trust that approximation only if the payload threshold is consistent
-     * with a half-ink mixture: allow one mixed-pixel band above the interior
-     * midpoint, or the higher ink estimate from a rim contaminated by paper. */
     m->upper_midpoint = 0.5 * (white + fmax(black + 2 * band, rim_ink));
     return 1;
 }
 
-/* A threshold above the half-ink midpoint is consistent with the shared
- * mixtures only when no measured side changes pixel phase along its length. */
 static int aligned_mixture_refused(double upper_midpoint, double threshold, const vec2 measured[4]) {
     if (!(threshold > upper_midpoint)) return 0;
     for (int i = 0; i < 4; i++) {
@@ -584,8 +488,6 @@ static int aligned_mixture_refused(double upper_midpoint, double threshold, cons
     return 0;
 }
 
-/* Classify the payload from first-pass bits. Returns the cells that the
- * samples support, with their levels between ink (0) and paper (1). */
 static uint64_t solve_aligned_mixture(aligned_mixture *m, double bits[64], double level_out[64]) {
     compact_axis *cols = &m->cols, *rows = &m->rows;
     uint64_t solved = 0;
@@ -610,8 +512,6 @@ static uint64_t solve_aligned_mixture(aligned_mixture *m, double bits[64], doubl
                 }
             }
         }
-        /* Classify each cell using its own measured residual with its three
-         * neighbours held fixed. Unsupported cells keep the original read. */
         int changed = 0;
         for (int y = 1; y < 7; y++) {
             for (int x = 1; x < 7; x++) {
@@ -620,7 +520,6 @@ static uint64_t solve_aligned_mixture(aligned_mixture *m, double bits[64], doubl
                 double level = bits[k] + correction[k] / normal[k][4];
                 double bit = level > 0.5;
                 if (bit != bits[k]) {
-                    /* Pixels shared with the next cell must see this decision. */
                     for (int n = 0; n < 9; n++) {
                         int neighbor = k + 8 * (n / 3 - 1) + n % 3 - 1;
                         correction[neighbor] -= normal[k][n] * (bit - bits[k]);
@@ -637,15 +536,13 @@ static uint64_t solve_aligned_mixture(aligned_mixture *m, double bits[64], doubl
     return solved;
 }
 
-/* First-pass payload bits only, on compact axis-aligned grids with mixed pixels.
- * Corners stay fixed. */
 static NAPA_NOINLINE int aligned_payload(const image_view *im, const vec2 q[4], const vec2 measured[4],
                                          double grid[64], double threshold, double rim_ink, double white,
                                          int min_contrast) {
     aligned_mixture m;
     if (!aligned_mixture_samples(im, q, rim_ink, white, min_contrast, &m) ||
         aligned_mixture_refused(m.upper_midpoint, threshold, measured)) return 0;
-    double bits[64] = {0}, level[64]; /* the eight-cell print has a one-cell black border */
+    double bits[64] = {0}, level[64];
     for (int y = 1; y < 7; y++)
         for (int x = 1; x < 7; x++) bits[8 * y + x] = grid[8 * y + x] > threshold;
     const uint64_t solved = solve_aligned_mixture(&m, bits, level);
@@ -660,8 +557,6 @@ static NAPA_NOINLINE int aligned_payload(const image_view *im, const vec2 q[4], 
 enum { COMPACT_GRID_SHARED = 1, COMPACT_GRID_RASTER, COMPACT_GRID_FILTERED_RASTER, COMPACT_GRID_INTEGRATED,
        COMPACT_GRID_UNVERIFIED_RASTER };
 
-/* A straight printed rim provides a one-dimensional step on the native sensor.
- * Store its coverage and the fraction of its signal that reaches either neighbor. */
 typedef struct {
     double position, blur, coverage, exterior, variation;
 } compact_step;
@@ -673,9 +568,6 @@ static int measure_compact_step(const image_view *im, int vertical, int center, 
     if (count < 3 || count > COMPACT_SAMPLES || first < 0 || last >= (vertical ? im->h : im->w) ||
         center < 2 || center >= extent - 2) return 0;
 
-    /* Six strips parallel to the edge, from three pixels outside the expected
-     * transition to two inside. Only the outer four need their median and
-     * range; the inner two contribute their darkest sample. */
     int strips[6][COMPACT_SAMPLES];
     double low[6], middle[4], spread[4];
     const int mask = im->invert ? 255 : 0;
@@ -707,16 +599,9 @@ static int measure_compact_step(const image_view *im, int vertical, int center, 
         spread[k] = (sorted[count - 1] - sorted[0]) / span;
     }
 
-    /* Choose the pixel containing the transition from the three native edge
-     * samples. For a blur [a, 1-2a, a] and paper coverage p, the outside,
-     * center and inside intensities are 1-a(1-p), a+(1-2a)p and ap.
-     * When another dark border clips the quiet strip, the last two samples
-     * give p+a and pa independently of that exterior. Three taps hold a
-     * blur whose two standard deviations fit their 1.5 pixel half-width:
-     * its variance 2a is at most 9/16. Outside and inside then differ by
-     * 1-a > 2/3 across the transition: require half of that step. */
     int peak = -1;
     double best = 2;
+    /* 3-tap blur [a, 1-2a, a] (2a <= 9/16) with coverage p gives (1-a(1-p), a+(1-2a)p, ap); clipped solves p+a, ap. */
     for (int k = 2; k <= 4; k++) {
         const double outside = middle[k - 1], edge = low[k], inside = low[k + 1];
         if (fmax(outside - inside, low[k - 1] - edge) < 1.0 / 3) continue;
@@ -730,7 +615,6 @@ static int measure_compact_step(const image_view *im, int vertical, int center, 
         const double coverage = fmin(1, fmax(0, (edge - blur) / (1 - 2 * blur)));
         const double d0 = outside - (1 - blur * (1 - coverage));
         const double d1 = edge - (blur + (1 - 2 * blur) * coverage), d2 = inside - blur * coverage;
-        /* A clipped exterior can only darken the outside sample. */
         const double error = (clipped && d0 < 0 ? 0 : d0 * d0) + d1 * d1 + d2 * d2;
         if (error < best) {
             peak = k;
@@ -739,15 +623,10 @@ static int measure_compact_step(const image_view *im, int vertical, int center, 
             step->position = center + inward * (k - 3 + coverage - .5);
         }
     }
-    /* Along a straight rim the outside strip is constant up to two grey
-     * levels of quantization and the payload it sees through two blur taps. */
     if (peak < 0 || spread[peak - 1] > 2 / span + step->blur * step->blur) return 0;
     step->coverage = (step->position - center) * inward - peak + 3.5;
     step->exterior = middle[peak - 2];
 
-    /* On a straight rim, the adjacent payload can brighten the same locations
-     * in the edge profile, by no more than it brightens the inner strip.
-     * Measure the remaining variation along the edge. */
     double sx = 0, sy = 0, sxx = 0, sxy = 0, inner[COMPACT_SAMPLES], edge[COMPACT_SAMPLES];
     const double per_span = 1 / span;
     for (int i = 0; i < count; i++) {
@@ -767,10 +646,6 @@ static int measure_compact_step(const image_view *im, int vertical, int center, 
     return 1;
 }
 
-/* Each native pixel integrates a known fraction of the adjacent cell intervals.
- * Least squares over one sensor profile recovers the six payload cells of that
- * axis: `inverse` is the inverse of the normal matrix of those weights. Its
- * diagonal is the variance gain of independent sensor noise in each cell. */
 typedef struct {
     int first, count;
     double weight[COMPACT_SAMPLES][6], quiet[COMPACT_SAMPLES], inverse[6][6];
@@ -780,9 +655,7 @@ static int measure_compact_aperture(compact_step a, compact_step b, compact_aper
     axis->first = (int)ceil(a.position + .5);
     axis->count = (int)floor(b.position - .5) - axis->first + 1;
     const double pitch = (b.position - a.position) / 8, blur = .5 * (a.blur + b.blur);
-    if (axis->count < 6 || axis->count > COMPACT_SAMPLES) return 0; /* six cells need six samples */
-    /* Area of each of the eight cell intervals inside the pixels from one
-     * before the first profile sample to one after the last. */
+    if (axis->count < 6 || axis->count > COMPACT_SAMPLES) return 0;
     double overlap[COMPACT_SAMPLES + 2][8];
     for (int i = 0; i < axis->count + 2; i++) {
         const int at = axis->first + i - 1;
@@ -801,8 +674,6 @@ static int measure_compact_aperture(compact_step a, compact_step b, compact_aper
         }
         axis->quiet[i] = 1 - covered;
     }
-    /* Cholesky factor of the normal matrix. The square of each diagonal entry
-     * is the support left to that cell once the preceding cells are solved. */
     double lower[6][6], reduced[6][6];
     for (int j = 0; j < 6; j++)
         for (int i = j; i < 6; i++) {
@@ -810,7 +681,7 @@ static int measure_compact_aperture(compact_step a, compact_step b, compact_aper
             for (int n = 0; n < axis->count; n++) sum += axis->weight[n][i] * axis->weight[n][j];
             for (int k = 0; k < j; k++) sum -= lower[i][k] * lower[j][k];
             if (i > j) lower[i][j] = sum / lower[j][j];
-            else if (sum < 1e-9) return 0; /* no sample holds this cell */
+            else if (sum < 1e-9) return 0;
             else lower[j][j] = sqrt(sum);
         }
     for (int j = 0; j < 6; j++)
@@ -828,10 +699,6 @@ static int measure_compact_aperture(compact_step a, compact_step b, compact_aper
     return 1;
 }
 
-/* A rigid translation of an integer raster gives every native pixel the same
- * four mixing weights. Keep the digital sampling policy when those weights
- * account for the measured ink and paper to within two grey levels: half a
- * level of rounding in the sample and in the ink level, and one in the span. */
 static int translated_binary_raster(const image_view *im, const compact_step rim[4], int ink, double span) {
     double fx = rim[0].position + .5 - floor(rim[0].position + .5);
     double fy = rim[2].position + .5 - floor(rim[2].position + .5);
@@ -860,10 +727,6 @@ static int translated_binary_raster(const image_view *im, const compact_step rim
     return 1;
 }
 
-/* Select the native pixels of a compact rim. The step of each side is sought
- * in the three pixels around its rounded midpoint, with two more strips
- * outside: both ends of a side must lie within a pixel of the midpoint, and
- * the midpoint two pixels inside the frame. */
 static int select_compact_frame(const image_view *im, const vec2 q[4], int min_contrast, int sharpening,
                                 compact_frame *frame) {
     double x[2] = {im->w, 0}, y[2] = {im->h, 0};
@@ -877,8 +740,6 @@ static int select_compact_frame(const image_view *im, const vec2 q[4], int min_c
     }
     if (x[0] < 2 || y[0] < 2 || x[1] >= im->w - 2 || y[1] >= im->h - 2 ||
         x[1] - x[0] > COMPACT_SAMPLES || y[1] - y[0] > COMPACT_SAMPLES) return 0;
-    /* Reading order: the axis of the first side, the direction of both axes
-     * and the half of the print that holds each corner. */
     const int vertical = fabs(q[1].y - q[0].y) > fabs(q[1].x - q[0].x);
     int order = (im->invert != 0) | vertical << 1 | ((vertical ? q[3].x : q[1].x) < q[0].x) << 2 |
                 ((vertical ? q[1].y : q[3].y) < q[0].y) << 3;
@@ -922,12 +783,8 @@ static int measure_compact_rim(const image_view *im, const compact_frame *frame,
     const double blur = fmax(fmax(rim[0].blur, rim[1].blur), fmax(rim[2].blur, rim[3].blur));
     double exterior = 0;
     for (int k = 0; k < 4; k++) {
-        /* At the edge bin only the inward blur tap can reach beyond the black
-         * border, by the part of the next pixel that the border cell leaves
-         * to the payload. Two grey levels of quantization and a second blur
-         * tap, or one tap of a clipped exterior, account for the rest. An
-         * oblique contour also varies along the unexposed samples. */
         const double pitch = k < 2 ? pitch_x : pitch_y;
+        /* Max edge-bin payload leakage via inward blur tap (portion of adjacent pixel past the 1-cell border). */
         const double leakage = blur * fmin(1, fmax(0, 2 - rim[k].coverage - pitch));
         const double noise = 2 / span + blur * fmax(blur, 1 - rim[k].exterior);
         if (rim[k].variation > leakage + noise) return 0;
@@ -937,7 +794,6 @@ static int measure_compact_rim(const image_view *im, const compact_frame *frame,
     return 1;
 }
 
-/* The corners of the measured rim in the quad's own order. */
 static void compact_rim_corners(const compact_cells *m, vec2 corner[4]) {
     for (int i = 0; i < 4; i++) {
         corner[i].x = m->edge[m->frame.order >> (4 + 2 * i) & 1 ? 0 : 1];
@@ -945,10 +801,6 @@ static void compact_rim_corners(const compact_cells *m, vec2 corner[4]) {
     }
 }
 
-/* Classify the measured cells with the pixel mixtures shared along the rim's
- * own rows and columns. A mixture attenuates a cell toward the threshold:
- * only a cell measured below the mean level of the read is classified.
- * Unsupported cells keep their measured level as well. */
 static void refine_compact_cells(aligned_mixture *mixture, const float measured[36], float refined[36]) {
     double bits[64] = {0}, level[64], mean = 0;
     for (int k = 0; k < 36; k++) bits[8 * (k / 6) + k % 6 + 9] = measured[k] > 0, mean += fabs(measured[k]) / 36;
@@ -960,8 +812,6 @@ static void refine_compact_cells(aligned_mixture *mixture, const float measured[
     }
 }
 
-/* Measure the rim that the frame selects, and whether a translated integer
- * raster explains the pixels inside it. */
 static NAPA_NOINLINE void measure_compact_edges(const image_view *im, const compact_frame *frame, compact_cells *m,
                                                 compact_step rim[4], double *exterior) {
     m->frame = *frame;
@@ -972,11 +822,6 @@ static NAPA_NOINLINE void measure_compact_edges(const image_view *im, const comp
                                                                            : COMPACT_GRID_INTEGRATED;
 }
 
-/* Estimate cell levels from the exterior edge response. Each level is stored
- * relative to the decision threshold, so that it holds for any quad that
- * selects the same native pixels. `measured` gives the sides of the quad
- * being read: its threshold must be consistent with the shared mixtures
- * before they refine the cells. */
 static NAPA_NOINLINE void measure_compact_cells(const image_view *im, compact_cells *m, const compact_step rim[4],
                                                 double exterior, double threshold, const vec2 measured[4]) {
     const compact_frame *frame = &m->frame;
@@ -990,8 +835,6 @@ static NAPA_NOINLINE void measure_compact_cells(const image_view *im, compact_ce
     const double span = m->paper - ink;
     const double pitch_x = (rim[1].position - rim[0].position) / 8;
     const double pitch_y = (rim[3].position - rim[2].position) / 8;
-    /* Solve the column cells of each sensor row, then accumulate the row
-     * weights of those six levels for the solve along the other axis. */
     double weighted[6][6] = {{0}};
     for (int j = 0; j < rows->count; j++) {
         const uint8_t *line = im->p + (size_t)(j + rows->first) * im->stride + cols->first;
@@ -1007,8 +850,7 @@ static NAPA_NOINLINE void measure_compact_cells(const image_view *im, compact_ce
         }
     }
     const int vertical = frame->order >> 1 & 1, reverse_x = frame->order >> 2 & 1, reverse_y = frame->order >> 3 & 1;
-    /* The inverse of each axis amplifies independent sensor noise by the
-     * square root of its diagonal. */
+    /* Diagonal of inverse is noise variance gain; damp high-gain cells toward local cubic sample. */
     double col_gain[6], row_gain[6];
     for (int k = 0; k < 6; k++) {
         col_gain[k] = 1 / sqrt(cols->inverse[k][k]);
@@ -1023,8 +865,6 @@ static NAPA_NOINLINE void measure_compact_cells(const image_view *im, compact_ce
             if (reverse_y) iy = 7 - iy;
             double level = 0;
             for (int n = 0; n < 6; n++) level += rows->inverse[iy - 1][n] * weighted[n][ix - 1];
-            /* Bound the high-frequency correction by the inverse filter's
-             * noise gain, using the local interpolant as the reference. */
             const double gain = col_gain[ix - 1] * row_gain[iy - 1];
             if (gain < 1) {
                 const vec2 p = {rim[0].position + (ix + .5) * pitch_x, rim[2].position + (iy + .5) * pitch_y};
@@ -1036,10 +876,6 @@ static NAPA_NOINLINE void measure_compact_cells(const image_view *im, compact_ce
             const double fraction = above * per_span + .5;
             deviation += fabs(fraction - (fraction > .5));
         }
-    /* A two-level print leaves each cell at ink or at paper. Allow the
-     * caller's contrast floor, its bound on a level's noise, at each of the
-     * two levels. A narrow quiet strip may also attenuate the estimate of
-     * paper. */
     if (deviation / 36 > 2 * frame->min_contrast / span + fmax(0, 1 - exterior)) return;
     m->cells = 2;
     vec2 corner[4];
@@ -1053,8 +889,6 @@ static NAPA_NOINLINE void measure_compact_cells(const image_view *im, compact_ce
     m->mixture = 2;
 }
 
-/* Whether every corner of the quad lies within half a pixel of the measured
- * rim: both then round to the same native pixels. */
 static int on_compact_rim(const compact_cells *m, const vec2 q[4]) {
     vec2 corner[4];
     compact_rim_corners(m, corner);
@@ -1063,11 +897,6 @@ static int on_compact_rim(const compact_cells *m, const vec2 q[4]) {
     return 1;
 }
 
-/* Read integrated native cells before the dictionary lookup. Only sample
- * coordinates use the measured rim. The caller retains its fitted quad for
- * refinement and for the reported corners. An earlier measurement of the
- * same print is reused: one that selected the same native pixels, or whose
- * rim the final quad lies on in the same reading order. */
 static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 q[4], double grid[64],
                                                double threshold, int min_contrast, int sharpening, int rough,
                                                int cells, const compact_cells *early, compact_cells *measurement) {
@@ -1078,6 +907,7 @@ static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 
     const compact_cells *m = early;
     compact_step rim[4];
     double exterior = 0;
+    /* Fields before centre identify image/order/params; matching them plus on_compact_rim allows reuse. */
     const int reused = early != NULL && early->rim && (early->cells || !cells) &&
                        memcmp(&early->frame, &frame, offsetof(compact_frame, centre)) == 0 &&
                        (memcmp(&early->frame, &frame, sizeof frame) == 0 || (!rough && on_compact_rim(early, q)));
@@ -1085,15 +915,11 @@ static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 
         measure_compact_edges(im, &frame, fresh, rim, &exterior);
         m = fresh;
     } else if (measurement != NULL) {
-        *measurement = *early; /* later reads of nearby quads share it in turn */
+        *measurement = *early;
     }
     if (m->rim == COMPACT_GRID_FILTERED_RASTER) return COMPACT_GRID_FILTERED_RASTER;
     if (m->rim != COMPACT_GRID_INTEGRATED || !cells) return 0;
-    /* Fitted samples read a rim of two native pixels per cell in area. */
     if ((m->edge[1] - m->edge[0]) * (m->edge[3] - m->edge[2]) >= 2 * 64) return 0;
-    /* The reported corners remain those of the fitted quad. After
-     * refinement, cells measured from the rim describe that quad only
-     * where it lies on the rim. */
     if (!rough && !on_compact_rim(m, q)) return 0;
     vec2 corner[4];
     compact_rim_corners(m, corner);
@@ -1104,7 +930,6 @@ static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 
     if (m->mixture && !aligned_mixture_refused(m->upper_midpoint, threshold, q)) {
         above = m->refined;
         if (m->mixture != 2) {
-            /* The preliminary threshold did not admit the shared mixtures. */
             aligned_mixture mixture;
             if (aligned_mixture_samples(im, corner, m->ink, m->paper, min_contrast, &mixture)) {
                 refine_compact_cells(&mixture, m->measured, refined);
@@ -1118,10 +943,6 @@ static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 
     return COMPACT_GRID_INTEGRATED;
 }
 
-/* For a pixel-aligned, two-level raster, adjacent pixel rows and columns
- * change only at cell boundaries. Find integer cell centres consistent with
- * every observed transition. If two compatible raster phases place a centre
- * on different sides of a transition, the samples are ambiguous. */
 static int raster_centres(int size, uint32_t changes, int centres[8]) {
     int found = 0;
     for (int phase = 0; phase < 8; phase++) {
@@ -1197,9 +1018,6 @@ static NAPA_NOINLINE int read_compact_raster(const image_view *im, const vec2 q[
     const int ink_spread = ink_max - ink_min, paper_spread = paper_max - paper_min;
     const int gap = paper_min - ink_max;
     const int flat = ink_spread <= min_contrast && paper_spread <= min_contrast && gap > ink_spread + paper_spread;
-    /* Filtering can broaden both levels while preserving all transitions. Require the
-     * native ink/paper midpoint and the rim threshold to fall in the same empty gap.
-     * The gap must exceed the contrast floor and the radius of each observed class. */
     const int twice_midpoint = ink_min + paper_max;
     if (!flat && (twice_midpoint <= 2 * ink_max || twice_midpoint >= 2 * paper_min ||
                   gap <= min_contrast || 2 * gap <= ink_spread || 2 * gap <= paper_spread)) return 0;
@@ -1220,8 +1038,6 @@ static NAPA_NOINLINE int read_compact_raster(const image_view *im, const vec2 q[
         if ((vertical ? q[1].y : q[3].y) < q[0].y) y = 7 - y;
         grid[8 * r + c] = im->p[(size_t)(y0 + ys[y]) * im->stride + x0 + xs[x]] ^ mask;
     }
-    /* With a whole number of native pixels per cell, every pixel has one
-     * dominant cell. Other broadened rasters still need a mixing model. */
     return flat ? COMPACT_GRID_RASTER : w % 8 == 0 && h % 8 == 0 ? COMPACT_GRID_FILTERED_RASTER
                                                                    : COMPACT_GRID_UNVERIFIED_RASTER;
 }

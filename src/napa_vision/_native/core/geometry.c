@@ -1,21 +1,12 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Part of napa_core.c's single translation unit, included there and not compiled on its own:
- * side-fitting primitives: line and curve fits, corner intersection and the linear solver. */
 
-/* ---------------------------------------------------------------- geometry */
-
-/* No edge along side a-b: if it lies on the frame edge, the black border runs to the edge of
- * the image (the camera cut off the white margin, or part of the border), so the dark region ends at the image
- * boundary. Take that boundary as the side for now (its line in *lx, *ly, *dx, *dy); napa_detect measures where
- * the cut-off corners really are (extend_cut_sides). A tilted side can show part of its edge to a later,
- * narrower pass, so fit_sides keeps the mark for the whole fit. Returns 0 if the side isn't on the frame edge.
- * Rare, so kept out of fit_sides' loop. */
+/* Pixel centers are at integers, so image edges lie at -0.5 and w-0.5 / h-0.5. */
 static NAPA_NOINLINE int frame_side(const image_view *im, vec2 a, vec2 b, double r_out, double *lx, double *ly,
                                     double *dx, double *dy) {
     double tol = r_out + 1.0, right = im->w - 0.5, bottom = im->h - 0.5;
-    if (fabs(b.x - a.x) < fabs(b.y - a.y)) { /* a vertical side: the left or right edge */
+    if (fabs(b.x - a.x) < fabs(b.y - a.y)) {
         if (fabs(a.x + 0.5) <= tol && fabs(b.x + 0.5) <= tol) *lx = -0.5;
         else if (fabs(a.x - right) <= tol && fabs(b.x - right) <= tol) *lx = right;
         else return 0;
@@ -29,17 +20,12 @@ static NAPA_NOINLINE int frame_side(const image_view *im, vec2 a, vec2 b, double
     return 1;
 }
 
-/* The native pixels that a compact rim selects on the sensor: the pixel of each expected transition, the samples along
- * both pairs of sides, the box around the print and the order in which the quad reads its cells. Quads that select the
- * same pixels measure the same rim and the same cells. */
 typedef struct {
     const uint8_t *pixels;
     int width, height, stride, order, min_contrast, sharpening;
     int centre[4], first[2], last[2], box[4];
 } compact_frame;
 
-/* One measurement of that rim: its four transitions, the ink and paper levels, and the payload cells relative to the
- * decision threshold before and after the shared-mixture refinement, in the quad's reading order. */
 typedef struct {
     compact_frame frame;
     double edge[4], upper_midpoint;
@@ -48,31 +34,26 @@ typedef struct {
     uint8_t rim, cells, mixture;
 } compact_cells;
 
-/* Per-candidate light levels for the midpoint-crossing estimator (black >= white disables it), and the preliminary
- * read that the final decode reuses or checks. */
 typedef struct {
     double black, white;
     double midpoint[3], independent_midpoint[3], cx, cy, scale;
     int has_model, model_pending;
-    int compact_grid; /* preliminary compact read: shared pixel mixture or integer raster */
-    int final_raster; /* the integer raster passed final validation on the native lattice */
-    int supported_word; /* the early read independently supports the measured code */
-    uint64_t sampled_word; /* preliminary payload before sharpening */
-    uint64_t stable_cells; /* preliminary cell signs preserved by sharpening */
-    uint64_t uncertain_cells; /* provisional compact measurements with unstable sign or low margin */
-    uint64_t provisional_errors; /* corrections needed by the provisional measured word */
+    int compact_grid;
+    int final_raster;
+    int supported_word;
+    uint64_t sampled_word;
+    uint64_t stable_cells;
+    uint64_t uncertain_cells;
+    uint64_t provisional_errors;
     unsigned all_border_dark : 1, weak_small_border : 1;
     const family_layout *model_family;
-    compact_cells compact; /* the preliminary rim measurement, reused when the final quad selects the same pixels */
+    compact_cells compact;
 } edge_levels;
 
-/* Not inlined: its sample arrays would enlarge every refinement's stack frame for a rarely taken path. */
 static NAPA_NOINLINE void refresh_edge_light(const image_view *im, const vec2 q[4], edge_levels *levels, int visible_only);
 
 enum { INITIAL_SIDE_POINTS = 6 };
 
-/* The principal axis (*ct, *st) = (cos t, sin t) of weighted second moments about the mean, with
- * tan 2t = 2 sxy / (sxx - syy), from the half-angle identities instead of atan2, cos and sin: cos t sin t = sxy / r. */
 static NAPA_FORCE_INLINE void tls_axis(double sxx, double syy, double sxy, double *ct, double *st) {
     const double spread = sxx - syy, r = sqrt(spread * spread + 4 * sxy * sxy);
     *ct = 1, *st = 0;
@@ -82,7 +63,6 @@ static NAPA_FORCE_INLINE void tls_axis(double sxx, double syy, double sxy, doubl
     }
 }
 
-/* Weighted total-least-squares line, then one pass dropping outliers. */
 static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[], int good, double reach,
                      double *lx, double *ly, double *dx, double *dy) {
     for (int pass = 0; pass < 2; pass++) {
@@ -111,7 +91,6 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
                 double dist = fabs((px[i] - mx) * (-(*dy)) + (py[i] - my) * (*dx));
                 if (dist <= 1.0 + 0.1 * reach) kept++;
             }
-            /* Keep the original fit and samples unless enough inliers support a refit. */
             if (kept == good || kept < 3 || 2 * kept < good) break;
             kept = 0;
             for (int i = 0; i < good; i++) {
@@ -129,10 +108,6 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
     return 1;
 }
 
-/* When the window ends between the first and second cells, the falling edge beyond a white payload cell is only
- * partially observed. Profiles on that edge and on the confirmed rim can put the TLS line between them with neither
- * edge represented: on a compact side (six profiles) with equal support, or with the rim in the majority when the
- * payload profiles tilt the line enough for its outlier pass to reject a rim profile and keep a payload one. */
 static NAPA_NOINLINE int fit_unresolved_side(double px[], double py[], double wt[], int good, double reach,
                                              vec2 a, vec2 b, double nx, double ny, double cell,
                                              double *lx, double *ly, double *dx, double *dy) {
@@ -155,11 +130,8 @@ static NAPA_NOINLINE int fit_unresolved_side(double px[], double py[], double wt
     const double da = ((*lx - a.x) * -(*dy) + (*ly - a.y) * *dx) * alignment;
     const double db = ((*lx - b.x) * -(*dy) + (*ly - b.y) * *dx) * alignment;
     if (good == INITIAL_SIDE_POINTS && 2 * kept == good) {
-        /* Only move a line that misses the seed inward along its entire length: one crossing it can be a real tilt. */
         if (da > 0.5 && db > 0.5) return fit_side_line(x, y, w, kept, reach, lx, ly, dx, dy);
     } else if (2 * kept > good && kept < good && (fabs(da) > 0.5 || fabs(db) > 0.5)) {
-        /* A line that leaves the seed is a real correction unless it treats a rim profile as an outlier while still
-         * passing through a payload one (fit_side_line's outlier distance). */
         const double limit = 1.0 + 0.1 * reach;
         int rim_out = 0, payload_in = 0;
         for (int i = 0; i < kept; i++) rim_out |= fabs((x[i] - *lx) * -(*dy) + (y[i] - *ly) * *dx) > limit;
@@ -169,8 +141,6 @@ static NAPA_NOINLINE int fit_unresolved_side(double px[], double py[], double wt
     return 1;
 }
 
-/* Wide profiles can cross a nearby cell. Require a majority within half a native pixel of a line through two samples
- * before discarding a crossing. */
 static int fit_profile_majority(const double px[], const double py[], const double wt[], int n, double reach,
                                 double *lx, double *ly, double *dx, double *dy) {
     int mask = 0, count = n / 2;
@@ -206,9 +176,6 @@ static int fit_profile_majority(const double px[], const double py[], const doub
     return fit_side_line(x, y, weights, kept, reach, lx, ly, dx, dy);
 }
 
-/* Final edge samples can follow a lens-curved border rather than a straight line.
- * Fit normal displacement in pixels against tangent position / side length - 0.5.
- * The straight (total least squares) line stands unless the samples clearly favour a quadratic. */
 typedef struct {
     vec2 a;
     double ex, ey, nx, ny, len, c[3];
@@ -226,7 +193,7 @@ static void fit_curve_side(curve_side *s, vec2 a, vec2 b, const double *px, cons
     s->nx = -s->ey;
     s->ny = s->ex;
     double m[5] = {0}, v[3] = {0}, half[2] = {0};
-    double us[NAPA_SIDE_SAMPLES], ys[NAPA_SIDE_SAMPLES]; /* each sample's tangent and normal position, for the residuals */
+    double us[NAPA_SIDE_SAMPLES], ys[NAPA_SIDE_SAMPLES];
     for (int i = 0; i < n; i++) {
         double u = ((px[i] - a.x) * s->ex + (py[i] - a.y) * s->ey) / s->len - 0.5;
         double y = (px[i] - a.x) * s->nx + (py[i] - a.y) * s->ny;
@@ -237,14 +204,12 @@ static void fit_curve_side(curve_side *s, vec2 a, vec2 b, const double *px, cons
         m[0] += w, m[1] += w * u, m[2] += w * u2, m[3] += w * u3, m[4] += w * u4;
         v[0] += wy, v[1] += wy * u, v[2] += wy * u2;
     }
-    /* Each half of the side needs 15% of the weight, and the samples need some spread along it, for a stable curve. */
     if (!(m[0] > 0) || half[0] < 0.15 * m[0] || half[1] < 0.15 * m[0]) return;
     double variance = m[2] / m[0] - (m[1] / m[0]) * (m[1] / m[0]);
     if (!(variance >= 0.02)) return;
     double det = m[0] * m[2] - m[1] * m[1];
     double line[2] = {(v[0] * m[2] - v[1] * m[1]) / det,
                       (v[1] * m[0] - v[0] * m[1]) / det};
-    /* Reject the common nearly straight side before solving the larger system. */
     double sse1 = 0;
     for (int i = 0; i < n; i++) {
         const double u = us[i], y = ys[i];
@@ -286,7 +251,6 @@ static void fit_curve_side(curve_side *s, vec2 a, vec2 b, const double *px, cons
         const double r2 = y - s->c[0] - u * (s->c[1] + u * s->c[2]);
         sse2 += wt[i] * r2 * r2;
     }
-    /* Require 75% less residual energy. */
     s->qualified = isfinite(sse2) && sse2 <= 0.25 * sse1;
 }
 
@@ -305,15 +269,10 @@ static void curve_value(const curve_side *s, double lx, double ly, double dx, do
     *gy = s->ny - slope * s->ey;
 }
 
-/* How far a fitted corner may move from its seed (pixels, |dx| + |dy|), given the side-sampling reach in pixels. */
 static inline double corner_reach(double reach) { return 4.0 * reach + 2.0; }
-/* Adjacent sides meeting at a smaller sine (about 11.5 degrees) give no stable corner. */
 #define NAPA_CORNER_MIN_SIN 0.2
-#define NAPA_CORNER_MIN_SIN2 0.04 /* NAPA_CORNER_MIN_SIN squared, written out: 0.2 * 0.2 is not exactly 0.04 */
+#define NAPA_CORNER_MIN_SIN2 0.04
 
-/* Corner k of a quad whose side k passes (lx[k], ly[k]) along the unit direction (dx[k], dy[k]): where sides k - 1
- * and k meet. side_cross is the sine of the angle between them; side_corner divides by it, so a caller that can be
- * handed nearly parallel sides checks it against NAPA_CORNER_MIN_SIN first. */
 static NAPA_FORCE_INLINE double side_cross(const double dx[4], const double dy[4], int k) {
     const int p = (k + 3) & 3;
     return dx[p] * dy[k] - dy[p] * dx[k];
@@ -374,7 +333,6 @@ static inline int inside_frame(const image_view *view, vec2 p) {
     return p.x >= 1.0 && p.y >= 1.0 && p.x <= view->w - 2.0 && p.y <= view->h - 2.0;
 }
 
-/* Whether (x, y) lies within the image's pixel centres, where samples are real rather than clamped. */
 static inline int sample_is_observed(const image_view *im, double x, double y) {
     return x >= 0 && y >= 0 && x <= im->w - 1 && y <= im->h - 1;
 }
@@ -384,7 +342,6 @@ static int compare_doubles(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
-/* Gauss-Jordan with partial pivoting on an augmented n x (n + 1) matrix, row-major, in place. */
 static int solve_linear(double *a, int n, double *x) {
     const int m = n + 1;
     for (int p = 0; p < n; p++) {
@@ -402,16 +359,12 @@ static int solve_linear(double *a, int n, double *x) {
     return 1;
 }
 
-/* Every side's final edge samples, kept for fits that need all four sides at once. */
 typedef struct {
     int n[4];
     double x[4][NAPA_SIDE_SAMPLES], y[4][NAPA_SIDE_SAMPLES], w[4][NAPA_SIDE_SAMPLES];
 } side_samples;
 
-/* Weighted total-least-squares line through one side's samples moved by the radial map o (1 + kappa |o|^2 / scale^2)
- * about (cx, cy); returns the weighted squared residual in pixels. The map stretches a sample's offset from the line by
- * |J n|, its Jacobian along the line's normal, so with kappa a second pass divides each weight by that squared, using
- * the first pass's normal. Only a first-order measure: kappa must keep the map well clear of folding at the samples. */
+/* Pass 2 divides weights by |J*n|^2 to undo normal-distance stretching from the radial map. */
 static double side_line(const double *x, const double *y, const double *w, int n, double kappa, double cx, double cy,
                         double scale, double *mx, double *my, double *dx, double *dy) {
     double ax = 0, ay = 0, angle = 0, least = 0;
@@ -434,8 +387,6 @@ static double side_line(const double *x, const double *y, const double *w, int n
     return least > 0 ? least : 0;
 }
 
-/* One side's samples fitted by a quadratic about their own line; adds its weighted squared residual to *sse. Summed
- * over the sides, the best fit without a shared lens. */
 static int side_quadratic_residual(const double *x, const double *y, const double *w, int n, double *sse) {
     double mx, my, dx, dy, lo = HUGE_VAL, hi = -HUGE_VAL, a[3][4] = {{0}}, c[3];
     side_line(x, y, w, n, 0, 0, 0, 1, &mx, &my, &dx, &dy);
@@ -462,8 +413,6 @@ static int side_quadratic_residual(const double *x, const double *y, const doubl
     return 1;
 }
 
-/* A side cut by the frame can't show its own bow near the cut, but a lens bends all four sides the same way. Find the
- * one radial term that straightens them together, about the image centre, and intersect the straightened sides. */
 static int shared_lens_quad(const image_view *im, side_samples *s, const int side_clear[4], const vec2 in[4], double reach,
                             vec2 out[4]) {
     const double cx = 0.5 * im->w, cy = 0.5 * im->h, scale = 0.5 * (im->w > im->h ? im->w : im->h);
@@ -480,7 +429,6 @@ static int shared_lens_quad(const image_view *im, side_samples *s, const int sid
         const double median = sorted[kept / 2];
         for (int i = 0; i < kept; i++) sorted[i] = fabs(e[i] - median);
         qsort(sorted, (size_t)kept, sizeof *sorted, compare_doubles);
-        /* 3 sigma, from the MAD (1.4826 MAD estimates a Gaussian sigma) */
         double limit = 3 * 1.4826 * sorted[kept / 2];
         if (limit < 0.35) limit = 0.35;
         int n = 0;
@@ -489,8 +437,6 @@ static int shared_lens_quad(const image_view *im, side_samples *s, const int sid
         if (n < NAPA_LENS_MIN_SIDE_POINTS || !side_quadratic_residual(s->x[k], s->y[k], s->w[k], n, &sse_quadratic)) return 0;
         s->n[k] = n;
     }
-    /* A lens maps the whole frame one to one, so 1 + 3 kappa r^2 > 0 out to its corners. */
-    /* kappa on a grid from kappa_min in kappa_step steps; grid point STRAIGHT is kappa 0. */
     enum { STEPS = 41, STRAIGHT = 20 };
     static const double kappa_min = -0.4, kappa_step = 0.02;
     const double corner2 = (cx * cx + cy * cy) / (scale * scale);
@@ -504,15 +450,12 @@ static int shared_lens_quad(const image_view *im, side_samples *s, const int sid
         for (int k = 0; k < 4; k++) cost[g] += side_line(s->x[k], s->y[k], s->w[k], s->n[k], kappa, cx, cy, scale, NULL, NULL, NULL, NULL);
         if (cost[g] < cost[best]) best = g;
     }
-    /* A least cost at the end of the range, or at the fold, locates no lens: it may lie beyond. */
     if (best == 0 || best == STEPS - 1 || !(cost[best - 1] < HUGE_VAL)) return 0;
     const double curve = cost[best - 1] - 2 * cost[best] + cost[best + 1];
     double kappa = kappa_min + kappa_step * best;
     if (curve > 0) kappa += 0.5 * (cost[best - 1] - cost[best + 1]) / curve * kappa_step;
     double mx[4], my[4], dx[4], dy[4], sse = 0;
     for (int k = 0; k < 4; k++) sse += side_line(s->x[k], s->y[k], s->w[k], s->n[k], kappa, cx, cy, scale, &mx[k], &my[k], &dx[k], &dy[k]);
-    /* Straight sides have nothing to gain, and a lens this model can't describe leaves the shared fit well behind. The
-     * sides the frame didn't cut must gain too: a cut side's own bend can't vouch for itself. */
     double clear_straight = 0, clear_bent = 0;
     for (int k = 0; k < 4; k++) {
         if (!side_clear[k]) continue;
@@ -520,7 +463,7 @@ static int shared_lens_quad(const image_view *im, side_samples *s, const int sid
         clear_bent += side_line(s->x[k], s->y[k], s->w[k], s->n[k], kappa, cx, cy, scale, NULL, NULL, NULL, NULL);
     }
     const int samples = s->n[0] + s->n[1] + s->n[2] + s->n[3];
-    /* F-test: samples minus 9 parameters (two per line, one kappa). */
+    /* F-test: 9 parameters (2 per side + kappa). */
     if (!(fabs(kappa) >= NAPA_LENS_MIN_KAPPA) || !(sse <= (1 - NAPA_LENS_MIN_GAIN) * cost[STRAIGHT]) ||
         !(sse <= NAPA_LENS_MAX_EXCESS * sse_quadratic) ||
         !((cost[STRAIGHT] - sse) * (samples - 9) >= NAPA_LENS_MIN_F * sse) || !(clear_straight > 0) ||
@@ -529,8 +472,6 @@ static int shared_lens_quad(const image_view *im, side_samples *s, const int sid
         const double cross = side_cross(dx, dy, k);
         if (fabs(cross) < NAPA_CORNER_MIN_SIN) return 0;
         const vec2 corner = side_corner(mx, my, dx, dy, k, cross);
-        /* Back through the lens: Newton on r (1 + kappa r^2 / scale^2) = |q| from r = |q| approaches the root from one
-         * side while the map stays one to one; a corner past the fold has no preimage. */
         const double qx = corner.x - cx, qy = corner.y - cy, rq = vec_length(qx, qy);
         double r = rq, step = HUGE_VAL;
         for (int iter = 0; iter < 30 && !(fabs(step) <= 1e-9 * (1 + rq)); iter++) {
@@ -546,8 +487,7 @@ static int shared_lens_quad(const image_view *im, side_samples *s, const int sid
     return 1;
 }
 
-/* Where the profile's area either side of the half level balances over one pixel each way. A level crossing read off
- * bilinear samples moves with a sharp edge's pixel phase, which on a side along the pixel grid doesn't average out. */
+/* Newton root of integral_{c-h}^{c+h} (prof - mid) = 0 (equal-area crossing over +/-1 px). */
 static double balanced_crossing(const uint32_t *prof, int K, double step, double c, double mid) {
     const double h = 1.0 / step, start = c;
     for (int it = 0; it < 3; it++) {
@@ -571,7 +511,6 @@ static double balanced_crossing(const uint32_t *prof, int K, double step, double
     return fabs(c - start) < NAPA_BALANCE_MAX_MOVE * h ? c : start;
 }
 
-/* The same line fit with outliers faded out instead of dropped at a limit, so a point near the limit can't flip the fit. */
 static int fit_side_line_soft(const double px[], const double py[], const double wt[], int good, double reach,
                               double *lx, double *ly, double *dx, double *dy) {
     const double limit = NAPA_SOFT_LINE_SCALE * (1.0 + 0.1 * reach);

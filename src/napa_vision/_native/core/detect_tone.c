@@ -1,18 +1,12 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Part of napa_core.c's single translation unit, included there and not compiled on its own:
- * the tone model: measuring and aligning a tag against its blurred picture. */
 
 static float standardize(float *a, int n);
 static double convex_area(const vec2 q[4]);
 static double normal_cdf(double x);
 static inline double soft_position(int i);
 
-/* The tone model is tag36h11's: 8 cells across, 10 with the white ring (cells[10][10]), read on the soft decoder's
- * lattice of NAPA_SOFT_SAMPLES (30) samples a side, 3 per cell; across[][32] pads 30 columns to whole NEON vectors. */
-
-/* Blur kernel b has sigma (b + 1) times this, in cells. */
 #define NAPA_TONE_SIGMA_STEP 0.06
 
 static int tone_prepare(napa_detector *det) {
@@ -37,15 +31,10 @@ static int tone_prepare(napa_detector *det) {
     return 1;
 }
 
-/* The measured band: profiles from TONE_BAND_CELLS cells outside the edge to as far inside, on rows TONE_ROW_GAP_PX
- * pixels apart from 0.2 to 0.8 of the way along the side. */
 #define TONE_BAND_CELLS 1.3
 #define TONE_ROW_GAP_PX 4.5
-/* Whether one side shows a whole edge: a dark border, its white ring, and a rising step between them, all in frame.
- * Tags on boards, with no white ring, and tags at the frame's edge stop here. */
+
 static int tone_side_visible(const image_view *view, vec2 a, vec2 b, vec2 center, double *cell, double *nx, double *ny, double *tx, double *ty) {
-    /* At most floor(2 * TONE_BAND_CELLS * 8) + 1 = 21 offsets: c / 8 apart, or 0.25 apart when c < 2; at least 11,
-     * as c >= 1. */
     enum { MAX_OFFSETS = 21, VISIBLE_ROWS = 8 };
     const double length = vec_length(b.x - a.x, b.y - a.y);
     if (length < 8) return 0;
@@ -54,13 +43,11 @@ static int tone_side_visible(const image_view *view, vec2 a, vec2 b, vec2 center
     const double ex = (b.x - a.x) / length, ey = (b.y - a.y) / length;
     double px = -ey, py = ex;
     if (px * (0.5 * (a.x + b.x) - center.x) + py * (0.5 * (a.y + b.y) - center.y) < 0) px = -px, py = -py;
-    /* Every pixel of a long edge says the same thing: a fixed number of samples per cell and a few rows are enough. */
     const double dp = c / 8 > 0.25 ? c / 8 : 0.25;
     const int offsets = (int)floor(2 * TONE_BAND_CELLS * c / dp + 1e-6) + 1, full_rows = (int)floor(0.6 * length / TONE_ROW_GAP_PX + 1e-6) + 1;
     const int rows = full_rows < VISIBLE_ROWS ? full_rows : VISIBLE_ROWS;
     const double row_gap = rows == full_rows ? TONE_ROW_GAP_PX : TONE_ROW_GAP_PX * (full_rows - 1) / (rows - 1);
     if (rows < 3 || offsets < 8 || offsets > MAX_OFFSETS) return 0;
-    /* The whole measured band must lie inside the frame, whichever samples are read. The band is a rectangle, so its corners decide. */
     const double far_offset = -TONE_BAND_CELLS * c + 0.25 * floor(2 * TONE_BAND_CELLS * c / 0.25 + 1e-6), far_row = 0.2 * length + TONE_ROW_GAP_PX * (full_rows - 1);
     for (int corner = 0; corner < 4; corner++) {
         const double o = corner & 1 ? far_offset : -TONE_BAND_CELLS * c, d = corner & 2 ? far_row : 0.2 * length, x = a.x + ex * d + px * o, y = a.y + ey * d + py * o;
@@ -106,19 +93,16 @@ static int tone_side_visible(const image_view *view, vec2 a, vec2 b, vec2 center
     return 1;
 }
 
-/* How far the sides of a blurred tag have moved, as a fraction of a cell, for blur s in cells and tone curvature k. */
+/* Empirical side shift (in cells) vs blur s (cells) and tone curvature k. */
 static double tone_side_shift(double s, double k) {
     return -0.00567 + s * (0.09974 + s * (-0.55038 + s * 0.53232)) +
            k * (-0.01674 + s * (0.19018 + s * (0.77825 + s * -0.04047))) + k * k * (-0.02427 + s * (0.44033 + s * -0.77273));
 }
 
-/* On a straight tone curve, how far blur pushes a tag's sides outward, in cells, for blur s in cells. */
 static double tone_straight_shift(double s) {
     return 0.015747 + s * (-0.166991 + s * (0.386275 + s * 0.339914));
 }
 
-/* across[r][i] for lattice column i * step: the cells of each row, blurred along it. Sums per column rather
- * than per sample so they vectorize; each still adds its terms in the same order, so the rounding doesn't change. */
 static void tone_across(const float cells[10][10], const float (*blur)[10], int step, float across[10][32]) {
     float by_column[10][10];
     for (int r = 0; r < 10; r++)
@@ -151,9 +135,7 @@ static void tone_across(const float cells[10][10], const float (*blur)[10], int 
             for (int i = cols; i < (cols + 3) / 4 * 4; i++) across[r][i] = 0;
 }
 
-/* The tag's picture against its code, blurred separately along each axis and passed through a quadratic tone curve.
- * Returns the residual, and the tone terms through c. y must be standardized over the samples, which makes
- * the residual count - (c[1] * v[0] + c[2] * v[1]). */
+/* Requires y standardized (mean 0, var 1) over the stepped subset so sum(y)=0, sum(y^2)=count. */
 static double tone_fit(const float y[NAPA_SOFT_AREA], const float across[10][32], const tone_kernel *kernel, int step, double c[3]) {
     double m[5] = {0, 0, 0, 0, 0}, v[2] = {0, 0}, a[3][4];
     int count = 0;
@@ -189,8 +171,6 @@ static double tone_fit(const float y[NAPA_SOFT_AREA], const float across[10][32]
     return count - (c[1] * v[0] + c[2] * v[1]);
 }
 
-/* The tag's lattice at every step-th row and column, as read; points of every have-th row and column are already in
- * raw (have 0: none are). */
 static void tone_read(const image_view *view, const vec2 q[4], int step, int have, double raw[NAPA_SOFT_AREA]) {
     double H[9], u[30], v[30], value[30];
     int column[30];
@@ -201,12 +181,11 @@ static void tone_read(const image_view *view, const vec2 q[4], int step, int hav
             if (have && r % have == 0 && c % have == 0) continue;
             u[n] = soft_position(c) / 8, v[n] = soft_position(r) / 8, column[n++] = c;
         }
-        sample_points(view, H, u, v, n, value); /* the values project and sample_bilinear give, two at a time */
+        sample_points(view, H, u, v, n, value);
         for (int i = 0; i < n; i++) raw[r * 30 + column[i]] = value[i];
     }
 }
 
-/* Every step-th row and column of a read lattice, standardized over those samples. */
 static void tone_standardize(const double raw[NAPA_SOFT_AREA], int step, float y[NAPA_SOFT_AREA]) {
     double sum = 0, squares = 0;
     int n = 0;
@@ -235,14 +214,12 @@ static void tone_standardize(const double raw[NAPA_SOFT_AREA], int step, float y
         for (int c = 0; c < 30; c += step) y[r * 30 + c] = sigma > 1e-6 ? (float)((y[r * 30 + c] - mean) / sigma) : 0;
 }
 
-/* The tag's whole lattice, standardized. */
 static void tone_sample(const image_view *view, const vec2 q[4], float y[NAPA_SOFT_AREA]) {
     double raw[NAPA_SOFT_AREA];
     tone_read(view, q, 1, 0, raw);
     tone_standardize(raw, 1, y);
 }
 
-/* Blur sweep along one axis, keeping the best fit so far. */
 static void tone_sweep(const napa_detector *det, const float cells[10][10], const float y[NAPA_SOFT_AREA], int step, int vary_v, int *u, int *v,
                        double *best, double tone[3]) {
     float across[10][32];
@@ -251,16 +228,15 @@ static void tone_sweep(const napa_detector *det, const float cells[10][10], cons
         const int su = vary_v ? was_u : b, sv = vary_v ? b : was_v;
         const int incumbent = *best != HUGE_VAL && su == *u && sv == *v;
         if ((!vary_v && !incumbent) || b == 0) tone_across(cells, (const float (*)[10])det->tone_blur[su].weights, step, across);
-        if (incumbent) continue; /* this pair already produced *best; refitting cannot improve it */
+        if (incumbent) continue;
         double c[3];
         const double sse = tone_fit(y, (const float (*)[32])across, &det->tone_blur[sv], step, c);
         if (sse < *best) *best = sse, *u = su, *v = sv, memcpy(tone, c, 3 * sizeof *tone);
     }
 }
 
-/* What a decoded tag's own picture says about its blur and the camera's tone curve. */
 typedef struct {
-    float cells[10][10], picture[NAPA_SOFT_AREA], seen[NAPA_SOFT_AREA]; /* picture: the code blurred to match the tag, from 0 to 1 */
+    float cells[10][10], picture[NAPA_SOFT_AREA], seen[NAPA_SOFT_AREA];
     double seen_at[8];
     double tone[3], fit, curvature, ring_error, blur_u, blur_v, mean_side;
     double cell[4], nx[4], ny[4], tx[4], ty[4];
@@ -285,9 +261,6 @@ static int tone_sides_visible(const image_view *view, const vec2 q[4], tone_meas
     return 1;
 }
 
-/* Measure a decoded tag's blur along each axis and its tone curve, or 0 if it's too small, sharp or straight-toned to matter.
- * Returns -2 on allocation failure.
- * Size correction alone needs every side's whole edge, which is cheaper to check before the search; alignment doesn't. */
 static int tone_measure_tag(napa_detector *det, const image_view *view, const napa_detection *d, double edge_width, int aligning, tone_measure *m) {
     vec2 q[4];
     for (int k = 0; k < 4; k++) q[k].x = d->corners[2 * k], q[k].y = d->corners[2 * k + 1];
@@ -298,13 +271,12 @@ static int tone_measure_tag(napa_detector *det, const image_view *view, const na
     if (!tone_prepare(det)) return -2;
     const family_layout *L = &det->fam;
     float y[NAPA_SOFT_AREA];
-    double raw[NAPA_SOFT_AREA]; /* the lattice is read once: the screen's third of it, then the rest */
+    double raw[NAPA_SOFT_AREA];
     for (int r = 0; r < 10; r++) for (int c = 0; c < 10; c++) m->cells[r][c] = (r == 0 || r == 9 || c == 0 || c == 9) ? 1.0f : -1.0f;
     const uint64_t code = L->f->codes[d->id];
     for (int k = 0; k < 36; k++) m->cells[L->cell[k] / L->grid + 1][L->cell[k] % L->grid + 1] = (code >> (35 - k) & 1) ? 1.0f : -1.0f;
     int u = NAPA_TONE_START, v = NAPA_TONE_START;
     double best = HUGE_VAL, tone[3] = {0, 0, 0};
-    /* A few samples and blurs are enough to see that a tone curve is straight, which is most tags. */
     {
         float across[10][32];
         tone_across((const float (*)[10])m->cells, (const float (*)[10])det->tone_blur[NAPA_TONE_START].weights, 3, across);
@@ -316,7 +288,6 @@ static int tone_measure_tag(napa_detector *det, const image_view *view, const na
             if (sse < best) best = sse, memcpy(tone, c, sizeof tone);
         }
     }
-    /* A screen reading above the limit means a straight tone, and only wide edges then have a size bias worth measuring. */
     m->straight_only = fabs(tone[1] + tone[2]) > 1e-9 && tone[2] / (tone[1] + tone[2]) > NAPA_TONE_SCREEN_CURVATURE;
     if (m->straight_only && !(edge_width >= NAPA_TONE_STRAIGHT_EDGE_CELLS * m->mean_side / 8)) return 0;
     m->sides_visible = 1;
@@ -324,12 +295,10 @@ static int tone_measure_tag(napa_detector *det, const image_view *view, const na
     tone_read(view, q, 1, 3, raw);
     tone_standardize(raw, 2, y);
     best = HUGE_VAL, u = NAPA_TONE_START, v = NAPA_TONE_START;
-    /* If the second sweep keeps u, a third would repeat the first exactly. */
     for (int round = 0, kept_u = u; round < 3 && (round < 2 || u != kept_u); round++) {
         if (round == 1) kept_u = u;
         tone_sweep(det, (const float (*)[10])m->cells, y, 2, !(round & 1), &u, &v, &best, tone);
     }
-    /* The search ran on a quarter of the lattice; judge its answer on all of it. */
     tone_standardize(raw, 1, y);
     {
         float across[10][32];
@@ -359,14 +328,12 @@ static int tone_measure_tag(napa_detector *det, const image_view *view, const na
     return 1;
 }
 
-/* Corners with the size bias of blur and tone taken out, or 0 to keep them. */
 static int tone_corrected_quad(const napa_detection *d, const tone_measure *m, vec2 out[4]) {
     if (!m->sides_visible || !(m->fit >= NAPA_TONE_MIN_FIT)) return 0;
     const int straight = m->curvature > NAPA_TONE_STRAIGHT_MIN_CURVATURE;
     if (m->curvature > NAPA_TONE_MAX_CURVATURE && !straight) return 0;
     if (straight && !(m->curvature < NAPA_TONE_STRAIGHT_MAX_CURVATURE)) return 0;
     const double mean_cell = m->mean_side / 8;
-    /* Uneven blur, as from motion, moves the sides less than the fitted widths predict. */
     const double most = m->blur_u > m->blur_v ? m->blur_u : m->blur_v, least = m->blur_u < m->blur_v ? m->blur_u : m->blur_v;
     const double unevenness = most / least, even = 1.3 / (unevenness * unevenness) < 1 ? 1.3 / (unevenness * unevenness) : 1;
     double lx[4], ly[4];
@@ -389,12 +356,9 @@ static int tone_corrected_quad(const napa_detection *d, const tone_measure *m, v
     return 1;
 }
 
-/* Pull the corners onto the tag's own blurred, tone-mapped picture, which whole-side fits can't follow under uneven blur.
- * A white ring occupied by neighbours would mislead it, so the ring has to fit the picture. The Jacobian comes once from
- * the sampled picture's slopes, with no further image reads. */
 static int tone_aligned_quad(const image_view *view, const napa_detection *d, const tone_measure *m, vec2 out[4]) {
     const double most = m->blur_u > m->blur_v ? m->blur_u : m->blur_v, least = m->blur_u < m->blur_v ? m->blur_u : m->blur_v;
-    if (m->straight_only) return 0; /* the size shift alone serves these, and alignment would cost far more */
+    if (m->straight_only) return 0;
     if (!(m->ring_error <= NAPA_ALIGN_MAX_RING_ERROR) || !(m->fit >= NAPA_ALIGN_MIN_FIT) || !(m->curvature > -1 && m->curvature < 0.5) ||
         !(most >= NAPA_ALIGN_MIN_BLUR || most >= NAPA_ALIGN_MIN_ANISOTROPY * least)) return 0;
     float t[NAPA_SOFT_AREA], now[NAPA_SOFT_AREA], jacobian[8][NAPA_SOFT_AREA];
@@ -416,7 +380,6 @@ static int tone_aligned_quad(const image_view *view, const napa_detection *d, co
     double best = start, jtj[8][8], trace = 0;
     for (int iter = 0; iter < NAPA_ALIGN_ITERATIONS; iter++) {
         if (iter == 0) {
-            /* Slopes of the picture across the lattice, then how each corner slides the lattice under it. */
             const float *g = now;
             double H[9], Hi[9], Hk[9], M[9];
             square_to_quad(q, H);
@@ -427,6 +390,7 @@ static int tone_aligned_quad(const image_view *view, const napa_detection *d, co
             for (int r = 0; r < 30; r++)
                 for (int c = 0; c < 30; c++) {
                     const int i = r * 30 + c, cl = c > 0 ? c - 1 : c, cr = c < 29 ? c + 1 : c, ru = r > 0 ? r - 1 : r, rd = r < 29 ? r + 1 : r;
+                    /* Lattice step in unit-square (u,v) is (1/3)/8 = 1/24. */
                     gu[i] = (g[r * 30 + cr] - g[r * 30 + cl]) * 24.0f / (cr - cl);
                     gv[i] = (g[rd * 30 + c] - g[ru * 30 + c]) * 24.0f / (rd - ru);
                 }
