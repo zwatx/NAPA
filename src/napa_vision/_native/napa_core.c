@@ -12343,7 +12343,7 @@ typedef struct memo_job {
     int bit_stride;
     struct next_level_job *next; /* index 0 samples and labels the next level instead (sample_next_level), else NULL */
     const struct pass_config *config;
-    int ordinary_jobs; /* the indices after these (and after next) each take a deferred fine whole (decode_whole_ahead) */
+    int ordinary_jobs; /* the indices after these (and after next) each take a deferred fine whole (decode_shape_ahead) */
     int whole_base;    /* first deferred fine whole the terminal job still needs */
     int wholes_now;    /* set-aside candidates are worked out now, into dmemo[det->whole_index[ci]] */
     component *cands;  /* the level's candidate set (cand_set_swap) */
@@ -12361,7 +12361,6 @@ typedef struct memo_job {
 
 struct next_level_job;
 static void sample_next_level(struct next_level_job *job, int worker);
-static void decode_whole_ahead(const memo_job *j, napa_detector *wd, int index);
 static void decode_shape_ahead(const memo_job *j, napa_detector *wd, const component *comp, int s, int last,
                                struct delayed_memo *dm);
 
@@ -12508,7 +12507,9 @@ static void memo_candidates(void *ctx, int index, int worker) {
         return;
     }
     if (index >= j->ordinary_jobs) { /* decoding ahead implies a detector per pool thread (can_decode_ahead) */
-        decode_whole_ahead(j, thread_detector(det, worker), j->whole_base + index - j->ordinary_jobs);
+        const int w = j->whole_base + index - j->ordinary_jobs;
+        const fine_whole *whole = &det->fine_wholes[w];
+        decode_shape_ahead(j, thread_detector(det, worker), &whole->shape, whole->stride, whole->terminal, &det->dmemo[w]);
         return;
     }
     const int chunk = j->ahead || j->fit_only ? 1 : MEMO_CHUNK;
@@ -14981,11 +14982,6 @@ static int first_fit_stage(napa_detector *det, const image_view *view_in, const 
 /* The candidate loop's work on a deferred fine whole at the terminal level, up to its refinement, worked out ahead on
  * this thread's detector wd with the same steps the loop takes (see process_level_candidates). The loop's checks
  * against other candidates still decide, in order, whether it gets that far. */
-static void decode_whole_ahead(const memo_job *j, napa_detector *wd, int index) {
-    const fine_whole *whole = &j->det->fine_wholes[index];
-    decode_shape_ahead(j, wd, &whole->shape, whole->stride, whole->terminal, &j->det->dmemo[index]);
-}
-
 static void decode_shape_ahead(const memo_job *j, napa_detector *wd, const component *comp, int s, int last,
                                delayed_memo *dm) {
     const pass_config *config = j->config;
@@ -15313,7 +15309,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         const napa_params *decode_params = candidate_decode_params(det, params, extended_shape, undersized_whole,
                                                                    &strict_border);
         int regrown = 0, fitted;
-        if (dm && dm->stage >= 0) { /* decode_whole_ahead's */
+        if (dm && dm->stage >= 0) { /* decode_shape_ahead's */
             fitted = dm->stage, regrown = dm->regrown;
             load_fit_geometry(&fit, &dm->fit);
             memcpy(rough, dm->rough, sizeof rough);
@@ -15348,7 +15344,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         if (mm && mm->ahead && (view.lens == NULL || take_lens_replay(det, mm->replay, 0))) {
             outcome = &mm->outcome; /* decode_ahead's, from the same first fit (mm->fit == 1) */
         } else if (dm && dm->ahead && (view.lens == NULL || take_lens_replay(det, dm->replay, 1))) {
-            outcome = &dm->outcome; /* decode_whole_ahead's, from the same first fit */
+            outcome = &dm->outcome; /* decode_shape_ahead's, from the same first fit */
         } else if (decode_and_refine(det, &view, &policy, &fit, rough,
                                      regrow_extent_for(regrown, shadow, piece, base, shaped, s, big_px), &computed) < 0) {
             return -2;
