@@ -5083,20 +5083,21 @@ static int compare_doubles(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
-/* Gauss-Jordan on an augmented 3x3 matrix, in place. */
-static int solve_3x3(double a[3][4], double x[3]) {
-    for (int p = 0; p < 3; p++) {
+/* Gauss-Jordan with partial pivoting on an augmented n x (n + 1) matrix, row-major, in place. */
+static int solve_linear(double *a, int n, double *x) {
+    const int m = n + 1;
+    for (int p = 0; p < n; p++) {
         int pivot = p;
-        for (int r = p + 1; r < 3; r++) if (fabs(a[r][p]) > fabs(a[pivot][p])) pivot = r;
-        if (fabs(a[pivot][p]) < 1e-12) return 0;
-        if (pivot != p) for (int q = 0; q < 4; q++) { double w = a[p][q]; a[p][q] = a[pivot][q]; a[pivot][q] = w; }
-        for (int r = 0; r < 3; r++) {
+        for (int r = p + 1; r < n; r++) if (fabs(a[r * m + p]) > fabs(a[pivot * m + p])) pivot = r;
+        if (fabs(a[pivot * m + p]) < 1e-12) return 0;
+        if (pivot != p) for (int q = 0; q < m; q++) { double w = a[p * m + q]; a[p * m + q] = a[pivot * m + q]; a[pivot * m + q] = w; }
+        for (int r = 0; r < n; r++) {
             if (r == p) continue;
-            const double f = a[r][p] / a[p][p];
-            for (int q = p; q < 4; q++) a[r][q] -= f * a[p][q];
+            const double f = a[r * m + p] / a[p * m + p];
+            for (int q = p; q < m; q++) a[r * m + q] -= f * a[p * m + q];
         }
     }
-    for (int r = 0; r < 3; r++) x[r] = a[r][3] / a[r][r];
+    for (int r = 0; r < n; r++) x[r] = a[r * m + n] / a[r * m + r];
     return 1;
 }
 
@@ -5151,7 +5152,7 @@ static int side_quadratic_residual(const double *x, const double *y, const doubl
             a[r][3] += w[i] * b[r] * v;
         }
     }
-    if (!solve_3x3(a, c)) return 0;
+    if (!solve_linear((double *)a, 3, c)) return 0;
     for (int i = 0; i < n; i++) {
         const double u = ((x[i] - mx) * dx + (y[i] - my) * dy) / span, v = (y[i] - my) * dx - (x[i] - mx) * dy;
         const double e = v - c[0] - u * (c[1] + u * c[2]);
@@ -7110,7 +7111,7 @@ static int fit_edge_run(const double *t, const double *y, int n, double scale, d
             used++;
         }
         if (used < 5) return 0;
-        if (!solve_3x3(a, c)) return 0;
+        if (!solve_linear((double *)a, 3, c)) return 0;
         if (pass == 2) break;
         double residual[NAPA_LOCAL_EDGE_SAMPLES], sorted[NAPA_LOCAL_EDGE_SAMPLES];
         for (int i = 0; i < n; i++) {
@@ -8046,7 +8047,7 @@ static NAPA_NOINLINE double compact_threshold(const family_layout *family, uint6
      * squared bit-decision margin (0.5 * coeff[1])^2; a quad pulled onto an inner
      * border fails this fit and keeps the unbiased rim midpoint instead of fitting
      * a split to the prior. */
-    if (!(solve_3x3(normal, coeff) && coeff[0] >= -2 && coeff[1] > min_contrast &&
+    if (!(solve_linear((double *)normal, 3, coeff) && coeff[0] >= -2 && coeff[1] > min_contrast &&
           coeff[0] + coeff[1] <= 265 && coeff[2] >= 0 && 2 * coeff[2] <= coeff[1]))
         return center;
     double sse = 0;
@@ -10578,7 +10579,6 @@ static int complete_small_outline(int pick[4][2], int minx, int maxx, int miny, 
 }
 
 static float standardize(float *a, int n);
-static int solve_8x8(double a[8][9], double x[8]);
 static double convex_area(const vec2 q[4]);
 static double normal_cdf(double x);
 static inline double soft_position(int i);
@@ -10759,7 +10759,7 @@ static double tone_fit(const float y[NAPA_SOFT_AREA], const float across[10][32]
     m[0] = count;
     for (int r = 0; r < 3; r++) for (int q = 0; q < 3; q++) a[r][q] = m[r + q];
     a[0][3] = 0, a[1][3] = v[0], a[2][3] = v[1];
-    if (!solve_3x3(a, c)) return HUGE_VAL;
+    if (!solve_linear((double *)a, 3, c)) return HUGE_VAL;
     return count - (c[1] * v[0] + c[2] * v[1]);
 }
 
@@ -11036,7 +11036,7 @@ static int tone_aligned_quad(const image_view *view, const napa_detection *d, co
             a[r][8] = v;
         }
         for (int r = 0; r < 8; r++) a[r][r] += 1e-2 * trace / 8;
-        if (!solve_8x8(a, step)) break;
+        if (!solve_linear((double *)a, 8, step)) break;
         for (int k = 0; k < 8; k++) x[k] += step[k];
         for (int k = 0; k < 4; k++) {
             const double dx = x[2 * k] - origin[2 * k], dy = x[2 * k + 1] - origin[2 * k + 1], len = vec_length(dx, dy);
@@ -13711,7 +13711,7 @@ static int fit_rim_crossings(const clipped_rim *rim, const vec2 seed[4], vec2 me
                 system[index[i]][8] += factor * p->line;
             }
         }
-        if (!solve_8x8(system, coeff)) return 0;
+        if (!solve_linear((double *)system, 8, coeff)) return 0;
     }
     for (int k = 0; k < 4; k++) {
         double u = k == 1 || k == 2, v = k >= 2;
@@ -15955,22 +15955,6 @@ static int overlaps_found(const napa_detection *out, int n, const vec2 q[4]) {
     return 0;
 }
 
-static int solve_8x8(double a[8][9], double x[8]) {
-    for (int p = 0; p < 8; p++) {
-        int pivot = p;
-        for (int r = p + 1; r < 8; r++) if (fabs(a[r][p]) > fabs(a[pivot][p])) pivot = r;
-        if (fabs(a[pivot][p]) < 1e-12) return 0;
-        if (pivot != p) for (int q = 0; q < 9; q++) { double w = a[p][q]; a[p][q] = a[pivot][q]; a[pivot][q] = w; }
-        for (int r = 0; r < 8; r++) {
-            if (r == p) continue;
-            const double f = a[r][p] / a[p][p];
-            for (int q = p; q < 9; q++) a[r][q] -= f * a[p][q];
-        }
-    }
-    for (int r = 0; r < 8; r++) x[r] = a[r][8] / a[r][r];
-    return 1;
-}
-
 static float soft_correlation(const float *a, const float *b) {
     float d = 0;
     for (int i = 0; i < NAPA_SOFT_AREA; i++) d += a[i] * b[i];
@@ -16010,7 +15994,7 @@ static void soft_align(const image_view *view, const float t[NAPA_SOFT_AREA], co
             trace += a[r][r];
         }
         for (int r = 0; r < 8; r++) a[r][r] += 1e-2 * trace / 8;
-        if (!solve_8x8(a, step)) break;
+        if (!solve_linear((double *)a, 8, step)) break;
         for (int m = 0; m < 8; m++) x[m] += step[m];
         for (int k = 0; k < 4; k++) {
             const double dx = x[2 * k] - origin[2 * k], dy = x[2 * k + 1] - origin[2 * k + 1], len = vec_length(dx, dy);
