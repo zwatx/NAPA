@@ -6873,6 +6873,12 @@ static double select_kth(const double *a, int n, int k, double *scratch) {
     return scratch[k];
 }
 
+/* The median of a[0..n), n >= 1, without mutating a. Scratch must hold n doubles. */
+static double median_of(const double *a, int n, double *scratch) {
+    const double upper = select_kth(a, n, n / 2, scratch);
+    return n & 1 ? upper : 0.5 * (select_kth(a, n, n / 2 - 1, scratch) + upper);
+}
+
 /* Sample from half a cell outside the outline to the payload centre. Skip dark payloads before
  * gathering the rest of the profile: they cannot measure the border's inner edge. */
 static int border_profile(const image_view *im, const quad_map *M, const family_layout *L, int side, int c, double mid,
@@ -6954,8 +6960,7 @@ static int border_bias(const family_layout *L, const image_view *im, const vec2 
     /* Something lying across the border (a cable, a strap) spoils the cells under it by a large part of a cell, while
      * clipping, gamma and lenses move every cell by nearly the same amount. Leave out cells far from the middle value. */
     double sorted[NAPA_BORDER_CELLS_MAX];
-    const double middle_hi = select_kth(cell_d, n, n / 2, sorted);
-    const double middle = n & 1 ? middle_hi : 0.5 * (select_kth(cell_d, n, n / 2 - 1, sorted) + middle_hi);
+    const double middle = median_of(cell_d, n, sorted);
     for (int k = 0; k < 4; k++) mean_cell += 0.25 * vec_length(q[(k + 1) & 3].x - q[k].x, q[(k + 1) & 3].y - q[k].y) / L->cells;
     double reach = NAPA_BORDER_CELL_REACH * mean_cell;
     if (reach < 0.1) reach = 0.1;
@@ -7508,13 +7513,11 @@ static void edge_light_model(const family_layout *L, const double H[9], const ve
     }
     if (visible != NULL) {
         if (nb < 3 || nw < 3) return;
-        double values[68];
+        double values[68], scratch[68];
         for (int i = 0; i < nb; i++) values[i] = bp[i][2];
-        qsort(values, (size_t)nb, sizeof *values, compare_doubles);
-        levels->black = 0.5 * (values[(nb - 1) / 2] + values[nb / 2]);
+        levels->black = median_of(values, nb, scratch);
         for (int i = 0; i < nw; i++) values[i] = wp[i][2];
-        qsort(values, (size_t)nw, sizeof *values, compare_doubles);
-        levels->white = 0.5 * (values[(nw - 1) / 2] + values[nw / 2]);
+        levels->white = median_of(values, nw, scratch);
         /* Round-off in two independently fitted planes can turn identical levels into a false contrast. */
         if (!(levels->white - levels->black > 1e-9)) return;
     }
@@ -7604,13 +7607,6 @@ static void soft_capture(napa_detector *det, const vec2 q[4], double black, doub
     const double variance = squares / 36 - (sum / 36) * (sum / 36);
     if (variance < NAPA_SOFT_MIN_SPREAD * NAPA_SOFT_MIN_SPREAD || variance > NAPA_SOFT_MAX_SPREAD * NAPA_SOFT_MAX_SPREAD) return;
     push_soft_candidate(&det->soft_candidates, &det->soft_count, &det->soft_capacity, &det->soft_failed,
-                        q, black, white, grid);
-}
-
-static void blocked_capture(napa_detector *det, const vec2 q[4], double black, double white, const double *grid) {
-    /* The soft decoder's own test for a dark tag border: without it most candidates aren't tag-like and the search is wasted. */
-    if (white - black < NAPA_SOFT_MIN_CONTRAST || !soft_border_dark(grid, black, white)) return;
-    push_soft_candidate(&det->blocked_candidates, &det->blocked_count, &det->blocked_capacity, &det->soft_failed,
                         q, black, white, grid);
 }
 
@@ -9136,7 +9132,11 @@ static void capture_soft_samples(napa_detector *det, const image_view *im, const
         soft_grid = sampled;
     }
     soft_capture(det, q, soft_black, soft_white, soft_grid);
-    blocked_capture(det, q, black, white, raster ? soft_grid : grid);
+    /* The soft decoder's own test for a dark tag border: without it most candidates aren't tag-like and the search is wasted. */
+    const double *blocked_grid = raster ? soft_grid : grid;
+    if (white - black >= NAPA_SOFT_MIN_CONTRAST && soft_border_dark(blocked_grid, black, white))
+        push_soft_candidate(&det->blocked_candidates, &det->blocked_count, &det->blocked_capacity, &det->soft_failed,
+                            q, black, white, blocked_grid);
 }
 
 /* Decode the tag inside quad q (reordered in place to a consistent winding). `slack` loosens the
@@ -9157,11 +9157,8 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     const int W = L->width, o = L->outer, G = L->grid, full_border = 4 * (W - 1);
     int weak = support == SAMPLE_WEAK || support == SAMPLE_WEAK_RESOLVED;
     if (levels != NULL) {
-        levels->compact_grid = 0, levels->final_raster = 0, levels->supported_word = 0;
-        levels->sampled_word = 0;
-        levels->stable_cells = 0;
-        levels->uncertain_cells = levels->provisional_errors = 0;
-        levels->compact.rim = 0;
+        levels->compact_grid = levels->final_raster = levels->supported_word = levels->compact.rim = 0;
+        levels->sampled_word = levels->stable_cells = levels->uncertain_cells = levels->provisional_errors = 0;
     }
     wind_positive(q);
     const double *center = L->cell_center + o + 1;
@@ -9374,7 +9371,6 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     uint64_t code = sampled_word(L, grid, thr);
     /* max_hamming caps every corrected bit. Past hard_hamming, wrong bits must be the least certain ones. */
     int max_hamming = params->max_hamming < L->max_hamming ? params->max_hamming : L->max_hamming;
-    int hard_limit = max_hamming < L->hard_hamming ? max_hamming : L->hard_hamming;
     /* The early read on unrefined corners only screens candidates, so it searches the family's whole soft range. */
     int early = max_hamming > L->soft_hamming ? max_hamming : L->soft_hamming;
     /* Internally exact-only candidates retain the ordinary caller's rough
@@ -9389,15 +9385,14 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     if (final_raster) {
         if (slack && allowance == SAMPLE_INTERNAL_ROUGH && max_hamming == 0) max_hamming = 1;
         slack = 0;
-        hard_limit = max_hamming < L->hard_hamming ? max_hamming : L->hard_hamming;
         early = max_hamming;
     }
+    const int hard_limit = max_hamming < L->hard_hamming ? max_hamming : L->hard_hamming;
     /* Preliminary words stand in for noisy geometry. The final read
      * enforces the caller's bit budget after refinement, at any tag size:
      * a closed border earns the family's recommended allowance here. */
-    const double *border_grid = unsharpened;
     const int closed_rough = slack && eight_cell(L) && allowance == SAMPLE_CALLER_LIMIT &&
-        (dark == full_border || (dark >= 3 * W && !border_has_gap(L, border_grid, 0.5 * (black + white))));
+        (dark == full_border || (dark >= 3 * W && !border_has_gap(L, unsharpened, 0.5 * (black + white))));
     const int rough_limit = closed_rough && L->recommended_hamming > early ? L->recommended_hamming : early;
     const int limit = (slack ? rough_limit : hard_limit) + slack;
     const int repair = allowance == SAMPLE_PROVISIONAL_REPAIR && !guarded && L->recommended_hamming > max_hamming;
@@ -9436,7 +9431,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     }
     /* A wider match may guide a border repair only after the ordinary read has had priority. */
     if (bi < 0 && repair && hard_match >= 0 && (!slack || dark == full_border ||
-        !border_has_gap(L, border_grid, 0.5 * (black + white)))) {
+        !border_has_gap(L, unsharpened, 0.5 * (black + white)))) {
         bi = hard_match;
         best = hard_distance;
     }
@@ -9448,19 +9443,10 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         int agreed = -1, agreed_bits = 3;
         for (int a = 0; a < 2; a++) {
             double values[64];
-            for (int r = 0; r < 8; r++) for (int c = 0; c < 8; c++) {
-                double x = unsharpened[r*8+c], lap = 4*x;
-                lap -= r > 0 ? unsharpened[(r-1)*8+c] : x;
-                lap -= r < 7 ? unsharpened[(r+1)*8+c] : x;
-                lap -= c > 0 ? unsharpened[r*8+c-1] : x;
-                lap -= c < 7 ? unsharpened[r*8+c+1] : x;
-                values[r*8+c] = x + gains[a]*lap;
-            }
+            sharpen_cells(unsharpened, values, 8, gains[a]);
             for (int b = 0; b < 2; b++) {
                 double threshold = black + fractions[b]*(white-black);
-                uint64_t candidate = 0;
-                for (int k = 0; k < L->nbits; k++)
-                    candidate = (candidate << 1) | (values[L->cell[k]] > threshold);
+                uint64_t candidate = sampled_word(L, values, threshold);
                 int errors;
                 int index = nearest_code(det, candidate, 2, &errors);
                 if (index < 0) continue;
@@ -9513,18 +9499,12 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     return 1;
 }
 
+/* decode_sampled_quad without a preliminary read. `compact` is the rim measurement of a read of a quad this one was
+ * adjusted from, shared if both select the same native pixels, or NULL. */
 static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
                        const napa_params *params, int slack, napa_detection *out, double side_level[4],
-                       edge_levels *levels, uint64_t *code_out) {
-    return decode_sampled_quad(det, im, q, params, slack, out, side_level, levels, code_out, NULL, NULL, SAMPLE_NORMAL,
-                               SAMPLE_CALLER_LIMIT, NULL);
-}
-
-/* A final decode of a quad adjusted from one already read. `compact` is the
- * rim measurement of that read, shared if both select the same native pixels. */
-static int decode_adjusted_quad(napa_detector *det, const image_view *im, vec2 q[4], const napa_params *params,
-                                napa_detection *out, double side_level[4], const compact_cells *compact) {
-    return decode_sampled_quad(det, im, q, params, 0, out, side_level, NULL, NULL, NULL, NULL, SAMPLE_NORMAL,
+                       edge_levels *levels, const compact_cells *compact) {
+    return decode_sampled_quad(det, im, q, params, slack, out, side_level, levels, NULL, NULL, NULL, SAMPLE_NORMAL,
                                SAMPLE_CALLER_LIMIT, compact);
 }
 
@@ -9585,7 +9565,7 @@ static int inner_edge(const family_layout *L, const image_view *im, const double
 static int extend_cut_sides(const family_layout *L, const image_view *im, const vec2 q[4], int cut, uint64_t code,
                             double black, double white, vec2 out[4]) {
     enum { MAXPTS = 48 };
-    double lx[4], ly[4], dx[4], dy[4], inset[4], cell_px = 0, px[MAXPTS], py[MAXPTS], depth[MAXPTS];
+    double lx[4], ly[4], dx[4], dy[4], inset[4], cell_px = 0, px[MAXPTS], py[MAXPTS], depth[MAXPTS], scratch[MAXPTS];
     for (int k = 0; k < 4; k++) {
         vec2 a = q[k], b = q[(k + 1) & 3];
         double len = vec_length(b.x - a.x, b.y - a.y);
@@ -9654,13 +9634,8 @@ static int extend_cut_sides(const family_layout *L, const image_view *im, const 
             }
             continue;
         }
-        for (int i = 1; i < n; i++) /* median depth: a point blurred by a dark neighbour can't sink it */
-            for (int j = i; j > 0 && depth[j - 1] > depth[j]; j--) {
-                double t = depth[j];
-                depth[j] = depth[j - 1], depth[j - 1] = t;
-            }
-        double mid = n & 1 ? depth[n / 2] : 0.5 * (depth[n / 2 - 1] + depth[n / 2]);
-        if (fabs(mid - 1.0) > 0.1) return 0;
+        /* The median depth: a point blurred by a dark neighbour can't sink it. */
+        if (fabs(median_of(depth, n, scratch) - 1.0) > 0.1) return 0;
     }
     for (int k = 0; k < 4; k++)
         if (!(vec_length(cur[k].x - q[k].x, cur[k].y - q[k].y) <= 1.25 * cell_px)) return 0;
@@ -12965,7 +12940,7 @@ static NAPA_FORCE_INLINE void undo_border_bias(napa_detector *det, const image_v
             vec2 grown[4];
             napa_detection d3;
             grow_quad(q->finer, share * delta, grown);
-            if (decode_adjusted_quad(det, rview, grown, policy->decode_params, &d3, NULL, &q->final_lv.compact) &&
+            if (decode_quad(det, rview, grown, policy->decode_params, 0, &d3, NULL, NULL, &q->final_lv.compact) &&
                 within_bit_limit(policy, d3.hamming) && d3.id == q->d.id &&
                 (!policy->piece || q->d.hamming > det->fam.piece_hamming || d3.hamming <= det->fam.piece_hamming)) {
                 q->d = d3;
@@ -12991,8 +12966,8 @@ static NAPA_FORCE_INLINE void accept_alternative_fit(napa_detector *det, const i
         double alternative_border[4];
         /* The fits share the same biased edge location, so they share its correction. */
         if (c->edge_shift != 0) grow_quad(q->alternative, c->edge_shift, q->alternative);
-        if (decode_adjusted_quad(det, rview, q->alternative, policy->decode_params, &refined, alternative_border,
-                                 &q->final_lv.compact) &&
+        if (decode_quad(det, rview, q->alternative, policy->decode_params, 0, &refined, alternative_border, NULL,
+                        &q->final_lv.compact) &&
             refined.id == q->d.id && redecode_within_limits(det, policy, refined.hamming)) {
             double border_sum = 0;
             for (int k = 0; k < 4; k++) border_sum += alternative_border[k];
