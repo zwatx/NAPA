@@ -164,7 +164,7 @@ static NAPA_NOINLINE int sample_at_avx2(const image_view *im, const double *x, c
 #endif
 #elif defined(NAPA_NEON64)
 typedef struct {
-    int64x2_t offset;
+    const uint8_t *pa, *pb;
     float64x2_t fx, fy;
 } bilinear_pair;
 
@@ -175,18 +175,25 @@ static inline bilinear_pair prepare_bilinear_pair(const image_view *im, float64x
     x = vminq_f64(x, xmax);
     y = vminq_f64(y, ymax);
     const int64x2_t xi = vcvtq_s64_f64(x), yi = vcvtq_s64_f64(y);
+    const int64x2_t offset = vmlal_n_s32(xi, vmovn_s64(yi), im->stride);
+    const uint8_t *pa = im->p + vgetq_lane_s64(offset, 0);
+    const uint8_t *pb = im->p + vgetq_lane_s64(offset, 1);
     bilinear_pair pair = {
-        vmlal_n_s32(xi, vmovn_s64(yi), im->stride),
+        pa, pb,
         vsubq_f64(x, vcvtq_f64_s64(xi)),
         vsubq_f64(y, vcvtq_f64_s64(yi))
     };
     return pair;
 }
 
-static inline float64x2_t read_bilinear_pair(const image_view *im, bilinear_pair pair) {
-    const int stride = im->stride;
-    const uint8_t *pa = im->p + vgetq_lane_s64(pair.offset, 0);
-    const uint8_t *pb = im->p + vgetq_lane_s64(pair.offset, 1);
+#if defined(NAPA_LINUX_AARCH64) && (defined(__GNUC__) || defined(__clang__))
+#define NAPA_SAMPLE_PREFETCH(p) __builtin_prefetch((p), 0, 1)
+#else
+#define NAPA_SAMPLE_PREFETCH(p) ((void)(p))
+#endif
+
+static inline float64x2_t read_bilinear_pair_raw(int stride, bilinear_pair pair) {
+    const uint8_t *pa = pair.pa, *pb = pair.pb;
 #ifdef NAPA_NEON64_LE
     uint16_t u0, u1, l0, l1;
     memcpy(&u0, pa, 2), memcpy(&u1, pb, 2);
@@ -205,12 +212,7 @@ static inline float64x2_t read_bilinear_pair(const image_view *im, bilinear_pair
     const float64x2_t d23 = vcombine_f64(vdup_n_f64((pa + stride)[1] - pa[stride]), vdup_n_f64((pb + stride)[1] - pb[stride]));
 #endif
     const float64x2_t a = vaddq_f64(p0, vmulq_f64(d01, pair.fx)), b = vaddq_f64(p2, vmulq_f64(d23, pair.fx));
-    const float64x2_t val = vaddq_f64(a, vmulq_f64(vsubq_f64(b, a), pair.fy));
-    return im->invert ? vsubq_f64(vdupq_n_f64(255.0), val) : val;
-}
-
-static inline float64x2_t sample_bilinear_pair(const image_view *im, float64x2_t x, float64x2_t y) {
-    return read_bilinear_pair(im, prepare_bilinear_pair(im, x, y));
+    return vaddq_f64(a, vmulq_f64(vsubq_f64(b, a), pair.fy));
 }
 #endif
 
@@ -239,7 +241,33 @@ static void sample_at(const image_view *im, const double *x, const double *y, in
         i += 2 * pairs;
     }
 #elif defined(NAPA_NEON64)
-    for (; i + 2 <= n; i += 2) vst1q_f64(out + i, sample_bilinear_pair(im, vld1q_f64(x + i), vld1q_f64(y + i)));
+    const int stride = im->stride, invert = im->invert;
+#ifdef NAPA_LINUX_AARCH64
+    enum { NEON_SAT_BATCH = 16 };
+#else
+    enum { NEON_SAT_BATCH = 1 };
+#endif
+    while (n - i >= 2) {
+        bilinear_pair samples[NEON_SAT_BATCH];
+        int pairs = (n - i) / 2;
+        if (pairs > NEON_SAT_BATCH) pairs = NEON_SAT_BATCH;
+        for (int j = 0; j < pairs; j++) {
+            samples[j] = prepare_bilinear_pair(im, vld1q_f64(x + i + 2 * j), vld1q_f64(y + i + 2 * j));
+            NAPA_SAMPLE_PREFETCH(samples[j].pa);
+            NAPA_SAMPLE_PREFETCH(samples[j].pb);
+            NAPA_SAMPLE_PREFETCH(samples[j].pa + stride);
+            NAPA_SAMPLE_PREFETCH(samples[j].pb + stride);
+        }
+        if (!invert) {
+            for (int j = 0; j < pairs; j++)
+                vst1q_f64(out + i + 2 * j, read_bilinear_pair_raw(stride, samples[j]));
+        } else {
+            const float64x2_t c255 = vdupq_n_f64(255.0);
+            for (int j = 0; j < pairs; j++)
+                vst1q_f64(out + i + 2 * j, vsubq_f64(c255, read_bilinear_pair_raw(stride, samples[j])));
+        }
+        i += 2 * pairs;
+    }
 #endif
     for (; i < n; i++) out[i] = sample_bilinear(im, x[i], y[i]);
 }

@@ -146,6 +146,7 @@ static void sample_points_impl(const image_view *im, const double H[9], const do
     const float64x2_t h0 = vdupq_n_f64(H[0]), h1 = vdupq_n_f64(H[1]), h2 = vdupq_n_f64(H[2]), h3 = vdupq_n_f64(H[3]);
     const float64x2_t h4 = vdupq_n_f64(H[4]), h5 = vdupq_n_f64(H[5]), h6 = vdupq_n_f64(H[6]), h7 = vdupq_n_f64(H[7]);
     const float64x2_t h8 = vdupq_n_f64(H[8]), one = vdupq_n_f64(1.0);
+    const int stride = im->stride, invert = im->invert;
 #ifdef NAPA_LINUX_AARCH64
     enum { BATCH_PAIRS = 16 };
 #else
@@ -168,9 +169,19 @@ static void sample_points_impl(const image_view *im, const double H[9], const do
                 rawcoords[k + 1].y = vgetq_lane_f64(y, 1);
             }
             samples[j] = prepare_bilinear_pair(im, x, y);
+            NAPA_SAMPLE_PREFETCH(samples[j].pa);
+            NAPA_SAMPLE_PREFETCH(samples[j].pb);
+            NAPA_SAMPLE_PREFETCH(samples[j].pa + stride);
+            NAPA_SAMPLE_PREFETCH(samples[j].pb + stride);
         }
-        for (int j = 0; j < pairs; j++)
-            vst1q_f64(out + i + 2 * j, read_bilinear_pair(im, samples[j]));
+        if (!invert) {
+            for (int j = 0; j < pairs; j++)
+                vst1q_f64(out + i + 2 * j, read_bilinear_pair_raw(stride, samples[j]));
+        } else {
+            const float64x2_t c255 = vdupq_n_f64(255.0);
+            for (int j = 0; j < pairs; j++)
+                vst1q_f64(out + i + 2 * j, vsubq_f64(c255, read_bilinear_pair_raw(stride, samples[j])));
+        }
         i += 2 * pairs;
     }
 #endif
