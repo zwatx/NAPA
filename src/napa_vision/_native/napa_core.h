@@ -79,7 +79,8 @@ NAPA_API int napa_detect_shadows_configured(napa_detector *det, const uint8_t *i
 #define NAPA_OPTION_ALIGN_CORNERS 2u
 #define NAPA_OPTION_RECOVER_SMALL_TAGS 4u
 
-/* tag36h11 only (-1 otherwise or on unknown options); recover_shadows: 0 or 1. */
+/* tag36h11 only (-1 otherwise or on unknown options); recover_shadows: 0 or 1.
+ * Below min_tag_px 16, a soft read may also refine corners of an unrefined ordinary read of the same ID. */
 NAPA_API int napa_detect_soft(napa_detector *det, const uint8_t *img, int width, int height, int stride,
                               const napa_params *params, napa_detection *out, int max_out, int recover_shadows,
                               int shadow_min_tag_px);

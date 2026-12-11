@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from napa_vision import NapaDetector
+from napa_vision.tags import tag_cells
 from tests._helpers import rot90_corners, worst_corner_error
 
 FIXTURES = Path(__file__).with_name("fixtures")
@@ -555,3 +556,97 @@ def test_compact_rim_corner_accuracy(source, tag_id, hamming, truth, limit) -> N
     (with_soft,) = [hit for hit in NapaDetector(min_tag_px=8, soft_decode=True).detect(frame) if hit.tag_id == tag_id]
     assert with_soft.hamming == hamming
     np.testing.assert_array_equal(with_soft.corners, hit.corners)
+
+
+def test_mixture_read_survives_failed_refinement() -> None:
+    # Lossless 32x32 crop from ICRA-forward frame 0000 (8.2 px tag): the final read's independent cell samples
+    # cannot resolve 1 px cells, so only the exact shared-mixture read of the first fit reads it.
+    frame = cv2.imread(str(FIXTURES / "icra-keep-11.png"), cv2.IMREAD_GRAYSCALE)
+    assert [(hit.tag_id, hit.hamming) for hit in NapaDetector(min_tag_px=8).detect(frame)] == [(11, 0)]
+
+
+def test_board_lattice_reads_merged_grid_tags() -> None:
+    # Lossless crop of an ICRA AprilGrid (frame 0066, 11.5 px tags). The corner squares join the tags into one
+    # blob; the tags that read predict their neighbours one board pitch away.
+    frame = cv2.imread(str(FIXTURES / "icra-grid-66.png"), cv2.IMREAD_GRAYSCALE)
+    board = {first + k for first in (81, 104, 127, 150) for k in range(7)}
+    ids = [hit.tag_id for hit in NapaDetector(min_tag_px=8).detect(frame)]
+    assert len(ids) == len(set(ids)) >= 27
+    assert set(ids) <= board
+    # The shadow pass after it must see the lattice's reads as found, not read them again.
+    shadows = [hit.tag_id for hit in NapaDetector(min_tag_px=8, recover_shadows=True).detect(frame)]
+    assert len(shadows) == len(set(shadows)) and set(ids) <= set(shadows)
+
+
+def test_soft_read_moves_kept_early_corners() -> None:
+    # Lossless 32x32 crop from ICRA-forward frame 0007 (tag 97, about 8 px). Refinement fails, so the ordinary pass
+    # keeps the first fit's unrefined read; with soft_decode the soft pass's aligned read of the same tag lends it its
+    # corners, and the ordinary read keeps everything else.
+    frame = cv2.imread(str(FIXTURES / "icra-soft-97.png"), cv2.IMREAD_GRAYSCALE)
+    (plain,) = NapaDetector(min_tag_px=8).detect(frame)
+    (soft,) = NapaDetector(min_tag_px=8, soft_decode=True).detect(frame)
+    assert (plain.tag_id, plain.soft_decoded) == (97, False)
+    assert (soft.tag_id, soft.hamming, soft.decision_margin, soft.soft_decoded) == (
+        97,
+        plain.hamming,
+        plain.decision_margin,
+        False,
+    )
+    # The labelled centre, in the crop's pixel-centre coordinates.
+    assert np.linalg.norm(plain.corners.mean(axis=0) - (16.19, 16.226)) > 0.1
+    assert np.linalg.norm(soft.corners.mean(axis=0) - (16.19, 16.226)) < 0.05
+
+
+def test_soft_read_moves_lattice_corners() -> None:
+    # Lossless 64x64 crop from ICRA-forward frame 0009 (tag 56, about 10 px). The board lattice reads tag 56 from its
+    # neighbours with poorly fitted corners; with soft_decode the soft pass's aligned read of the same tag lends it its
+    # corners, and the lattice read keeps everything else.
+    frame = cv2.imread(str(FIXTURES / "icra-lattice-soft-56.png"), cv2.IMREAD_GRAYSCALE)
+    (plain,) = [hit for hit in NapaDetector(min_tag_px=8).detect(frame) if hit.tag_id == 56]
+    soft = [hit for hit in NapaDetector(min_tag_px=8, soft_decode=True).detect(frame) if hit.tag_id == 56]
+    assert not plain.soft_decoded
+    assert [(hit.hamming, hit.decision_margin, hit.soft_decoded) for hit in soft] == [
+        (plain.hamming, plain.decision_margin, False)
+    ]
+    # The labelled corners, in the crop's pixel-centre coordinates and NAPA's corner order.
+    labelled = np.array([[36.63, 36.87], [26.88, 36.87], [26.88, 27.113], [36.63, 27.113]])
+    assert np.linalg.norm(plain.corners - labelled, axis=1).max() > 0.4
+    assert np.linalg.norm(soft[0].corners - labelled, axis=1).max() < 0.25
+
+
+def test_board_lattice_keeps_a_weighed_read_of_the_predicted_tag() -> None:
+    # Lossless 64x64 crop from ICRA-forward frame 0003 (8.6 px tags). At tag 108's lattice site the first fit reads
+    # it with at most one corrected bit, the plain final reads fail, and the weighed ladder reads the same ID with 3.
+    frame = cv2.imread(str(FIXTURES / "icra-lattice-108.png"), cv2.IMREAD_GRAYSCALE)
+    (hit,) = [hit for hit in NapaDetector(min_tag_px=8).detect(frame) if hit.tag_id == 108]
+    assert hit.hamming == 3
+    # The labelled centre, in the crop's pixel-centre coordinates.
+    assert np.linalg.norm(hit.corners.mean(axis=0) - (32.275, 32.199)) < 0.1
+
+
+def test_board_lattice_never_reads_a_decoy_site() -> None:
+    # A 7x5 board of 12 px tags at a pitch of 1.5 sides; every third site carries a random payload inside an intact
+    # border. The lattice visits every decoy site from its read neighbours and must read none of them.
+    rng = np.random.default_rng(5)
+    up, cell, pitch = 8, 12, 18 * 8
+    canvas = np.full((6 * pitch, 8 * pitch), 230.0)
+    anchors = {}
+    for row in range(5):
+        for col in range(7):
+            tag_id = 7 * row + col + 300
+            cells = tag_cells(tag_id, quiet_zone_cells=0)
+            if (row + 2 * col) % 3 == 0:
+                cells[1:7, 1:7] = rng.integers(0, 2, (6, 6)).astype(bool)
+            else:
+                anchors[tag_id] = (pitch * (col + 1), pitch * (row + 1))
+            art = np.kron(np.where(cells, 230.0, 30.0), np.ones((cell, cell)))
+            y, x = pitch * (row + 1) - 4 * cell, pitch * (col + 1) - 4 * cell
+            canvas[y : y + 8 * cell, x : x + 8 * cell] = art
+    frame = cv2.resize(canvas, None, fx=1 / up, fy=1 / up, interpolation=cv2.INTER_AREA)
+    frame = np.clip(np.rint(cv2.GaussianBlur(frame, (0, 0), 0.4)), 0, 255).astype(np.uint8)
+    hits = NapaDetector(min_tag_px=8).detect(frame)
+    assert len(hits) >= 18
+    for hit in hits:
+        assert hit.tag_id in anchors
+        centre = (np.asarray(anchors[hit.tag_id]) - up / 2) / up
+        assert np.linalg.norm(hit.corners.mean(axis=0) - centre) < 1

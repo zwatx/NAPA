@@ -299,6 +299,29 @@ static int overlaps_found(const napa_detection *out, int n, const vec2 q[4]) {
     return 0;
 }
 
+static int soft_replaceable(const napa_detector *det, const napa_detection *d) {
+    for (size_t i = 0; i < det->kept_early_count; i++) {
+        const napa_detection *e = &det->kept_early[i];
+        if (e->id == d->id && e->hamming == d->hamming &&
+            memcmp(&e->decision_margin, &d->decision_margin, sizeof d->decision_margin) == 0 &&
+            memcmp(e->corners, d->corners, sizeof d->corners) == 0) return 1;
+    }
+    return 0;
+}
+
+/* Whether q overlaps an output the soft pass must keep; *replaceable: the one keep_early or lattice output it
+   overlaps, or -1. */
+static int overlaps_kept(const napa_detector *det, const napa_detection *out, int n, const vec2 q[4], int *replaceable) {
+    *replaceable = -1;
+    for (int i = 0; i < n; i++) {
+        vec2 other[4];
+        if (!detection_quad(&out[i], other) || quad_overlap(q, other) < 0.5) continue;
+        if (*replaceable >= 0 || !soft_replaceable(det, &out[i])) return 1;
+        *replaceable = i;
+    }
+    return 0;
+}
+
 static float soft_correlation(const float *a, const float *b) {
     float d = 0;
     for (int i = 0; i < NAPA_SOFT_AREA; i++) d += a[i] * b[i];
@@ -407,7 +430,8 @@ static int soft_pass(napa_detector *det, const image_view *view, napa_detection 
         vec2 q[4];
         for (int k = 0; k < 4; k++) q[k].x = e->quad[2 * k], q[k].y = e->quad[2 * k + 1];
         const double side = mean_side(q);
-        if (convex_area(q) <= 0 || overlaps_found(out, n, q)) continue;
+        int replace;
+        if (convex_area(q) <= 0 || overlaps_kept(det, out, n, q, &replace)) continue;
         int known = 0;
         for (size_t j = 0; j < count && !known; j++) known = quad_overlap(q, accepted[j].q) >= 0.5;
         if (known) continue;
@@ -462,7 +486,8 @@ static int soft_pass(napa_detector *det, const image_view *view, napa_detection 
         soft_template(B, T->payload[a->code], t);
         standardize(t, NAPA_SOFT_AREA);
         soft_align(view, t, a->q, a->side / 8 > 2 ? a->side / 8 : 2, q);
-        if (convex_area(q) <= 0 || overlaps_found(out, n, q)) continue;
+        int replace;
+        if (convex_area(q) <= 0 || overlaps_kept(det, out, n, q, &replace)) continue;
         soft_sample(view, q, S);
         soft_project(B, S, &P);
         soft_rank(L, T, B, &P, &code, &best, &rival);
@@ -480,7 +505,12 @@ static int soft_pass(napa_detector *det, const image_view *view, napa_detection 
                 else black_sum += threshold - v;
             }
         }
-        soft_detection(L, code, q, white_sum / white_cells, black_sum / (36 - white_cells), &out[n++]);
+        /* A soft read of a keep_early or lattice tag lends it its aligned corners; the ordinary read keeps its ID,
+           hamming and margin. */
+        napa_detection d;
+        soft_detection(L, code, q, white_sum / white_cells, black_sum / (36 - white_cells), &d);
+        if (replace < 0) out[n++] = d;
+        else if (out[replace].id == d.id) memcpy(out[replace].corners, d.corners, sizeof d.corners);
     }
     free(accepted);
     return n;
