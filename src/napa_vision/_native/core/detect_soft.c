@@ -18,7 +18,7 @@ struct soft_tables {
     soft_bin bins[NAPA_SOFT_BINS];
 };
 
-static double normal_cdf(double x) { return 0.5 * (1 + erf(x / sqrt(2.0))); }
+static double normal_cdf(double x) { return 0.5 * (1 + portable_erf(x / sqrt(2.0))); }
 
 /* Cell coords across [-1, 9]: 3 samples/cell for 8-cell tag + 1-cell white ring. */
 static inline double soft_position(int i) { return (i + 0.5) / 3 - 1; }
@@ -356,6 +356,7 @@ typedef struct {
     int code, bin;
     float lead;
     double side, black, white;
+    size_t order;
 } soft_accepted;
 
 static int compare_soft_rounded(const void *a, const void *b) {
@@ -369,7 +370,8 @@ static int compare_soft_rounded(const void *a, const void *b) {
 
 static int compare_soft_lead(const void *a, const void *b) {
     const soft_accepted *x = (const soft_accepted *)a, *y = (const soft_accepted *)b;
-    return (x->lead < y->lead) - (x->lead > y->lead);
+    if (x->lead != y->lead) return x->lead < y->lead ? 1 : -1;
+    return (x->order > y->order) - (x->order < y->order);
 }
 
 static int same_rounded_quad(const soft_candidate *a, const soft_candidate *b) {
@@ -441,9 +443,10 @@ static int soft_pass(napa_detector *det, const image_view *view, napa_detection 
             if (v > nontag) nontag = v;
         }
         if (!(best - nontag >= NAPA_SOFT_MIN_NONTAG_LEAD)) continue;
-        soft_accepted *a = &accepted[count++];
+        soft_accepted *a = &accepted[count];
         memcpy(a->q, q, sizeof q);
         a->code = code, a->bin = b, a->lead = lead, a->side = side, a->black = e->black, a->white = e->white;
+        a->order = count++;
     }
     qsort(accepted, count, sizeof *accepted, compare_soft_lead);
     for (size_t index = 0; index < count && n < max_out; index++) {

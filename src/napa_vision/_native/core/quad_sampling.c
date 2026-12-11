@@ -561,7 +561,7 @@ static int measure_corner_sides(const vec2 q[4], int k, double cell, corner_side
     }
     double dot = f->ux[0] * f->ux[1] + f->uy[0] * f->uy[1];
     dot = dot > 1 ? 1 : dot < -1 ? -1 : dot;
-    double wedge = 2 * tan(0.5 * acos(dot));
+    double wedge = 2 * sqrt((1 - dot) / (1 + dot)); /* 2 tan(acos(dot) / 2) */
     if (wedge < 0.2) wedge = 0.2;
     f->near_end = 3.5 / wedge;
     if (f->near_end < 0.45 * cell) f->near_end = 0.45 * cell;
@@ -640,10 +640,13 @@ static int refit_corner(const image_view *view, const vec2 c, const corner_sides
 static int refine_x_corner(const image_view *view, double *x, double *y) {
     enum { WINDOW = 3 };
     const double start_x = *x, start_y = *y;
-    double cx = start_x, cy = start_y, weight[2 * WINDOW + 1][2 * WINDOW + 1];
-    for (int j = -WINDOW; j <= WINDOW; j++)
-        for (int i = -WINDOW; i <= WINDOW; i++)
-            weight[j + WINDOW][i + WINDOW] = exp(-(double)(i * i + j * j) / (WINDOW * WINDOW));
+    /* exp(-k / 9) correctly rounded, k = i*i + j*j. */
+    static const double weight[2 * WINDOW * WINDOW + 1] = {
+        1.0, 0.8948393168143698, 0.8007374029168081, 0.7165313105737893, 0.6411803884299546, 0.5737534207374327,
+        0.513417119032592, 0.45942582403592663, 0.41111229050718745, 0.36787944117144233, 0.32919298780790557,
+        0.29457482831010734, 0.26359713811572677, 0.2358770829857, 0.2110720877910902, 0.18887560283756183,
+        0.1690133154060661, 0.15123975969049577, 0.1353352832366127};
+    double cx = start_x, cy = start_y;
     for (int iter = 0; iter < 20; iter++) {
         double a = 0, b = 0, c = 0, b1 = 0, b2 = 0;
         for (int j = -WINDOW; j <= WINDOW; j++) {
@@ -651,7 +654,7 @@ static int refine_x_corner(const image_view *view, double *x, double *y) {
                 double px = cx + i, py = cy + j;
                 double tx = sample_bilinear(view, px + 1, py) - sample_bilinear(view, px - 1, py);
                 double ty = sample_bilinear(view, px, py + 1) - sample_bilinear(view, px, py - 1);
-                double m = weight[j + WINDOW][i + WINDOW];
+                double m = weight[i * i + j * j];
                 double gxx = tx * tx * m, gxy = tx * ty * m, gyy = ty * ty * m;
                 a += gxx, b += gxy, c += gyy;
                 b1 += gxx * i + gxy * j;

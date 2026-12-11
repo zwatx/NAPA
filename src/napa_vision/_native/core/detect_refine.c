@@ -764,7 +764,7 @@ static int raster_side(const image_view *im, vec2 a, vec2 b, double cells,
     }
     if (yy > 0.25 * n) return 0;
     for (int k = 4; k >= 2; k--) {
-        if (sum[k] * s->coeff[k] > 3.0 * log(n) * fmax(yy / n, 1e-4)) break;
+        if (sum[k] * s->coeff[k] > 3.0 * portable_log(n) * fmax(yy / n, 1e-4)) break;
         s->coeff[k] = 0;
     }
     double *c = s->coeff;
@@ -922,7 +922,7 @@ static void rim_direction_prior(const clipped_rim *rim, int axis, double prior[2
     vec2 tangent[2];
     for (int end = 0; end < 2; end++) {
         vec2 a = rim_position(rim, axis, end, 0), b = rim_position(rim, axis, end, 1);
-        double dx = b.x - a.x, dy = b.y - a.y, length = hypot(dx, dy);
+        double dx = b.x - a.x, dy = b.y - a.y, length = vec_length(dx, dy);
         if (!(length > 1)) return;
         tangent[end] = (vec2){dx / length, dy / length};
         double lo = HUGE_VAL, hi = -HUGE_VAL;
@@ -983,7 +983,7 @@ static int fit_rim_crossings(const clipped_rim *rim, const vec2 seed[4], vec2 me
         double x = ((u - coeff[2]) * d - (v - coeff[5]) * b) / det;
         double y = (a * (v - coeff[5]) - c * (u - coeff[2])) / det;
         measured[k] = (vec2){rim->cx + rim->radius * x, rim->cy + rim->radius * y};
-        if (!(hypot(measured[k].x - seed[k].x, measured[k].y - seed[k].y) < rim->radius * .5)) return 0;
+        if (!(vec_length(measured[k].x - seed[k].x, measured[k].y - seed[k].y) < rim->radius * .5)) return 0;
     }
     return 1;
 }
@@ -1055,7 +1055,7 @@ static rim_use clipped_rim_use(const image_view *view, const family_layout *fami
         double x = fit->early.corners[2*k], y = fit->early.corners[2*k+1];
         depth = fmax(depth, rim_overhang(view, measured[k].x, measured[k].y));
         prior_depth = fmax(prior_depth, rim_overhang(view, x, y));
-        movement = fmax(movement, hypot(measured[k].x - x, measured[k].y - y));
+        movement = fmax(movement, vec_length(measured[k].x - x, measured[k].y - y));
     }
     if (fit->early.hamming == 0 && depth > prior_depth &&
         (depth - prior_depth) * (depth - prior_depth) * CLIP_GRID * CLIP_GRID >= fabs(signed_area(measured)))
@@ -1261,7 +1261,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
         int first = 0;
         double nearest = HUGE_VAL;
         for (int k = 0; k < 4; k++) {
-            double d = hypot(result->corners[0] - measured_rim[k].x, result->corners[1] - measured_rim[k].y);
+            double d = vec_length(result->corners[0] - measured_rim[k].x, result->corners[1] - measured_rim[k].y);
             if (d < nearest) nearest = d, first = k;
         }
         for (int k = 0; k < 4; k++) {

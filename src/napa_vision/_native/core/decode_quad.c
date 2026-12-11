@@ -584,8 +584,8 @@ static int extend_cut_sides(const family_layout *L, const image_view *im, const 
                     double ex = px[i] - mx, ey = py[i] - my;
                     sxx += ex * ex, syy += ey * ey, sxy += ex * ey;
                 }
-                double th = 0.5 * atan2(2 * sxy, sxx - syy);
-                lx[side] = mx, ly[side] = my, dx[side] = cos(th), dy[side] = sin(th);
+                lx[side] = mx, ly[side] = my;
+                tls_axis(sxx, syy, sxy, &dx[side], &dy[side]);
                 int kept = 0;
                 double limit = 0.1 * cell_px > 0.5 ? 0.1 * cell_px : 0.5;
                 for (int i = 0; i < n; i++)

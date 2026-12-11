@@ -159,7 +159,7 @@ static int measured_tiny_rim(const image_view *im, const vec2 quad[4], vec2 meas
         measured[i].x = (intercept[i] * ny[j] - intercept[j] * ny[i]) / det;
         measured[i].y = (nx[i] * intercept[j] - nx[j] * intercept[i]) / det;
         double reach = reporting && !sample_is_observed(im, quad[i].x, quad[i].y) ? 3.0 : 1.5;
-        if (!(hypot(measured[i].x - quad[i].x, measured[i].y - quad[i].y) * fabs(det) <= reach)) return 0;
+        if (!(vec_length(measured[i].x - quad[i].x, measured[i].y - quad[i].y) * fabs(det) <= reach)) return 0;
         if (reporting) {
             double w = sqrt(fmin(1, fmin(confidence[i], confidence[j])));
             measured[i].x = quad[i].x + w * (measured[i].x - quad[i].x);
