@@ -210,8 +210,9 @@ static int recovery_duplicate(const napa_detection *out, int n, const napa_detec
     return 0;
 }
 
-enum { LATTICE_ROUNDS = 8 };
-#define LATTICE_MAX_SIDE 24.0
+enum { LATTICE_ROUNDS = 8, LATTICE_GRID_BUCKETS = 512, LATTICE_GRID_MASK = 511 };
+#define LATTICE_TINY_MAX_SIDE 24.0
+#define LATTICE_MAX_SIDE 256.0
 
 typedef struct {
     double H[9], side;
@@ -219,13 +220,13 @@ typedef struct {
     int tiny;
 } lattice_site;
 
-static int lattice_site_of(const napa_detection *d, lattice_site *a) {
+static int lattice_site_of(const napa_detection *d, lattice_site *a, double max_side) {
     vec2 q[4];
     if (!detection_quad(d, q)) return 0;
     a->side = mean_side(q);
     square_to_quad(q, a->H);
     a->center = project(a->H, 0.5, 0.5);
-    a->tiny = a->side < LATTICE_MAX_SIDE;
+    a->tiny = a->side < max_side;
     return 1;
 }
 
@@ -238,29 +239,106 @@ static int unit_coords(const double H[9], vec2 p, double *u, double *v) {
     return 1;
 }
 
-/* Board pitch in tag sides: the median gap between axis neighbours among tiny outputs, if most gaps agree. */
-static double lattice_pitch(const lattice_site *sites, int n) {
+static inline unsigned lattice_cell_hash(int gx, int gy) {
+    /* Odd multipliers ensure all 9 cells in any 3x3 neighbourhood map to distinct buckets mod 512. */
+    return ((unsigned)gx * 19u + (unsigned)gy * 3u) & LATTICE_GRID_MASK;
+}
+
+static inline int lattice_cell_coord(double x, double inv_cell) {
+    const double scaled = x * inv_cell;
+    const int i = (int)scaled;
+    return scaled < (double)i ? i - 1 : i;
+}
+
+typedef struct {
+    int head[LATTICE_GRID_BUCKETS];
+    int *next;
+    double cell, inv_cell;
+} lattice_grid;
+
+static void lattice_grid_init(lattice_grid *g, int *next, double cell) {
+    memset(g->head, -1, sizeof g->head);
+    g->next = next;
+    g->cell = cell;
+    g->inv_cell = 1.0 / cell;
+}
+
+static inline void lattice_grid_add(lattice_grid *g, int idx, vec2 c) {
+    const unsigned b = lattice_cell_hash(lattice_cell_coord(c.x, g->inv_cell), lattice_cell_coord(c.y, g->inv_cell));
+    g->next[idx] = g->head[b];
+    g->head[b] = idx;
+}
+
+static inline int lattice_record_gap(const lattice_site *a, const lattice_site *b, double *gaps, int *count, int cap) {
+    double u, v;
+    if (!b->tiny || fabs(b->center.x - a->center.x) + fabs(b->center.y - a->center.y) > 2.5 * a->side ||
+        b->side < 0.8 * a->side || b->side > 1.25 * a->side || !unit_coords(a->H, b->center, &u, &v))
+        return 0;
+    u = fabs(u - 0.5), v = fabs(v - 0.5);
+    const double along = u > v ? u : v, across = u > v ? v : u;
+    if (along > 1.05 && along < 1.8 && across < 0.1 * along) {
+        if (*count == cap) return -1;
+        gaps[(*count)++] = along;
+        return 1;
+    }
+    return 0;
+}
+
+/* Board pitch in tag sides: the median gap between axis neighbours among board outputs, if most gaps agree. */
+static double lattice_pitch(const lattice_site *sites, int n, int *scratch_next) {
     enum { GAPS = 256 };
     double gaps[GAPS];
     int count = 0;
-    for (int i = 0; i < n && count < GAPS; i++) {
-        const lattice_site *a = &sites[i];
-        if (!a->tiny) continue;
-        for (int j = 0; j < n && count < GAPS; j++) {
-            const lattice_site *b = &sites[j];
-            double u, v;
-            if (j == i || !b->tiny || fabs(b->center.x - a->center.x) + fabs(b->center.y - a->center.y) > 2.5 * a->side ||
-                b->side < 0.8 * a->side || b->side > 1.25 * a->side || !unit_coords(a->H, b->center, &u, &v)) continue;
-            u = fabs(u - 0.5), v = fabs(v - 0.5);
-            const double along = u > v ? u : v, across = u > v ? v : u;
-            if (along > 1.05 && along < 1.8 && across < 0.1 * along) gaps[count++] = along;
+    double max_side = 0;
+    for (int i = 0; i < n; i++)
+        if (sites[i].tiny && sites[i].side > max_side) max_side = sites[i].side;
+    if (!(max_side > 0)) return 0;
+    if (n > 24 && scratch_next != NULL) {
+        lattice_grid g;
+        lattice_grid_init(&g, scratch_next, 2.5 * max_side);
+        for (int i = 0; i < n; i++)
+            if (sites[i].tiny) lattice_grid_add(&g, i, sites[i].center);
+        for (int i = 0; i < n && count < GAPS; i++) {
+            const lattice_site *a = &sites[i];
+            if (!a->tiny) continue;
+            /* Near the cap, fall back to j-order so the collected multiset matches the O(n^2) scan bit-for-bit. */
+            if (GAPS - count < 16) {
+                for (int j = 0; j < n && count < GAPS; j++)
+                    if (j != i) lattice_record_gap(a, &sites[j], gaps, &count, GAPS);
+                continue;
+            }
+            const int gx = lattice_cell_coord(a->center.x, g.inv_cell);
+            const int gy = lattice_cell_coord(a->center.y, g.inv_cell);
+            const int saved = count;
+            int overflow = 0;
+            for (int dy = -1; dy <= 1 && !overflow; dy++)
+                for (int dx = -1; dx <= 1 && !overflow; dx++)
+                    for (int j = g.head[lattice_cell_hash(gx + dx, gy + dy)]; j >= 0; j = g.next[j])
+                        if (j != i && lattice_record_gap(a, &sites[j], gaps, &count, GAPS) < 0) {
+                            overflow = 1;
+                            break;
+                        }
+            if (overflow) {
+                count = saved;
+                for (int j = 0; j < n && count < GAPS; j++)
+                    if (j != i) lattice_record_gap(a, &sites[j], gaps, &count, GAPS);
+            }
+        }
+    } else {
+        for (int i = 0; i < n && count < GAPS; i++) {
+            const lattice_site *a = &sites[i];
+            if (!a->tiny) continue;
+            for (int j = 0; j < n && count < GAPS; j++)
+                if (j != i) lattice_record_gap(a, &sites[j], gaps, &count, GAPS);
         }
     }
     if (count < 4) return 0;
-    for (int i = 1; i < count; i++)
-        for (int j = i; j > 0 && gaps[j - 1] > gaps[j]; j--) {
-            const double t = gaps[j];
-            gaps[j] = gaps[j - 1], gaps[j - 1] = t;
+    for (int gap = count / 2; gap > 0; gap /= 2)
+        for (int i = gap; i < count; i++) {
+            const double t = gaps[i];
+            int j = i;
+            for (; j >= gap && gaps[j - gap] > t; j -= gap) gaps[j] = gaps[j - gap];
+            gaps[j] = t;
         }
     const double pitch = gaps[count / 2];
     int agree = 0;
@@ -268,44 +346,119 @@ static double lattice_pitch(const lattice_site *sites, int n) {
     return 2 * agree >= count ? pitch : 0;
 }
 
-static int lattice_occupied(const lattice_site *sites, int n, const vec2 *tried, int ntried, vec2 c, double side) {
-    for (int i = 0; i < n; i++)
-        if (fabs(sites[i].center.x - c.x) < 0.5 * side && fabs(sites[i].center.y - c.y) < 0.5 * side) return 1;
-    for (int i = 0; i < ntried; i++)
-        if (fabs(tried[i].x - c.x) < 0.4 * side && fabs(tried[i].y - c.y) < 0.4 * side) return 1;
+static int lattice_occupied(const lattice_site *sites, int n, const lattice_grid *sgrid,
+                            const vec2 *tried, int ntried, const lattice_grid *tgrid, vec2 c, double side) {
+    const double half = 0.5 * side;
+    if (sgrid != NULL && half < sgrid->cell) {
+        const int gx = lattice_cell_coord(c.x, sgrid->inv_cell);
+        const int gy = lattice_cell_coord(c.y, sgrid->inv_cell);
+        for (int dy = -1; dy <= 1; dy++)
+            for (int dx = -1; dx <= 1; dx++)
+                for (int i = sgrid->head[lattice_cell_hash(gx + dx, gy + dy)]; i >= 0; i = sgrid->next[i])
+                    if (fabs(sites[i].center.x - c.x) < half && fabs(sites[i].center.y - c.y) < half) return 1;
+    } else {
+        for (int i = 0; i < n; i++)
+            if (fabs(sites[i].center.x - c.x) < half && fabs(sites[i].center.y - c.y) < half) return 1;
+    }
+    const double tlim = 0.4 * side;
+    if (tgrid != NULL && tlim < tgrid->cell) {
+        const int gx = lattice_cell_coord(c.x, tgrid->inv_cell);
+        const int gy = lattice_cell_coord(c.y, tgrid->inv_cell);
+        for (int dy = -1; dy <= 1; dy++)
+            for (int dx = -1; dx <= 1; dx++)
+                for (int i = tgrid->head[lattice_cell_hash(gx + dx, gy + dy)]; i >= 0; i = tgrid->next[i])
+                    if (fabs(tried[i].x - c.x) < tlim && fabs(tried[i].y - c.y) < tlim) return 1;
+    } else {
+        for (int i = 0; i < ntried; i++)
+            if (fabs(tried[i].x - c.x) < tlim && fabs(tried[i].y - c.y) < tlim) return 1;
+    }
     return 0;
 }
 
-/* Tags on a board whose blobs merged or whose reads failed: every tiny output predicts the sites one board pitch
+/* Cheap quiet-zone screen for a predicted board site: check white-minus-black
+   contrast across the 4 sides directly through the neighbour's homography H,
+   skipping empty background sites outside a board before fit_initial_sides. */
+static int lattice_site_quiet_pass(const image_view *view, const double H[9], double du, double dv, int min_contrast) {
+    static const double bu[16] = {.25, .25, .75, .75, 1.08, .92, 1.08, .92,
+                                  .25, .25, .75, .75, -.08, .08, -.08, .08};
+    static const double bv[16] = {-.08, .08, -.08, .08, .25, .25, .75, .75,
+                                  1.08, .92, 1.08, .92, .25, .25, .75, .75};
+    double u[16], v[16], values[16];
+    for (int i = 0; i < 16; i++) u[i] = bu[i] + du, v[i] = bv[i] + dv;
+    sample_points(view, H, u, v, 16, values);
+    int good = 0;
+    const double thresh = min_contrast * QUIET_SIDE_SHARE;
+    for (int k = 0; k < 4; k++)
+        good += (values[4 * k] - values[4 * k + 1]) + (values[4 * k + 2] - values[4 * k + 3]) >= thresh;
+    return good >= 3;
+}
+
+static int lattice_corners_in_frame(const napa_detection *d, const image_view *view) {
+    for (int k = 0; k < 4; k++) {
+        const double x = d->corners[2 * k], y = d->corners[2 * k + 1];
+        if (!(x >= 0 && y >= 0 && x <= view->w - 1 && y <= view->h - 1)) return 0;
+    }
+    return 1;
+}
+
+/* Tags on a board whose blobs merged or whose reads failed: every qualifying output predicts the sites one board pitch
    away along its axes. An empty site is fitted and read like a candidate, and kept only as a read of the predicted
    size whose centre lands on the site and that corrected at most one bit, or that the weighed ladder accepted for
    the ID the first fit read with at most one corrected bit (a weighed accept stops decode_and_refine falling back
    to that read); new outputs predict further sites. */
 static int lattice_recover(napa_detector *det, const image_view *view, const napa_params *params,
-                           napa_detection *out, int n, int max_out, int soft) {
+                           napa_detection *out, int n, int max_out, int soft, int generalized) {
+    const double max_side = generalized ? LATTICE_MAX_SIDE : LATTICE_TINY_MAX_SIDE;
     int tiny = 0;
     for (int i = 0; i < n; i++) {
         vec2 q[4];
-        tiny += detection_quad(&out[i], q) && mean_side(q) < LATTICE_MAX_SIDE;
+        tiny += detection_quad(&out[i], q) && mean_side(q) < max_side;
     }
     if (tiny < 3) return n;
-    lattice_site *sites = (lattice_site *)malloc((size_t)n * sizeof *sites);
-    if (sites == NULL) return -2;
+    lattice_site stack_sites[32];
+    lattice_site *sites = n <= 32 ? stack_sites : (lattice_site *)malloc((size_t)n * sizeof *sites);
+    int *pitch_next = n > 24 ? (int *)malloc((size_t)n * sizeof *pitch_next) : NULL;
+    if (sites == NULL || (n > 24 && pitch_next == NULL)) {
+        if (sites != stack_sites) free(sites);
+        free(pitch_next);
+        return -2;
+    }
     int nsites = 0, ntried = 0;
-    for (int i = 0; i < n; i++) nsites += lattice_site_of(&out[i], &sites[nsites]);
-    const double pitch = lattice_pitch(sites, nsites);
+    for (int i = 0; i < n; i++) nsites += lattice_site_of(&out[i], &sites[nsites], max_side);
+    const double pitch = lattice_pitch(sites, nsites, pitch_next);
+    free(pitch_next);
     if (pitch == 0) {
-        free(sites);
+        if (sites != stack_sites) free(sites);
         return n;
     }
     /* Only boards pay for room to grow. */
-    lattice_site *grown = (lattice_site *)realloc(sites, (size_t)max_out * sizeof *sites);
+    lattice_site *grown;
+    if (sites == stack_sites) {
+        grown = (lattice_site *)malloc((size_t)max_out * sizeof *sites);
+        if (grown != NULL) memcpy(grown, stack_sites, (size_t)nsites * sizeof *sites);
+    } else {
+        grown = (lattice_site *)realloc(sites, (size_t)max_out * sizeof *sites);
+    }
     vec2 *tried = (vec2 *)malloc((size_t)4 * max_out * sizeof *tried);
-    if (grown == NULL || tried == NULL) {
-        free(grown ? grown : sites), free(tried);
+    int *snext = (int *)malloc((size_t)max_out * sizeof *snext);
+    int *tnext = (int *)malloc((size_t)4 * max_out * sizeof *tnext);
+    if (grown == NULL || tried == NULL || snext == NULL || tnext == NULL) {
+        if (grown != NULL) free(grown);
+        else if (sites != stack_sites) free(sites);
+        free(tried), free(snext), free(tnext);
         return -2;
     }
     sites = grown;
+    double occ_cell = 0;
+    for (int i = 0; i < nsites; i++)
+        if (sites[i].side > occ_cell) occ_cell = sites[i].side;
+    lattice_grid sgrid, tgrid;
+    const int use_grid = nsites > 16 && occ_cell > 0;
+    if (use_grid) {
+        lattice_grid_init(&sgrid, snext, 1.5 * occ_cell);
+        lattice_grid_init(&tgrid, tnext, 1.5 * occ_cell);
+        for (int i = 0; i < nsites; i++) lattice_grid_add(&sgrid, i, sites[i].center);
+    }
     const decode_policy policy = {params, params, 0, 0, -1};
     for (int round = 0, first = 0; round < LATTICE_ROUNDS && n < max_out; round++) {
         const int last = nsites;
@@ -316,43 +469,51 @@ static int lattice_recover(napa_detector *det, const image_view *view, const nap
                 const double du = dir == 0 ? pitch : dir == 1 ? -pitch : 0, dv = dir == 2 ? pitch : dir == 3 ? -pitch : 0;
                 const vec2 site = project(H, 0.5 + du, 0.5 + dv);
                 if (!(site.x >= 0 && site.y >= 0 && site.x <= view->w - 1 && site.y <= view->h - 1) ||
-                    lattice_occupied(sites, nsites, tried, ntried, site, side) || ntried == 4 * max_out) continue;
+                    lattice_occupied(sites, nsites, use_grid ? &sgrid : NULL,
+                                     tried, ntried, use_grid ? &tgrid : NULL, site, side) ||
+                    ntried == 4 * max_out) continue;
+                if (use_grid) lattice_grid_add(&tgrid, ntried, site);
                 tried[ntried++] = site;
+                if (side >= 20.0 && !lattice_site_quiet_pass(view, H, du, dv, params->min_contrast)) continue;
                 vec2 rough[4];
                 rough[0] = project(H, du, dv), rough[1] = project(H, 1 + du, dv);
                 rough[2] = project(H, 1 + du, 1 + dv), rough[3] = project(H, du, 1 + dv);
                 candidate_fit fit;
-                fit.edge_w = 0, fit.frame_sides = 0, fit.reach = 2.0;
-                if (!fit_initial_sides(view, rough, fit.fine, 2.5, 1.5, params->min_contrast, &fit.edge_w,
+                const double outer_r = 0.15 * side > 2.5 ? 0.15 * side : 2.5;
+                const double inner_r = 0.10 * side > 1.5 ? 0.10 * side : 1.5;
+                fit.edge_w = 0, fit.frame_sides = 0, fit.reach = outer_r;
+                if (!fit_initial_sides(view, rough, fit.fine, outer_r, inner_r, params->min_contrast, &fit.edge_w,
                                        det->fam.cells, &fit.frame_sides, 0, 0)) continue;
                 candidate_outcome result;
                 if (decode_and_refine(det, view, &policy, &fit, rough, 0, &result) < 0) {
-                    free(sites), free(tried);
+                    free(sites), free(tried), free(snext), free(tnext);
                     return -2;
                 }
                 if (!result.decoded || result.refined != REFINE_ACCEPTED) continue;
                 const int one_bit = result.d.hamming <= 1 ||
                     (result.weighed && fit.early.hamming <= 1 && fit.early.id == result.d.id);
                 lattice_site found;
-                if (!one_bit || !lattice_site_of(&result.d, &found) || found.side < 0.8 * side ||
+                if (!one_bit || !lattice_site_of(&result.d, &found, max_side) || found.side < 0.8 * side ||
                     found.side > 1.25 * side || fabs(found.center.x - site.x) > 0.25 * side ||
                     fabs(found.center.y - site.y) > 0.25 * side ||
+                    (side >= LATTICE_TINY_MAX_SIDE && !lattice_corners_in_frame(&result.d, view)) ||
                     recovery_duplicate(out, n, &result.d)) continue;
                 /* A shadow pass after this one tests coverage against every output's saved centre; a soft read
                  * of the same tag may replace a lattice read's corners. */
                 if (!save_center(&det->out_centers, &det->out_center_capacity, n, &result.d) ||
                     (soft && !keep_soft_replaceable(det, &result.d))) {
-                    free(sites), free(tried);
+                    free(sites), free(tried), free(snext), free(tnext);
                     return -2;
                 }
                 out[n++] = result.d;
+                if (use_grid) lattice_grid_add(&sgrid, nsites, found.center);
                 sites[nsites++] = found;
             }
         }
         if (nsites == last) break;
         first = last;
     }
-    free(sites), free(tried);
+    free(sites), free(tried), free(snext), free(tnext);
     return n;
 }
 

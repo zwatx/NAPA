@@ -1577,8 +1577,12 @@ start:;
     return append_deferred_outputs(det, &outputs);
 }
 
+static inline int board_recovery(const napa_params *params, int auto_split) {
+    return params->split_touching == 1 || (params->split_touching == 2 && auto_split);
+}
+
 static int lattice_recover(napa_detector *det, const image_view *view, const napa_params *params,
-                           napa_detection *out, int n, int max_out, int soft);
+                           napa_detection *out, int n, int max_out, int soft, int generalized);
 
 /* The fine search's second look: one stride-1 level over the atlas of noted blobs, appended to the outputs. */
 static int fine_search_pass(napa_detector *det, const uint8_t *img, int width, int height, int stride,
@@ -1615,7 +1619,8 @@ int napa_detect(napa_detector *det, const uint8_t *img, int width, int height, i
     det->budget_cut = 0;
     int n = detect_pass(det, img, width, height, stride, params, out, max_out, 0, 0);
     fits->split_before = 0;
-    if (n >= 0 && params->split_touching == 2 && det->touching_seen) {
+    const int auto_split = n >= 0 && params->split_touching == 2 && det->touching_seen;
+    if (auto_split) {
         napa_params split = *params;
         split.split_touching = 1;
         det->split_from_necks = 1;
@@ -1627,14 +1632,15 @@ int napa_detect(napa_detector *det, const uint8_t *img, int width, int height, i
         det->split_from_necks = 0;
     }
     fits->mode = FIRST_FIT_OFF;
-    if (n > 0 && n < max_out && compact_search(params) && eight_cell(&det->fam) && !det->tag_shape &&
-        !det->has_camera_gamma) {
+    const int generalized_lattice = board_recovery(params, auto_split);
+    if (n >= 3 && n < max_out && eight_cell(&det->fam) && !det->tag_shape &&
+        !det->has_camera_gamma && (compact_search(params) || generalized_lattice)) {
         const image_view view = {img, width, height, stride, det->fam.f->reversed, det->lens.model ? &det->lens : NULL,
                                  det->ssse3, det->sse41, det->avx2};
         /* Lattice sites are not ordinary candidates: keep them out of the soft and blocked passes. */
         const int soft = det->soft_capturing;
         det->soft_capturing = 0;
-        n = lattice_recover(det, &view, params, out, n, max_out, soft);
+        n = lattice_recover(det, &view, params, out, n, max_out, soft, generalized_lattice);
         det->soft_capturing = soft;
     }
     if (det->recovery_capture && n >= 0) det->recovery_support_count = n;
