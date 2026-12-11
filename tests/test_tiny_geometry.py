@@ -707,14 +707,16 @@ def test_board_lattice_recovers_default_sized_board_and_rejects_decoys() -> None
     canvas[y0 + side : y0 + pitch, x0 + side // 2 - 4 : x0 + side // 2 + 4] = 30
     frame = np.clip(np.rint(cv2.GaussianBlur(canvas.astype(np.float64), (0, 0), 0.5)), 0, 255).astype(np.uint8)
     no_split = {h.tag_id for h in NapaDetector(min_tag_px=22, split_touching=False).detect(frame)}
+    auto_hits = NapaDetector(min_tag_px=22).detect(frame)
     forced_hits = NapaDetector(min_tag_px=22, split_touching=True).detect(frame)
-    forced_ids = {h.tag_id for h in forced_hits}
-    assert {212, 217} - no_split == {212, 217}
-    assert {212, 217} <= forced_ids
-    assert forced_ids <= set(anchors)
-    for hit in forced_hits:
-        centre = np.asarray(anchors[hit.tag_id]) - 0.5
-        assert np.linalg.norm(hit.corners.mean(axis=0) - centre) < 1.0
+    for hits in (auto_hits, forced_hits):
+        ids = {h.tag_id for h in hits}
+        assert {212, 217} - no_split == {212, 217}
+        assert {212, 217} <= ids
+        assert ids <= set(anchors)
+        for hit in hits:
+            centre = np.asarray(anchors[hit.tag_id]) - 0.5
+            assert np.linalg.norm(hit.corners.mean(axis=0) - centre) < 1.0
 
 
 def test_board_lattice_skips_edge_clipped_default_sized_tag() -> None:
