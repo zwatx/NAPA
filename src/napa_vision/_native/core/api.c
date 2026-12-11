@@ -122,6 +122,12 @@ int napa_set_work_budget(napa_detector *det, int failures) {
 
 int napa_work_budget_cut(const napa_detector *det) { return det == NULL ? -1 : det->budget_cut; }
 
+int napa_set_fine_search(napa_detector *det, int on) {
+    if (det == NULL || (on != 0 && on != 1)) return -1;
+    det->fine.on = on;
+    return 0;
+}
+
 int napa_set_camera_gamma(napa_detector *det, double gamma) {
     if (det == NULL || !isfinite(gamma) || gamma < 1 || gamma > 4 || !det->fam.is_tag36h11) return -1;
     det->has_camera_gamma = gamma > 1;
@@ -392,9 +398,11 @@ int napa_detect_options(napa_detector *det, const uint8_t *img, int width, int h
     det->soft_count = 0, det->blocked_count = 0, det->soft_failed = 0, det->soft_capturing = soft;
     det->kept_early_count = 0;
     det->recovery_count = 0, det->recovery_failed = 0, det->recovery_capture = recover_small;
+    det->fine.defer = 1;
     int n = recover_shadows ? napa_detect_shadows_configured(det, img, width, height, stride, params, out, max_out, shadow_min_tag_px)
                             : napa_detect(det, img, width, height, stride, params, out, max_out);
     det->soft_capturing = 0, det->recovery_capture = 0, det->align_corners = 0;
+    const int centred = n;
     const image_view view = {img, width, height, stride, 0, det->lens.model ? &det->lens : NULL, det->ssse3, det->sse41};
     if (n >= 0 && (det->soft_failed || det->recovery_failed)) n = -2;
     if (n >= 0 && soft) {
@@ -407,6 +415,10 @@ int napa_detect_options(napa_detector *det, const uint8_t *img, int width, int h
         det->align_corners = 0;
     }
     det->recovery_support_count = 0;
+    /* Last, so the fine search only appends to what the other options give. */
+    det->fine.defer = 0, det->align_corners = align;
+    n = fine_search_pass(det, img, width, height, stride, params, out, max_out, n, centred);
+    det->align_corners = 0;
     return n;
 }
 

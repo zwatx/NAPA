@@ -208,6 +208,9 @@ def _library() -> ctypes.CDLL:
             library.napa_set_work_budget.argtypes = [ctypes.c_void_p, ctypes.c_int]
             library.napa_work_budget_cut.restype = ctypes.c_int
             library.napa_work_budget_cut.argtypes = [ctypes.c_void_p]
+        if hasattr(library, "napa_set_fine_search"):
+            library.napa_set_fine_search.restype = ctypes.c_int
+            library.napa_set_fine_search.argtypes = [ctypes.c_void_p, ctypes.c_int]
         if hasattr(library, "napa_border_bias_cells"):
             library.napa_border_bias_cells.restype = ctypes.c_int
             library.napa_border_bias_cells.argtypes = [
@@ -312,6 +315,13 @@ class NapaDetector:
     from the full-resolution frame and tried again, at most 32 per pass. It found 2-10% more small tags in blurred
     match footage for about 2% more time, with no false detections in the benchmark; see the detection guide.
 
+    ``fine_search=True`` (off by default) gives every blob the every-other-pixel search could not read a second look
+    at full resolution, under the rules of ``min_tag_px=8``, and appends what reads after every other option has run:
+    everything the detector finds without it, with the same other options, stays exactly as it was. It finds part of
+    what ``min_tag_px=8`` adds for a fraction of its extra time.
+    It needs a ``min_tag_px`` that samples every other pixel (22 to 31 for tag36h11) and no ``tag_shape``; it is
+    skipped on frames too cluttered to look at again cheaply; see the detection guide.
+
     ``camera`` (unset by default) is the camera's lens: a ``CameraCalibration``, or ``(camera_matrix,
     distortion_coefficients)`` in OpenCV's standard model, or ``(camera_matrix, distortion_coefficients, "fisheye")``
     for ``cv2.fisheye``'s. Each tag's sides are then fitted as straight lines through the lens instead of in pixels,
@@ -356,6 +366,7 @@ class NapaDetector:
         tag_shape: str | None = None,
         fast_lens_guide: bool = False,
         regrow_small_tags: bool = False,
+        fine_search: bool = False,
         camera: Any = None,
         threads: int = 1,
         work_budget: int | None = None,
@@ -405,6 +416,10 @@ class NapaDetector:
             raise ValueError("fast_lens_guide must be True or False")
         if not isinstance(regrow_small_tags, bool):
             raise ValueError("regrow_small_tags must be True or False")
+        if not isinstance(fine_search, bool):
+            raise ValueError("fine_search must be True or False")
+        if fine_search and tag_shape is not None:
+            raise ValueError("fine_search does not combine with tag_shape")
         if align_corners and family != "tag36h11":
             raise ValueError("align_corners is calibrated for tag36h11 only")
         if camera_gamma is not None:
@@ -461,6 +476,9 @@ class NapaDetector:
         if tag_shape is not None and min_tag_px * 3 // (4 * layout.width) > 2:
             limit = (12 * layout.width - 1) // 3
             raise ValueError(f"tag_shape needs fine sampling: min_tag_px from 8 to {limit} for {family}")
+        if fine_search and min_tag_px * 3 // (4 * layout.width) != 2:
+            first, last = (8 * layout.width + 2) // 3, (12 * layout.width - 1) // 3
+            raise ValueError(f"fine_search needs min_tag_px from {first} to {last} for {family}")
         max_hamming = layout.recommended_hamming if max_hamming is None else min(max_hamming, layout.max_hamming)
         handle = library.napa_create_family(family.encode())
         if not handle:
@@ -502,6 +520,10 @@ class NapaDetector:
                 if not hasattr(library, "napa_set_work_budget"):
                     raise NativeLibraryError("work_budget requires an updated native library; rebuild napa-vision")
                 _accepted(library.napa_set_work_budget(self._handle, work_budget), "work_budget")
+            if fine_search:
+                if not hasattr(library, "napa_set_fine_search"):
+                    raise NativeLibraryError("fine_search requires an updated native library; rebuild napa-vision")
+                _accepted(library.napa_set_fine_search(self._handle, 1), "fine_search")
             if lens is not None:
                 if not hasattr(library, "napa_set_lens"):
                     raise NativeLibraryError("camera requires an updated native library; rebuild napa-vision")
@@ -538,6 +560,7 @@ class NapaDetector:
         self.tag_shape = tag_shape
         self.fast_lens_guide = fast_lens_guide
         self.regrow_small_tags = regrow_small_tags
+        self.fine_search = fine_search
         self.camera = camera
         self._camera_size = getattr(camera, "image_size", None)
         self.threads = threads

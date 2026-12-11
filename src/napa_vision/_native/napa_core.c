@@ -83,6 +83,7 @@
 #include "core/detect_floors.c"
 #include "core/detect_tone.c"
 #include "core/detect_outline.c"
+#include "core/detect_fine.c"
 #include "core/detect_memo.c"
 #include "core/detect_refine.c"
 #include "core/detect_pass.c"

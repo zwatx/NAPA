@@ -266,6 +266,9 @@ static int ordinary_box_in_band(int small, int big, int min_size, int max_size) 
 }
 
 #define NAPA_DENSE_WHOLE_PX 72
+#if NAPA_FINE_BAND_PX > NAPA_DENSE_WHOLE_PX
+#error "the fine search has no terminal level to read deferred dense wholes"
+#endif
 
 static int dense_whole_needs_deferral(int base, int s, int last, int width, int height) {
     return base == 1 && s <= 2 && !last && width > NAPA_DENSE_WHOLE_PX && height > NAPA_DENSE_WHOLE_PX;

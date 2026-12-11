@@ -11,6 +11,7 @@ typedef struct {
     napa_detector *det;
     int lw, lh, factor, shadow;
     const int *first, *need;
+    const uint8_t *tile_mask; /* the fine search's atlas: label with threshold_masked */
 } band_job;
 
 static int arena_reserve(band_arena *a, size_t runs) {
@@ -50,7 +51,9 @@ static void band_label(void *arg, int k, int worker) {
     }
     ctx.scratch = &a->scratch;
     const int base = b->ty0 > 0 ? b->ty0 - 1 : 0;
-    b->n = threshold_context(&ctx, NULL, job->lw, job->lh, job->factor, 0, job->shadow, b->ty0, b->ty1, base);
+    ctx.tile_mask = job->tile_mask;
+    b->n = job->tile_mask ? threshold_masked(&ctx, job->lw, job->lh, b->ty0, b->ty1, base)
+                          : threshold_context(&ctx, NULL, job->lw, job->lh, job->factor, 0, job->shadow, b->ty0, b->ty1, base);
     if (k != 0 && b->n > 0) a->used += (size_t)b->n;
 }
 
@@ -142,11 +145,19 @@ static void rake_band_job(void *arg, int i, int worker) {
 
 enum { BANDS_PER_THREAD = 3, MIN_BAND_TILE_ROWS = 4, PARALLEL_PLACE_RUNS = 16384 };
 
-static int threshold_banded(napa_detector *det, int lw, int lh, int factor, int shadow) {
+/* The fine search's packed windows as one level: only marked tiles keep a threshold. */
+static int threshold_fine_rows(napa_detector *det, int lw, int lh) {
+    label_context ctx = label_context_for(det);
+    ctx.tile_mask = det->fine.mask;
+    det->diag_n = det->neck_n = 0;
+    return threshold_masked(&ctx, lw, lh, 0, (lh + TILE - 1) / TILE, 0);
+}
+
+static int threshold_banded(napa_detector *det, int lw, int lh, int factor, int shadow, const uint8_t *tile_mask) {
     const int tw = (lw + TILE - 1) / TILE, th = (lh + TILE - 1) / TILE;
     int bands = det->threads * BANDS_PER_THREAD;
     if (bands > th / MIN_BAND_TILE_ROWS) bands = th / MIN_BAND_TILE_ROWS;
-    if (bands < 2) return threshold_rows(det, lw, lh, factor, 0, shadow);
+    if (bands < 2) return tile_mask ? threshold_fine_rows(det, lw, lh) : threshold_rows(det, lw, lh, factor, 0, shadow);
     if (bands > det->band_count) {
         napa_band *p = (napa_band *)realloc(det->bands, (size_t)bands * sizeof(napa_band));
         if (p == NULL) return -1;
@@ -171,7 +182,7 @@ static int threshold_banded(napa_detector *det, int lw, int lh, int factor, int 
         det->band_arenas[w].used = 0;
         if (scratch_reserve(&det->band_arenas[w].scratch, (size_t)lw, (size_t)4 * tw) != 0) return -1;
     }
-    band_job job = {det, lw, lh, factor, shadow, NULL, NULL};
+    band_job job = {det, lw, lh, factor, shadow, NULL, NULL, tile_mask};
     if (det->rake_deferred) {
         const int chunks = (lh + RAKE_CHUNK - 1) / RAKE_CHUNK;
         int first[NAPA_MAX_THREADS * BANDS_PER_THREAD], need[NAPA_MAX_THREADS * BANDS_PER_THREAD];
@@ -211,8 +222,13 @@ static int threshold_banded(napa_detector *det, int lw, int lh, int factor, int 
     return n;
 }
 
+static int threshold_fine(napa_detector *det, int lw, int lh) {
+    if (pool_for(det, (size_t)lw * lh)) return threshold_banded(det, lw, lh, 1, 0, det->fine.mask);
+    return threshold_fine_rows(det, lw, lh);
+}
+
 static int threshold_level(napa_detector *det, int lw, int lh, int factor, int split, int shadow) {
-    if (!split && pool_for(det, (size_t)lw * lh)) return threshold_banded(det, lw, lh, factor, shadow);
+    if (!split && pool_for(det, (size_t)lw * lh)) return threshold_banded(det, lw, lh, factor, shadow, NULL);
     return threshold_rows(det, lw, lh, factor, split, shadow);
 }
 

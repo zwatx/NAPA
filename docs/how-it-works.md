@@ -54,6 +54,10 @@ A few shapes need repairs. Each is kept only if the tag still decodes to the sam
   Fully visible sides can supply a bow estimate; corners outside the frame are never locally re-fit.
 - **Small fragmented tags**, with `regrow_small_tags=True`: follow the fragment's connected dark pixels at full
   resolution and try its outline again, within a fixed attempt budget.
+- **Blobs the grid could not read**, with `fine_search=True`: after the ordinary pass, the pixels around each such
+  blob are packed into one small image, thresholded and grouped at full resolution, and what forms there is fitted
+  and read under the rules of the finest search. Cost follows the area looked at again, and frames that would need
+  more than a quarter of it looked at are left alone.
 - **Grey quiet zone**: if the outline was really the margin, retry at its inner eight tenths.
 - **Side one cell out (or in)**: move it in a cell and re-fit, unless one end still lies on the border (such a side
   pivoted out from that end, and the next repair moves only the corner that left). If the quiet zone outside a bad side
