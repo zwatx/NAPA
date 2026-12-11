@@ -116,6 +116,7 @@ void napa_destroy(napa_detector *det) {
     free(det->shrunk);
     free(det->soft);
     free(det->soft_candidates);
+    free(det->kept_early);
     free(det->recovery_fits);
     free_family(&det->fam);
     free(det->runs);

@@ -277,9 +277,11 @@ class NapaDetector:
 
     ``soft_decode=True`` (experimental, tag36h11 only, off by default) adds tiny tags, about 8 to 19 pixels across,
     whose bits can't be read one by one, by comparing the whole tag with every code. They follow the ordinary
-    results, which are unchanged, and have ``soft_decoded=True`` and ``hamming=None``. Structured non-tags can pass,
-    so treat them as weaker evidence; see the detection guide. It only helps at about ``min_tag_px=16``, apart from
-    tags with a flat patch blocking part of the payload, which it can also read at any size.
+    results, which are unchanged apart from corners: below ``min_tag_px=16`` a soft read of a tag the ordinary pass
+    read without refined corners moves that result's corners onto its own. Soft reads have ``soft_decoded=True`` and
+    ``hamming=None``. Structured non-tags can pass, so treat them as weaker evidence; see the detection guide. It only
+    helps at about ``min_tag_px=16``, apart from tags with a flat patch blocking part of the payload, which it can
+    also read at any size.
 
     ``align_corners=True`` (experimental, tag36h11 only, off by default) moves the corners of blurred tags onto
     their own picture after decoding. It mainly helps motion blur, costs time on every blurred tag, and has no check

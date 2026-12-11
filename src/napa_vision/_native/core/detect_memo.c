@@ -82,6 +82,7 @@ typedef struct {
     int weighed; /* accepted by the weighed read ladder, whether or not a cell was weighed: its own count bounds it,
                   * not an undersized read's bit limit */
     int decoded;
+    int kept_early; /* d is the first fit's read, kept when refinement lost it */
     refinement_result refined;
     napa_detection d;
     image_view view;

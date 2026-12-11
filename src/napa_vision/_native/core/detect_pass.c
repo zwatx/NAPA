@@ -751,7 +751,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
 static int decode_and_refine(napa_detector *det, const image_view *view, const decode_policy *policy, candidate_fit *fit,
                              const vec2 rough[4], double regrow_extent, candidate_outcome *out) {
     out->view = *view;
-    out->weighed = 0;
+    out->weighed = 0, out->kept_early = 0;
     out->decoded = decode_initial_candidate(det, view, policy, fit, rough, regrow_extent);
     if (out->decoded < 0) return -2;
     if (!out->decoded) return 0;
@@ -761,7 +761,23 @@ static int decode_and_refine(napa_detector *det, const image_view *view, const d
         out->d = fit->early;
         return 0;
     }
+    /* At 1-2 px per cell only the shared mixture resolves the payload; the final read samples cells on their own
+       and cannot. Keep an exact or one-bit mixture read when refinement loses it. */
+    const int keep_early = compact_search(policy->params) && eight_cell(&det->fam) && !det->has_camera_gamma &&
+        policy->bit_limit < 0 && !policy->shadow && fit->lv.compact_grid == COMPACT_GRID_SHARED &&
+        fit->lv.all_border_dark && fit->early.hamming <= 1 &&
+        fit->early.hamming <= policy->decode_params->max_hamming &&
+        redecode_within_limits(det, policy, fit->early.hamming);
+    candidate_fit early_fit;
+    if (keep_early) early_fit = *fit;
     out->refined = refine_decoded_candidate(det, view, policy, fit, &out->d, &out->view, &out->weighed);
+    if (keep_early && (out->refined == REFINE_DECODE_FAILED || out->refined == REFINE_FIT_FAILED)) {
+        *fit = early_fit;
+        out->d = fit->early;
+        out->view = *view;
+        out->refined = REFINE_ACCEPTED;
+        out->kept_early = 1;
+    }
     const int ordinary = ordinary_limit(det, policy->decode_params);
     if (out->refined == REFINE_ACCEPTED && policy->bit_limit < 0 && !policy->piece && !policy->shadow &&
         fit->early.hamming > ordinary + 2 && !fit->lv.all_border_dark &&
@@ -1195,6 +1211,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         if (outputs->found < outputs->max_out) {
             if (!save_center(&det->out_centers, &det->out_center_capacity, outputs->found, &d)) return -2;
             outputs->out[outputs->found] = d;
+            if (outcome->kept_early && det->soft_capturing && !keep_soft_replaceable(det, &d)) return -2;
         }
         outputs->found++;
     }
@@ -1363,6 +1380,9 @@ start:;
     return append_deferred_outputs(det, &outputs);
 }
 
+static int lattice_recover(napa_detector *det, const image_view *view, const napa_params *params,
+                           napa_detection *out, int n, int max_out, int soft);
+
 int napa_detect(napa_detector *det, const uint8_t *img, int width, int height, int stride,
                 const napa_params *params, napa_detection *out, int max_out) {
     first_fit_memo *fits = &det->first_fits;
@@ -1387,6 +1407,16 @@ int napa_detect(napa_detector *det, const uint8_t *img, int width, int height, i
         det->split_from_necks = 0;
     }
     fits->mode = FIRST_FIT_OFF;
+    if (n > 0 && n < max_out && compact_search(params) && eight_cell(&det->fam) && !det->tag_shape &&
+        !det->has_camera_gamma) {
+        const image_view view = {img, width, height, stride, det->fam.f->reversed, det->lens.model ? &det->lens : NULL,
+                                 det->ssse3, det->sse41};
+        /* Lattice sites are not ordinary candidates: keep them out of the soft and blocked passes. */
+        const int soft = det->soft_capturing;
+        det->soft_capturing = 0;
+        n = lattice_recover(det, &view, params, out, n, max_out, soft);
+        det->soft_capturing = soft;
+    }
     if (det->recovery_capture && n >= 0) det->recovery_support_count = n;
     return n;
 }

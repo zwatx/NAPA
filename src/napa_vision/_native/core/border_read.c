@@ -256,6 +256,18 @@ static void push_soft_candidate(soft_candidate **items, size_t *count, size_t *c
     (*count)++;
 }
 
+/* A keep_early or lattice read whose corners the soft pass may replace with its own aligned ones. */
+static int keep_soft_replaceable(napa_detector *det, const napa_detection *d) {
+    if (det->kept_early_count == det->kept_early_capacity) {
+        const size_t cap = det->kept_early_capacity ? 2 * det->kept_early_capacity : 64;
+        napa_detection *more = (napa_detection *)grown(det->kept_early, &det->kept_early_capacity, cap, sizeof *more);
+        if (more == NULL) return 0;
+        det->kept_early = more;
+    }
+    det->kept_early[det->kept_early_count++] = *d;
+    return 1;
+}
+
 static void soft_capture(napa_detector *det, const vec2 q[4], double black, double white, const double *grid) {
     const double contrast = white - black;
     if (contrast < NAPA_SOFT_MIN_CONTRAST || contrast > NAPA_SOFT_MAX_CONTRAST) return;

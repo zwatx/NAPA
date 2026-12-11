@@ -206,7 +206,8 @@ vs 100% at plain `min_tag_px=16`.
 All six are off by default. `soft_decode`, `recover_small_tags`, `align_corners`, and `camera_gamma` are calibrated
 for tag36h11 only; `recover_shadows` runs on all families except tag16h5 and tagCircle21h7, and `fast_lens_guide` runs
 on any family. The three recovery options (`recover_shadows`, `soft_decode`, `recover_small_tags`) append detections
-after ordinary ones, leaving ordinary detections first and unchanged; `align_corners` refits blurred tags' corners,
+after ordinary ones, leaving ordinary detections first and unchanged (below `min_tag_px=16`, `soft_decode` can move
+the corners of an ordinary read it reads again; see Soft decoding); `align_corners` refits blurred tags' corners,
 `camera_gamma` fits corners in linear light, and `fast_lens_guide` crops the ordinary scan so it can miss or change
 detections. Each can also go wrong in ways ordinary detection cannot. Test on your footage before relying on one.
 
@@ -233,7 +234,10 @@ most of the gain for about two thirds of the extra time. Start at 64 and go down
 ### Soft decoding
 
 `soft_decode=True` reads tags as whole pictures when blur leaves too few pixels per cell to call bits one by one. It
-targets 8-19 px tags, so use it near `min_tag_px=16`. Results have `soft_decoded=True`, `hamming=None`.
+targets 8-19 px tags, so use it near `min_tag_px=16`. Results have `soft_decoded=True`, `hamming=None`. Below
+`min_tag_px=16`, when it reads a tag the ordinary pass read without refined corners (a first-fit or board-predicted
+read), it moves that read's corners onto its own aligned ones; the read keeps its ID, `hamming` and
+`soft_decoded=False`.
 
 Gains measured (with split and shadow recovery on): rendered small tags 2,231 → 2,435 of 3,080; photo composites 521 →
 565 of 783; one real test 514 → 523 of 1,039, another unchanged. No wrong IDs in those runs.

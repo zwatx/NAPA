@@ -272,6 +272,8 @@ struct napa_detector {
     soft_candidate *soft_candidates;
     size_t soft_count, soft_capacity;
     int soft_capturing, soft_failed;
+    napa_detection *kept_early; /* outputs keep_early read while soft capturing: the soft pass may replace them */
+    size_t kept_early_count, kept_early_capacity;
     struct recovery_fit *recovery_fits;
     size_t recovery_count, recovery_capacity;
     int recovery_capture, recovery_failed;

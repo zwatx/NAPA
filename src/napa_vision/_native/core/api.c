@@ -195,6 +195,152 @@ static int recovery_duplicate(const napa_detection *out, int n, const napa_detec
     return 0;
 }
 
+enum { LATTICE_ROUNDS = 8 };
+#define LATTICE_MAX_SIDE 24.0
+
+typedef struct {
+    double H[9], side;
+    vec2 center;
+    int tiny;
+} lattice_site;
+
+static int lattice_site_of(const napa_detection *d, lattice_site *a) {
+    vec2 q[4];
+    if (!detection_quad(d, q)) return 0;
+    a->side = mean_side(q);
+    square_to_quad(q, a->H);
+    a->center = project(a->H, 0.5, 0.5);
+    a->tiny = a->side < LATTICE_MAX_SIDE;
+    return 1;
+}
+
+/* Inverse of project() by the adjugate. */
+static int unit_coords(const double H[9], vec2 p, double *u, double *v) {
+    const double w = (H[3] * H[7] - H[4] * H[6]) * p.x + (H[1] * H[6] - H[0] * H[7]) * p.y + H[0] * H[4] - H[1] * H[3];
+    if (!(fabs(w) > 1e-12)) return 0;
+    *u = ((H[4] * H[8] - H[5] * H[7]) * p.x + (H[2] * H[7] - H[1] * H[8]) * p.y + H[1] * H[5] - H[2] * H[4]) / w;
+    *v = ((H[5] * H[6] - H[3] * H[8]) * p.x + (H[0] * H[8] - H[2] * H[6]) * p.y + H[2] * H[3] - H[0] * H[5]) / w;
+    return 1;
+}
+
+/* Board pitch in tag sides: the median gap between axis neighbours among tiny outputs, if most gaps agree. */
+static double lattice_pitch(const lattice_site *sites, int n) {
+    enum { GAPS = 256 };
+    double gaps[GAPS];
+    int count = 0;
+    for (int i = 0; i < n && count < GAPS; i++) {
+        const lattice_site *a = &sites[i];
+        if (!a->tiny) continue;
+        for (int j = 0; j < n && count < GAPS; j++) {
+            const lattice_site *b = &sites[j];
+            double u, v;
+            if (j == i || !b->tiny || fabs(b->center.x - a->center.x) + fabs(b->center.y - a->center.y) > 2.5 * a->side ||
+                b->side < 0.8 * a->side || b->side > 1.25 * a->side || !unit_coords(a->H, b->center, &u, &v)) continue;
+            u = fabs(u - 0.5), v = fabs(v - 0.5);
+            const double along = u > v ? u : v, across = u > v ? v : u;
+            if (along > 1.05 && along < 1.8 && across < 0.1 * along) gaps[count++] = along;
+        }
+    }
+    if (count < 4) return 0;
+    for (int i = 1; i < count; i++)
+        for (int j = i; j > 0 && gaps[j - 1] > gaps[j]; j--) {
+            const double t = gaps[j];
+            gaps[j] = gaps[j - 1], gaps[j - 1] = t;
+        }
+    const double pitch = gaps[count / 2];
+    int agree = 0;
+    for (int i = 0; i < count; i++) agree += fabs(gaps[i] - pitch) < 0.05 * pitch;
+    return 2 * agree >= count ? pitch : 0;
+}
+
+static int lattice_occupied(const lattice_site *sites, int n, const vec2 *tried, int ntried, vec2 c, double side) {
+    for (int i = 0; i < n; i++)
+        if (fabs(sites[i].center.x - c.x) < 0.5 * side && fabs(sites[i].center.y - c.y) < 0.5 * side) return 1;
+    for (int i = 0; i < ntried; i++)
+        if (fabs(tried[i].x - c.x) < 0.4 * side && fabs(tried[i].y - c.y) < 0.4 * side) return 1;
+    return 0;
+}
+
+/* Tags on a board whose blobs merged or whose reads failed: every tiny output predicts the sites one board pitch
+   away along its axes. An empty site is fitted and read like a candidate, and kept only as a read of the predicted
+   size whose centre lands on the site and that corrected at most one bit, or that the weighed ladder accepted for
+   the ID the first fit read with at most one corrected bit (a weighed accept stops decode_and_refine falling back
+   to that read); new outputs predict further sites. */
+static int lattice_recover(napa_detector *det, const image_view *view, const napa_params *params,
+                           napa_detection *out, int n, int max_out, int soft) {
+    int tiny = 0;
+    for (int i = 0; i < n; i++) {
+        vec2 q[4];
+        tiny += detection_quad(&out[i], q) && mean_side(q) < LATTICE_MAX_SIDE;
+    }
+    if (tiny < 3) return n;
+    lattice_site *sites = (lattice_site *)malloc((size_t)n * sizeof *sites);
+    if (sites == NULL) return -2;
+    int nsites = 0, ntried = 0;
+    for (int i = 0; i < n; i++) nsites += lattice_site_of(&out[i], &sites[nsites]);
+    const double pitch = lattice_pitch(sites, nsites);
+    if (pitch == 0) {
+        free(sites);
+        return n;
+    }
+    /* Only boards pay for room to grow. */
+    lattice_site *grown = (lattice_site *)realloc(sites, (size_t)max_out * sizeof *sites);
+    vec2 *tried = (vec2 *)malloc((size_t)4 * max_out * sizeof *tried);
+    if (grown == NULL || tried == NULL) {
+        free(grown ? grown : sites), free(tried);
+        return -2;
+    }
+    sites = grown;
+    const decode_policy policy = {params, params, 0, 0, -1};
+    for (int round = 0, first = 0; round < LATTICE_ROUNDS && n < max_out; round++) {
+        const int last = nsites;
+        for (int a = first; a < last && n < max_out; a++) {
+            if (!sites[a].tiny) continue;
+            const double *H = sites[a].H, side = sites[a].side;
+            for (int dir = 0; dir < 4 && n < max_out; dir++) {
+                const double du = dir == 0 ? pitch : dir == 1 ? -pitch : 0, dv = dir == 2 ? pitch : dir == 3 ? -pitch : 0;
+                const vec2 site = project(H, 0.5 + du, 0.5 + dv);
+                if (!(site.x >= 0 && site.y >= 0 && site.x <= view->w - 1 && site.y <= view->h - 1) ||
+                    lattice_occupied(sites, nsites, tried, ntried, site, side) || ntried == 4 * max_out) continue;
+                tried[ntried++] = site;
+                vec2 rough[4];
+                rough[0] = project(H, du, dv), rough[1] = project(H, 1 + du, dv);
+                rough[2] = project(H, 1 + du, 1 + dv), rough[3] = project(H, du, 1 + dv);
+                candidate_fit fit;
+                fit.edge_w = 0, fit.frame_sides = 0, fit.reach = 2.0;
+                if (!fit_initial_sides(view, rough, fit.fine, 2.5, 1.5, params->min_contrast, &fit.edge_w,
+                                       det->fam.cells, &fit.frame_sides, 0, 0)) continue;
+                candidate_outcome result;
+                if (decode_and_refine(det, view, &policy, &fit, rough, 0, &result) < 0) {
+                    free(sites), free(tried);
+                    return -2;
+                }
+                if (!result.decoded || result.refined != REFINE_ACCEPTED) continue;
+                const int one_bit = result.d.hamming <= 1 ||
+                    (result.weighed && fit.early.hamming <= 1 && fit.early.id == result.d.id);
+                lattice_site found;
+                if (!one_bit || !lattice_site_of(&result.d, &found) || found.side < 0.8 * side ||
+                    found.side > 1.25 * side || fabs(found.center.x - site.x) > 0.25 * side ||
+                    fabs(found.center.y - site.y) > 0.25 * side ||
+                    recovery_duplicate(out, n, &result.d)) continue;
+                /* A shadow pass after this one tests coverage against every output's saved centre; a soft read
+                 * of the same tag may replace a lattice read's corners. */
+                if (!save_center(&det->out_centers, &det->out_center_capacity, n, &result.d) ||
+                    (soft && !keep_soft_replaceable(det, &result.d))) {
+                    free(sites), free(tried);
+                    return -2;
+                }
+                out[n++] = result.d;
+                sites[nsites++] = found;
+            }
+        }
+        if (nsites == last) break;
+        first = last;
+    }
+    free(sites), free(tried);
+    return n;
+}
+
 static int replay_small_candidates(napa_detector *det, const image_view *view, const napa_params *params,
                                    napa_detection *out, int n, int max_out) {
     if (!det->recovery_count || n >= max_out) return n;
@@ -235,6 +381,7 @@ int napa_detect_options(napa_detector *det, const uint8_t *img, int width, int h
     const int align = (options & NAPA_OPTION_ALIGN_CORNERS) != 0;
     det->align_corners = align;
     det->soft_count = 0, det->blocked_count = 0, det->soft_failed = 0, det->soft_capturing = soft;
+    det->kept_early_count = 0;
     det->recovery_count = 0, det->recovery_failed = 0, det->recovery_capture = recover_small;
     int n = recover_shadows ? napa_detect_shadows_configured(det, img, width, height, stride, params, out, max_out, shadow_min_tag_px)
                             : napa_detect(det, img, width, height, stride, params, out, max_out);
