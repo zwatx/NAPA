@@ -30,7 +30,7 @@ typedef struct {
     int min_contrast;     /* 1..255 */
     int min_border_cells; /* 0..NAPA_BORDER_CELLS (28), scaled to family */
     int sharpening_x100;  /* 0..100 */
-    int split_touching;   /* 0 off, 1 on (+board lattice <=256 px), 2 auto (+board lattice when split runs) */
+    int split_touching;   /* 0 off, 1 on (+board lattice <=256 px), 2 auto (+board lattice on regular grids) */
 } napa_params;
 
 #define NAPA_SOFT_DECODED (-1) /* hamming sentinel from soft decode */

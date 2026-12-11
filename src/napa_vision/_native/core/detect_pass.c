@@ -1578,7 +1578,8 @@ start:;
 }
 
 static inline int board_recovery(const napa_params *params, int auto_split) {
-    return params->split_touching == 1 || (params->split_touching == 2 && auto_split);
+    (void)auto_split;
+    return params->split_touching != 0;
 }
 
 static int lattice_recover(napa_detector *det, const image_view *view, const napa_params *params,

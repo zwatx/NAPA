@@ -269,9 +269,9 @@ class NapaDetector:
 
     ``split_touching`` finds tags whose border touches another dark shape at a corner, as in AprilGrid calibration
     boards and tags set in a checkerboard: such a tag and its neighbours form one blob, which isn't tag-shaped. The
-    extra tags come after the others, which are unchanged. The default, ``"auto"``, runs splitting and board-lattice
-    recovery (for missing tags up to 256 px on regular grids) only on frames where a tag it finds has dark squares
-    off its corners, so other frames cost what they do with it off; ``True`` runs both on every frame. A board whose
+    extra tags come after the others, which are unchanged. The default, ``"auto"``, splits only frames where a tag it
+    finds has dark squares off its corners, and runs board-lattice recovery (for missing tags up to 256 px on regular
+    grids) whenever at least three decoded tags form a regular pitch; ``True`` splits every frame as well. A board whose
     tags all merge, so that none is found, isn't split. ``True`` splits every frame, finding those boards and tags
     touching other dark shapes too, at a cost on every frame; see the detection guide. ``False`` never splits.
 
