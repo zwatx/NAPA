@@ -161,7 +161,8 @@ typedef struct {
 
 typedef struct {
     const uint8_t *level, *floors, *level_extrema_in;
-    int borrowed, floor_cols, floor_rows, floor_uniform;
+    size_t borrowed; /* a borrowed level's row pitch; 0: the owned level, pitch lw */
+    int floor_cols, floor_rows, floor_uniform;
     uint8_t level_contrast_min, rescue_floor, rescue_delta, quiet_budget;
     const struct image_view *boxed_source;
     uint8_t level_half, limit_half_cap;
@@ -171,7 +172,7 @@ typedef struct {
     int32_t *parent;
     const label_scratch *scratch;
     uint64_t *level_bits;
-    int popcnt;
+    int popcnt, avx2;
 } label_context;
 
 typedef struct {
@@ -276,10 +277,11 @@ struct napa_detector {
     int recovery_capture, recovery_failed;
     const napa_detection *recovery_support;
     int recovery_support_count;
-    int ssse3, popcnt;
+    int ssse3, sse41, popcnt, avx2;
 
     uint8_t *level;
     const uint8_t *level_view;
+    size_t level_view_pitch;
     uint8_t *contour_tiles;
     size_t contour_capacity;
     int contour_width, contour_bit_stride;

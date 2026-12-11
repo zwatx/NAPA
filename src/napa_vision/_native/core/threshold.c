@@ -133,18 +133,37 @@ static inline int compact_search(const napa_params *p) { return p->min_tag_px < 
 #define NAPA_NEAR_EQUAL 0.807
 #define NAPA_NOISE_EXCESS 6.0
 
-#if defined(__GNUC__) || defined(__clang__)
+/* x != 0. */
+#if defined(NAPA_MSVC) && (defined(_M_X64) || defined(_M_ARM64))
+static inline int napa_ctz64(uint64_t x) {
+    unsigned long i;
+    _BitScanForward64(&i, x);
+    return (int)i;
+}
+static inline int napa_clz64(uint64_t x) {
+    unsigned long i;
+    _BitScanReverse64(&i, x);
+    return 63 - (int)i;
+}
+#elif defined(__GNUC__) || defined(__clang__)
 #define napa_ctz64(x) __builtin_ctzll(x)
 #define napa_clz64(x) __builtin_clzll(x)
 #else
 static int napa_ctz64(uint64_t x) {
-    int n = 0;
-    while (!(x & 1)) x >>= 1, n++;
-    return n;
+    static const uint8_t debruijn[64] = {
+        0, 1, 2, 53, 3, 7, 54, 27, 4, 38, 41, 8, 34, 55, 48, 28,
+        62, 5, 39, 46, 44, 42, 22, 9, 24, 35, 59, 56, 49, 18, 29, 11,
+        63, 52, 6, 26, 37, 40, 33, 47, 61, 45, 43, 21, 23, 58, 17, 10,
+        51, 25, 36, 32, 60, 20, 57, 16, 50, 31, 19, 15, 30, 14, 13, 12};
+    return debruijn[((x & (0 - x)) * UINT64_C(0x022fdd63cc95386d)) >> 58];
 }
 static int napa_clz64(uint64_t x) {
     int n = 0;
-    while (!(x >> 63)) x <<= 1, n++;
-    return n;
+    if (!(x >> 32)) n += 32, x <<= 32;
+    if (!(x >> 48)) n += 16, x <<= 16;
+    if (!(x >> 56)) n += 8, x <<= 8;
+    if (!(x >> 60)) n += 4, x <<= 4;
+    if (!(x >> 62)) n += 2, x <<= 2;
+    return n + (int)!(x >> 63);
 }
 #endif

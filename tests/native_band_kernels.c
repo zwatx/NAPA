@@ -14,7 +14,7 @@ static uint8_t next_byte(void) {
     return (uint8_t)(state >> 24);
 }
 
-static unsigned long check_dark_bits(void) {
+static unsigned long check_dark_bits(int avx2) {
     uint8_t row[256] = {0}, thr[256] = {0}, saved_row[256], saved_thr[256];
     unsigned long cases = 0;
     for (int width = 1; width <= 256; width++) {
@@ -29,11 +29,25 @@ static unsigned long check_dark_bits(void) {
             memcpy(saved_thr, thr, sizeof thr);
             uint64_t words[6];
             for (int j = 0; j < 6; j++) words[j] = UINT64_C(0xa57ca57ca57ca57c);
-            dark_bits(row, thr, width, words + 1);
+            dark_bits(row, thr, width, words + 1, avx2);
             assert(words[0] == UINT64_C(0xa57ca57ca57ca57c));
             assert(words[rounded / 64 + 1] == UINT64_C(0xa57ca57ca57ca57c));
             for (int x = 0; x < rounded; x++)
                 assert(((words[1 + x / 64] >> (x % 64)) & 1) == (unsigned)(row[x] < thr[x]));
+#if defined(NAPA_NEON64_LE)
+            uint8_t other[256];
+            for (int x = 0; x < rounded; x++) other[x] = mode & 1 ? next_byte() : (uint8_t)(row[x] ^ 1);
+            uint64_t first[6], second[6];
+            for (int j = 0; j < 6; j++) first[j] = second[j] = UINT64_C(0xa57ca57ca57ca57c);
+            dark_bits_pair(row, other, thr, width, first + 1, second + 1);
+            assert(first[0] == UINT64_C(0xa57ca57ca57ca57c) && second[0] == UINT64_C(0xa57ca57ca57ca57c));
+            assert(first[rounded / 64 + 1] == UINT64_C(0xa57ca57ca57ca57c));
+            assert(second[rounded / 64 + 1] == UINT64_C(0xa57ca57ca57ca57c));
+            for (int x = 0; x < rounded; x++) {
+                assert(((first[1 + x / 64] >> (x % 64)) & 1) == (unsigned)(row[x] < thr[x]));
+                assert(((second[1 + x / 64] >> (x % 64)) & 1) == (unsigned)(other[x] < thr[x]));
+            }
+#endif
             assert(memcmp(row, saved_row, sizeof row) == 0);
             assert(memcmp(thr, saved_thr, sizeof thr) == 0);
             cases++;
@@ -42,7 +56,25 @@ static unsigned long check_dark_bits(void) {
     return cases;
 }
 
-static unsigned long check_tile_extrema(void) {
+static unsigned long check_gather(int ssse3, int avx2) {
+    enum { MAXN = 300 };
+    static uint8_t src[3 * MAXN + 64], dst[MAXN + 64];
+    unsigned long cases = 0;
+    for (size_t i = 0; i < sizeof src; i++) src[i] = next_byte();
+    for (int s = 2; s <= 3; s++)
+        for (int n = 1; n <= MAXN; n++)
+            for (int whole = 0; whole <= 1; whole++) {
+                memset(dst, 0xa5, sizeof dst);
+                const int width = whole ? s * n : s * (n - 1) + 1;
+                gather_image_row(dst, src, n, s, width, ssse3, avx2);
+                for (int x = 0; x < n; x++) assert(dst[x] == src[s * x]);
+                for (int x = n; x < MAXN + 64; x++) assert(dst[x] == 0xa5);
+                cases++;
+            }
+    return cases;
+}
+
+static unsigned long check_tile_extrema(int avx2) {
     enum { MAXW = 300, MAXH = 11, PAD = 64 };
     static uint8_t image[MAXH * (MAXW + PAD)];
     static uint8_t vmin[MAXW + PAD], vmax[MAXW + PAD];
@@ -58,7 +90,7 @@ static unsigned long check_tile_extrema(void) {
                     uint8_t tmin[MAXW / TILE + 20], tmax[MAXW / TILE + 20];
                     memset(tmin, 0xa5, sizeof tmin);
                     memset(tmax, 0xa5, sizeof tmax);
-                    tile_row_minmax(image, stride, lw, lh, ty, tw, vmin, vmax, tmin, tmax);
+                    tile_row_minmax(image, stride, lw, lh, ty, tw, vmin, vmax, tmin, tmax, avx2);
                     for (int tx = 0; tx < tw; tx++) {
                         uint8_t lo = 255, hi = 0;
                         for (int y = ty * TILE; y < ty * TILE + TILE && y < lh; y++)
@@ -78,7 +110,7 @@ static unsigned long check_tile_extrema(void) {
     return cases;
 }
 
-static unsigned long check_half_extrema(void) {
+static unsigned long check_half_extrema(int avx2) {
     enum { MAXW = 200, MAXH = 9, PAD = 64 };
     static uint8_t image[MAXH * MAXW];
     static uint8_t hmin[(MAXH + 1) / 2][MAXW / 2 + PAD], hmax[(MAXH + 1) / 2][MAXW / 2 + PAD];
@@ -93,7 +125,7 @@ static unsigned long check_half_extrema(void) {
                 memset(hmin, 0xa5, sizeof hmin);
                 memset(hmax, 0xa5, sizeof hmax);
                 for (int r = 0; r < hh; r++) {
-                    half_row_minmax(image, lw, lh, r, hmin[r], hmax[r]);
+                    half_row_minmax(image, lw, lh, r, hmin[r], hmax[r], avx2);
                     for (int tx = 0; tx < hw; tx++) {
                         uint8_t lo = 255, hi = 0;
                         for (int y = 2 * r; y < 2 * r + 2 && y < lh; y++)
@@ -111,8 +143,8 @@ static unsigned long check_half_extrema(void) {
                     memset(pmin, 0xa5, sizeof pmin);
                     memset(pmax, 0xa5, sizeof pmax);
                     const int a = 2 * ty, b = 2 * ty + 1 < hh ? 2 * ty + 1 : a;
-                    tile_row_minmax(image, (size_t)lw, lw, lh, ty, tw, vmin, vmax, tmin, tmax);
-                    pair_extrema(hmin[a], hmin[b], hmax[a], hmax[b], hw, pmin, pmax);
+                    tile_row_minmax(image, (size_t)lw, lw, lh, ty, tw, vmin, vmax, tmin, tmax, avx2);
+                    pair_extrema(hmin[a], hmin[b], hmax[a], hmax[b], hw, pmin, pmax, avx2);
                     assert(memcmp(tmin, pmin, (size_t)tw) == 0 && memcmp(tmax, pmax, (size_t)tw) == 0);
                     for (int tx = tw; tx < (int)sizeof pmin; tx++) assert(pmin[tx] == 0xa5 && pmax[tx] == 0xa5);
                     cases++;
@@ -123,7 +155,7 @@ static unsigned long check_half_extrema(void) {
     return cases;
 }
 
-static unsigned long check_half_level(void) {
+static unsigned long check_half_level(int avx2) {
     static const int sizes[][2] = {{16, 16}, {33, 18}, {70, 21}, {131, 40}, {256, 19}, {67, 130}, {300, 77}};
     unsigned long cases = 0, capped = 0, preserved = 0;
     for (int s = 0; s < (int)(sizeof sizes / sizeof sizes[0]); s++) {
@@ -149,7 +181,7 @@ static unsigned long check_half_level(void) {
             for (int i = 0; i < cols * rows; i++) det->floors[i] = (uint8_t)(regional ? 4 + next_byte() % 40 : 8);
             det->floor_cols = cols, det->floor_rows = rows, det->floor_uniform = !regional;
             det->level_contrast_min = (uint8_t)(image_mode == 5 ? 60 : 0);
-            det->level_half = 1, det->limit_half_cap = limit_cap;
+            det->level_half = 1, det->limit_half_cap = limit_cap, det->avx2 = avx2;
             const int n = threshold_rows(det, w, h, 1, 0, 0);
             assert(n >= 0);
             uint8_t *got = (uint8_t *)calloc(pixels, 1);
@@ -210,6 +242,19 @@ static unsigned long check_half_level(void) {
     return cases;
 }
 
+static unsigned long check_hinted_gather(int avx2) {
+    uint8_t src[2 * 300], ahead[2 * 300], got[300 + 1];
+    unsigned long cases = 0;
+    for (int n = 0; n <= 300; n++) {
+        for (int i = 0; i < 2 * n; i++) src[i] = next_byte(), ahead[i] = 0;
+        got[n] = 0xa5;
+        gather2_pf(got, src, ahead, n, avx2);
+        for (int x = 0; x < n; x++) assert(got[x] == src[2 * x]);
+        assert(got[n] == 0xa5);
+        cases++;
+    }
+    return cases;
+}
 static void check_minimum_frame_floor(void) {
     /* At 6 sigma, pair diff 3 rounds to 19 (clamped to 20) and diff 4 rounds to 25. */
     enum { w = 67, h = 17 };
@@ -230,14 +275,40 @@ static void check_minimum_frame_floor(void) {
             assert(det);
             int frame = contrast_floors(det, image, w, height, 20, 6, 64);
             assert(frame == (count < rank ? 25 : 20));
-            assert(!minimum_frame_floor(image, w, height, 18, 6, 64));
-            assert(minimum_frame_floor(image, w, height, 20, 6, 20));
+            assert(!minimum_frame_floor(image, (size_t)w, w, height, 18, 6, 64));
+            assert(minimum_frame_floor(image, (size_t)w, w, height, 20, 6, 20));
             napa_destroy(det);
         }
     }
+    /* small_pairs against its definition, past the NEON byte accumulators' 255-step widening. */
+    enum { long_pairs = 16 * 255 * 2 + 21 };
+    static uint8_t row[2 * long_pairs + 1];
+    for (int t = 0; t < 600; t++) {
+        const int pairs = t < 8 ? long_pairs - t : (int)(next_byte() * 17u + next_byte()) % long_pairs;
+        const int limit = t < 8 ? 63 * (t & 1) : next_byte() % 64;
+        for (int i = 0; i < 2 * pairs + 1; i++) row[i] = t < 4 ? 100 : (uint8_t)(t & 1 ? next_byte() : 120 + next_byte() % 9);
+        int want = 0;
+        for (int k = 0; k < pairs; k++) want += abs(row[2 * k] - row[2 * k + 1]) <= limit;
+        assert(small_pairs(row, pairs, limit) == want);
+    }
+    /* A sampled row without small pairs no longer ends the search: rows 32-56 hold only big pairs, and the
+     * frame is uniform iff half of all pairs are small. */
+    enum { fw = 64, fh = 64 };
+    static uint8_t frame[fw * fh];
+    const int pairs = fw / 2 * (fh / 8);
+    for (int count = pairs / 2 - 1; count <= pairs / 2; count++) {
+        memset(frame, 100, sizeof frame);
+        /* 4 rounds to 25. */
+        for (int i = count; i < pairs; i++) frame[(i / 32) * 8 * fw + 2 * (i % 32) + 1] = 104;
+        assert(minimum_frame_floor(frame, (size_t)fw, fw, fh, 20, 6, 64) == (count >= (pairs + 1) / 2));
+        napa_detector *det = napa_create();
+        assert(det);
+        assert(contrast_floors(det, frame, fw, fh, 20, 6, 64) == (count >= (pairs + 1) / 2 ? 20 : 25));
+        napa_destroy(det);
+    }
 }
 
-static void check_streamed_band_joins(void) {
+static void check_streamed_band_joins(int avx2) {
     enum { w = 131, h = 139, src_stride = 2 * w + 1 };
     uint8_t src[2 * h * src_stride];
     for (size_t i = 0; i < sizeof src; i++) src[i] = next_byte();
@@ -248,6 +319,7 @@ static void check_streamed_band_joins(void) {
     }
     napa_detector *det = napa_create();
     assert(det && ensure_buffers(det, w * h, ((w + 3) / 4) * ((h + 3) / 4), w, w * h / 2 + h + 1) == 0);
+    det->avx2 = avx2;
     const size_t bit_bytes = h * ((w + 63) / 64 + 1) * sizeof(uint64_t);
     for (int invert = 0; invert <= 1; invert++) {
         gather_job rake = {det, src, 2 * w - 1, src_stride, w, h, 2, invert};
@@ -269,7 +341,7 @@ static void check_streamed_band_joins(void) {
         memset(det->level_bits, 0, bit_bytes);
         memset(det->level, 0, w * h);
         for (int y = 0; y < h; y += 8)
-            gather_image_row(det->level + y * w, src + 2 * y * src_stride, w, 2, 2 * w - 1, det->ssse3);
+            gather_image_row(det->level + y * w, src + 2 * y * src_stride, w, 2, 2 * w - 1, det->ssse3, det->avx2);
         det->diag_n = det->neck_n = 1;
         assert(threshold_streamed(&rake) == count);
         assert(!det->diag_n && !det->neck_n);
@@ -282,11 +354,21 @@ static void check_streamed_band_joins(void) {
 }
 
 int main(void) {
+    napa_detector *probe = napa_create();
+    assert(probe);
+    const int cpu_avx2 = probe->avx2, probe_ssse3 = probe->ssse3;
+    napa_destroy(probe);
     check_minimum_frame_floor();
-    check_streamed_band_joins();
-    unsigned long bits = check_dark_bits(), tiles = check_tile_extrema();
-    printf("%lu exact dark-bit cases, %lu exact tile-extrema rows passed\n", bits, tiles);
-    unsigned long halves = check_half_extrema(), levels = check_half_level();
-    printf("%lu tile rows paired from exact half-tile extrema, %lu half-tile levels match the definition\n", halves, levels);
+    for (int avx2 = 0; avx2 <= cpu_avx2; avx2++) {
+        state = 49281;
+        check_streamed_band_joins(avx2);
+        check_gather(probe_ssse3, avx2);
+        unsigned long bits = check_dark_bits(avx2), tiles = check_tile_extrema(avx2);
+        printf("%lu exact dark-bit cases, %lu exact tile-extrema rows passed\n", bits, tiles);
+        unsigned long halves = check_half_extrema(avx2), levels = check_half_level(avx2);
+        printf("%lu tile rows paired from exact half-tile extrema, %lu half-tile levels match the definition\n", halves, levels);
+        printf("%lu hinted stride-2 gathers match the definition\n", check_hinted_gather(avx2));
+    }
+    if (cpu_avx2) printf("AVX2 kernels checked\n");
     return 0;
 }

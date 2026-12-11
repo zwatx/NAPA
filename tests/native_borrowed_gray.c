@@ -19,6 +19,87 @@
 #endif
 #include "../src/napa_vision/_native/napa_core.c"
 
+/* An exact-size read-only buffer of `bytes`, followed by a guard page where the platform has one. */
+static uint8_t *guarded(size_t bytes, uint8_t **allocation, size_t *span) {
+#ifdef HAVE_GUARD_PAGES
+    long page = sysconf(_SC_PAGESIZE);
+    assert(page > 0);
+    *span = (bytes + (size_t)page - 1) / (size_t)page * (size_t)page;
+    *allocation = mmap(NULL, *span + (size_t)page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(*allocation != MAP_FAILED);
+    return *allocation + *span - bytes;
+#else
+    *span = bytes;
+    *allocation = malloc(bytes);
+    assert(*allocation);
+    return *allocation;
+#endif
+}
+
+static void protect(uint8_t *allocation, size_t span) {
+#ifdef HAVE_GUARD_PAGES
+    assert(mprotect(allocation, span, PROT_READ) == 0);
+    assert(mprotect(allocation + span, (size_t)sysconf(_SC_PAGESIZE), PROT_NONE) == 0);
+#else
+    (void)allocation, (void)span;
+#endif
+}
+
+static void release(uint8_t *allocation, size_t span) {
+#ifdef HAVE_GUARD_PAGES
+    assert(munmap(allocation, span + (size_t)sysconf(_SC_PAGESIZE)) == 0);
+#else
+    (void)span;
+    free(allocation);
+#endif
+}
+
+static int pitched_cases(napa_detector *detector, int *found) {
+    const int widths[] = {16, 17, 63, 64, 65, 191, 193, 320}, pads[] = {1, 7, 64};
+    napa_family_layout L;
+    uint64_t code;
+    assert(napa_family_info("tag36h11", &L) == 0 && napa_family_code("tag36h11", 5, &code) == 0);
+    uint32_t r = 12345;
+    int cases = 0;
+    for (size_t i = 0; i < sizeof widths / sizeof widths[0]; i++) for (size_t j = 0; j < sizeof pads / sizeof pads[0]; j++) {
+        const int w = widths[i], h = w >= 128 ? 131 : 23, stride = w + pads[j];
+        uint8_t *packed = malloc((size_t)w * h), *allocation;
+        assert(packed);
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+            r = r * 1664525u + 1013904223u;
+            packed[(size_t)y * w + x] = (uint8_t)((x < w / 2 ? 30 : 200) + (r >> 29));
+        }
+        if (w >= 128) /* tag36h11 id 5, 9 px cells, its quiet ring inside the frame */
+            for (int cy = 0; cy < L.total_width; cy++) for (int cx = 0; cx < L.total_width; cx++) {
+                const int sx = cx - (L.total_width - L.width) / 2, sy = cy - (L.total_width - L.width) / 2;
+                const int border = sx >= 0 && sy >= 0 && sx < L.width && sy < L.width &&
+                                   (sx == 0 || sy == 0 || sx == L.width - 1 || sy == L.width - 1);
+                int white = !border;
+                for (int k = 0; k < L.nbits; k++)
+                    if (L.x[k] == sx && L.y[k] == sy) white = (int)((code >> (L.nbits - 1 - k)) & 1);
+                for (int py = 0; py < 9; py++) for (int px = 0; px < 9; px++)
+                    packed[(size_t)(10 + cy * 9 + py) * w + (size_t)(w - 120 + cx * 9 + px)] = white ? 235 : 15;
+            }
+        size_t span, bytes = (size_t)(h - 1) * stride + (size_t)w;
+        uint8_t *input = guarded(bytes, &allocation, &span);
+        for (size_t k = 0; k < bytes; k++) r = r * 1664525u + 1013904223u, input[k] = (uint8_t)(r >> 24);
+        for (int y = 0; y < h; y++) memcpy(input + (size_t)y * stride, packed + (size_t)y * w, (size_t)w);
+        protect(allocation, span);
+        for (int minimum = 8; minimum <= 32; minimum *= 2) for (int split = 0; split <= 1; split++) {
+            napa_params params = {minimum, 0, 10, 20, 25, split};
+            napa_detection a[16], b[16];
+            const int n = napa_detect(detector, packed, w, h, w, &params, a, 16);
+            assert(n >= 0 && napa_detect(detector, input, w, h, stride, &params, b, 16) == n);
+            assert(memcmp(a, b, (size_t)n * sizeof a[0]) == 0);
+            *found += n;
+            cases++;
+        }
+        release(allocation, span);
+        free(packed);
+    }
+    return cases;
+}
+
 int main(void) {
     const int widths[] = {16, 17, 21, 31, 33, 63, 64, 65, 191, 192, 193, 30000};
     napa_detector *detector = napa_create_family("tag36h11");
@@ -71,7 +152,11 @@ int main(void) {
         free(allocation);
 #endif
     }
+    int found = 0;
+    const int pitched = pitched_cases(detector, &found);
+    assert(found > 0);
     napa_destroy(detector);
-    printf("{\"status\":\"PASS\",\"cases\":%d,\"guarded_inputs\":%d}\n", cases, guards);
+    printf("{\"status\":\"PASS\",\"cases\":%d,\"guarded_inputs\":%d,\"pitched_cases\":%d,\"pitched_found\":%d}\n",
+           cases, guards, pitched, found);
     return 0;
 }

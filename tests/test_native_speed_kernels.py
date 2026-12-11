@@ -34,6 +34,7 @@ EXPECTED_OUTPUT: dict[str, tuple[str, ...]] = {
     "native_band_kernels.c": (
         "20480 exact dark-bit cases, 13608 exact tile-extrema rows passed",
         "tile rows paired from exact half-tile extrema, 84 half-tile levels match the definition",
+        "301 hinted stride-2 gathers match the definition",
     ),
     "native_box_rake.c": ("6000 box_rake cases match the block-mean definition",),
     "native_extrema_cache.c": ("14 recovery cases at 1 and 4 threads match fresh thresholds, 24 saved levels reused",),
@@ -136,6 +137,8 @@ def _run_native_kernels(tmp_path: Path, scalar: bool, source_name: str, small_st
         assert receipt["status"] == "PASS"
         assert receipt["cases"] == 48
         assert receipt["guarded_inputs"] == (0 if sys.platform == "win32" else 12)
+        assert receipt["pitched_cases"] == 144
+        assert receipt["pitched_found"] > 0
     elif source_name == "native_small_outline.c":
         receipt = json.loads(result.stdout)
         assert receipt["status"] == "PASS"

@@ -140,6 +140,7 @@ jobs:
     env:
       SAN_COMMON: -std=c99 -g -O1 -pthread -fno-wrapv -ffp-contract=off -fno-omit-frame-pointer
       SAN_FLAGS: -std=c99 -g -O1 -pthread -fno-wrapv -ffp-contract=off -fno-omit-frame-pointer -fno-sanitize-recover=undefined
+      MSVC_SHAPE: -DNAPA_MSVC=1 -D_M_X64=100 -mavx2 -mbmi2 -mpopcnt -msse4.1 -mxsave -Itests/msvc_shape
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -148,24 +149,25 @@ jobs:
           cache: pip
       - name: Strict compile at C99 and GNU17 (-O2 -pedantic -Werror), as projects that vendor the core build it
         run: |
+          # The last variant is MSVC's code shape (no target attributes), built by GCC through tests/msvc_shape.
           for std in c99 gnu17; do
-            for simd in "" "-DNAPA_NO_SIMD" "-DNAPA_LINUX_AARCH64=1"; do
+            for simd in "" "-DNAPA_NO_SIMD" "-DNAPA_LINUX_AARCH64=1" "$MSVC_SHAPE"; do
               gcc -O2 -std=$std $simd -pedantic -Werror -Wall -Wextra -Wformat=2 -Wundef \
                 -Wredundant-decls -Wstrict-prototypes -Wshadow -Wwrite-strings -Wcast-qual \
                 -pthread -c src/napa_vision/_native/napa_core.c -o /dev/null
             done
           done
-      - name: Random fuzz driver bit-identity across SIMD, scalar, and ARM64-Linux paths (gcc, ASan + UBSan)
+      - name: Random fuzz driver bit-identity across SIMD, scalar, ARM64-Linux and MSVC-shape paths (gcc, ASan + UBSan)
         run: |
           set -o pipefail
-          for simd in "" "-DNAPA_NO_SIMD" "-DNAPA_LINUX_AARCH64=1"; do
+          for simd in "" "-DNAPA_NO_SIMD" "-DNAPA_LINUX_AARCH64=1" "$MSVC_SHAPE"; do
             gcc $SAN_FLAGS -fsanitize=address,undefined $simd tests/fuzz/napa_fuzz.c src/napa_vision/_native/napa_core.c \
               -lm -o napa_fuzz_driver
             ./napa_fuzz_driver 3000 | tee fuzz_out.txt
             if [ -z "$simd" ]; then
               cp fuzz_out.txt fuzz_ref.txt
             else
-              # Native SIMD, scalar fallback, and ARM64-Linux non-NEON paths must agree bit-for-bit on every seed.
+              # Native SIMD, scalar fallback, ARM64-Linux non-NEON and MSVC-shape paths must agree bit-for-bit on every seed.
               diff -u fuzz_ref.txt fuzz_out.txt
             fi
           done

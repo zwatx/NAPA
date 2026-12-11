@@ -16,10 +16,11 @@ static NAPA_FORCE_INLINE void union_roots(int32_t *P, int32_t a, int32_t b) {
     else if (rb < ra) P[ra] = rb;
 }
 
-static NAPA_FORCE_INLINE int filled_corner_contact(const uint8_t *L, int w, int h, int y, int x, int upper_left_dark, int floor) {
+static NAPA_FORCE_INLINE int filled_corner_contact(const uint8_t *L, size_t pitch, int w, int h, int y, int x,
+                                                   int upper_left_dark, int floor) {
     if (x < 1 || x + 2 >= w || y < 2 || y + 1 >= h) return 0;
-    int a = L[(size_t)(y - 1) * w + x], b = L[(size_t)(y - 1) * w + x + 1];
-    int c = L[(size_t)y * w + x], d = L[(size_t)y * w + x + 1];
+    int a = L[(size_t)(y - 1) * pitch + x], b = L[(size_t)(y - 1) * pitch + x + 1];
+    int c = L[(size_t)y * pitch + x], d = L[(size_t)y * pitch + x + 1];
     int dark1 = upper_left_dark ? a : b, dark2 = upper_left_dark ? d : c;
     int white1 = upper_left_dark ? b : a, white2 = upper_left_dark ? c : d;
     int dark = dark1 > dark2 ? dark1 : dark2;
@@ -29,18 +30,22 @@ static NAPA_FORCE_INLINE int filled_corner_contact(const uint8_t *L, int w, int 
     int ax = upper_left_dark ? x : x + 1;
     int bx = upper_left_dark ? x + 1 : x;
     int da = upper_left_dark ? -1 : 1, db = -da;
-    return L[(size_t)(y - 1) * w + ax + da] <= limit &&
-           L[(size_t)(y - 2) * w + ax] <= limit &&
-           L[(size_t)(y - 2) * w + ax + da] <= limit &&
-           L[(size_t)y * w + bx + db] <= limit &&
-           L[(size_t)(y + 1) * w + bx] <= limit &&
-           L[(size_t)(y + 1) * w + bx + db] <= limit;
+    return L[(size_t)(y - 1) * pitch + ax + da] <= limit &&
+           L[(size_t)(y - 2) * pitch + ax] <= limit &&
+           L[(size_t)(y - 2) * pitch + ax + da] <= limit &&
+           L[(size_t)y * pitch + bx + db] <= limit &&
+           L[(size_t)(y + 1) * pitch + bx] <= limit &&
+           L[(size_t)(y + 1) * pitch + bx + db] <= limit;
+}
+
+static NAPA_FORCE_INLINE size_t level_pitch(const label_context *ctx, int lw) {
+    return ctx->borrowed ? ctx->borrowed : (size_t)lw;
 }
 
 static label_context label_context_for(napa_detector *det) {
     label_context ctx = {
         .level = det->level_view ? det->level_view : det->level,
-        .borrowed = det->level_view != NULL,
+        .borrowed = det->level_view ? det->level_view_pitch : 0,
         .floors = det->floors,
         .floor_cols = det->floor_cols, .floor_rows = det->floor_rows, .floor_uniform = det->floor_uniform,
         .level_contrast_min = det->level_contrast_min, .rescue_floor = det->rescue_floor, .rescue_delta = det->rescue_delta,
@@ -49,7 +54,7 @@ static label_context label_context_for(napa_detector *det) {
         .contour_tiles = det->contour_width ? det->contour_tiles : NULL,
         .level_extrema_in = det->level_extrema_in, .level_extrema_out = det->level_extrema_out,
         .runs = det->runs, .parent = det->parent, .scratch = &det->scratch, .level_bits = det->level_bits,
-        .popcnt = det->popcnt
+        .popcnt = det->popcnt, .avx2 = det->avx2
     };
     return ctx;
 }
@@ -82,7 +87,7 @@ static NAPA_FORCE_INLINE int corner_contact_at(const label_context *ctx, int lw,
         if (dn[x1] > floor) floor = dn[x1];
     }
     if (ctx->rescue_floor && floor > ctx->rescue_floor) floor = ctx->rescue_floor;
-    return filled_corner_contact(ctx->level, lw, lh, y, x, left, floor);
+    return filled_corner_contact(ctx->level, level_pitch(ctx, lw), lw, lh, y, x, left, floor);
 }
 
 static NAPA_NOINLINE int separate_corner_contact(const label_context *ctx, int lw, int lh, int factor, int a, int b) {
@@ -132,14 +137,48 @@ static NAPA_FORCE_INLINE void join_rows(const label_context *ctx, const label_co
     }
 }
 
+#ifdef NAPA_AVX2_DISPATCH
+/* The SSE2 loop below at twice the width; requires lw >= 128 and returns where the scalar tail starts. */
+NAPA_TARGET("avx2") static NAPA_NOINLINE int tile_row_minmax_avx2(const uint8_t *const *row, int lw, uint8_t *tmin,
+                                                                 uint8_t *tmax) {
+    const __m256i low = _mm256_set1_epi32(0xff), order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    const int remainder = lw & 124;
+    int x = 0;
+    for (int next = remainder ? remainder : 128; x + 128 <= lw; x = next, next += 128) {
+        __m256i lo[4], hi[4];
+        for (int c = 0; c < 4; c++) {
+            const int at = x + 32 * c;
+            __m256i a = _mm256_loadu_si256((const __m256i *)(row[0] + at)), b = _mm256_loadu_si256((const __m256i *)(row[1] + at));
+            __m256i d = _mm256_loadu_si256((const __m256i *)(row[2] + at)), e = _mm256_loadu_si256((const __m256i *)(row[3] + at));
+            __m256i mn = _mm256_min_epu8(_mm256_min_epu8(a, b), _mm256_min_epu8(d, e));
+            __m256i mx = _mm256_max_epu8(_mm256_max_epu8(a, b), _mm256_max_epu8(d, e));
+            mn = _mm256_min_epu8(mn, _mm256_srli_epi32(mn, 8));
+            mx = _mm256_max_epu8(mx, _mm256_srli_epi32(mx, 8));
+            lo[c] = _mm256_and_si256(_mm256_min_epu8(mn, _mm256_srli_epi32(mn, 16)), low);
+            hi[c] = _mm256_and_si256(_mm256_max_epu8(mx, _mm256_srli_epi32(mx, 16)), low);
+        }
+        __m256i l = _mm256_packus_epi16(_mm256_packs_epi32(lo[0], lo[1]), _mm256_packs_epi32(lo[2], lo[3]));
+        __m256i h = _mm256_packus_epi16(_mm256_packs_epi32(hi[0], hi[1]), _mm256_packs_epi32(hi[2], hi[3]));
+        _mm256_storeu_si256((__m256i *)(tmin + x / 4), _mm256_permutevar8x32_epi32(l, order));
+        _mm256_storeu_si256((__m256i *)(tmax + x / 4), _mm256_permutevar8x32_epi32(h, order));
+    }
+    NAPA_AVX2_LEAVE();
+    return x;
+}
+#endif
+
 static void tile_row_minmax(const uint8_t *L, size_t lstride, int lw, int lh, int ty, int tw, uint8_t *vmin,
-                            uint8_t *vmax, uint8_t *tmin, uint8_t *tmax) {
+                            uint8_t *vmax, uint8_t *tmin, uint8_t *tmax, int avx2) {
     int y0 = ty * TILE;
     int y1 = y0 + TILE < lh ? y0 + TILE : lh;
     int x = 0;
+    (void)avx2;
 #ifdef NAPA_SSE2
     const uint8_t *row[TILE];
     for (int k = 0; k < TILE; k++) row[k] = L + (size_t)(y0 + (y0 + k < y1 ? k : 0)) * lstride;
+#ifdef NAPA_AVX2_DISPATCH
+    if (avx2 && lw >= 128) x = tile_row_minmax_avx2(row, lw, tmin, tmax);
+#endif
     const __m128i low = _mm_set1_epi32(0xff);
     const int remainder = lw & 60;
     for (int next = remainder ? remainder : 64; x + 64 <= lw; x = next, next += 64) {
@@ -211,7 +250,7 @@ static void min3_max3(uint8_t *NAPA_RESTRICT lo, uint8_t *NAPA_RESTRICT hi, cons
 }
 
 #ifdef NAPA_SSSE3_DISPATCH
-#define INDEX_POPCOUNT(hw, x) ((hw) ? __builtin_popcountll(x) : napa_popcount64(x))
+#define INDEX_POPCOUNT(hw, x) ((hw) ? NAPA_HW_POPCOUNT64(x) : napa_popcount64(x))
 #else
 #define INDEX_POPCOUNT(hw, x) ((void)(hw), napa_popcount64(x))
 #endif
@@ -281,17 +320,30 @@ static NAPA_FORCE_INLINE int extract_labeled_runs(const label_context *ctx, cons
     return n;
 }
 
-/* Borrowed input lacks the owned level's 64-byte tail padding. */
+/* Borrowed input ends at the last row's lw bytes, without the owned level's 64-byte tail padding. */
 static NAPA_FORCE_INLINE void level_row_bits(const label_context *ctx, const uint8_t *L, int lw, int lh, int y,
                                              const uint8_t *trow, uint64_t *bits) {
-    if (ctx->borrowed && (size_t)(lh - y) * lw < ((size_t)lw + 63) / 64 * 64) {
+    const size_t pitch = level_pitch(ctx, lw);
+    const uint8_t *row = L + (size_t)y * pitch;
+    if (ctx->borrowed && (size_t)(lh - 1 - y) * pitch + (size_t)lw < ((size_t)lw + 63) / 64 * 64) {
         int whole = lw & ~63;
         uint8_t tail[64] = {0};
-        memcpy(tail, L + (size_t)y * lw + whole, (size_t)(lw - whole));
-        dark_bits(L + (size_t)y * lw, trow, whole, bits);
-        dark_bits(tail, trow + whole, 64, bits + whole / 64);
-    } else dark_bits(L + (size_t)y * lw, trow, lw, bits);
+        memcpy(tail, row + whole, (size_t)(lw - whole));
+        dark_bits(row, trow, whole, bits, ctx->avx2);
+        dark_bits(tail, trow + whole, 64, bits + whole / 64, ctx->avx2);
+    } else dark_bits(row, trow, lw, bits, ctx->avx2);
 }
+
+#if defined(NAPA_NEON64_LE)
+/* Rows y and y + 1 in one pass; 0 when the borrowed input's tail needs level_row_bits. */
+static NAPA_FORCE_INLINE int level_pair_row_bits(const label_context *ctx, const uint8_t *L, int lw, int lh, int y,
+                                                 const uint8_t *trow, uint64_t *top, uint64_t *bot) {
+    const size_t pitch = level_pitch(ctx, lw);
+    if (ctx->borrowed && (size_t)(lh - 2 - y) * pitch + (size_t)lw < ((size_t)lw + 63) / 64 * 64) return 0;
+    dark_bits_pair(L + (size_t)y * pitch, L + (size_t)(y + 1) * pitch, trow, lw, top, bot);
+    return 1;
+}
+#endif
 
 static NAPA_NOINLINE void filter_boxed_bridges(const label_context *ctx, int lw, int lh, int y,
                                                const uint8_t *half_thr, uint64_t *bits) {
@@ -318,11 +370,13 @@ static NAPA_NOINLINE void filter_boxed_bridges(const label_context *ctx, int lw,
     }
 }
 
+/* Half levels are owned (see det->level_half), so rows are lw apart. */
 static NAPA_FORCE_INLINE void level_pair_bits_half(const label_context *ctx, const uint8_t *L, int lw, int lh, int y,
                                                    int has_bottom, const uint8_t *hthr, uint64_t *top, int stride) {
+    assert(!ctx->borrowed);
     const int words = (lw + 63) / 64;
-    if (has_bottom && (!ctx->borrowed || (size_t)(lh - (y + 1)) * lw >= (size_t)words * 64)) {
-        dark_bits_half_pair(L + (size_t)y * lw, L + (size_t)(y + 1) * lw, hthr, lw, top, top + stride);
+    if (has_bottom) {
+        dark_bits_half_pair(L + (size_t)y * lw, L + (size_t)(y + 1) * lw, hthr, lw, top, top + stride, ctx->avx2);
         top[words] = 0;
         top[stride + words] = 0;
         return;
@@ -412,6 +466,79 @@ static void half_column_extrema(const uint8_t *NAPA_RESTRICT lu, const uint8_t *
 }
 #endif
 
+#ifdef NAPA_AVX2_DISPATCH
+/* Byte i - 1 of the 64-byte pair (prev, cur), and byte i + 1 of (cur, next). */
+NAPA_TARGET("avx2") static inline __m256i avx2_left(__m256i prev, __m256i cur) {
+    return _mm256_alignr_epi8(cur, _mm256_permute2x128_si256(prev, cur, 0x21), 15);
+}
+NAPA_TARGET("avx2") static inline __m256i avx2_right(__m256i cur, __m256i next) {
+    return _mm256_alignr_epi8(_mm256_permute2x128_si256(cur, next, 0x21), cur, 1);
+}
+
+NAPA_TARGET("avx2") static NAPA_FORCE_INLINE void avx2_column_extrema(
+    const uint8_t *a, const uint8_t *b, const uint8_t *c, const uint8_t *d, const uint8_t *e, const uint8_t *f, int x,
+    __m256i *lo, __m256i *hi) {
+    *lo = _mm256_min_epu8(_mm256_min_epu8(_mm256_loadu_si256((const __m256i *)(a + x)), _mm256_loadu_si256((const __m256i *)(b + x))),
+                          _mm256_loadu_si256((const __m256i *)(c + x)));
+    *hi = _mm256_max_epu8(_mm256_max_epu8(_mm256_loadu_si256((const __m256i *)(d + x)), _mm256_loadu_si256((const __m256i *)(e + x))),
+                          _mm256_loadu_si256((const __m256i *)(f + x)));
+}
+
+/* One 32-tile block of the SSE2 path below; prev/next supply the outside neighbours (byte 31 / byte 0). */
+NAPA_TARGET("avx2") static NAPA_FORCE_INLINE __m256i avx2_tile_block(
+    __m256i prev_l, __m256i cl, __m256i next_l, __m256i prev_h, __m256i ch, __m256i next_h, __m256i fv, __m256i vcmin) {
+    const __m256i l = _mm256_min_epu8(_mm256_min_epu8(avx2_left(prev_l, cl), cl), avx2_right(cl, next_l));
+    const __m256i h = _mm256_max_epu8(_mm256_max_epu8(avx2_left(prev_h, ch), ch), avx2_right(ch, next_h));
+    const __m256i c = _mm256_sub_epi8(h, l), floor = _mm256_max_epu8(fv, vcmin);
+    return _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_max_epu8(c, floor), c), _mm256_avg_epu8(l, h));
+}
+
+/* Requires tw >= 32. */
+NAPA_TARGET("avx2") static NAPA_NOINLINE unsigned tile_row_threshold_avx2(
+    const uint8_t *NAPA_RESTRICT lo_u, const uint8_t *NAPA_RESTRICT lo_m, const uint8_t *NAPA_RESTRICT lo_d,
+    const uint8_t *NAPA_RESTRICT hi_u, const uint8_t *NAPA_RESTRICT hi_m, const uint8_t *NAPA_RESTRICT hi_d,
+    const uint8_t *NAPA_RESTRICT fl, uint8_t *NAPA_RESTRICT tt, int tw, uint8_t contrast_min, uint8_t rfloor) {
+    const __m256i vcmin = _mm256_set1_epi8((char)contrast_min), vrf = _mm256_set1_epi8((char)rfloor);
+    __m256i vany = _mm256_setzero_si256(), vhf = vany, cur_l, cur_h;
+    avx2_column_extrema(lo_u, lo_m, lo_d, hi_u, hi_m, hi_d, 0, &cur_l, &cur_h);
+    __m256i prev_l = _mm256_broadcastb_epi8(_mm256_castsi256_si128(cur_l));
+    __m256i prev_h = _mm256_broadcastb_epi8(_mm256_castsi256_si128(cur_h));
+    int tx = 0;
+    for (; tx + 32 <= tw; tx += 32) {
+        __m256i nxt_l, nxt_h;
+        if (tx + 64 <= tw) avx2_column_extrema(lo_u, lo_m, lo_d, hi_u, hi_m, hi_d, tx + 32, &nxt_l, &nxt_h);
+        else {
+            const int c1 = tx + 32 < tw ? tx + 32 : tw - 1;
+            nxt_l = _mm256_set1_epi8((char)min3_at(lo_u, lo_m, lo_d, c1));
+            nxt_h = _mm256_set1_epi8((char)max3_at(hi_u, hi_m, hi_d, c1));
+        }
+        const __m256i fv = _mm256_loadu_si256((const __m256i *)(fl + tx));
+        const __m256i t = avx2_tile_block(prev_l, cur_l, nxt_l, prev_h, cur_h, nxt_h, fv, vcmin);
+        _mm256_storeu_si256((__m256i *)(tt + tx), t);
+        vany = _mm256_or_si256(vany, t);
+        vhf = _mm256_or_si256(vhf, _mm256_subs_epu8(fv, vrf));
+        prev_l = cur_l, cur_l = nxt_l;
+        prev_h = cur_h, cur_h = nxt_h;
+    }
+    if (tx < tw) {
+        const int j = tw - 32, p = j - 1, r = tw - 1;
+        __m256i cl, ch;
+        avx2_column_extrema(lo_u, lo_m, lo_d, hi_u, hi_m, hi_d, j, &cl, &ch);
+        const __m256i fv = _mm256_loadu_si256((const __m256i *)(fl + j));
+        const __m256i t = avx2_tile_block(_mm256_set1_epi8((char)min3_at(lo_u, lo_m, lo_d, p)), cl,
+                                          _mm256_set1_epi8((char)min3_at(lo_u, lo_m, lo_d, r)),
+                                          _mm256_set1_epi8((char)max3_at(hi_u, hi_m, hi_d, p)), ch,
+                                          _mm256_set1_epi8((char)max3_at(hi_u, hi_m, hi_d, r)), fv, vcmin);
+        _mm256_storeu_si256((__m256i *)(tt + j), t);
+        vany = _mm256_or_si256(vany, t);
+        vhf = _mm256_or_si256(vhf, _mm256_subs_epu8(fv, vrf));
+    }
+    const unsigned flags = (unsigned)!_mm256_testz_si256(vany, vany) | (unsigned)!_mm256_testz_si256(vhf, vhf) << 1;
+    NAPA_AVX2_LEAVE();
+    return flags;
+}
+#endif
+
 static NAPA_NOINLINE unsigned tile_row_threshold_plain(const uint8_t *NAPA_RESTRICT lo_u,
                                                        const uint8_t *NAPA_RESTRICT lo_m,
                                                        const uint8_t *NAPA_RESTRICT lo_d,
@@ -420,8 +547,12 @@ static NAPA_NOINLINE unsigned tile_row_threshold_plain(const uint8_t *NAPA_RESTR
                                                        const uint8_t *NAPA_RESTRICT hi_d,
                                                        const uint8_t *NAPA_RESTRICT fl,
                                                        uint8_t *NAPA_RESTRICT tt, int tw,
-                                                       uint8_t contrast_min, uint8_t rfloor) {
+                                                       uint8_t contrast_min, uint8_t rfloor, int avx2) {
     int tx = 0;
+    (void)avx2;
+#ifdef NAPA_AVX2_DISPATCH
+    if (avx2 && tw >= 32) return tile_row_threshold_avx2(lo_u, lo_m, lo_d, hi_u, hi_m, hi_d, fl, tt, tw, contrast_min, rfloor);
+#endif
     uint8_t any = 0, high_floor = 0;
 #ifdef NAPA_NEON64
     if (tw >= 16) {

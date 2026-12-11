@@ -153,7 +153,7 @@ int napa_border_bias_cells(napa_detector *det, const uint8_t *img, int width, in
         width < 2 || height < 2 || width > NAPA_MAX_SIDE || height > NAPA_MAX_SIDE || stride < width) return -1;
     for (int k = 0; k < 8; k++)
         if (!isfinite(corners[k])) return -1;
-    const image_view view = {img, width, height, stride, det->fam.f->reversed, NULL};
+    const image_view view = {img, width, height, stride, det->fam.f->reversed, NULL, det->ssse3, det->sse41};
     vec2 q[4];
     double delta = NAN, disagreement = 0, thin_cell;
     for (int k = 0; k < 4; k++) q[k].x = corners[2 * k], q[k].y = corners[2 * k + 1];
@@ -239,7 +239,7 @@ int napa_detect_options(napa_detector *det, const uint8_t *img, int width, int h
     int n = recover_shadows ? napa_detect_shadows_configured(det, img, width, height, stride, params, out, max_out, shadow_min_tag_px)
                             : napa_detect(det, img, width, height, stride, params, out, max_out);
     det->soft_capturing = 0, det->recovery_capture = 0, det->align_corners = 0;
-    const image_view view = {img, width, height, stride, 0, det->lens.model ? &det->lens : NULL};
+    const image_view view = {img, width, height, stride, 0, det->lens.model ? &det->lens : NULL, det->ssse3, det->sse41};
     if (n >= 0 && (det->soft_failed || det->recovery_failed)) n = -2;
     if (n >= 0 && soft) {
         n = soft_pass(det, &view, out, n, max_out);

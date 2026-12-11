@@ -89,7 +89,7 @@ static int threshold_legacy(napa_detector *det, int lw, int lh, int factor, cons
         memset(trow + lw, 0, (size_t)(4 * tw + 64 - lw));
         uint64_t *bits = det->scratch.row_bits;
         for (int y = y0; y < y1; y++) {
-            dark_bits(L + (size_t)y * lw, trow, lw, bits);
+            dark_bits(L + (size_t)y * lw, trow, lw, bits, 0);
             int start = n;
             n = extract_runs(bits, lw, y, R, n);
             for (int i = start; i < n; i++) P[i] = i;

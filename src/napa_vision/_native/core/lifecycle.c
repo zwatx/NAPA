@@ -5,19 +5,40 @@
 napa_detector *napa_create(void) { return napa_create_family("tag36h11"); }
 
 #ifdef NAPA_SSSE3_DISPATCH
-/* clang-cl defines __clang__ but lacks __builtin_cpu_supports; read CPUID leaf 1 under _MSC_VER. */
-static void cpu_features(int *ssse3, int *popcnt) {
-#ifdef _MSC_VER
+static void napa_cpuid(int leaf, unsigned r[4]) {
+#if defined(_MSC_VER) || defined(NAPA_MSVC)
     int info[4];
-    __cpuid(info, 1);
-    *ssse3 = (info[2] >> 9) & 1;
-    *popcnt = (info[2] >> 23) & 1;
+    __cpuidex(info, leaf, 0);
+    for (int i = 0; i < 4; i++) r[i] = (unsigned)info[i];
 #else
-    __builtin_cpu_init();
-    *ssse3 = __builtin_cpu_supports("ssse3") != 0;
-    const int pc = __builtin_cpu_supports("popcnt") != 0;
-    *popcnt = pc | (pc && __builtin_cpu_supports("bmi2") ? 2 : 0);
+    __cpuid_count(leaf, 0, r[0], r[1], r[2], r[3]);
 #endif
+}
+
+/* Read once per detector. popcnt bit 1 is BMI2. AVX2 also needs the OS to save YMM state (OSXSAVE, XCR0). */
+static void cpu_features(napa_detector *det) {
+    unsigned r[4], max_leaf;
+    napa_cpuid(0, r);
+    max_leaf = r[0];
+    napa_cpuid(1, r);
+    const unsigned ecx = r[2];
+    det->ssse3 = (ecx >> 9) & 1;
+    det->sse41 = (ecx >> 19) & 1;
+    det->popcnt = (ecx >> 23) & 1;
+    if (max_leaf < 7) return;
+    napa_cpuid(7, r);
+    const unsigned ebx = r[1];
+    if (det->popcnt && ((ebx >> 8) & 1)) det->popcnt |= 2;
+    if (((ecx >> 27) & 1) && ((ecx >> 28) & 1) && ((ebx >> 5) & 1)) {
+#ifdef NAPA_MSVC
+        const unsigned xcr0 = (unsigned)_xgetbv(0);
+#else
+        unsigned xcr0, hi;
+        __asm__ volatile("xgetbv" : "=a"(xcr0), "=d"(hi) : "c"(0));
+        (void)hi;
+#endif
+        det->avx2 = (xcr0 & 6) == 6;
+    }
 }
 #endif
 
@@ -31,7 +52,7 @@ napa_detector *napa_create_family(const char *family) {
     }
     det->threads = 1;
 #ifdef NAPA_SSSE3_DISPATCH
-    cpu_features(&det->ssse3, &det->popcnt);
+    cpu_features(det);
 #endif
     return det;
 }

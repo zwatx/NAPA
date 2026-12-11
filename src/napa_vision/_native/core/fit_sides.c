@@ -164,8 +164,8 @@ static NAPA_NOINLINE void space_visible_profiles(const image_view *im, vec2 a, v
     *step = (hi - lo) / count;
 }
 
-#if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER) && defined(__x86_64__)
-__attribute__((target("sse4.1")))
+#ifdef NAPA_SSE41_DISPATCH
+NAPA_TARGET("sse4.1")
 static NAPA_NOINLINE uint32_t profile_grad_sse41(const uint32_t *prof, uint32_t *g, int K) {
     __m128i max_g = _mm_setzero_si128();
     for (int j = 1;; j += 4) {
@@ -325,8 +325,8 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
     const family_layout *partial_family = track_lens && levels != NULL &&
         (levels->model_pending || levels->has_model) ? levels->model_family : NULL;
     int partial_levels_ready = 0;
-#if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER) && defined(__x86_64__)
-    const int use_sse41 = __builtin_cpu_supports("sse4.1") != 0;
+#ifdef NAPA_SSE41_DISPATCH
+    const int use_sse41 = im->sse41;
 #endif
     double side_width[4] = {0, 0, 0, 0};
     int side_widths[4] = {0, 0, 0, 0};
@@ -431,7 +431,7 @@ retake:
                 }
             }
             if (inside) {
-#if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER) && defined(__x86_64__)
+#ifdef NAPA_SSE41_DISPATCH
                 if (use_sse41) profile_fixed_sse41(img, stride, fxp, fyp, pixp, piyp, K, prof);
                 else
 #endif
@@ -464,7 +464,7 @@ retake:
                 vst1q_u32(g + K - 5, tail_g);
                 best = vmaxvq_u32(vmaxq_u32(max_g, tail_g));
 #elif defined(NAPA_SSE2)
-#if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER) && defined(__x86_64__)
+#ifdef NAPA_SSE41_DISPATCH
                 if (use_sse41) best = profile_grad_sse41(prof, g, K);
                 else
 #endif

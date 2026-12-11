@@ -78,26 +78,22 @@ static void rake_rows(napa_detector *det, int lw, int y0, int y1) {
         /* Every 8th row was already raked by contrast_floors_raked. */
         if (!(y & 7)) continue;
         uint8_t *row = det->level + (size_t)y * lw;
-#if defined(NAPA_LINUX_AARCH64) && defined(NAPA_NEON64)
-        if (det->rake_s == 2 && lw <= det->rake_width / 2) {
+        if (GATHER_HINTS && det->rake_s == 2 && lw <= det->rake_width / 2) {
             const int nxt = ((y + 2) & 7) ? y + 2 : y + 3;
             const uint8_t *src = det->rake_img + (size_t)y * 2 * det->rake_stride;
-            if (nxt < y1) gather2_pf(row, src, det->rake_img + (size_t)nxt * 2 * det->rake_stride, lw);
-            else gather2(row, src, lw);
+            if (nxt < y1) gather2_pf(row, src, det->rake_img + (size_t)nxt * 2 * det->rake_stride, lw, det->avx2);
+            else gather2(row, src, lw, det->avx2);
             if (det->rake_invert) invert_bytes(row, (size_t)lw);
             continue;
         }
-#endif
-#if defined(NAPA_LINUX_AARCH64) && (defined(__GNUC__) || defined(__clang__)) && !defined(NAPA_NO_SIMD)
         const int next = y + 2;
-        if (next < y1 && (next & 7)) {
+        if (GATHER_HINTS && next < y1 && (next & 7)) {
             const uint8_t *ahead = det->rake_img + (size_t)next * det->rake_s * det->rake_stride;
             int n = (lw - 1) * det->rake_s + 1;
             if (n > RAKE_PREFETCH_BYTES) n = RAKE_PREFETCH_BYTES;
-            for (int x = 0; x < n; x += 64) __builtin_prefetch(ahead + x, 0, 0);
+            for (int x = 0; x < n; x += 64) NAPA_PREFETCH(ahead + x);
         }
-#endif
-        gather_image_row(row, det->rake_img + (size_t)y * det->rake_s * det->rake_stride, lw, det->rake_s, det->rake_width, det->ssse3);
+        gather_image_row(row, det->rake_img + (size_t)y * det->rake_s * det->rake_stride, lw, det->rake_s, det->rake_width, det->ssse3, det->avx2);
         if (det->rake_invert) invert_bytes(row, (size_t)lw);
     }
 }
@@ -299,8 +295,8 @@ static NAPA_PROFILE_INLINE void profile_fixed(const uint8_t *img, int stride, in
 }
 
 #if defined(NAPA_SSE2) || (defined(NAPA_LINUX_AARCH64) && defined(__GNUC__) && !defined(__clang__))
-#if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER) && defined(__x86_64__)
-__attribute__((target("sse4.1")))
+#ifdef NAPA_SSE41_DISPATCH
+NAPA_TARGET("sse4.1")
 static NAPA_FORCE_INLINE void profile_fixed_sse41_impl(const uint8_t *img, int stride, int32_t fxp, int32_t fyp,
                                                        int32_t ixp, int32_t iyp, int K, uint32_t *prof) {
     const __m128i zero = _mm_setzero_si128(), one = _mm_set1_epi32(4096);
@@ -333,7 +329,7 @@ static NAPA_FORCE_INLINE void profile_fixed_sse41_impl(const uint8_t *img, int s
         _mm_storeu_si128((__m128i *)(prof + g), v);
     }
 }
-__attribute__((target("sse4.1")))
+NAPA_TARGET("sse4.1")
 static NAPA_NOINLINE void profile_fixed_sse41(const uint8_t *img, int stride, int32_t x, int32_t y,
                                               int32_t dx, int32_t dy, int count, uint32_t *prof) {
     if (count == INITIAL_PROFILE_POINTS)

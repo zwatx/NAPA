@@ -12,11 +12,17 @@ static int hist_median(const uint32_t hist[64], uint32_t n) {
     return median;
 }
 
-static int floor_from(const uint32_t hist[64], uint32_t n, int min_contrast, double sigmas, int cap) {
-    const int median = hist_median(hist, n);
-    int level = (int)(sigmas * median / NOISE_MEDIAN_SIGMAS + 0.5);
+static int floor_level(double sigmas, int median) {
+    return (int)(sigmas * median / NOISE_MEDIAN_SIGMAS + 0.5);
+}
+
+static int floor_clamp(int level, int min_contrast, int cap) {
     if (level > cap) level = cap;
     return level > min_contrast ? level : min_contrast;
+}
+
+static int floor_from(const uint32_t hist[64], uint32_t n, int min_contrast, double sigmas, int cap) {
+    return floor_clamp(floor_level(sigmas, hist_median(hist, n)), min_contrast, cap);
 }
 
 static int noise_like(const uint32_t hist[64], uint32_t n) {
@@ -27,12 +33,12 @@ static int noise_like(const uint32_t hist[64], uint32_t n) {
 }
 
 #ifdef NAPA_SSSE3_DISPATCH
-__attribute__((target("popcnt"))) static NAPA_NOINLINE void comp_add_pair_runs_popcnt(
+NAPA_TARGET("popcnt") static NAPA_NOINLINE void comp_add_pair_runs_popcnt(
     component *cands, const napa_run *R, const int32_t *list, int nl, const uint64_t *bits, int stride) {
     for (int k = 0; k < nl; k++) comp_add_pair_run_impl(&cands[list[2 * k + 1]], &R[list[2 * k]], bits, stride, 1);
 }
-#if !defined(_MSC_VER)
-__attribute__((target("popcnt,bmi2"))) static NAPA_NOINLINE void comp_add_pair_runs_bmi2(
+#ifndef NAPA_MSVC
+NAPA_TARGET("popcnt,bmi2") static NAPA_NOINLINE void comp_add_pair_runs_bmi2(
     component *cands, const napa_run *R, const int32_t *list, int nl, const uint64_t *bits, int stride) {
     for (int k = 0; k < nl; k++) comp_add_pair_run_impl(&cands[list[2 * k + 1]], &R[list[2 * k]], bits, stride, 1);
 }
@@ -69,11 +75,15 @@ struct gather_job;
 typedef struct {
     napa_detector *det;
     const uint8_t *L;
-    int lw, lh, cols, min_contrast, cap;
-    double sigmas;
+    size_t pitch;
+    int lw, lh, cols;
+    uint8_t floor_of[64]; /* floor_from by median */
     uint32_t (*all)[64];
     const struct gather_job *rake;
 } floor_job;
+
+/* A region's sampled pair count, split over four lanes, fits a byte counter. */
+typedef char napa_region_fits_byte_counters[(NAPA_REGION / 8 * (NAPA_REGION / 2) + 3) / 4 <= 255 ? 1 : -1];
 
 static void floor_row_regions(void *arg, int ry, int worker) {
     (void)worker;
@@ -82,31 +92,25 @@ static void floor_row_regions(void *arg, int ry, int worker) {
     uint32_t *all = job->all[ry];
     memset(all, 0, 64 * sizeof(uint32_t));
     for (int rx = 0; rx < cols; rx++) {
-#if defined(NAPA_SSE2) && NAPA_REGION == 64
-        /* Max 8 rows * 8 pairs/lane = 64 <= 255. */
         uint8_t h4[4][64];
-#else
-        uint32_t h4[4][64];
-#endif
         uint32_t hist[64], n = 0;
         memset(h4, 0, sizeof h4);
         int x0 = rx * NAPA_REGION, x1 = x0 + NAPA_REGION < lw ? x0 + NAPA_REGION : lw;
         int y1 = (ry + 1) * NAPA_REGION < lh ? (ry + 1) * NAPA_REGION : lh;
         int pairs = (x1 - x0) / 2;
-        for (int y = ry * NAPA_REGION; y < y1; y += 8) {
-            uint8_t d[NAPA_REGION / 2];
-            pair_diffs(job->L + (size_t)y * lw + x0, pairs, d);
-            int k = 0;
-            for (; k + 4 <= pairs; k += 4) {
-                h4[0][d[k]]++;
-                h4[1][d[k + 1]]++;
-                h4[2][d[k + 2]]++;
-                h4[3][d[k + 3]]++;
-            }
-            for (; k < pairs; k++) h4[k & 3][d[k]]++;
-            n += (uint32_t)pairs;
+        /* All the region's rows, then one counting loop. */
+        uint8_t diffs[NAPA_REGION / 8 * NAPA_REGION / 2];
+        for (int y = ry * NAPA_REGION; y < y1; y += 8, n += (uint32_t)pairs)
+            pair_diffs(job->L + (size_t)y * job->pitch + x0, pairs, diffs + n);
+        uint32_t i = 0;
+        for (; i + 4 <= n; i += 4) {
+            h4[0][diffs[i]]++;
+            h4[1][diffs[i + 1]]++;
+            h4[2][diffs[i + 2]]++;
+            h4[3][diffs[i + 3]]++;
         }
-#if defined(NAPA_SSE2) && NAPA_REGION == 64
+        for (; i < n; i++) h4[i & 3][diffs[i]]++;
+#ifdef NAPA_SSE2
         const __m128i zero = _mm_setzero_si128();
         for (int k = 0; k < 64; k += 16) {
             __m128i a = _mm_loadu_si128((const __m128i *)(h4[0] + k));
@@ -134,7 +138,7 @@ static void floor_row_regions(void *arg, int ry, int worker) {
             all[k] += hist[k];
         }
 #endif
-        job->det->floors[ry * cols + rx] = (uint8_t)(n >= 16 ? floor_from(hist, n, job->min_contrast, job->sigmas, job->cap) : 0);
+        job->det->floors[ry * cols + rx] = n >= 16 ? job->floor_of[hist_median(hist, n)] : 0;
     }
 }
 
@@ -159,18 +163,16 @@ static void gather_rest(void *arg, int k, int worker) {
     const int y1 = (k + 1) * GATHER_ROWS < job->lh ? (k + 1) * GATHER_ROWS : job->lh;
     for (int y = k * GATHER_ROWS; y < y1; y++) {
         uint8_t *row = job->det->level + (size_t)y * job->lw;
-#if defined(NAPA_LINUX_AARCH64) && defined(NAPA_NEON64)
-        if ((y & 7) && job->s == 2 && (size_t)job->width * (size_t)job->lh >= 500000 && job->lw <= job->width / 2) {
+        if ((y & 7) && job->s == 2 && gather_pf_sized((size_t)job->width * (size_t)job->lh) && job->lw <= job->width / 2) {
             const int nxt = ((y + 2) & 7) ? y + 2 : y + 3;
             const uint8_t *src = job->img + (size_t)y * 2 * job->stride;
-            if (nxt < y1) gather2_pf(row, src, job->img + (size_t)nxt * 2 * job->stride, job->lw);
-            else gather2(row, src, job->lw);
+            if (nxt < y1) gather2_pf(row, src, job->img + (size_t)nxt * 2 * job->stride, job->lw, job->det->avx2);
+            else gather2(row, src, job->lw, job->det->avx2);
             if (job->invert) invert_bytes(row, (size_t)job->lw);
             continue;
         }
-#endif
         if (y + 1 < job->lh) ROW_PREFETCH(job->img + (size_t)(y + 1) * job->s * job->stride, job->width);
-        if (y & 7) gather_image_row(row, job->img + (size_t)y * job->s * job->stride, job->lw, job->s, job->width, job->det->ssse3);
+        if (y & 7) gather_image_row(row, job->img + (size_t)y * job->s * job->stride, job->lw, job->s, job->width, job->det->ssse3, job->det->avx2);
         if (job->invert) invert_bytes(row, (size_t)job->lw);
     }
 }
@@ -217,8 +219,13 @@ static void floor_rake_job(void *arg, int ry, int worker) {
     }
     const int row = ry - 1;
     const int y0 = row * NAPA_REGION, y1 = y0 + NAPA_REGION < job->lh ? y0 + NAPA_REGION : job->lh;
-    for (int y = y0; y < y1; y += 8)
-        gather_image_row(det->level + (size_t)y * g->lw, g->img + (size_t)y * g->s * g->stride, g->lw, g->s, g->width, det->ssse3);
+    const int hint = g->s == 2 && g->lw <= g->width / 2 && gather_pf_sized((size_t)g->width * g->lh);
+    for (int y = y0; y < y1; y += 8) {
+        uint8_t *dst = det->level + (size_t)y * g->lw;
+        const uint8_t *src = g->img + (size_t)y * g->s * g->stride;
+        if (hint && y + 8 < y1) gather2_pf(dst, src, src + (size_t)16 * g->stride, g->lw, det->avx2);
+        else gather_image_row(dst, src, g->lw, g->s, g->width, det->ssse3, det->avx2);
+    }
     floor_row_regions(arg, row, worker);
     if (g->invert)
         for (int y = y0; y < y1; y += 8) invert_bytes(det->level + (size_t)y * g->lw, (size_t)g->lw);
@@ -227,39 +234,69 @@ static void floor_rake_job(void *arg, int ry, int worker) {
     if (det->pool != NULL) napa_mutex_unlock(&det->pool->lock);
 }
 
-static int minimum_frame_floor(const uint8_t *level, int lw, int lh, int minimum, double sigmas, int cap) {
+/* Pairs (2k, 2k + 1) of row with |difference| <= limit. */
+static int small_pairs(const uint8_t *row, int pairs, int limit) {
+    int n = 0, k = 0;
+#ifdef NAPA_SSE2
+    const __m128i even = _mm_set1_epi16(0x00ff), lim = _mm_set1_epi8((char)limit), zero = _mm_setzero_si128();
+    __m128i sum = zero;
+    while (k + 16 <= pairs) {
+        /* Byte lanes count down from 0 by the all-ones mask; 255 steps at most before widening. */
+        const int end = k + 16 * 255 < pairs ? k + 16 * 255 : pairs;
+        __m128i acc = zero;
+        for (; k + 16 <= end; k += 16) {
+            __m128i a = _mm_loadu_si128((const __m128i *)(row + 2 * k));
+            __m128i b = _mm_loadu_si128((const __m128i *)(row + 2 * k + 16));
+            __m128i e = _mm_packus_epi16(_mm_and_si128(a, even), _mm_and_si128(b, even));
+            __m128i o = _mm_packus_epi16(_mm_srli_epi16(a, 8), _mm_srli_epi16(b, 8));
+            __m128i d = _mm_or_si128(_mm_subs_epu8(e, o), _mm_subs_epu8(o, e));
+            acc = _mm_sub_epi8(acc, _mm_cmpeq_epi8(_mm_subs_epu8(d, lim), zero));
+        }
+        sum = _mm_add_epi64(sum, _mm_sad_epu8(acc, zero));
+    }
+    n = _mm_cvtsi128_si32(sum) + _mm_cvtsi128_si32(_mm_srli_si128(sum, 8));
+#elif defined(NAPA_NEON64)
+    const uint8x16_t lim = vdupq_n_u8((uint8_t)limit);
+    while (k + 16 <= pairs) {
+        /* Byte lanes count down from 0 by the all-ones mask; 255 steps at most before widening. */
+        const int end = k + 16 * 255 < pairs ? k + 16 * 255 : pairs;
+        uint8x16_t acc = vdupq_n_u8(0);
+        for (; k + 16 <= end; k += 16) {
+            uint8x16x2_t p = vld2q_u8(row + 2 * k);
+            acc = vsubq_u8(acc, vcleq_u8(vabdq_u8(p.val[0], p.val[1]), lim));
+        }
+        n += vaddlvq_u8(acc);
+    }
+#endif
+    for (; k < pairs; k++) {
+        const int diff = row[2 * k] - row[2 * k + 1];
+        n += (unsigned)(diff + limit) <= 2u * (unsigned)limit;
+    }
+    return n;
+}
+
+static int minimum_frame_floor(const uint8_t *level, size_t pitch, int lw, int lh, int minimum, double sigmas, int cap) {
     if (minimum >= cap) return 1;
     int limit = 0;
-    while (limit < 63 && (int)(sigmas * (limit + 1) / NOISE_MEDIAN_SIGMAS + 0.5) <= minimum) limit++;
-    const int pairs = lw / 2, rows = (lh + 7) / 8;
-    int need = (pairs * rows + 1) / 2;
-    for (int r = 0; r < rows; r++) {
-        const int y = r < (rows + 1) / 2 ? 16 * r : 16 * (r - (rows + 1) / 2) + 8;
-        const uint8_t *row = level + (size_t)y * lw;
-        int n = 0, k = 0;
-#ifdef NAPA_NEON64
-        uint32x4_t sum = vdupq_n_u32(0);
-        uint8x16_t lim = vdupq_n_u8((uint8_t)limit);
-        for (; k + 16 <= pairs; k += 16) {
-            uint8x16x2_t p = vld2q_u8(row + 2 * k);
-            uint8x16_t small = vshrq_n_u8(vcleq_u8(vabdq_u8(p.val[0], p.val[1]), lim), 7);
-            sum = vpadalq_u16(sum, vpaddlq_u8(small));
+    while (limit < 63 && floor_level(sigmas, limit + 1) <= minimum) limit++;
+    const int pairs = lw / 2, rows = (lh + 7) / 8, need = (pairs * rows + 1) / 2;
+    int small = 0, seen = 0;
+    /* Rows in bit-reversed eighths, so each eighth spans the frame. */
+    static const uint8_t eighth[8] = {0, 4, 2, 6, 1, 5, 3, 7};
+    for (int e = 0; e < 8; e++) {
+        for (int u = eighth[e]; u < rows; u += 8) {
+            small += small_pairs(level + (size_t)8 * u * pitch, pairs, limit), seen += pairs;
+            if (small >= need) return 1;
+            if (seen - small > pairs * rows - need) return 0;
         }
-        n = (int)vaddvq_u32(sum);
-#endif
-        for (; k < pairs; k++) {
-            const int diff = row[2 * k] - row[2 * k + 1];
-            n += (unsigned)(diff + limit) <= 2u * (unsigned)limit;
-        }
-        need -= n;
-        if (need <= 0) return 1;
-        if (2 * n < pairs) break;
+        /* Cost only: under 7/16 small in the first eighth leaves the decision to the histogram. */
+        if (e == 0 && 16 * small < 7 * seen) return 0;
     }
     return 0;
 }
 
-static int contrast_floors_raked(napa_detector *det, const uint8_t *L, int lw, int lh, int min_contrast, double sigmas,
-                                 int cap, const gather_job *rake) {
+static int contrast_floors_raked(napa_detector *det, const uint8_t *L, size_t pitch, int lw, int lh, int min_contrast,
+                                 double sigmas, int cap, const gather_job *rake) {
     int cols = (lw + NAPA_REGION - 1) / NAPA_REGION, rows = (lh + NAPA_REGION - 1) / NAPA_REGION;
     if ((size_t)cols * rows > det->floor_alloc) {
         uint8_t *p = (uint8_t *)grown(det->floors, &det->floor_alloc, (size_t)cols * rows, 1);
@@ -273,12 +310,13 @@ static int contrast_floors_raked(napa_detector *det, const uint8_t *L, int lw, i
     }
     det->floor_cols = cols, det->floor_rows = rows;
     det->limit_half_cap = 0;
-    if (!rake && minimum_frame_floor(L, lw, lh, min_contrast, sigmas, cap)) {
+    if (!rake && minimum_frame_floor(L, pitch, lw, lh, min_contrast, sigmas, cap)) {
         memset(det->floors, min_contrast, (size_t)cols * rows);
         det->floor_uniform = 1;
         return min_contrast;
     }
-    floor_job job = {det, L, lw, lh, cols, min_contrast, cap, sigmas, det->floor_hist, rake};
+    floor_job job = {det, L, pitch, lw, lh, cols, {0}, det->floor_hist, rake};
+    for (int m = 0; m < 64; m++) job.floor_of[m] = (uint8_t)floor_clamp(floor_level(sigmas, m), min_contrast, cap);
     if (rake) {
         const int chunks = (lh + RAKE_CHUNK - 1) / RAKE_CHUNK;
         if ((size_t)chunks > det->rake_done_capacity) {
@@ -318,7 +356,7 @@ static void invert_bytes(uint8_t *p, size_t n) {
 
 static int contrast_floors(napa_detector *det, const uint8_t *L, int lw, int lh, int min_contrast, double sigmas, int cap) {
     det->quiet_budget = QUIET_BASE_BUDGET;
-    return contrast_floors_raked(det, L, lw, lh, min_contrast, sigmas, cap, NULL);
+    return contrast_floors_raked(det, L, (size_t)lw, lw, lh, min_contrast, sigmas, cap, NULL);
 }
 
 static void remember_failure(napa_detector *det, const vec2 q[4], int s) {
