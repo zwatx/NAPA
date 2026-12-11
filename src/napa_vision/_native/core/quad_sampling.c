@@ -59,9 +59,55 @@ static inline int project_checked(const double H[9], double u, double v, vec2 *o
     return 1;
 }
 
+#ifdef NAPA_AVX2_DISPATCH
+NAPA_TARGET("avx2")
+static NAPA_NOINLINE int sample_points_avx2(const image_view *im, const double H[9], const double *u, const double *v,
+                                            int n, double *out, vec2 *rawcoords) {
+    const __m256d h0 = _mm256_set1_pd(H[0]), h1 = _mm256_set1_pd(H[1]), h2 = _mm256_set1_pd(H[2]), h3 = _mm256_set1_pd(H[3]);
+    const __m256d h4 = _mm256_set1_pd(H[4]), h5 = _mm256_set1_pd(H[5]), h6 = _mm256_set1_pd(H[6]), h7 = _mm256_set1_pd(H[7]);
+    const __m256d h8 = _mm256_set1_pd(H[8]), one = _mm256_set1_pd(1.0);
+    const int stride = im->stride, invert = im->invert;
+    enum { AVX2_BATCH_QUADS = 8 };
+    int i = 0;
+    while (n - i >= 4) {
+        avx2_bilinear_quad samples[AVX2_BATCH_QUADS];
+        int quads = (n - i) / 4;
+        if (quads > AVX2_BATCH_QUADS) quads = AVX2_BATCH_QUADS;
+        for (int j = 0; j < quads; j++) {
+            const int k = i + 4 * j;
+            const __m256d U = _mm256_loadu_pd(u + k), V = _mm256_loadu_pd(v + k);
+            const __m256d iz = _mm256_div_pd(one, _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(h6, U), _mm256_mul_pd(h7, V)), h8));
+            const __m256d x = _mm256_mul_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(h0, U), _mm256_mul_pd(h1, V)), h2), iz);
+            const __m256d y = _mm256_mul_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(h3, U), _mm256_mul_pd(h4, V)), h5), iz);
+            if (rawcoords) {
+                double rx[4], ry[4];
+                _mm256_storeu_pd(rx, x);
+                _mm256_storeu_pd(ry, y);
+                for (int m = 0; m < 4; m++) rawcoords[k + m].x = rx[m], rawcoords[k + m].y = ry[m];
+            }
+            samples[j] = prepare_bilinear_quad_avx2(im, x, y);
+        }
+        if (!invert) {
+            for (int j = 0; j < quads; j++)
+                _mm256_storeu_pd(out + i + 4 * j, read_bilinear_quad_avx2(stride, samples[j]));
+        } else {
+            const __m256d c255 = _mm256_set1_pd(255.0);
+            for (int j = 0; j < quads; j++)
+                _mm256_storeu_pd(out + i + 4 * j, _mm256_sub_pd(c255, read_bilinear_quad_avx2(stride, samples[j])));
+        }
+        i += 4 * quads;
+    }
+    NAPA_AVX2_LEAVE();
+    return i;
+}
+#endif
+
 static void sample_points_impl(const image_view *im, const double H[9], const double *u, const double *v, int n,
                                double *out, vec2 *rawcoords) {
     int i = 0;
+#ifdef NAPA_AVX2_DISPATCH
+    if (im->avx2 && n >= 4) i = sample_points_avx2(im, H, u, v, n, out, rawcoords);
+#endif
 #ifdef NAPA_SSE2
     const __m128d h0 = _mm_set1_pd(H[0]), h1 = _mm_set1_pd(H[1]), h2 = _mm_set1_pd(H[2]), h3 = _mm_set1_pd(H[3]);
     const __m128d h4 = _mm_set1_pd(H[4]), h5 = _mm_set1_pd(H[5]), h6 = _mm_set1_pd(H[6]), h7 = _mm_set1_pd(H[7]);

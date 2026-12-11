@@ -6,7 +6,7 @@ typedef struct image_view {
     const uint8_t *p;
     int w, h, stride, invert;
     const napa_lens *lens;
-    int ssse3, sse41; /* the detector's CPU features */
+    int ssse3, sse41, avx2; /* the detector's CPU features */
 } image_view;
 
 static inline double sample_bilinear(const image_view *im, double x, double y) {
@@ -77,6 +77,91 @@ static inline __m128d read_bilinear_pair_sse2(int stride, sse2_bilinear_pair pai
     __m128d a = _mm_add_pd(p0, _mm_mul_pd(d01, pair.fx)), b = _mm_add_pd(p2, _mm_mul_pd(d23, pair.fx));
     return _mm_add_pd(a, _mm_mul_pd(_mm_sub_pd(b, a), pair.fy));
 }
+#ifdef NAPA_AVX2_DISPATCH
+typedef struct {
+    const uint8_t *p[4];
+    __m256d fx, fy;
+} avx2_bilinear_quad;
+
+NAPA_TARGET("avx2")
+static NAPA_FORCE_INLINE avx2_bilinear_quad prepare_bilinear_quad_avx2(const image_view *im, __m256d x, __m256d y) {
+    const uint8_t *img = im->p;
+    const int stride = im->stride;
+    const __m256d zero = _mm256_setzero_pd(), xmax = _mm256_set1_pd(im->w - 1.001), ymax = _mm256_set1_pd(im->h - 1.001);
+    /* Operand order matters: VMAXPD returns its second operand on NaN. */
+    x = _mm256_min_pd(_mm256_max_pd(x, zero), xmax);
+    y = _mm256_min_pd(_mm256_max_pd(y, zero), ymax);
+    const __m128i xi = _mm256_cvttpd_epi32(x), yi = _mm256_cvttpd_epi32(y);
+    avx2_bilinear_quad q;
+#if defined(__x86_64__) || defined(_M_X64)
+    const uint64_t x01 = (uint64_t)_mm_cvtsi128_si64(xi), y01 = (uint64_t)_mm_cvtsi128_si64(yi);
+    const uint64_t x23 = (uint64_t)_mm_cvtsi128_si64(_mm_unpackhi_epi64(xi, xi));
+    const uint64_t y23 = (uint64_t)_mm_cvtsi128_si64(_mm_unpackhi_epi64(yi, yi));
+    q.p[0] = img + (size_t)(uint32_t)y01 * stride + (uint32_t)x01;
+    q.p[1] = img + (size_t)(uint32_t)(y01 >> 32) * stride + (uint32_t)(x01 >> 32);
+    q.p[2] = img + (size_t)(uint32_t)y23 * stride + (uint32_t)x23;
+    q.p[3] = img + (size_t)(uint32_t)(y23 >> 32) * stride + (uint32_t)(x23 >> 32);
+#else
+    uint32_t xv[4], yv[4];
+    _mm_storeu_si128((__m128i *)xv, xi);
+    _mm_storeu_si128((__m128i *)yv, yi);
+    for (int k = 0; k < 4; k++) q.p[k] = img + (size_t)yv[k] * stride + xv[k];
+#endif
+    q.fx = _mm256_sub_pd(x, _mm256_cvtepi32_pd(xi));
+    q.fy = _mm256_sub_pd(y, _mm256_cvtepi32_pd(yi));
+    return q;
+}
+
+NAPA_TARGET("avx2")
+static NAPA_FORCE_INLINE __m256d read_bilinear_quad_avx2(int stride, avx2_bilinear_quad q) {
+    uint16_t t0, t1, t2, t3, b0, b1, b2, b3;
+    memcpy(&t0, q.p[0], 2), memcpy(&t1, q.p[1], 2), memcpy(&t2, q.p[2], 2), memcpy(&t3, q.p[3], 2);
+    memcpy(&b0, q.p[0] + stride, 2), memcpy(&b1, q.p[1] + stride, 2);
+    memcpy(&b2, q.p[2] + stride, 2), memcpy(&b3, q.p[3] + stride, 2);
+#if defined(__x86_64__) || defined(_M_X64)
+    const __m128i top = _mm_unpacklo_epi64(
+        _mm_cvtsi64_si128((int64_t)((uint64_t)t0 | ((uint64_t)t1 << 32))),
+        _mm_cvtsi64_si128((int64_t)((uint64_t)t2 | ((uint64_t)t3 << 32))));
+    const __m128i bot = _mm_unpacklo_epi64(
+        _mm_cvtsi64_si128((int64_t)((uint64_t)b0 | ((uint64_t)b1 << 32))),
+        _mm_cvtsi64_si128((int64_t)((uint64_t)b2 | ((uint64_t)b3 << 32))));
+#else
+    const __m128i top = _mm_setr_epi32(t0, t1, t2, t3);
+    const __m128i bot = _mm_setr_epi32(b0, b1, b2, b3);
+#endif
+    const __m128i mask = _mm_set1_epi32(255);
+    const __m128i tlo = _mm_and_si128(top, mask), td = _mm_sub_epi32(_mm_srli_epi32(top, 8), tlo);
+    const __m128i blo = _mm_and_si128(bot, mask), bd = _mm_sub_epi32(_mm_srli_epi32(bot, 8), blo);
+    const __m256d a = _mm256_add_pd(_mm256_cvtepi32_pd(tlo), _mm256_mul_pd(_mm256_cvtepi32_pd(td), q.fx));
+    const __m256d b = _mm256_add_pd(_mm256_cvtepi32_pd(blo), _mm256_mul_pd(_mm256_cvtepi32_pd(bd), q.fx));
+    return _mm256_add_pd(a, _mm256_mul_pd(_mm256_sub_pd(b, a), q.fy));
+}
+
+NAPA_TARGET("avx2")
+static NAPA_NOINLINE int sample_at_avx2(const image_view *im, const double *x, const double *y, int n, double *out) {
+    const int stride = im->stride, invert = im->invert;
+    enum { AVX2_SAT_BATCH = 8 };
+    int i = 0;
+    while (n - i >= 4) {
+        avx2_bilinear_quad samples[AVX2_SAT_BATCH];
+        int quads = (n - i) / 4;
+        if (quads > AVX2_SAT_BATCH) quads = AVX2_SAT_BATCH;
+        for (int j = 0; j < quads; j++)
+            samples[j] = prepare_bilinear_quad_avx2(im, _mm256_loadu_pd(x + i + 4 * j), _mm256_loadu_pd(y + i + 4 * j));
+        if (!invert) {
+            for (int j = 0; j < quads; j++)
+                _mm256_storeu_pd(out + i + 4 * j, read_bilinear_quad_avx2(stride, samples[j]));
+        } else {
+            const __m256d c255 = _mm256_set1_pd(255.0);
+            for (int j = 0; j < quads; j++)
+                _mm256_storeu_pd(out + i + 4 * j, _mm256_sub_pd(c255, read_bilinear_quad_avx2(stride, samples[j])));
+        }
+        i += 4 * quads;
+    }
+    NAPA_AVX2_LEAVE();
+    return i;
+}
+#endif
 #elif defined(NAPA_NEON64)
 typedef struct {
     int64x2_t offset;
@@ -131,6 +216,9 @@ static inline float64x2_t sample_bilinear_pair(const image_view *im, float64x2_t
 
 static void sample_at(const image_view *im, const double *x, const double *y, int n, double *out) {
     int i = 0;
+#ifdef NAPA_AVX2_DISPATCH
+    if (im->avx2 && n >= 4) i = sample_at_avx2(im, x, y, n, out);
+#endif
 #ifdef NAPA_SSE2
     const int stride = im->stride, invert = im->invert;
     enum { SSE2_SAT_BATCH = 16 };
