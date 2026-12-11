@@ -248,6 +248,7 @@ def test_border_bias_binding_does_not_require_regrowth_symbol(monkeypatch) -> No
         ("napa_set_camera_gamma", {"camera_gamma": 2.2}, 1),
         ("napa_set_tag_shape", {"tag_shape": "tall"}, 1),
         ("napa_set_regrow_small_tags", {"regrow_small_tags": True}, 1),
+        ("napa_set_work_budget", {"work_budget": 128}, 1),
         ("napa_set_fine_search", {"fine_search": True}, 1),
     ],
 )

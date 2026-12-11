@@ -1577,11 +1577,6 @@ start:;
     return append_deferred_outputs(det, &outputs);
 }
 
-static inline int board_recovery(const napa_params *params, int auto_split) {
-    (void)auto_split;
-    return params->split_touching != 0;
-}
-
 static int lattice_recover(napa_detector *det, const image_view *view, const napa_params *params,
                            napa_detection *out, int n, int max_out, int soft, int generalized);
 
@@ -1633,7 +1628,7 @@ int napa_detect(napa_detector *det, const uint8_t *img, int width, int height, i
         det->split_from_necks = 0;
     }
     fits->mode = FIRST_FIT_OFF;
-    const int generalized_lattice = board_recovery(params, auto_split);
+    const int generalized_lattice = params->split_touching != 0;
     if (n >= 3 && n < max_out && eight_cell(&det->fam) && !det->tag_shape &&
         !det->has_camera_gamma && (compact_search(params) || generalized_lattice)) {
         const image_view view = {img, width, height, stride, det->fam.f->reversed, det->lens.model ? &det->lens : NULL,

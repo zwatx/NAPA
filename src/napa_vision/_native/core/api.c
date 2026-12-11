@@ -240,7 +240,7 @@ static int unit_coords(const double H[9], vec2 p, double *u, double *v) {
 }
 
 static inline unsigned lattice_cell_hash(int gx, int gy) {
-    /* Odd multipliers ensure all 9 cells in any 3x3 neighbourhood map to distinct buckets mod 512. */
+    /* 19*dx + 3*dy stays non-zero and distinct mod 512 for every offset with |dx|, |dy| <= 2. */
     return ((unsigned)gx * 19u + (unsigned)gy * 3u) & LATTICE_GRID_MASK;
 }
 
@@ -375,9 +375,8 @@ static int lattice_occupied(const lattice_site *sites, int n, const lattice_grid
     return 0;
 }
 
-/* Cheap quiet-zone screen for a predicted board site: check white-minus-black
-   contrast across the 4 sides directly through the neighbour's homography H,
-   skipping empty background sites outside a board before fit_initial_sides. */
+/* Cheap quiet-zone screen for a predicted board site: check white-minus-black contrast across the 4 sides directly
+ * through the neighbour's homography H, skipping empty background sites outside a board before fit_initial_sides. */
 static int lattice_site_quiet_pass(const image_view *view, const double H[9], double du, double dv, int min_contrast) {
     static const double bu[16] = {.25, .25, .75, .75, 1.08, .92, 1.08, .92,
                                   .25, .25, .75, .75, -.08, .08, -.08, .08};
@@ -522,7 +521,7 @@ static int lattice_recover(napa_detector *det, const image_view *view, const nap
                 if (!(site.x >= 0 && site.y >= 0 && site.x <= view->w - 1 && site.y <= view->h - 1) ||
                     lattice_occupied(sites, nsites, use_grid ? &sgrid : NULL,
                                      tried, ntried, use_grid ? &tgrid : NULL, site, side) ||
-                    ntried == 4 * max_out) continue;
+                    (size_t)ntried == (size_t)4 * (size_t)max_out) continue;
                 if (use_grid) lattice_grid_add(&tgrid, ntried, site);
                 tried[ntried++] = site;
                 if (side >= 20.0 && !lattice_site_quiet_pass(view, H, du, dv, params->min_contrast)) continue;
@@ -554,12 +553,14 @@ static int lattice_recover(napa_detector *det, const image_view *view, const nap
         } else {
             for (int i = 0; i < nwork; i++) lattice_eval_job(&job, i, 0);
         }
-        for (int i = 0; i < nwork && n < max_out; i++) {
+        for (int i = 0; i < nwork; i++) {
             if (work[i].status < 0) {
                 if (work != stack_work) free(work);
                 free(sites), free(tried), free(snext), free(tnext);
                 return -2;
             }
+        }
+        for (int i = 0; i < nwork && n < max_out; i++) {
             if (work[i].status == 0) continue;
             if (recovery_duplicate(out, n, &work[i].result.d)) continue;
             /* A shadow pass after this one tests coverage against every output's saved centre; a soft read

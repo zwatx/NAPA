@@ -117,8 +117,7 @@ static int detect(napa_detector *det, const uint8_t *img, int w, int h, int stri
 }
 
 /* Reads correct at most max_hamming bits, capped by the family. */
-static int hamming_limit(const napa_family_layout *L, const char *name, int max_hamming) {
-    (void)name;
+static int hamming_limit(const napa_family_layout *L, int max_hamming) {
     return max_hamming < L->max_hamming ? max_hamming : L->max_hamming;
 }
 
@@ -210,7 +209,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
     configure(det, name, data, size, w, h, shape, threads);
     configure(reference, name, data, size, w, h, shape, 1);
     napa_detection out[MAX_OUT], expected[MAX_OUT];
-    const int limit = hamming_limit(&L, name, p.max_hamming);
+    const int limit = hamming_limit(&L, p.max_hamming);
     for (int round = 0; round < 3; round++) {
         int n = detect(det, img, w, h, stride, &p, out, max_out, mode, data, size);
         int nr = detect(reference, img, w, h, stride, &p, expected, max_out, mode, data, size);

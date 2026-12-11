@@ -22,6 +22,7 @@
 #ifdef _MSC_VER
 /* C4752 suggests /arch:AVX for AVX intrinsics; they run only behind the CPUID check. */
 #pragma warning(disable : 4752)
+#pragma fp_contract(off)
 #endif
 #endif
 

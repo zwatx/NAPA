@@ -69,6 +69,10 @@ A few shapes need repairs. Each is kept only if the tag still decodes to the sam
 - **Blur and tone curves**: blur on gamma-encoded cameras reads tags a few percent small. NAPA measures blur and tone
   per tag after decoding and shifts sides back. [`camera_gamma`](detection.md#camera-gamma) goes further with a value
   you supply.
+- **Board-lattice recovery**: when at least three decoded tags form a regular grid pitch (and `split_touching` is not
+  `False`, or at compact `min_tag_px < 16`), NAPA predicts missing neighbouring grid sites along each tag's axes,
+  screens their quiet zones, fits and reads them (in parallel when `threads > 1`), and keeps in-frame reads that match
+  the predicted size and position.
 
 Duplicates across grids are removed by centre distance, then by outline containment. Two real copies of the same ID
 both survive.

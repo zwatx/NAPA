@@ -709,9 +709,9 @@ def test_board_lattice_recovers_default_sized_board_and_rejects_decoys() -> None
     no_split = {h.tag_id for h in NapaDetector(min_tag_px=22, split_touching=False).detect(frame)}
     auto_hits = NapaDetector(min_tag_px=22).detect(frame)
     forced_hits = NapaDetector(min_tag_px=22, split_touching=True).detect(frame)
+    assert {212, 217} - no_split == {212, 217}
     for hits in (auto_hits, forced_hits):
         ids = {h.tag_id for h in hits}
-        assert {212, 217} - no_split == {212, 217}
         assert {212, 217} <= ids
         assert ids <= set(anchors)
         for hit in hits:
@@ -741,6 +741,8 @@ def test_board_lattice_skips_edge_clipped_default_sized_tag() -> None:
         np.uint8
     )
     hits = NapaDetector(min_tag_px=22, split_touching=True).detect(frame)
+    # The three unclipped rows (12 tags, IDs 254..265) must still be found so the frame-bound check isn't vacuous.
+    assert set(range(254, 266)) <= {h.tag_id for h in hits}
     h, w = frame.shape
     for hit in hits:
         assert np.all(hit.corners[:, 0] >= 0) and np.all(hit.corners[:, 0] <= w - 1)
