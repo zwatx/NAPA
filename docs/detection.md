@@ -223,6 +223,13 @@ Fitting and decode checks do not change, and added tags must match a code exactl
 Evidence is mostly synthetic (64% → 78% of boxes found on rendered backlit frames). On real footage the gain at
 default size was small: a handful of tags across ~1,800 FRC and robot frames, ~3% more sightings in window-lit rooms.
 
+Real scenes where it pays: a tag's grey margin against a busy background can join the background at every search
+level, so the ordinary pass never sees the tag. Most of the tags missed in the benchmark's Drive splits die this way,
+and there the default finds 75.0% / 74.5% of the labelled tags (test / valid). `recover_shadows=True` raises that to 88.0% / 85.9%,
+`shadow_min_tag_px=32` to 85.5% / 83.9%, and `shadow_min_tag_px=64` to 81.2% / 79.8%. On ordinary footage the pass
+at 32 takes about 1.6x the default's time against about 1.9x with no floor (paired runs on one Mac), so 32 keeps
+most of the gain for about two thirds of the extra time. Start at 64 and go down to 32 if tags are still missed.
+
 ### Soft decoding
 
 `soft_decode=True` reads tags as whole pictures when blur leaves too few pixels per cell to call bits one by one. It
