@@ -51,8 +51,64 @@ static int frame_dim(const uint8_t *img, int w, int h, int stride) {
     return 1;
 }
 
+/* The fine search notes the blobs of an ordinary pass's stride-2 base level, on a frame searched whole. Like shadow
+   recovery it leaves out the families whose codes random patterns match too easily. */
+static int fine_collects(const napa_detector *det, const pass_config *config, int s) {
+    return det->fine.on && !det->fine.pass && det->fam.piece_hamming >= 0 && !config->shadow && !config->shaped &&
+        config->base == 2 && s == 2 && config->pw == config->view.w && config->ph == config->view.h;
+}
+
+typedef struct {
+    napa_detector *det;
+    const pass_config *config;
+    int lw;
+} fine_copy_job;
+
+/* Window k with its apron into the atlas; frame edges repeat outward. */
+static void fine_copy(void *arg, int k, int worker) {
+    (void)worker;
+    const fine_copy_job *j = (const fine_copy_job *)arg;
+    const pass_config *config = j->config;
+    const fine_slot *s = &j->det->fine.placed[k];
+    const int pw = config->pw, ph = config->ph;
+    const int x0 = (s->tx0 - 1) * TILE, y0 = (s->ty0 - 1) * TILE;
+    const int w = (s->tx1 - s->tx0 + 3) * TILE, h = (s->ty1 - s->ty0 + 3) * TILE;
+    const int left = x0 < 0 ? -x0 : 0, right = x0 + w > pw ? x0 + w - pw : 0;
+    for (int r = 0; r < h; r++) {
+        const int y = y0 + r < 0 ? 0 : y0 + r >= ph ? ph - 1 : y0 + r;
+        const uint8_t *src = config->pimg + (size_t)y * config->pstride;
+        uint8_t *dst = j->det->level + (size_t)(s->ay * TILE + r) * j->lw + s->ax * TILE;
+        if (left) memset(dst, src[0], (size_t)left);
+        memcpy(dst + left, src + x0 + left, (size_t)(w - left - right));
+        if (right) memset(dst + w - right, src[pw - 1], (size_t)right);
+        if (config->view.invert) invert_bytes(dst, (size_t)w);
+    }
+}
+
+/* The fine search's one level: the windows copied into the atlas and labelled at stride 1. Without a noise estimate
+   of its own it keeps the finest level's contrast minimum alone. */
+static int fine_level(napa_detector *det, const pass_config *config, candidate_level *level) {
+    const fine_search *f = &det->fine;
+    const int lw = level->lw, lh = level->lh;
+    const size_t pixels = (size_t)lw * lh;
+    if (ensure_buffers(det, pixels, (size_t)f->aw * f->ah, (size_t)lw, pixels / 2 + (size_t)lh + 1) != 0) return -2;
+    fine_copy_job job = {det, config, lw};
+    pool_run(pool_for(det, pixels), fine_copy, &job, (int)f->slot_n);
+    const int finest = config->params->min_contrast * NAPA_FINEST_CONTRAST_NUM / NAPA_FINEST_CONTRAST_DEN;
+    det->floors[0] = (uint8_t)config->params->min_contrast;
+    det->floor_cols = det->floor_rows = det->floor_uniform = 1;
+    det->level_contrast_min = (uint8_t)(finest > 255 ? 255 : finest);
+    det->rescue_floor = 0, det->rescue_delta = 4, det->level_half = 0, det->contour_width = 0;
+    det->level_view = NULL, det->level_extrema_in = NULL, det->level_extrema_out = NULL, det->boxed_source = NULL;
+    det->rake_deferred = 0;
+    level->boxed_outlines = 0;
+    level->nruns = threshold_fine(det, lw, lh);
+    return level->nruns < 0 ? -2 : 0;
+}
+
 static int sample_threshold_level(napa_detector *det, const pass_config *config, const pass_outputs *outputs,
                                   level_sampling *sampling, candidate_level *level, uint8_t *coarse) {
+    if (det->fine.pass) return fine_level(det, config, level);
     const image_view view = config->view;
     const napa_params *params = config->params;
     const uint8_t *pimg = config->pimg;
@@ -270,9 +326,11 @@ static memo_job memo_job_for(napa_detector *det, const pass_config *config, cons
 }
 
 /* The failure allowance for the level's whole candidates, or 0. The score is tag36h11's, from the ordinary pass in
- * square sampling; in a split pass a whole's fate decides its pieces', so those verify everything. */
+ * square sampling; in a split pass a whole's fate decides its pieces', so those verify everything. The fine search's
+ * atlas holds blobs the ordinary pass already failed, bounded by its own area limit. */
 static int level_budget(const napa_detector *det, const pass_config *config, const candidate_level *level) {
-    return det->fam.is_tag36h11 && !config->shadow && !config->split && !config->shaped && !level->redo ?
+    return det->fam.is_tag36h11 && !config->shadow && !config->split && !config->shaped && !level->redo &&
+        !det->fine.pass ?
         det->work_budget : 0;
 }
 
@@ -518,8 +576,11 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     int min_size = base > 1 && s == base ? (5 * W + 4) / 8 : lo;
     int max_size = level->last ? 1 << 30 : hi;
     level->ncand = 0;
-    level->covered_prefix = !split ? kept_found(outputs) : 0;
+    /* Atlas blobs are tested against every earlier output once they are in frame coordinates. */
+    level->covered_prefix = !split && !det->fine.pass ? kept_found(outputs) : 0;
     const int check_solid = paired && nroots > level->lw && det->fam.fill_limit < 1.0;
+    const int fine = fine_collects(det, config, s);
+    if (fine && fine_begin(det, config->view.w, config->view.h) != 0) return -2;
     for (int i = 0; i < nroots; i++) {
         int first_run = listed ? det->slot[i] : 0;
         det->slot[i] = -1;
@@ -531,10 +592,16 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
                       small >= W - 2 && big >= 2 * small;
         int outside_band = slender ? (big > max_size && small > hi) || big > 16 * small
                                    : !ordinary_box_in_band(small, big, min_size, max_size);
-        if (outside_band) continue;
+        if (outside_band) {
+            /* A sample too small for this grid's band: a tag of eight to ten pixels can be here. */
+            if (fine && small >= NAPA_FINE_MIN_SAMPLES && small < min_size && 2 * big <= NAPA_FINE_MAX_PX && big <= 8 * small)
+                fine_note(det, config->view.w, config->view.h, t_minx, t_maxx, t_miny, t_maxy);
+            continue;
+        }
         if (check_solid && solid_word_box(det->level_bits, bit_row_words(level->lw),
                                           t_minx, t_miny, bw, bh)) continue;
-        if ((shadow || !split) && box_covered(det, config, outputs, s, t_minx, t_maxx, t_miny, t_maxy)) continue;
+        if ((shadow || !split) && !det->fine.pass &&
+            box_covered(det, config, outputs, s, t_minx, t_maxx, t_miny, t_maxy)) continue;
         if ((size_t)level->ncand >= det->cand_capacity) {
             size_t cap = det->cand_capacity ? 2 * det->cand_capacity : 256;
             component *c = (component *)grown(det->cands, &det->cand_capacity, cap, sizeof(component));
@@ -548,6 +615,11 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         c->work.rows.aspect = 0;
         if (compact_search(config->params) && eight_cell(&det->fam) && !shadow && big >= NAPA_SLENDER_ASPECT * small) {
             int interior = t_minx > 0 && t_miny > 0 && t_maxx < level->lw - 1 && t_maxy < level->lh - 1;
+            if (det->fine.pass) {
+                int dx, dy;
+                fine_shift(&det->fine, t_minx, t_miny, &dx, &dy);
+                interior = t_minx + dx > 0 && t_miny + dy > 0 && t_maxx + dx < config->pw - 1 && t_maxy + dy < config->ph - 1;
+            }
             if (!interior || big > 8 * small) {
                 int slope = interior ? big / small : NAPA_SLENDER_ASPECT;
                 c->work.rows.aspect = bh > bw ? slope : -slope;
@@ -630,6 +702,14 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
             if (det->pieces[k].work.rows.y >= 0) comp_flush_row(&det->pieces[k]);
     }
     if (!paired) for (int ci = 0; ci < level->ncand; ci++) comp_flush_row(&det->cands[ci]);
+    /* Atlas to frame coordinates; deferred extrema move when the workers find them. */
+    if (det->fine.pass) for (int ci = 0; ci < level->ncand; ci++) {
+        component *c = &det->cands[ci];
+        int dx, dy;
+        if (level->extremes_deferred) fine_run_shift(&det->fine, &R[c->work.rows.x0], &dx, &dy);
+        else fine_shift(&det->fine, c->minx, c->miny, &dx, &dy), fine_to_frame(c, dx, dy, 0, config->pw, config->ph);
+        fine_to_frame(c, dx, dy, 1, config->pw, config->ph);
+    }
     level->contours_deferred = det->contour_width && level->extremes_deferred && !config->view.lens;
     if (det->contour_width && !level->contours_deferred) {
         contour_job job = { det, &config->view, level->ncand, config->params->min_contrast,
@@ -1363,9 +1443,10 @@ static int detect_pass(napa_detector *det, const uint8_t *img, int width, int he
     outputs.necks = split && det->split_from_necks;
     outputs.touching = outputs.necks;
     det->failed_n = 0;
-    det->regrow_left = det->regrow_small_tags ? NAPA_REGROW_BUDGET : 0;
+    /* Regrowth needs a coarse base level; the fine search's would only keep its candidates off the workers. */
+    det->regrow_left = det->regrow_small_tags && !det->fine.pass ? NAPA_REGROW_BUDGET : 0;
     det->regrow_screens = det->regrow_left;
-    const int lo = (7 * W + 4) / 8, hi = NAPA_HI * W / 8;
+    const int lo = (7 * W + 4) / 8, hi = (det->fine.pass ? NAPA_FINE_BAND_PX : NAPA_HI) * W / 8;
 
     const pass_config config = {view, params, pimg, pw, ph, pstride, base, lo, hi,
                                 split, watch, shadow, shaped, sx, sy, offx, offy, smax,
@@ -1375,7 +1456,7 @@ static int detect_pass(napa_detector *det, const uint8_t *img, int width, int he
     if (det->cands_swapped) cand_set_swap(det);
     det->dmemo_ready = 0;
     if (view.lens) reset_lens_replays(det, 1);
-    const int overlap = det->pool != NULL && !split && !shadow;
+    const int overlap = det->pool != NULL && !split && !shadow && !det->fine.pass;
 start:;
     outputs.fate_off = 0;
     level_sampling sampling = {NULL, 0, 0, base, params->min_contrast, 0};
@@ -1387,6 +1468,7 @@ start:;
             level = ahead, sampled_ahead = 0;
         } else {
             level_at(&level, s, pw, ph, W, outputs.redone);
+            if (det->fine.pass) level.lw = det->fine.aw * TILE, level.lh = det->fine.ah * TILE, level.last = 0;
             if (sample_threshold_level(det, &config, &outputs, &sampling, &level, NULL) != 0) return -2;
         }
         int memo_ready = 0;
@@ -1400,6 +1482,17 @@ start:;
         if (overlap && !level.last) level_at(&ahead, s * 2, pw, ph, W, outputs.redone);
         if (process_level_candidates(det, &config, &outputs, &level,
                                      overlap && !level.last ? &next : NULL, memo_ready) != 0) return -2;
+        /* The blobs the base level proposed and could not read: those whose fit or decode failed, and those set
+           aside as undersized (one that reads at the last level is dropped later by its place in the outputs).
+           Other early rejections, too full or too long, led to 0.5% of the tags found from 8% of the blobs. */
+        if (fine_collects(det, &config, s)) for (int ci = 0; ci < level.ncand; ci++) {
+            const component *c = &det->cands[ci];
+            const int fate = c->work.candidate.fate, bw = c->maxx - c->minx + 1, bh = c->maxy - c->miny + 1;
+            if (((fate == CANDIDATE_ROUGH_REJECTED && (bw < lo || bh < lo)) || fate == CANDIDATE_FIT_FAILED ||
+                 fate == CANDIDATE_DECODE_FAILED || fate == CANDIDATE_REFINE_FIT_FAILED ||
+                 fate == CANDIDATE_REFINE_DECODE_FAILED) && 2 * (bw > bh ? bw : bh) <= NAPA_FINE_MAX_PX)
+                fine_note(det, width, height, c->minx, c->maxx, c->miny, c->maxy);
+        }
         if (next.done) {
             if (next.status != 0) return -2;
             sampled_ahead = 1, assembled_ahead = next.assembled, memo_ahead = next.memo_ready;
@@ -1414,7 +1507,7 @@ start:;
         /* A touching tag makes napa_detect repeat the frame with splitting, replacing these outputs. Recovery fits,
          * soft candidates and the lens memo outlive the pass, so those modes finish it. */
         if (watch && outputs.touching && !det->recovery_capture && !det->soft_capturing && !view.lens) break;
-        if (level.last) break;
+        if (level.last || det->fine.pass) break;
     }
     det->touching_seen = watch && outputs.touching;
     return append_deferred_outputs(det, &outputs);
@@ -1423,8 +1516,29 @@ start:;
 static int lattice_recover(napa_detector *det, const image_view *view, const napa_params *params,
                            napa_detection *out, int n, int max_out, int soft);
 
+/* The fine search's second look: one stride-1 level over the atlas of noted blobs, appended to the outputs. */
+static int fine_search_pass(napa_detector *det, const uint8_t *img, int width, int height, int stride,
+                            const napa_params *params, napa_detection *out, int max_out, int found, int centred) {
+    if (!det->fine.notes || found < 0 || found >= max_out) return found;
+    det->fine.notes = 0;
+    /* Reads appended after the passes (soft decoding, small-tag recovery) have no centre on record yet. */
+    for (int k = centred; k < found; k++)
+        if (!save_center(&det->out_centers, &det->out_center_capacity, k, &out[k])) return -2;
+    if (fine_layout(det, out, found) != 0) return -2;
+    if (!det->fine.slot_n) return found;
+    napa_params fine = *params;
+    fine.min_tag_px = NAPA_FINE_TAG_PX, fine.split_touching = 0;
+    const int touching = det->touching_seen, wanted = det->extrema_wanted;
+    /* The atlas's tile extrema are not the frame's: keep them out of the shadow pass's cache. */
+    det->fine.pass = 1, det->extrema_wanted = 0;
+    found = detect_pass(det, img, width, height, stride, &fine, out, max_out, found, 0);
+    det->fine.pass = 0, det->touching_seen = touching, det->extrema_wanted = wanted;
+    return found;
+}
+
 int napa_detect(napa_detector *det, const uint8_t *img, int width, int height, int stride,
                 const napa_params *params, napa_detection *out, int max_out) {
+    det->fine.notes = 0;
     first_fit_memo *fits = &det->first_fits;
     fits->mode = fits->split_before && params->split_touching == 2 && det->fam.piece_hamming >= 0 ?
         FIRST_FIT_RECORD : FIRST_FIT_OFF;
@@ -1460,7 +1574,7 @@ int napa_detect(napa_detector *det, const uint8_t *img, int width, int height, i
         det->soft_capturing = soft;
     }
     if (det->recovery_capture && n >= 0) det->recovery_support_count = n;
-    return n;
+    return det->fine.defer ? n : fine_search_pass(det, img, width, height, stride, params, out, max_out, n, n);
 }
 
 int napa_detect_shadows_configured(napa_detector *det, const uint8_t *img, int width, int height, int stride,
@@ -1472,15 +1586,19 @@ int napa_detect_shadows_configured(napa_detector *det, const uint8_t *img, int w
     for (size_t i = 0; i < sizeof det->saved / sizeof det->saved[0]; i++) det->saved[i].valid = 0;
     det->extrema_ready = 0;
     det->extrema_wanted = det->fam.piece_hamming >= 0;
+    const int defer = det->fine.defer;
+    det->fine.defer = 1;
     int n = napa_detect(det, img, width, height, stride, params, out, max_out);
     det->extrema_ready = det->extrema_wanted && !det->tag_shape, det->extrema_wanted = 0;
-    if (n < 0 || n == max_out || width < 16 || height < 16) return n;
-    if (det->fam.piece_hamming < 0) return n;
-    napa_params recovery = *params;
-    if (shadow_min_tag_px) recovery.min_tag_px = shadow_min_tag_px;
-    recovery.max_hamming = 0;
-    recovery.split_touching = 0;
-    return detect_pass(det, img, width, height, stride, &recovery, out, max_out, n, 1);
+    if (n >= 0 && n < max_out && width >= 16 && height >= 16 && det->fam.piece_hamming >= 0) {
+        napa_params recovery = *params;
+        if (shadow_min_tag_px) recovery.min_tag_px = shadow_min_tag_px;
+        recovery.max_hamming = 0;
+        recovery.split_touching = 0;
+        n = detect_pass(det, img, width, height, stride, &recovery, out, max_out, n, 1);
+    }
+    det->fine.defer = defer;
+    return defer ? n : fine_search_pass(det, img, width, height, stride, params, out, max_out, n, n);
 }
 
 int napa_detect_shadows(napa_detector *det, const uint8_t *img, int width, int height, int stride,

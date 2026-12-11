@@ -322,7 +322,7 @@ static NAPA_FORCE_INLINE void fill_floor_row(const label_context *ctx, uint8_t *
 
 static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, const label_contacts *contacts,
                                                   int lw, int lh, int factor, const int split, int shadow, const int hw,
-                                                  int ty0, int ty1, int base) {
+                                                  int ty0, int ty1, int base, const int masked) {
     const uint8_t *L = ctx->level;
     const size_t pitch = level_pitch(ctx, lw);
     napa_run *R = ctx->runs;
@@ -445,6 +445,11 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                                          calm_valid);
             if (fl_dirty) any = 1;
         }
+        if (masked && any) {
+            const uint8_t *keep = ctx->tile_mask + (size_t)ty * tw;
+            any = 0;
+            for (int tx = 0; tx < tw; tx++) any |= tt[tx] &= keep[tx];
+        }
 
         int y0 = ty * TILE;
         int y1 = y0 + TILE < lh ? y0 + TILE : lh;
@@ -545,14 +550,14 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
 }
 static int threshold_index_generic(const label_context *ctx, const label_contacts *contacts,
                                    int lw, int lh, int factor, int split, int shadow, int ty0, int ty1, int base) {
-    if (!split && !shadow) return threshold_index_impl(ctx, contacts, lw, lh, factor, 0, 0, 0, ty0, ty1, base);
-    return threshold_index_impl(ctx, contacts, lw, lh, factor, split, shadow, 0, ty0, ty1, base);
+    if (!split && !shadow) return threshold_index_impl(ctx, contacts, lw, lh, factor, 0, 0, 0, ty0, ty1, base, 0);
+    return threshold_index_impl(ctx, contacts, lw, lh, factor, split, shadow, 0, ty0, ty1, base, 0);
 }
 #ifdef NAPA_SSSE3_DISPATCH
 NAPA_TARGET("popcnt") static NAPA_NOINLINE int threshold_index_popcnt(const label_context *ctx, const label_contacts *contacts,
                                    int lw, int lh, int factor, int split, int shadow, int ty0, int ty1, int base) {
-    if (!split && !shadow) return threshold_index_impl(ctx, contacts, lw, lh, factor, 0, 0, 1, ty0, ty1, base);
-    return threshold_index_impl(ctx, contacts, lw, lh, factor, split, shadow, 1, ty0, ty1, base);
+    if (!split && !shadow) return threshold_index_impl(ctx, contacts, lw, lh, factor, 0, 0, 1, ty0, ty1, base, 0);
+    return threshold_index_impl(ctx, contacts, lw, lh, factor, split, shadow, 1, ty0, ty1, base, 0);
 }
 #endif
 static int threshold_context(const label_context *ctx, const label_contacts *contacts,
@@ -561,4 +566,22 @@ static int threshold_context(const label_context *ctx, const label_contacts *con
     if (ctx->popcnt) return threshold_index_popcnt(ctx, contacts, lw, lh, factor, split, shadow, ty0, ty1, base);
 #endif
     return threshold_index_generic(ctx, contacts, lw, lh, factor, split, shadow, ty0, ty1, base);
+}
+
+/* A whole ordinary level whose tiles keep a threshold only where ctx->tile_mask marks them: its own copy of the
+   kernel, so the unmasked one carries no test for it. */
+static int threshold_masked_generic(const label_context *ctx, int lw, int lh, int ty0, int ty1, int base) {
+    return threshold_index_impl(ctx, NULL, lw, lh, 1, 0, 0, 0, ty0, ty1, base, 1);
+}
+#ifdef NAPA_SSSE3_DISPATCH
+NAPA_TARGET("popcnt") static NAPA_NOINLINE int threshold_masked_popcnt(const label_context *ctx, int lw, int lh,
+                                                                     int ty0, int ty1, int base) {
+    return threshold_index_impl(ctx, NULL, lw, lh, 1, 0, 0, 1, ty0, ty1, base, 1);
+}
+#endif
+static int threshold_masked(const label_context *ctx, int lw, int lh, int ty0, int ty1, int base) {
+#ifdef NAPA_SSSE3_DISPATCH
+    if (ctx->popcnt) return threshold_masked_popcnt(ctx, lw, lh, ty0, ty1, base);
+#endif
+    return threshold_masked_generic(ctx, lw, lh, ty0, ty1, base);
 }

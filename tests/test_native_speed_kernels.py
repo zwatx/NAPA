@@ -45,6 +45,9 @@ EXPECTED_OUTPUT: dict[str, tuple[str, ...]] = {
     "native_lens_estimate.c": ("shared lens estimate known-geometry cases passed",),
     "native_thin_border.c": ("thinnest border matches 6 closed-form shapes",),
     "native_portable_math.c": ("74 pinned portable math values, sweeps, tables and soft lead order passed",),
+    "native_fine_search.c": (
+        "240 fine-search atlases: 185 laid out (1092 windows, 56867 tiles match the whole frame), 50 over budget",
+    ),
 }
 
 
@@ -103,6 +106,7 @@ def _shape_growth_input(tmp_path: Path, small: bool = False) -> Path:
         "native_lens_estimate.c",
         "native_thin_border.c",
         "native_portable_math.c",
+        "native_fine_search.c",
     ],
 )
 def test_native_speed_kernels(tmp_path: Path, scalar: bool, source_name: str) -> None:

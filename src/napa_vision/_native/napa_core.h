@@ -110,6 +110,8 @@ NAPA_API int napa_set_regrow_small_tags(napa_detector *det, int on);
 NAPA_API int napa_set_work_budget(napa_detector *det, int failures);
 /* Candidates skipped by work_budget on the last call, or -1 for NULL det. */
 NAPA_API int napa_work_budget_cut(const napa_detector *det);
+/* 1: full-resolution second look around unreadable 8-64 px blobs on stride-2 searches (appends only). 0 (default) off. */
+NAPA_API int napa_set_fine_search(napa_detector *det, int on);
 
 /* colour!=0: BGR(3)/BGRA(4) to gray; else byte 0 of pixel_bytes (1..4). det may be NULL. Returns 0 or -1. */
 NAPA_API int napa_gray_from_pixels(napa_detector *det, const uint8_t *src, int width, int height, int stride,

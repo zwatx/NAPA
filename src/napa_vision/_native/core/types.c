@@ -52,6 +52,34 @@ typedef struct {
 
 typedef struct fine_whole fine_whole;
 
+/* Fine search. A window of frame tiles given a second look, and the atlas tile of its apron's corner. */
+typedef struct {
+    uint16_t tx0, tx1, ty0, ty1, ax, ay;
+} fine_slot;
+
+/* A run of marked frame tiles; link is its union-find parent, then the window it landed in. */
+typedef struct {
+    uint16_t x0, x1, y;
+    int32_t link;
+} fine_run;
+
+typedef struct {
+    int on, pass, defer; /* defer: an outer call runs the second look after its own passes */
+    size_t notes;
+    uint8_t *tiles;  /* per frame tile: 0xff marked */
+    uint64_t *rows;  /* per tile row: which 64ths of the row hold a mark */
+    size_t tile_capacity, row_capacity;
+    int tw, th;
+    fine_run *runs;
+    size_t run_capacity;
+    fine_slot *slots, *placed;
+    size_t slot_n, slot_capacity;
+    uint8_t *mask;   /* per atlas tile: 0xff marked */
+    uint16_t *owner; /* per atlas tile: its window */
+    size_t atlas_capacity;
+    int aw, ah;
+} fine_search;
+
 typedef struct {
     float xy[8];
     int s;
@@ -173,6 +201,7 @@ typedef struct {
     const label_scratch *scratch;
     uint64_t *level_bits;
     int popcnt, avx2;
+    const uint8_t *tile_mask; /* for threshold_masked: 0xff keeps a tile's threshold, 0 clears it */
 } label_context;
 
 typedef struct {
@@ -253,6 +282,7 @@ struct napa_detector {
     int fast_lens_guide;
     int regrow_small_tags;
     int work_budget, budget_cut;
+    fine_search fine;
     uint8_t *shrunk;
     size_t shrunk_capacity;
     int has_camera_gamma;

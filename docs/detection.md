@@ -43,6 +43,7 @@ On a Raspberry Pi 5, one core, that takes 1.44 ms per 1280x960 frame at the medi
 | You want | Use |
 | --- | --- |
 | Most cameras | `NapaDetector()` |
+| More small and distant tags for about a fifth more time | `NapaDetector(fine_search=True)` |
 | The speed of NAPA 0.5.1 | `NapaDetector(min_tag_px=32, recover_shadows=False)` |
 | Tags in shade or against a bright window | `NapaDetector(recover_shadows=True, shadow_min_tag_px=64)` |
 | Calibration boards, tags touching other tags | `NapaDetector(min_tag_px=16, split_touching=True, max_detections=256)` |
@@ -97,6 +98,7 @@ for poses.
 | `tag_shape` | `None` | `"tall"`/`"wide"`: halve sampled rows/columns for turned tags. Needs `min_tag_px` ≤ 31. |
 | `fast_lens_guide` | `False` | Crop large, sparse frames to a contrast-guided search rectangle. Can miss tags. See [Fast lens guide](#fast-lens-guide). |
 | `regrow_small_tags` | `False` | Regrow small fragmented candidates at full resolution and try them again. Bounded to 32 attempts per pass. |
+| `fine_search` | `False` | Look again at full resolution where the grid saw a blob it could not read. Needs `min_tag_px` 22 to 31. See [Fine search](#fine-search). |
 | `work_budget` | `None` | Stop each search level after this many failed fits and decodes, most tag-like candidates first: 128 bounds a cluttered frame's time. Can miss a tag that clutter outranks. See [Work budget](#work-budget). |
 | `camera` | `None` | The lens, from the camera's calibration: corners follow distortion. See [Lens distortion](#lens-distortion). |
 | `threads` | 1 | Threads per `detect` call, for lower latency. Same results. See [Threads](#threads). |
@@ -204,7 +206,9 @@ The budget covers tag36h11's ordinary pass only. These settings turn it off for 
 is verified and `work_budget_cut` stays 0: `split_touching=True`, `tag_shape`, `camera_gamma`, `soft_decode`, and
 `regrow_small_tags` on every frame that does not use up its 32 regrowth attempts, which is nearly every frame. With
 the default `split_touching`, a frame that needs the pass that splits touching tags is read again in full by that
-pass, and `recover_shadows` adds a shadow pass that verifies everything: neither frame is bounded.
+pass, and `recover_shadows` adds a shadow pass that verifies everything: neither frame is bounded. `fine_search`'s
+second look verifies every blob it takes, but it takes only blobs the ordinary pass tried, so a candidate the budget
+left untried gets no second look.
 
 ## Tag families
 
@@ -212,6 +216,49 @@ One detector reads one family: `NapaDetector(family="tagStandard41h12")`. `napa_
 Use one detector per family to read several. Families with close-together codes correct fewer bits outright and the rest only
 where they read nearest the threshold, so correcting adds few false IDs. Sizes and defaults:
 [API reference](api.md#tag-families).
+
+## Fine search
+
+`min_tag_px=8` looks at every pixel and takes about twice the default's time. Much of what it adds sits at blobs the
+default's grid already saw and could not read. `fine_search=True` looks again only there:
+
+```python
+detector = NapaDetector(fine_search=True)
+```
+
+After the ordinary pass, the pixels around each blob of 8 to 64 px that failed to fit or decode, was set aside as too
+small, or was one sample too small to propose are thresholded and grouped at full resolution, and what forms there
+is read under the rules of `min_tag_px=8`. This runs last, after shadow recovery, `soft_decode` and
+`recover_small_tags`, and new tags are appended: everything the detector finds without the setting, with the same
+other options, stays exactly as it was and in the same order, so this setting cannot lose a tag.
+
+| Footage | Default | `fine_search=True` | `min_tag_px=8` |
+| --- | ---: | ---: | ---: |
+| GoPro hallway video, 1,040 frames, sightings of the wall's tags | 5,203 | 6,037 | 6,529 |
+| VI-Sensor, 993 frames | 694 | 840 | 1,052 |
+| Tango fisheye, top camera, 521 frames | 244 | 340 | 439 |
+| ICRA forward, 15,400 labelled tags | 9,065 | 10,792 | 13,729 |
+| Roboflow FRC boxes, 2,108 labelled | 825 | 945 | 1,001 |
+| Time on real footage, one core: 12th-generation laptop, Pi 5 | 1x | 1.23x, 1.24x | 1.96x, 1.89x |
+
+On the Raspberry Pi 5, `fine_search=True` on one core was timed head to head against the default (1.24x,
+95% CI 1.240x to 1.246x, six paired runs; four-thread Pi timing is not claimed). The laptop and `min_tag_px=8`
+time ratios and the four-thread figure below are derived from paired runs against the prior release.
+
+Across 58 labelled and reference sets it lost no tag, and it added no read on 692 tag-free frames. On frames with
+nothing to find it still costs its share: budget for the time whether or not small tags are in view. With
+`threads=4` the share is somewhat larger (1.33x on the laptop): the second look's windows are copied, thresholded and
+read on the worker threads, but finding the windows runs on the calling thread. `regrow_small_tags` adds little on
+top of it (about 0.5% more sightings on the hallway video, for about 3% more time).
+
+What it does not find: a tag whose quiet zone is narrower than the default's two-pixel step, beside another dark
+shape. The coarser grid merges the two, and only a search of every pixel separates them. That is about a third of
+what `min_tag_px=8` adds on the hallway video and most of what it adds on boards whose tags touch.
+
+It is skipped on a frame where the blobs to look at again would cover more than a quarter of it (text, dense
+texture, heavy noise), since that would cost as much as looking at every pixel. It needs a `min_tag_px` that samples
+every other pixel (22 to 31 for tag36h11), does not combine with `tag_shape`, is skipped where `fast_lens_guide`
+crops the search, and does nothing for tag16h5 and tagCircle21h7, whose codes random patterns match too easily.
 
 ## Tall or wide tags
 

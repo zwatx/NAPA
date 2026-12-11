@@ -633,7 +633,13 @@ static void memo_candidates(void *ctx, int index, int worker) {
         cand_memo *m = &j->memo[ci];
         if (j->runs != NULL && !j->cands[ci].count) {
             component *c = &j->cands[ci];
-            finish_candidate_extrema(c, j->runs, j->cand_runs, c->work.rows.x0, j->bits, j->bit_stride);
+            const int head = c->work.rows.x0;
+            finish_candidate_extrema(c, j->runs, j->cand_runs, head, j->bits, j->bit_stride);
+            if (det->fine.pass) {
+                int dx, dy;
+                fine_run_shift(&det->fine, &j->runs[head], &dx, &dy);
+                fine_to_frame(c, dx, dy, 0, j->view->w, j->view->h);
+            }
             if (j->contour.contour_width)
                 choose_contour(&j->contour, j->view, c, j->params->min_contrast, NULL, 0, j->bit_stride);
             c->work.candidate.fate = CANDIDATE_UNTRIED, c->work.candidate.piece_count = 0;

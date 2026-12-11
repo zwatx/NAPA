@@ -9,6 +9,10 @@
 #include <string.h>
 
 #define MAX_OUT 80
+/* 1: fine search on, at a min_tag_px whose base stride is 2, so every input reaches its second look. */
+#ifndef NAPA_FUZZ_FINE
+#define NAPA_FUZZ_FINE 0
+#endif
 
 static long detections_seen;
 static long threaded_comparisons, nonempty_comparisons;
@@ -74,6 +78,7 @@ static void configure(napa_detector *det, const char *family, const uint8_t *dat
     if (data[20] & 32)
         check(napa_set_work_budget(det, NAPA_MIN_WORK_BUDGET) == (strcmp(family, "tag36h11") == 0 ? 0 : -1),
               "work budget family contract");
+    check(napa_set_fine_search(det, NAPA_FUZZ_FINE || ((data[20] >> 6) & 1)) == 0, "fine search");
     check(napa_set_threads(det, threads) == 0, "threads");
     if (data[23] % 3) {
         const double f = 0.4 * w + 4.0 * (byte_at(data, size, 24) % 200);
@@ -181,6 +186,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
     const char *name = napa_family_name(family);
     napa_family_layout L;
     check(napa_family_info(name, &L) == 0, "family info");
+    if (NAPA_FUZZ_FINE) p.min_tag_px = (8 * L.width + 2) / 3 + data[6] % 4;
     for (int t = 0; t < ntags; t++) {
         uint64_t code = 0;
         int id = (byte_at(data, size, 17 + t) | byte_at(data, size, 18 + t) << 8) % L.ncodes;
