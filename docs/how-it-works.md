@@ -82,6 +82,19 @@ NAPA corrects up to 3 wrong bits, but a third bit counts only when the wrong cel
 spot. Random patterns have scattered errors, so chance matches stay out. In the obstruction sweep (864 tags, up to 40%
 covered) NAPA found 357, WPILib's AprilTag 330.
 
+When every final read of a tag36h11 tag whose 28 border cells all read dark has failed, NAPA reads it once more and
+weighs how wrong each cell is. That read may correct up to 3 bits, scattered or not, when the wrong cells' distances
+from the threshold, each capped at the tag's contrast, add up to at most three quarters of the contrast, and at most
+1,000 sets of up to 5 cells read that close. Blur, noise and a grey patch leave a few such cells. A blurred random
+pattern leaves many grey cells, so thousands of sets qualify and it is refused. Clutter that reaches this read passes
+about a thousandth as often as it passes the 3-bit rule. Coming last, a weighed read never displaces a plain one, or
+the corners a plain read leads to. A tag smaller than `min_tag_px`, otherwise read only as an exact code, may be
+weighed from the first wrong bit (up to 3), with at most 100 sets. Pieces of touching boards and shadow passes keep the
+plain bit count, and `max_hamming` below 3 turns weighing off. Corrected bits never exceed `max_hamming`.
+
+A third touching bit beside more than five light border cells must also read near the threshold (within 1.75 contrasts
+in total), which more than pays for weighing: the chance of a false ID per read ends about 7% below the 3-bit rule's.
+
 An obstruction that hides a whole side or corner can prevent the border search from finding the tag. A tag cut by
 the image boundary is a special case: NAPA can use the visible inner border beside decoded white cells to measure
 its missing side. If too much of the border or payload is outside the frame, it is still missed. With a

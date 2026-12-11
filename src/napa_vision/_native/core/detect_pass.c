@@ -668,7 +668,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
     candidate_fit reserve;
     int reserved = decode_sampled_quad(det, view, probe, decode_params, 2, &fit->early, NULL,
                                        &fit->lv, &fit->early_code, NULL, NULL, SAMPLE_NORMAL,
-                                       lookahead ? SAMPLE_PROVISIONAL_REPAIR : rough_allowance, NULL);
+                                       lookahead ? SAMPLE_PROVISIONAL_REPAIR : rough_allowance, 0, NULL);
     if (fit->lv.final_raster) return reserved;
     if (reserved) {
         if (!lookahead || fit->early.hamming <= ordinary + 2) return 1;
@@ -681,7 +681,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
         if (regrown) {
             memcpy(probe, finer, sizeof probe);
             if (decode_sampled_quad(det, view, probe, decode_params, 2, &fit->early, NULL, &fit->lv,
-                                    &fit->early_code, NULL, NULL, SAMPLE_NORMAL, rough_allowance, NULL)) {
+                                    &fit->early_code, NULL, NULL, SAMPLE_NORMAL, rough_allowance, 0, NULL)) {
                 memcpy(fit->fine, finer, sizeof fit->fine);
                 fit->edge_w = grown_width, fit->reach = 2.0, fit->frame_sides = 0;
                 return 1;
@@ -735,7 +735,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
             if (fit_sides(view, inner, finer, r_out, r, params->min_contrast, 8, &fit->edge_w, NULL, cells, &rescue_sides)) {
                 memcpy(probe, finer, sizeof probe);
                 if (decode_sampled_quad(det, view, probe, decode_params, 2, &fit->early, NULL, &fit->lv,
-                                        &fit->early_code, NULL, NULL, SAMPLE_NORMAL, rough_allowance, NULL)) {
+                                        &fit->early_code, NULL, NULL, SAMPLE_NORMAL, rough_allowance, 0, NULL)) {
                     memcpy(fit->fine, finer, sizeof fit->fine);
                     fit->reach = r_out;
                     fit->frame_sides = rescue_sides;
@@ -751,6 +751,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
 static int decode_and_refine(napa_detector *det, const image_view *view, const decode_policy *policy, candidate_fit *fit,
                              const vec2 rough[4], double regrow_extent, candidate_outcome *out) {
     out->view = *view;
+    out->weighed = 0;
     out->decoded = decode_initial_candidate(det, view, policy, fit, rough, regrow_extent);
     if (out->decoded < 0) return -2;
     if (!out->decoded) return 0;
@@ -760,7 +761,7 @@ static int decode_and_refine(napa_detector *det, const image_view *view, const d
         out->d = fit->early;
         return 0;
     }
-    out->refined = refine_decoded_candidate(det, view, policy, fit, &out->d, &out->view);
+    out->refined = refine_decoded_candidate(det, view, policy, fit, &out->d, &out->view, &out->weighed);
     const int ordinary = ordinary_limit(det, policy->decode_params);
     if (out->refined == REFINE_ACCEPTED && policy->bit_limit < 0 && !policy->piece && !policy->shadow &&
         fit->early.hamming > ordinary + 2 && !fit->lv.all_border_dark &&
@@ -1169,7 +1170,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         }
         napa_detection d = outcome->d;
         const int limit = bit_limit == 0 && outcome->confirmed_one_bit ? 1 : bit_limit;
-        if ((shadow && d.hamming != 0) || (limit >= 0 && d.hamming > limit)) continue;
+        if ((shadow && d.hamming != 0) || (limit >= 0 && d.hamming > limit && !outcome->weighed)) continue;
         if (piece) {
             *candidate_fate = extended_shape ? CANDIDATE_ROUGH_REJECTED : CANDIDATE_DECODED;
             if (d.hamming > det->fam.piece_hamming || already_found_footprint(det->piece_out, det->piece_centers, outputs->piece_found, &d)) continue;

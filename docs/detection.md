@@ -82,7 +82,7 @@ for poses.
 | Parameter | Default | Effect |
 | --- | ---: | --- |
 | `min_tag_px` | 22 | Smallest tag square the ordinary scan is guaranteed to sample. The guarantee does not apply with `fast_lens_guide=True`. Lower for distant tags. Cost grows ~1/`min_tag_px`². |
-| `max_hamming` | Family's (3) | Bits the decoder may correct, 0-3. A third bit needs the three wrong cells to touch. |
+| `max_hamming` | Family's (3) | Bits the decoder may correct, 0-3. A third bit needs the three wrong cells to touch, except at 3 on a tag36h11 tag with an all-dark border whose 3 wrong cells read near the threshold. |
 | `min_contrast` | 20 | Smallest black-to-white grey gap. NAPA raises it in noise. Lowering finds fainter tags, slower. |
 | `min_border_cells` | 22 | Of 28 border cells (tag36h11), how many must read dark before decoding. |
 | `sharpening` | 0.25 | Cell sharpening before decoding. |

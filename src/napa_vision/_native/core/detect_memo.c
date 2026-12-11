@@ -49,6 +49,14 @@ typedef struct {
 
 static int within_bit_limit(const decode_policy *p, int hamming) { return p->bit_limit < 0 || hamming <= p->bit_limit; }
 
+/* Only tag36h11 reads outside the small-tag replay can weigh. Pieces and shadow reads keep the plain bit count: a
+ * weighed read they then drop would still block the finer pieces of a board. The caller's max_hamming must allow the
+ * family's recommended corrections. */
+static int weighs_final_reads(const napa_detector *det, const decode_policy *p) {
+    return det->fam.is_tag36h11 && det->recovery_support == NULL && !p->piece && !p->shadow &&
+        p->params->max_hamming >= det->fam.recommended_hamming;
+}
+
 static int small_tag_one_bit(const napa_detector *det, const napa_params *params, const napa_detection *early) {
     return early->hamming <= 1 && params->max_hamming >= 1 && det->fam.max_hamming >= 1 && det->fam.piece_hamming >= 0;
 }
@@ -71,6 +79,8 @@ typedef enum {
 
 typedef struct {
     int confirmed_one_bit;
+    int weighed; /* accepted by the weighed read ladder, whether or not a cell was weighed: its own count bounds it,
+                  * not an undersized read's bit limit */
     int decoded;
     refinement_result refined;
     napa_detection d;

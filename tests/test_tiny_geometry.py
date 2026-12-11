@@ -277,6 +277,14 @@ def test_blurred_random_payload_does_not_decode() -> None:
     assert NapaDetector(min_tag_px=8).detect(frame) == []
 
 
+def test_weighs_an_undersized_tag_read_only_as_an_exact_code() -> None:
+    # A 10 px ICRA board tag, under min_tag_px 22: no exact code reads, but its two wrong cells read near the
+    # threshold. max_hamming below 3 keeps exact codes only.
+    frame = cv2.imread(str(FIXTURES / "undersized-weighed-106.png"), cv2.IMREAD_GRAYSCALE)
+    assert [(hit.tag_id, hit.hamming) for hit in NapaDetector().detect(frame)] == [(106, 2)]
+    assert NapaDetector(max_hamming=2).detect(frame) == []
+
+
 def test_compact_calibration_does_not_erase_a_stable_wrong_cell() -> None:
     frame = cv2.imread(str(FIXTURES / "blurred-random-three-bit.png"), cv2.IMREAD_GRAYSCALE)
     assert NapaDetector(min_tag_px=8, max_hamming=3).detect(frame) == []
