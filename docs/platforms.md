@@ -36,6 +36,7 @@ Experimental options have separate entry points:
 | `napa_set_camera_gamma` | Gamma-aware corner fitting for every later call on the detector. tag36h11 only. |
 | `napa_set_tag_shape` | Tall or wide search sampling for every later call on the detector. |
 | `napa_set_regrow_small_tags` | Opt-in full-resolution regrowth of small fragmented candidates, bounded to 32 attempts per pass. |
+| `napa_set_work_budget`, `napa_work_budget_cut` | Opt-in bound on the failed fits and decodes each search level spends on clutter, and the candidates the last call left untried. tag36h11 only. |
 | `napa_set_lens` | Corner fitting through the camera's lens (OpenCV's standard or fisheye model) for every later call on the detector. |
 | `napa_set_threads` | Worker threads for every later call on the detector, 1 to 16. Results are identical at every count. |
 | `napa_gray_from_pixels` | Greyscale from BGR or BGRA (OpenCV's `BGR2GRAY` values exactly) or from one byte of each interleaved pixel, such as YUYV's luma, for `napa_detect`. |

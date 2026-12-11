@@ -252,6 +252,7 @@ struct napa_detector {
     int regrow_left;
     int fast_lens_guide;
     int regrow_small_tags;
+    int work_budget, budget_cut;
     uint8_t *shrunk;
     size_t shrunk_capacity;
     int has_camera_gamma;

@@ -104,6 +104,12 @@ NAPA_API int napa_set_lens(napa_detector *det, int model, const double *intrinsi
 NAPA_API int napa_set_tag_shape(napa_detector *det, int shape);
 NAPA_API int napa_set_fast_lens_guide(napa_detector *det, int on);
 NAPA_API int napa_set_regrow_small_tags(napa_detector *det, int on);
+/* tag36h11 only: 0 (default, unbounded) or NAPA_MIN_WORK_BUDGET..NAPA_MAX_WORK_BUDGET (128 recommended). */
+#define NAPA_MIN_WORK_BUDGET 16
+#define NAPA_MAX_WORK_BUDGET 65535
+NAPA_API int napa_set_work_budget(napa_detector *det, int failures);
+/* Candidates skipped by work_budget on the last call, or -1 for NULL det. */
+NAPA_API int napa_work_budget_cut(const napa_detector *det);
 
 /* colour!=0: BGR(3)/BGRA(4) to gray; else byte 0 of pixel_bytes (1..4). det may be NULL. Returns 0 or -1. */
 NAPA_API int napa_gray_from_pixels(napa_detector *det, const uint8_t *src, int width, int height, int stride,

@@ -71,6 +71,9 @@ static void configure(napa_detector *det, const char *family, const uint8_t *dat
     }
     check(napa_set_regrow_small_tags(det, (data[20] >> 3) & 1) == 0, "regrow small tags");
     check(napa_set_fast_lens_guide(det, (data[20] >> 4) & 1) == 0, "fast lens guide");
+    if (data[20] & 32)
+        check(napa_set_work_budget(det, NAPA_MIN_WORK_BUDGET) == (strcmp(family, "tag36h11") == 0 ? 0 : -1),
+              "work budget family contract");
     check(napa_set_threads(det, threads) == 0, "threads");
     if (data[23] % 3) {
         const double f = 0.4 * w + 4.0 * (byte_at(data, size, 24) % 200);
@@ -208,6 +211,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
         validate(n, out, max_out, L.ncodes, limit, mode);
         validate(nr, expected, max_out, L.ncodes, limit, mode);
         compare(n, out, nr, expected, threads);
+        check(napa_work_budget_cut(det) == napa_work_budget_cut(reference), "threaded work budget cut");
         hash_detections(n, out);
         if (n > 0) detections_seen += n;
         if (round == 0 && w > 32 && h > 32) {
