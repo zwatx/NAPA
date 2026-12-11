@@ -650,3 +650,92 @@ def test_board_lattice_never_reads_a_decoy_site() -> None:
         assert hit.tag_id in anchors
         centre = (np.asarray(anchors[hit.tag_id]) - up / 2) / up
         assert np.linalg.norm(hit.corners.mean(axis=0) - centre) < 1
+
+
+def test_split_touching_recovers_pair_without_lattice() -> None:
+    # A 1x2 rotated AprilGrid strip: at most two tags exist, so lattice recovery (which needs >= 3 tags) cannot
+    # run, proving split_touching=True separates corner-touching quads on its own.
+    cell = 10
+    pitch = 10 * cell
+    board = np.full((pitch + 2 * cell, 2 * pitch + 2 * cell), 255, np.uint8)
+    for row in range(2):
+        for col in range(3):
+            board[row * pitch : row * pitch + 2 * cell, col * pitch : col * pitch + 2 * cell] = 0
+    for col, tag_id in enumerate((10, 11)):
+        cells = tag_cells(tag_id, quiet_zone_cells=0)
+        art = np.kron(np.where(cells, 255, 0).astype(np.uint8), np.ones((cell, cell), dtype=np.uint8))
+        board[2 * cell : 2 * cell + 8 * cell, 2 * cell + col * pitch : 2 * cell + col * pitch + 8 * cell] = art
+    margin = np.pad(board, 4 * cell, constant_values=255)
+    angle = np.deg2rad(12.0)
+    scale = 48.0 / (8 * cell)
+    rot = np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]]) * scale
+    centre = np.array(margin.shape[::-1]) / 2
+    dst = np.array([320.0, 240.0])
+    mat = np.hstack([rot, (dst - rot @ centre)[:, None]])
+    frame = cv2.warpAffine(margin, mat, (640, 480), flags=cv2.INTER_AREA, borderValue=255)
+    no_split = {h.tag_id for h in NapaDetector(min_tag_px=22, split_touching=False).detect(frame)}
+    with_split = {h.tag_id for h in NapaDetector(min_tag_px=22, split_touching=True).detect(frame)}
+    assert len(no_split) < len(with_split)
+    assert with_split == {10, 11}
+
+
+def test_board_lattice_recovers_default_sized_board_and_rejects_decoys() -> None:
+    # A 5x5 board of 40 px tags at a pitch of 1.5 sides at default min_tag_px=22:
+    # two interior tags are bridged by a wide dark bar (not a narrow corner neck, so neck splitting alone leaves
+    # them merged), and every third site carries a random payload inside an intact border.
+    # Generalized board-lattice recovery under split_touching=True must find both bridged tags and zero decoys.
+    rng = np.random.default_rng(11)
+    side, pitch = 40, 60
+    canvas = np.full((6 * pitch, 6 * pitch), 230, dtype=np.uint8)
+    anchors = {}
+    bridged = {(2, 2), (3, 2)}
+    for row in range(5):
+        for col in range(5):
+            tag_id = 5 * row + col + 200
+            cells = tag_cells(tag_id, quiet_zone_cells=0)
+            is_decoy = (row + 2 * col) % 3 == 0 and (row, col) not in bridged
+            if is_decoy:
+                cells[1:7, 1:7] = rng.integers(0, 2, (6, 6)).astype(bool)
+            else:
+                anchors[tag_id] = (pitch * (col + 1), pitch * (row + 1))
+            art = np.kron(np.where(cells, 230, 30), np.ones((side // 8, side // 8), dtype=np.uint8))
+            y, x = pitch * (row + 1) - side // 2, pitch * (col + 1) - side // 2
+            canvas[y : y + side, x : x + side] = art
+    # Wide dark bridge across the quiet zone between the two interior tags.
+    y0 = pitch * 3 - side // 2
+    x0 = pitch * 3 - side // 2
+    canvas[y0 + side : y0 + pitch, x0 + side // 2 - 4 : x0 + side // 2 + 4] = 30
+    frame = np.clip(np.rint(cv2.GaussianBlur(canvas.astype(np.float64), (0, 0), 0.5)), 0, 255).astype(np.uint8)
+    no_split = {h.tag_id for h in NapaDetector(min_tag_px=22, split_touching=False).detect(frame)}
+    forced_hits = NapaDetector(min_tag_px=22, split_touching=True).detect(frame)
+    forced_ids = {h.tag_id for h in forced_hits}
+    assert {212, 217} - no_split == {212, 217}
+    assert {212, 217} <= forced_ids
+    assert forced_ids <= set(anchors)
+    for hit in forced_hits:
+        centre = np.asarray(anchors[hit.tag_id]) - 0.5
+        assert np.linalg.norm(hit.corners.mean(axis=0) - centre) < 1.0
+
+
+def test_board_lattice_skips_edge_clipped_default_sized_tag() -> None:
+    # A 4x4 board of 40 px tags where the top row's corners sit slightly outside the frame:
+    # generalized board-lattice recovery must not emit tags whose fitted corners fall outside the image.
+    side, pitch = 40, 60
+    canvas = np.full((5 * pitch, 5 * pitch), 230, dtype=np.uint8)
+    for row in range(4):
+        for col in range(4):
+            tag_id = 4 * row + col + 250
+            cells = tag_cells(tag_id, quiet_zone_cells=0)
+            art = np.kron(np.where(cells, 230, 30), np.ones((side // 8, side // 8), dtype=np.uint8))
+            y, x = pitch * (row + 1) - side // 2, pitch * (col + 1) - side // 2
+            canvas[y : y + side, x : x + side] = art
+    # Crop the top of the frame 4 px inside the top row's black border.
+    crop_y = pitch - side // 2 + 4
+    frame = np.clip(np.rint(cv2.GaussianBlur(canvas[crop_y:, :].astype(np.float64), (0, 0), 0.4)), 0, 255).astype(
+        np.uint8
+    )
+    hits = NapaDetector(min_tag_px=22, split_touching=True).detect(frame)
+    h, w = frame.shape
+    for hit in hits:
+        assert np.all(hit.corners[:, 0] >= 0) and np.all(hit.corners[:, 0] <= w - 1)
+        assert np.all(hit.corners[:, 1] >= 0) and np.all(hit.corners[:, 1] <= h - 1)
