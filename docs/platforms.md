@@ -51,6 +51,10 @@ fails. A detector handle is not thread-safe: use one per thread or camera stream
 detector owns its worker threads and joins them in `napa_destroy`; the library then needs pthreads, which CMake and
 `pip` link for you (`-pthread`), or Windows threads.
 
+A detector keeps what it allocates until `napa_destroy`. A tag36h11 detector holds about 0.5 MB of code tables. Once
+a frame has needed the pass that splits touching tags, it also keeps that pass's memos, about 3.4 MB of first fits
+and 1.4 MB of decodes, so plan for about 5 MB per tag36h11 detector on small boards that run several.
+
 Build and install with CMake, without Python:
 
 ```bash

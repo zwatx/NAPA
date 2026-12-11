@@ -117,6 +117,7 @@ void napa_destroy(napa_detector *det) {
     free(det->piece_centers);
     free(det->fates);
     free(det->first_fits.entries), free(det->first_fits.slots);
+    free(det->first_fits.decodes), free(det->first_fits.decode_slots);
     free(det->level_bits);
     scratch_free(&det->scratch);
     free(det->contour_tiles);

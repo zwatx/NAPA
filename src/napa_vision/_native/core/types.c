@@ -59,7 +59,7 @@ typedef struct {
 
 typedef struct {
     int blocks;
-    int probe;
+    int probe, expanded;
     int shift[6], bits[6];
     uint32_t *start[6];
     uint32_t *list[6];
@@ -207,7 +207,7 @@ typedef struct {
 } tone_kernel;
 
 enum { FIRST_FIT_OFF, FIRST_FIT_RECORD, FIRST_FIT_REPLAY };
-enum { FIRST_FIT_MEMO_CAP = 16384 };
+enum { FIRST_FIT_MEMO_CAP = 16384, DECODE_MEMO_CAP = 4096 };
 typedef struct {
     const uint8_t *p;
     int whole[8];
@@ -228,6 +228,10 @@ typedef struct {
     size_t n;
     uint32_t *slots;
     size_t slot_capacity, slot_mask;
+    struct decode_entry *decodes;
+    size_t decode_n;
+    uint32_t *decode_slots;
+    size_t decode_slot_capacity, decode_slot_mask;
 } first_fit_memo;
 
 struct napa_detector {

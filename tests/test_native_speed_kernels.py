@@ -16,6 +16,7 @@ EXPECTED_OUTPUT: dict[str, tuple[str, ...]] = {
         "14700 independent floor cases, 23700 regional values;",
         "600 connectivity cases",
         "10000 profile/median/paired sampling cases passed",
+        "40000 median network cases match the quickselect; 60000 expanded-index reads match a full scan",
     ),
     "native_curve_kernels.c": ("curved-edge numerical guard cases passed",),
     "native_contact_kernels.c": ("pixel connectivity oracle cases passed",),

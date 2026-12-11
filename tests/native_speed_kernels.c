@@ -338,8 +338,32 @@ int main(void) {
         sample_points(&view,H,u,v,n,out);
         for(int i=0;i<n;i++) {vec2 p=project(H,u[i],v[i]);if(out[i]!=sample_bilinear(&view,p.x,p.y)) return 14;}
     }
+    /* The 28- and 36-value networks: few distinct levels force ties at the middle ranks, wide ones force order. */
+    for (int t = 0; t < 40000; t++) {
+        int n = t & 1 ? 36 : 28, levels = 2 + (t >> 1) % 600; double a[68], b[68];
+        for (int i = 0; i < n; i++) a[i] = b[i] = (rnd() % levels) * .125;
+        if (t % 97 == 0) for (int i = 0; i < n; i++) a[i] = b[i] = t % 2 ? i : n - i;
+        if (median_even(a, n) != median_legacy(b, n)) return 15;
+    }
+    /* tag36h11's expanded rough index against a full scan: up to 5 errors, the closest code, lowest index on ties. */
+    napa_detector *nd = napa_create_family("tag36h11");
+    if (nd == NULL || !nd->fam.index5.expanded) return 16;
+    for (int t = 0; t < 60000; t++) {
+        const family_layout *L = &nd->fam;
+        uint64_t c = L->codes[rnd() % (uint32_t)L->nrot];
+        for (int f = (int)(rnd() % 8); f > 0; f--) c ^= (uint64_t)1 << (rnd() % 36);
+        const int max_bits = (int)(rnd() % 6);
+        int want = -1, want_d = max_bits + 1, d = -1;
+        for (int i = 0; i < L->nrot; i++) {
+            const int e = napa_popcount64(c ^ L->codes[i]);
+            if (e < want_d) want = i, want_d = e;
+        }
+        if (nearest_code(nd, c, max_bits, &d) != want || (want >= 0 && d != want_d)) return 17;
+    }
+    napa_destroy(nd);
     independent_samples();
     independent_floors();
+    puts("40000 median network cases match the quickselect; 60000 expanded-index reads match a full scan");
     puts("600 connectivity cases, generic/hardware paths; 10000 profile/median/paired sampling cases passed");
     return 0;
 }

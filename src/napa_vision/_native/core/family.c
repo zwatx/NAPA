@@ -18,19 +18,29 @@ static void free_index(code_index *ix) {
 static int build_index(code_index *ix, const uint64_t *codes, int n, int nbits, int blocks, int probe) {
     ix->blocks = blocks;
     ix->probe = probe;
+    /* Where the lists stay small (tag36h11: 3 x 30k entries), each code is also listed under its one-bit neighbours,
+     * so a probe reads one bucket instead of bits + 1: the same codes are visited. */
+    ix->expanded = probe && (size_t)n * (size_t)(nbits / blocks + 2) <= ((size_t)1 << 16);
     for (int b = 0, shift = 0; b < blocks; b++) {
         ix->shift[b] = shift;
         ix->bits[b] = nbits / blocks + (b >= blocks - nbits % blocks ? 1 : 0);
         shift += ix->bits[b];
         size_t buckets = (size_t)1 << ix->bits[b];
+        const int copies = ix->expanded ? ix->bits[b] + 1 : 1;
         uint32_t *st = (uint32_t *)calloc(buckets + 1, sizeof(uint32_t));
-        uint32_t *ls = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
+        uint32_t *ls = (uint32_t *)malloc((size_t)n * (size_t)copies * sizeof(uint32_t));
         ix->start[b] = st, ix->list[b] = ls;
         if (st == NULL || ls == NULL) return -1;
         uint64_t m = buckets - 1;
-        for (int i = 0; i < n; i++) st[((codes[i] >> ix->shift[b]) & m) + 1]++;
+        for (int i = 0; i < n; i++) {
+            const uint64_t v = (codes[i] >> ix->shift[b]) & m;
+            for (int c = 0; c < copies; c++) st[(v ^ (c ? (uint64_t)1 << (c - 1) : 0)) + 1]++;
+        }
         for (size_t v = 0; v < buckets; v++) st[v + 1] += st[v];
-        for (int i = 0; i < n; i++) ls[st[(codes[i] >> ix->shift[b]) & m]++] = (uint32_t)i;
+        for (int i = 0; i < n; i++) {
+            const uint64_t v = (codes[i] >> ix->shift[b]) & m;
+            for (int c = 0; c < copies; c++) ls[st[v ^ (c ? (uint64_t)1 << (c - 1) : 0)]++] = (uint32_t)i;
+        }
         for (size_t v = buckets; v > 0; v--) st[v] = st[v - 1];
         st[0] = 0;
     }
@@ -50,7 +60,7 @@ static int nearest_code(napa_detector *det, uint64_t code, int max_bits, int *di
         const uint32_t *st = ix->start[b];
         const uint32_t *ls = ix->list[b];
         uint64_t v0 = (code >> ix->shift[b]) & (((uint64_t)1 << ix->bits[b]) - 1);
-        for (int flip = -1; flip < (ix->probe ? ix->bits[b] : 0); flip++) {
+        for (int flip = -1; flip < (ix->probe && !ix->expanded ? ix->bits[b] : 0); flip++) {
             uint64_t v = flip < 0 ? v0 : v0 ^ ((uint64_t)1 << flip);
             for (uint32_t e = st[v]; e < st[v + 1]; e++) {
                 uint32_t i = ls[e];

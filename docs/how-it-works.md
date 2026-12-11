@@ -70,7 +70,9 @@ both survive.
 ## 5. Look up the ID
 
 36 payload bits against 587 codes in 4 rotations, allowing 3 errors. Any code within 3 bits shares one of the
-payload's four 9-bit blocks exactly, so a table lookup narrows 2,348 candidates to a handful.
+payload's four 9-bit blocks exactly, so a table lookup narrows 2,348 candidates to a handful. The first, rough read
+allows 5: any such code is within one bit of one of three 12-bit blocks, and each block's table lists every code under
+its one-bit neighbours too, so it is still one lookup per block.
 
 ## Obstructions
 

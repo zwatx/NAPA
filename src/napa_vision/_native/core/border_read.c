@@ -18,7 +18,6 @@ static const double grid8_border_v[64] = {
     0.0625, 0.0625, 0.1875, 0.1875, 0.3125, 0.3125, 0.4375, 0.4375, 0.5625, 0.5625, 0.6875, 0.6875,
     0.8125, 0.8125, 0.9375, 0.9375,
 };
-#ifdef NAPA_LINUX_AARCH64
 static const uint8_t grid8_border_index[28] = {
     0, 1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 23,
     24, 31, 32, 39, 40, 47, 48, 55, 56, 57, 58, 59,
@@ -39,14 +38,12 @@ static const uint8_t grid8_payload_index[36] = {
     25, 26, 27, 28, 29, 30, 33, 34, 35, 36, 37, 38,
     41, 42, 43, 44, 45, 46, 49, 50, 51, 52, 53, 54,
 };
-#endif
 
 static int read_border(const family_layout *L, const image_view *im, const double H[9], int min_contrast,
                        double *grid, double *border, double *black_out, double *white_out, double *ring_out) {
     const int W = L->width, o = L->outer, G = L->grid;
     const double *center = L->cell_center + o + 1;
     double ring[4 * 16 + 4], u[4 * 16 + 4], v[4 * 16 + 4];
-#ifdef NAPA_LINUX_AARCH64
     if (eight_cell(L)) {
         double values[64];
         sample_points(im, H, grid8_border_u, grid8_border_v, 64, values);
@@ -61,7 +58,6 @@ static int read_border(const family_layout *L, const image_view *im, const doubl
         for (int i = 0; i < 28; i++) grid[grid8_border_index[i]] = values[i];
         return dark;
     }
-#endif
     int nb = 0, nr = 0;
     for (int r = 0; r < W; r++) {
         for (int c = 0; c < W; c += (r == 0 || r == W - 1) ? 1 : W - 1) {
