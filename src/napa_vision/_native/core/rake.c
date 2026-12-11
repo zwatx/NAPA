@@ -378,17 +378,24 @@ NAPA_TARGET("avx2") static NAPA_NOINLINE void dark_bits_avx2(const uint8_t *row,
 #endif
 
 #if defined(NAPA_NEON64_LE)
-static NAPA_FORCE_INLINE uint64_t dark_word_neon(const uint8_t *r, uint8x16_t t0, uint8x16_t t1, uint8x16_t t2,
-                                                 uint8x16_t t3) {
-    static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
-    const uint8x16_t wv = vld1q_u8(weights);
+static NAPA_FORCE_INLINE int neon_is_zero_u8(uint8x16_t v) {
+    return vget_lane_u64(vreinterpret_u64_u8(vorr_u8(vget_low_u8(v), vget_high_u8(v))), 0) == 0;
+}
+
+static NAPA_FORCE_INLINE uint8x16_t dark_word_q_neon(const uint8_t *r, uint8x16_t t0, uint8x16_t t1, uint8x16_t t2,
+                                                     uint8x16_t t3, uint8x16_t wv) {
     uint8x16_t a = vandq_u8(vcltq_u8(vld1q_u8(r), t0), wv);
     uint8x16_t b = vandq_u8(vcltq_u8(vld1q_u8(r + 16), t1), wv);
     uint8x16_t c = vandq_u8(vcltq_u8(vld1q_u8(r + 32), t2), wv);
     uint8x16_t d = vandq_u8(vcltq_u8(vld1q_u8(r + 48), t3), wv);
-    uint8x16_t pairs = vpaddq_u8(vpaddq_u8(a, b), vpaddq_u8(c, d));
-    uint8x16_t octets = vpaddq_u8(pairs, pairs);
-    return vget_lane_u64(vreinterpret_u64_u8(vget_low_u8(octets)), 0);
+    return vpaddq_u8(vpaddq_u8(a, b), vpaddq_u8(c, d));
+}
+
+static NAPA_FORCE_INLINE uint64_t dark_word_neon(const uint8_t *r, uint8x16_t t0, uint8x16_t t1, uint8x16_t t2,
+                                                 uint8x16_t t3) {
+    static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t q = dark_word_q_neon(r, t0, t1, t2, t3, vld1q_u8(weights));
+    return vget_lane_u64(vreinterpret_u64_u8(vget_low_u8(vpaddq_u8(q, q))), 0);
 }
 #endif
 
@@ -415,7 +422,7 @@ static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *
         word = ~word;
 #elif defined(NAPA_NEON64_LE)
         const uint8x16_t t0 = vld1q_u8(t), t1 = vld1q_u8(t + 16), t2 = vld1q_u8(t + 32), t3 = vld1q_u8(t + 48);
-        if (!vmaxvq_u8(vorrq_u8(vorrq_u8(t0, t1), vorrq_u8(t2, t3)))) {
+        if (neon_is_zero_u8(vorrq_u8(vorrq_u8(t0, t1), vorrq_u8(t2, t3)))) {
             bits[w] = 0;
             continue;
         }
@@ -440,16 +447,21 @@ static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *
 #if defined(NAPA_NEON64_LE)
 /* dark_bits for two rows sharing one threshold row: one zero-threshold test per word. Same requirements per row. */
 static void dark_bits_pair(const uint8_t *r0, const uint8_t *r1, const uint8_t *thr, int lw, uint64_t *b0, uint64_t *b1) {
+    static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t wv = vld1q_u8(weights);
     const int words = (lw + 63) / 64;
     for (int w = 0; w < words; w++) {
         const uint8_t *t = thr + 64 * w;
         const uint8x16_t t0 = vld1q_u8(t), t1 = vld1q_u8(t + 16), t2 = vld1q_u8(t + 32), t3 = vld1q_u8(t + 48);
-        if (!vmaxvq_u8(vorrq_u8(vorrq_u8(t0, t1), vorrq_u8(t2, t3)))) {
+        if (neon_is_zero_u8(vorrq_u8(vorrq_u8(t0, t1), vorrq_u8(t2, t3)))) {
             b0[w] = b1[w] = 0;
             continue;
         }
-        b0[w] = dark_word_neon(r0 + 64 * w, t0, t1, t2, t3);
-        b1[w] = dark_word_neon(r1 + 64 * w, t0, t1, t2, t3);
+        const uint8x16_t q0 = dark_word_q_neon(r0 + 64 * w, t0, t1, t2, t3, wv);
+        const uint8x16_t q1 = dark_word_q_neon(r1 + 64 * w, t0, t1, t2, t3, wv);
+        const uint64x2_t w01 = vreinterpretq_u64_u8(vpaddq_u8(q0, q1));
+        b0[w] = vgetq_lane_u64(w01, 0);
+        b1[w] = vgetq_lane_u64(w01, 1);
     }
 }
 #endif
@@ -505,24 +517,16 @@ static void dark_bits_half_pair(const uint8_t *NAPA_RESTRICT r0, const uint8_t *
     for (int w = 0; w < words; w++) {
         const uint8_t *p0 = r0 + 64 * w, *p1 = r1 + 64 * w, *ht = hthr + 32 * w;
         uint8x16_t h0 = vld1q_u8(ht), h1 = vld1q_u8(ht + 16);
-        if (!vmaxvq_u8(vorrq_u8(h0, h1))) {
+        if (neon_is_zero_u8(vorrq_u8(h0, h1))) {
             b0[w] = b1[w] = 0;
             continue;
         }
         uint8x16_t t0 = vzip1q_u8(h0, h0), t1 = vzip2q_u8(h0, h0);
         uint8x16_t t2 = vzip1q_u8(h1, h1), t3 = vzip2q_u8(h1, h1);
-        uint8x16_t a0 = vandq_u8(vcltq_u8(vld1q_u8(p0), t0), wv);
-        uint8x16_t a1 = vandq_u8(vcltq_u8(vld1q_u8(p0 + 16), t1), wv);
-        uint8x16_t a2 = vandq_u8(vcltq_u8(vld1q_u8(p0 + 32), t2), wv);
-        uint8x16_t a3 = vandq_u8(vcltq_u8(vld1q_u8(p0 + 48), t3), wv);
-        uint8x16_t q0 = vpaddq_u8(vpaddq_u8(a0, a1), vpaddq_u8(a2, a3));
-        uint64_t w0 = vget_lane_u64(vreinterpret_u64_u8(vget_low_u8(vpaddq_u8(q0, q0))), 0);
-        uint8x16_t c0 = vandq_u8(vcltq_u8(vld1q_u8(p1), t0), wv);
-        uint8x16_t c1 = vandq_u8(vcltq_u8(vld1q_u8(p1 + 16), t1), wv);
-        uint8x16_t c2 = vandq_u8(vcltq_u8(vld1q_u8(p1 + 32), t2), wv);
-        uint8x16_t c3 = vandq_u8(vcltq_u8(vld1q_u8(p1 + 48), t3), wv);
-        uint8x16_t q1 = vpaddq_u8(vpaddq_u8(c0, c1), vpaddq_u8(c2, c3));
-        uint64_t w1 = vget_lane_u64(vreinterpret_u64_u8(vget_low_u8(vpaddq_u8(q1, q1))), 0);
+        uint8x16_t q0 = dark_word_q_neon(p0, t0, t1, t2, t3, wv);
+        uint8x16_t q1 = dark_word_q_neon(p1, t0, t1, t2, t3, wv);
+        uint64x2_t w01 = vreinterpretq_u64_u8(vpaddq_u8(q0, q1));
+        uint64_t w0 = vgetq_lane_u64(w01, 0), w1 = vgetq_lane_u64(w01, 1);
         if (w == full) w0 &= tail_mask, w1 &= tail_mask;
         b0[w] = w0;
         b1[w] = w1;

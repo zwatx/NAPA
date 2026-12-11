@@ -4,29 +4,44 @@
 static const int16_t comp_dirs[16][2] = {{1, 0},  {2, 1},   {1, 1},   {1, 2},  {0, 1},  {-1, 2}, {-1, 1}, {-2, 1},
                                      {-1, 0}, {-2, -1}, {-1, -1}, {-1, -2}, {0, -1}, {1, -2}, {1, -1}, {2, -1}};
 
+#ifdef NAPA_NEON64
+static const int16_t comp_dirs_x[16] = {1, 2, 1, 1, 0, -1, -1, -2, -1, -2, -1, -1, 0, 1, 1, 2};
+static const int16_t comp_dirs_y[16] = {0, 1, 1, 2, 1, 2, 1, 1, 0, -1, -1, -2, -1, -2, -1, -1};
+static const uint16_t comp_dirs_pos[2][8] = {
+    {0xffff, 0xffff, 0xffff, 0xffff, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0xffff, 0xffff, 0xffff}
+};
+#endif
+
 static inline void update_extrema(component *c, int y, int lx, int rx, int ly, int lx2, int rx2, int aspect) {
     int xscale = aspect > 0 ? aspect : 1, yscale = aspect < 0 ? -aspect : 1;
 #ifdef NAPA_NEON64
     /* |dx| + |dy| <= 3, so diffs < 8192 keep dot products within int16_t. */
     if (!aspect && c->maxx - c->minx < 8192 && c->maxy - c->miny < 8192) {
-        for (int k = 0; k < 16; k += 8) {
-            int16x8x2_t dir = vld2q_s16(&comp_dirs[k][0]);
-            uint16x8_t positive = vcgtq_s16(dir.val[0], vdupq_n_s16(0));
-            int16x8_t xt = vbslq_s16(positive, vdupq_n_s16(rx), vdupq_n_s16(lx));
-            int16x8_t yt = vdupq_n_s16(y);
+        const int16x8_t vrx = vdupq_n_s16((int16_t)rx), vlx = vdupq_n_s16((int16_t)lx);
+        const int16x8_t vy = vdupq_n_s16((int16_t)y), vly = vdupq_n_s16((int16_t)ly);
+        const int16x8_t vrx2 = vdupq_n_s16((int16_t)rx2), vlx2 = vdupq_n_s16((int16_t)lx2);
+        const int16x8_t zero = vdupq_n_s16(0);
+        for (int g = 0; g < 2; g++) {
+            const int k = 8 * g;
+            const int16x8_t dirx = vld1q_s16(comp_dirs_x + k);
+            const int16x8_t diry = vld1q_s16(comp_dirs_y + k);
+            const uint16x8_t positive = vld1q_u16(comp_dirs_pos[g]);
+            int16x8_t xt = vbslq_s16(positive, vrx, vlx);
+            int16x8_t yt = vy;
             if (ly != y) {
-                int16x8_t xb = vbslq_s16(positive, vdupq_n_s16(rx2), vdupq_n_s16(lx2));
-                int16x8_t gain = vmlaq_s16(dir.val[1], dir.val[0], vsubq_s16(xb, xt));
-                uint16x8_t lower = vcgtq_s16(gain, vdupq_n_s16(0));
+                int16x8_t xb = vbslq_s16(positive, vrx2, vlx2);
+                int16x8_t gain = vmlaq_s16(diry, dirx, vsubq_s16(xb, xt));
+                uint16x8_t lower = vcgtq_s16(gain, zero);
                 xt = vbslq_s16(lower, xb, xt);
-                yt = vbslq_s16(lower, vdupq_n_s16(ly), yt);
+                yt = vbslq_s16(lower, vly, yt);
             }
             uint16x8x2_t best = {{vreinterpretq_u16_s16(xt), vreinterpretq_u16_s16(yt)}};
             if (c->has_extrema) {
                 uint16x8x2_t old = vld2q_u16(&c->ext[k][0]);
                 int16x8_t dx = vreinterpretq_s16_u16(vsubq_u16(best.val[0], old.val[0]));
                 int16x8_t dy = vreinterpretq_s16_u16(vsubq_u16(best.val[1], old.val[1]));
-                uint16x8_t up = vcgtq_s16(vmlaq_s16(vmulq_s16(dir.val[0], dx), dir.val[1], dy), vdupq_n_s16(0));
+                uint16x8_t up = vcgtq_s16(vmlaq_s16(vmulq_s16(dirx, dx), diry, dy), zero);
                 best.val[0] = vbslq_u16(up, best.val[0], old.val[0]);
                 best.val[1] = vbslq_u16(up, best.val[1], old.val[1]);
             }
@@ -87,6 +102,7 @@ static inline void update_extrema(component *c, int y, int lx, int rx, int ly, i
     c->has_extrema = 1;
 }
 
+
 static void comp_flush_row(component *c) {
     int x0 = c->work.rows.x0, x1 = c->work.rows.x1, y = c->work.rows.y;
     update_extrema(c, y, x0, x1, y, x0, x1, c->work.rows.aspect);
@@ -115,7 +131,7 @@ static int last_bit(const uint64_t *b, int x) {
     return 64 * w + 63 - napa_clz64(v);
 }
 
-#ifdef NAPA_SSE2
+#if defined(NAPA_SSE2) || defined(NAPA_NEON64_LE)
 static NAPA_FORCE_INLINE int bits_count_both_impl(const uint64_t *a, const uint64_t *b, int x0, int x1, const int hw) {
     int high = x1 - (x0 & ~7);
     if (high < 64) {
@@ -219,6 +235,7 @@ static NAPA_FORCE_INLINE void comp_add_pair_run_impl(component *c, const napa_ru
         if (r->x1 > (c->work.rows.bot_x1 >= 0 ? c->work.rows.bot_x1 : -c->work.rows.bot_x1 - 1)) c->work.rows.bot_x1 = r->x1;
     }
 }
+
 
 static NAPA_FORCE_INLINE void comp_add_pair_run(component *c, const napa_run *r, const uint64_t *bits, int stride) {
     comp_add_pair_run_impl(c, r, bits, stride, 0);

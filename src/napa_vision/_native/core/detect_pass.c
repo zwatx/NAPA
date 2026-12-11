@@ -479,6 +479,11 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     const int paired = !split && !shadow;
     const int listed = paired && level->nruns >= 256 && level_pre_pass_possible(det, level) &&
         reserve_run_lists(det, level->nruns);
+    const int compact_paired = paired && !listed;
+    typedef struct { uint16_t minx, maxx, miny, maxy; } pair_box;
+    typedef char napa_pair_box_check[(sizeof(pair_box) == 8 && sizeof(pair_box) <= sizeof(blob_box)) ? 1 : -1];
+    (void)sizeof(napa_pair_box_check);
+    pair_box *PB = (pair_box *)(void *)B;
     int32_t *next_run = det->cand_runs;
     /* Alias slot[r] as run-list head, B[r].count as tail (self-linked later), and P[i] = -r - 1 as dense root. */
     if (listed) {
@@ -500,12 +505,8 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
             }
             P[i] = -r - 1;
         }
-    } else if (paired) {
+    } else if (compact_paired) {
 #ifdef NAPA_SSE2
-        typedef char napa_box_layout_check[(offsetof(blob_box, maxx) == offsetof(blob_box, minx) + 2 &&
-                                            offsetof(blob_box, miny) == offsetof(blob_box, minx) + 4 &&
-                                            offsetof(blob_box, maxy) == offsetof(blob_box, minx) + 6) ? 1 : -1];
-        (void)sizeof(napa_box_layout_check);
         /* XOR 0x7fff inverts minx and 0x8000 sign-biases maxx/miny/maxy so one pmaxsw updates minx/maxx/maxy. */
         const __m128i bias = _mm_setr_epi16(0x7fff, -32768, -32768, -32768, 0, 0, 0, 0);
         const __m128i mask01 = _mm_setr_epi16(-1, -1, 0, 0, 0, 0, 0, 0);
@@ -517,39 +518,61 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
                 const uint16_t y = R[i].y, rows = R[i].rows;
                 const uint16_t miny = (uint16_t)(y + !(rows & 1)), maxy = (uint16_t)(y + (rows >> 1));
                 r = nroots++;
-                B[r].count = 0;
                 __m128i v = _mm_xor_si128(_mm_setr_epi16((short)R[i].x0, (short)R[i].x1, (short)miny, (short)maxy, 0, 0, 0, 0), bias);
-                _mm_storel_epi64((__m128i *)&B[r].minx, v);
+                _mm_storel_epi64((__m128i *)&PB[r], v);
             } else {
-                r = -P[pi] - 1;
+                r = P[pi];
                 __m128i rv = _mm_loadl_epi64((const __m128i *)&R[i]);
                 __m128i maxy_v = _mm_add_epi16(_mm_slli_si128(rv, 2), _mm_srli_epi16(rv, 1));
                 __m128i v = _mm_xor_si128(_mm_or_si128(_mm_and_si128(rv, mask01), _mm_and_si128(maxy_v, mask3)), bias);
-                __m128i cur = _mm_loadl_epi64((const __m128i *)&B[r].minx);
-                _mm_storel_epi64((__m128i *)&B[r].minx, _mm_max_epi16(cur, v));
+                __m128i cur = _mm_loadl_epi64((const __m128i *)&PB[r]);
+                _mm_storel_epi64((__m128i *)&PB[r], _mm_max_epi16(cur, v));
             }
-            P[i] = -r - 1;
+            P[i] = r;
         }
-        for (int r = 0; r < nroots; r++) {
-            __m128i v = _mm_xor_si128(_mm_loadl_epi64((const __m128i *)&B[r].minx), bias);
-            _mm_storel_epi64((__m128i *)&B[r].minx, v);
+#elif defined(NAPA_NEON)
+        static const uint16_t inv0_arr[4] = {0xffff, 0, 0, 0};
+        static const uint16_t mask01_arr[4] = {0xffff, 0xffff, 0, 0};
+        static const uint16_t mask3_arr[4] = {0, 0, 0, 0xffff};
+        const uint16x4_t inv0 = vld1_u16(inv0_arr);
+        const uint16x4_t mask01 = vld1_u16(mask01_arr);
+        const uint16x4_t mask3 = vld1_u16(mask3_arr);
+        for (int i = 0; i < level->nruns; i++) {
+            const int32_t pi = P[i];
+            int32_t r;
+            if (pi == i) {
+                const uint16_t y = R[i].y, rows = R[i].rows;
+                r = nroots++;
+                PB[r].minx = (uint16_t)(R[i].x0 ^ 0xffff);
+                PB[r].maxx = R[i].x1;
+                PB[r].miny = (uint16_t)(y + !(rows & 1));
+                PB[r].maxy = (uint16_t)(y + (rows >> 1));
+            } else {
+                r = P[pi];
+                const uint16x4_t rv = vld1_u16(&R[i].x0);
+                const uint16x4_t maxy_v = vadd_u16(vext_u16(rv, rv, 3), vshr_n_u16(rv, 1));
+                const uint16x4_t v = veor_u16(vbsl_u16(mask01, rv, vand_u16(maxy_v, mask3)), inv0);
+                vst1_u16(&PB[r].minx, vmax_u16(vld1_u16(&PB[r].minx), v));
+            }
+            P[i] = r;
         }
 #else
         for (int i = 0; i < level->nruns; i++) {
-            const uint16_t miny = (uint16_t)(R[i].y + !(R[i].rows & 1)), maxy = (uint16_t)(R[i].y + (R[i].rows >> 1));
+            const uint16_t y = R[i].y, rows = R[i].rows;
+            const uint16_t maxy = (uint16_t)(y + (rows >> 1));
+            const int32_t pi = P[i];
             int32_t r;
-            if (P[i] == i) {
+            if (pi == i) {
                 r = nroots++;
-                B[r].count = 0;
-                B[r].minx = R[i].x0, B[r].maxx = R[i].x1;
-                B[r].miny = miny, B[r].maxy = maxy;
+                PB[r].minx = R[i].x0, PB[r].maxx = R[i].x1;
+                PB[r].miny = (uint16_t)(y + !(rows & 1)), PB[r].maxy = maxy;
             } else {
-                r = -P[P[i]] - 1;
-                B[r].minx = R[i].x0 < B[r].minx ? R[i].x0 : B[r].minx;
-                B[r].maxx = R[i].x1 > B[r].maxx ? R[i].x1 : B[r].maxx;
-                B[r].maxy = maxy > B[r].maxy ? maxy : B[r].maxy;
+                r = P[pi];
+                PB[r].minx = R[i].x0 < PB[r].minx ? R[i].x0 : PB[r].minx;
+                PB[r].maxx = R[i].x1 > PB[r].maxx ? R[i].x1 : PB[r].maxx;
+                PB[r].maxy = maxy > PB[r].maxy ? maxy : PB[r].maxy;
             }
-            P[i] = -r - 1;
+            P[i] = r;
         }
 #endif
     } else for (int i = 0; i < level->nruns; i++) {
@@ -584,11 +607,28 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     const int check_solid = paired && nroots > level->lw && det->fam.fill_limit < 1.0;
     const int fine = fine_collects(det, config, s);
     if (fine && fine_begin(det, config->view.w, config->view.h) != 0) return -2;
+    const int use_slot16 = compact_paired && nroots <= INT16_MAX;
+    int16_t *slot16 = (int16_t *)(void *)det->slot;
+    if (use_slot16 && nroots > 0) memset(slot16, -1, (size_t)nroots * sizeof(int16_t));
     for (int i = 0; i < nroots; i++) {
-        int first_run = listed ? det->slot[i] : 0;
-        det->slot[i] = -1;
-        if (B[i].count < 0) continue;
-        int t_minx = B[i].minx, t_maxx = B[i].maxx, t_miny = B[i].miny, t_maxy = B[i].maxy;
+        int first_run = 0, t_minx, t_maxx, t_miny, t_maxy;
+        if (compact_paired) {
+            if (!use_slot16) det->slot[i] = -1;
+#ifdef NAPA_SSE2
+            t_minx = PB[i].minx ^ 0x7fff, t_maxx = PB[i].maxx ^ 0x8000;
+            t_miny = PB[i].miny ^ 0x8000, t_maxy = PB[i].maxy ^ 0x8000;
+#elif defined(NAPA_NEON)
+            t_minx = PB[i].minx ^ 0xffff, t_maxx = PB[i].maxx;
+            t_miny = PB[i].miny, t_maxy = PB[i].maxy;
+#else
+            t_minx = PB[i].minx, t_maxx = PB[i].maxx, t_miny = PB[i].miny, t_maxy = PB[i].maxy;
+#endif
+        } else {
+            first_run = listed ? det->slot[i] : 0;
+            det->slot[i] = -1;
+            if (B[i].count < 0) continue;
+            t_minx = B[i].minx, t_maxx = B[i].maxx, t_miny = B[i].miny, t_maxy = B[i].maxy;
+        }
         int bw = t_maxx - t_minx + 1, bh = t_maxy - t_miny + 1;
         int big = bw > bh ? bw : bh, small = bw < bh ? bw : bh;
         int slender = compact_search(config->params) && eight_cell(&det->fam) && s == 1 && !shadow &&
@@ -635,7 +675,8 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
             /* Stash deferred run-list head in x0 before row accumulation begins. */
             c->work.rows.x0 = first_run;
         }
-        det->slot[i] = level->ncand++;
+        if (use_slot16) slot16[i] = (int16_t)level->ncand++;
+        else det->slot[i] = level->ncand++;
     }
     if (!level->ncand && !level->npieces) return 0;
     if (listed) for (int i = 0; i < nroots; i++) B[i].count = 0;
@@ -671,25 +712,40 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     if (paired && !level->extremes_deferred) {
         const uint64_t *bits = det->level_bits;
         const int stride = bit_row_words(level->lw);
-        /* Reuse det->boxes (dead from here when paired) as a branchless (run, cand) gather buffer. */
-        int32_t *list = (int32_t *)(void *)B;
-        int nl = 0;
-        for (int i = 0; i < level->nruns; i++) {
-            const int32_t c = det->slot[-P[i] - 1];
-            list[2 * nl] = i, list[2 * nl + 1] = c;
-            nl += c >= 0;
-        }
+        if (listed) {
+            for (int ci = 0; ci < level->ncand; ci++)
+                finish_candidate_extrema(&det->cands[ci], R, next_run, det->cands[ci].work.rows.x0, bits, stride);
+        } else {
+            /* Reuse det->boxes (dead from here when paired) as a branchless (run, cand) gather buffer. */
+            int32_t *list = (int32_t *)(void *)B;
+            int nl = 0;
+            if (use_slot16) {
+                for (int i = 0; i < level->nruns; i++) {
+                    const int32_t c = slot16[P[i]];
+                    list[2 * nl] = i, list[2 * nl + 1] = c;
+                    nl += c >= 0;
+                }
+            } else {
+                for (int i = 0; i < level->nruns; i++) {
+                    const int32_t c = det->slot[P[i]];
+                    list[2 * nl] = i, list[2 * nl + 1] = c;
+                    nl += c >= 0;
+                }
+            }
+            {
 #ifdef NAPA_SSSE3_DISPATCH
-        if (det->popcnt) {
+                if (det->popcnt) {
 #ifndef NAPA_MSVC
-            if (det->popcnt & 2) comp_add_pair_runs_bmi2(det->cands, R, list, nl, bits, stride);
-            else
+                    if (det->popcnt & 2) comp_add_pair_runs_bmi2(det->cands, R, list, nl, bits, stride);
+                    else
 #endif
-                comp_add_pair_runs_popcnt(det->cands, R, list, nl, bits, stride);
-        } else
+                        comp_add_pair_runs_popcnt(det->cands, R, list, nl, bits, stride);
+                } else
 #endif
-        for (int k = 0; k < nl; k++) comp_add_pair_run(&det->cands[list[2 * k + 1]], &R[list[2 * k]], bits, stride);
-        for (int ci = 0; ci < level->ncand; ci++) comp_flush_pair(&det->cands[ci], bits, stride);
+                for (int k = 0; k < nl; k++) comp_add_pair_run(&det->cands[list[2 * k + 1]], &R[list[2 * k]], bits, stride);
+                for (int ci = 0; ci < level->ncand; ci++) comp_flush_pair(&det->cands[ci], bits, stride);
+            }
+        }
     } else if (!paired && level->npieces == 0) {
         for (int i = 0; i < level->nruns; i++) {
             int32_t c = det->slot[-P[i] - 1];
