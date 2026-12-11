@@ -40,6 +40,17 @@ typedef struct {
     int extremes_deferred;
 } candidate_level;
 
+/* Bright frames return after NAPA_DIM_BRIGHT + 1 bright samples. */
+static int frame_dim(const uint8_t *img, int w, int h, int stride) {
+    int bright = 0;
+    for (int y = 0; y < NAPA_DIM_GRID; y++) {
+        const uint8_t *row = img + (size_t)((2 * y + 1) * h / (2 * NAPA_DIM_GRID)) * stride;
+        for (int x = 0; x < NAPA_DIM_GRID; x++)
+            if (row[(2 * x + 1) * w / (2 * NAPA_DIM_GRID)] > NAPA_DIM_LEVEL && ++bright > NAPA_DIM_BRIGHT) return 0;
+    }
+    return 1;
+}
+
 static int sample_threshold_level(napa_detector *det, const pass_config *config, const pass_outputs *outputs,
                                   level_sampling *sampling, candidate_level *level, uint8_t *coarse) {
     const image_view view = config->view;
@@ -123,9 +134,12 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
         }
         if (sampling->contrast < 0) return -2;
     }
-    const int finest = params->min_contrast * NAPA_FINEST_CONTRAST_NUM / NAPA_FINEST_CONTRAST_DEN;
-    det->level_contrast_min = !shadow && (level->s == base || (base > 1 && level->s == 2 * base)) && !level->last
-        ? (uint8_t)(finest > 255 ? 255 : finest) : 0;
+    det->level_contrast_min = 0;
+    if (!shadow && (level->s == base || (base > 1 && level->s == 2 * base)) && !level->last) {
+        const int dim = level->s == base && !view.invert && frame_dim(pimg, pw, ph, pstride);
+        const int finest = params->min_contrast * (dim ? NAPA_DIM_CONTRAST_NUM : NAPA_FINEST_CONTRAST_NUM) / NAPA_FINEST_CONTRAST_DEN;
+        det->level_contrast_min = (uint8_t)(finest > 255 ? 255 : finest);
+    }
     det->rescue_floor = 0, det->rescue_delta = 4;
     if (sampling->boxed) {
         int rf = params->min_contrast > NAPA_FLOOR_CAP ? params->min_contrast : NAPA_FLOOR_CAP;

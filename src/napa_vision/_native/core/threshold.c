@@ -9,6 +9,12 @@
 
 #define NAPA_FINEST_CONTRAST_NUM 12
 #define NAPA_FINEST_CONTRAST_DEN 5
+/* Finest-level multiplier on underexposed frames (at most NAPA_DIM_BRIGHT of an NAPA_DIM_GRID square grid of
+ * samples above NAPA_DIM_LEVEL), whose tags can have only 36-47 grey levels of contrast. */
+#define NAPA_DIM_CONTRAST_NUM 9
+#define NAPA_DIM_GRID 16
+#define NAPA_DIM_LEVEL 72
+#define NAPA_DIM_BRIGHT 1
 #define NAPA_SMALL_CELL_PX 1.8
 #define NAPA_COMPACT_TAG_PX 16
 static inline int compact_search(const napa_params *p) { return p->min_tag_px < NAPA_COMPACT_TAG_PX; }

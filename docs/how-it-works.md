@@ -20,6 +20,8 @@ tag can surface on several grids. Your pixels are never modified.
 
 The grid is tiled. Tiles without enough dark-to-bright range cannot contain a tag edge, so they are skipped whole.
 The bar rises with measured sensor noise, region by region, so one noisy patch does not blind the rest of the frame.
+The finest grids need 2.4x `min_contrast` of range, which keeps faint texture off them. On underexposed frames, where
+a sparse look at the frame finds almost nothing brighter than grey level 72, the finest grid needs 1.8x instead.
 On noisy frames samples average their neighbours, except on the finest grid, where that would erase tiny borders.
 
 A sample is dark when it falls below the midpoint of its neighbourhood, 3x3 tiles of 4x4 samples (24 px on a grid of

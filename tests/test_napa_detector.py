@@ -329,6 +329,25 @@ def test_finds_low_contrast_tags_in_heavy_sensor_noise(min_tag_px: int) -> None:
     assert found >= 11
 
 
+def test_finds_low_contrast_tags_in_underexposed_frames() -> None:
+    """Corpus frames at a fifth of their exposure: tags have 30-45 grey levels, under the bright-frame finest floor."""
+
+    from benchmarks.performance_matrix import render_frame
+
+    detector = NapaDetector()
+    found = total = 0
+    for k in range(12):
+        frame = render_frame("small-tags", k, (640, 480))
+        noise = np.random.default_rng(k).normal(0.0, 2.0, frame.image.shape)
+        dim = np.clip(np.rint(frame.image * 0.2 + noise), 0, 255).astype(np.uint8)
+        truth = {tag.tag_id for tag in frame.tags}
+        ids = [o.tag_id for o in detector.detect(dim)]
+        assert set(ids) <= truth
+        found += len(set(ids))
+        total += len(truth)
+    assert found >= total - 1  # 27 of 31 with the bright-frame floor
+
+
 def test_noise_floor_is_local_to_each_region() -> None:
     """Heavy texture over most of the frame must not raise the contrast floor where the tag is."""
 
