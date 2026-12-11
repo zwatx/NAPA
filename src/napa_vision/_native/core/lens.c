@@ -33,7 +33,7 @@ static NAPA_FORCE_INLINE int lens_project_d(const napa_lens *L, const double r[3
             g = iz * (1 + c1 * u);
             dg[0] = 2 * c1 * r[0] * iz * iz * iz, dg[1] = 2 * c1 * r[1] * iz * iz * iz, dg[2] = -iz * iz * (1 + 3 * c1 * u);
         } else if (rho > 0) {
-            const double t = atan2(rho, r[2]), t2 = t * t;
+            const double t = portable_atan2(rho, r[2]), t2 = t * t;
             const double td = t * (1 + t2 * (k[0] + t2 * (k[1] + t2 * (k[2] + t2 * k[3]))));
             g = td / rho;
             if (D != NULL) {
@@ -92,8 +92,10 @@ static int lens_ray(const napa_lens *L, vec2 p, double r[3]) {
             if (fabs(step) < 1e-14) break;
         }
         if (!(fabs(f) < 1e-9)) return 0;
-        const double s = sin(t) / td;
-        r[0] = xd * s, r[1] = yd * s, r[2] = cos(t);
+        double s, c;
+        portable_sincos(t, &s, &c);
+        s /= td;
+        r[0] = xd * s, r[1] = yd * s, r[2] = c;
         return 1;
     }
     double x = xd, y = yd;

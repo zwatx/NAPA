@@ -116,7 +116,8 @@ int napa_set_regrow_small_tags(napa_detector *det, int on) {
 int napa_set_camera_gamma(napa_detector *det, double gamma) {
     if (det == NULL || !isfinite(gamma) || gamma < 1 || gamma > 4 || !det->fam.is_tag36h11) return -1;
     det->has_camera_gamma = gamma > 1;
-    for (int v = 0; v < 256; v++) det->linearize[v] = (uint8_t)(255.0 * pow(v / 255.0, gamma) + 0.5);
+    for (int v = 0; v < 256; v++)
+        det->linearize[v] = (uint8_t)(255.0 * portable_exp(gamma * portable_log(v / 255.0)) + 0.5);
     return 0;
 }
 

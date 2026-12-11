@@ -367,9 +367,9 @@ typedef struct {
 /* Pass 2 divides weights by |J*n|^2 to undo normal-distance stretching from the radial map. */
 static double side_line(const double *x, const double *y, const double *w, int n, double kappa, double cx, double cy,
                         double scale, double *mx, double *my, double *dx, double *dy) {
-    double ax = 0, ay = 0, angle = 0, least = 0;
+    double ax = 0, ay = 0, ct = 1, st = 0, least = 0;
     for (int pass = 0; pass < (kappa != 0 ? 2 : 1); pass++) {
-        const double nx = -sin(angle), ny = cos(angle);
+        const double nx = -st, ny = ct;
         double sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0, syy = 0;
         for (int i = 0; i < n; i++) {
             const double ox = x[i] - cx, oy = y[i] - cy, grow = 1 + kappa * (ox * ox + oy * oy) / (scale * scale);
@@ -381,9 +381,10 @@ static double side_line(const double *x, const double *y, const double *w, int n
         ax = sx / sw, ay = sy / sw;
         const double cxx = sxx - sw * ax * ax, cxy = sxy - sw * ax * ay, cyy = syy - sw * ay * ay;
         const double spread = sqrt((cxx - cyy) * (cxx - cyy) + 4 * cxy * cxy);
-        least = 0.5 * (cxx + cyy - spread), angle = 0.5 * atan2(2 * cxy, cxx - cyy);
+        least = 0.5 * (cxx + cyy - spread);
+        tls_axis(cxx, cyy, cxy, &ct, &st);
     }
-    if (mx != NULL) *mx = ax + cx, *my = ay + cy, *dx = cos(angle), *dy = sin(angle);
+    if (mx != NULL) *mx = ax + cx, *my = ay + cy, *dx = ct, *dy = st;
     return least > 0 ? least : 0;
 }
 

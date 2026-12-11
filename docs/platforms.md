@@ -22,7 +22,8 @@ Initialise `napa_params` with designated initialisers or zeros, as `examples/c/d
 later versions (such as `split_touching`) then start at 0, which is off. Rebuild against the new header when you
 update the library. When you compile `napa_core.c` yourself, keep the `core/` directory beside it (the file
 `#include`s its parts from there, so it is still the only file to compile), and pass `-ffp-contract=off` (as
-`CMakeLists.txt` does): results are bit-identical across platforms only without fused multiply-adds.
+`CMakeLists.txt` does): results are bit-identical across platforms only without fused multiply-adds. The core
+computes its own exp, log, erf, atan2, sin and cos, so results do not depend on how the platform `libm` rounds.
 
 Experimental options have separate entry points:
 

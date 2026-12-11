@@ -41,6 +41,7 @@
 /* Single-TU build: core/ units are order-dependent and compiled only via these includes. */
 #include "core/threads.c"
 #include "core/types.c"
+#include "core/portable_math.c"
 #include "core/family.c"
 #include "core/lifecycle.c"
 #include "core/sampling.c"
