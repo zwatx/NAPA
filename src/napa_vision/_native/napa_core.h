@@ -26,7 +26,7 @@ typedef struct napa_detector napa_detector;
 
 typedef struct {
     int min_tag_px;       /* 8..NAPA_MAX_SIDE */
-    int max_hamming;      /* 0..3, capped by family */
+    int max_hamming;      /* 0..3, capped by family; at 3, tag36h11 also weighs near-threshold cells */
     int min_contrast;     /* 1..255 */
     int min_border_cells; /* 0..NAPA_BORDER_CELLS (28), scaled to family */
     int sharpening_x100;  /* 0..100 */

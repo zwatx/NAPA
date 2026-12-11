@@ -139,6 +139,56 @@ def test_rejects_three_scattered_bits_but_corrects_two() -> None:
     assert [(observation.tag_id, observation.hamming) for observation in found] == [(100, 2)]
 
 
+def _toward_threshold(image, cells, fraction):
+    """Move whole cells of the 200 px tag centred in a 640x480 _scene to the given fraction of the way past the
+    127.5 threshold: positive reads wrong by that much, negative reads right."""
+
+    cell = 200 / 8
+    for row, column in cells:
+        y0 = int(240 - 100 + row * cell + 4)
+        x0 = int(320 - 100 + column * cell + 4)
+        patch = image[y0 : y0 + int(cell) - 8, x0 : x0 + int(cell) - 8]
+        patch[...] = np.clip(127.5 + fraction * (127.5 - patch.astype(float)), 0, 255)
+    return image
+
+
+SCATTERED = ((2, 2), (4, 5), (6, 3), (1, 5), (5, 1), (3, 3))
+
+
+def test_corrects_scattered_bits_that_read_near_the_threshold() -> None:
+    # A quarter of the way to the opposite colour: each cell reads wrong, but only just.
+    image = _toward_threshold(_scene(100, 200)[0], SCATTERED[:3], 0.25)
+    found = NapaDetector().detect(image)
+    assert [(observation.tag_id, observation.hamming) for observation in found] == [(100, 3)]
+    assert NapaDetector(max_hamming=2).detect(image) == []
+
+
+@pytest.mark.parametrize("wrong", [4, 5, 6])
+def test_weighed_read_caps_correction_at_max_hamming(wrong: int) -> None:
+    # Unsharpened, so each wrong cell reads a tenth of the way past the threshold. Weighed reads stay within
+    # max_hamming (3), so 4 or more wrong bits are never accepted.
+    image = _toward_threshold(_scene(100, 200)[0], SCATTERED[:wrong], 0.1)
+    assert NapaDetector(sharpening=0).detect(image) == []
+
+
+def test_weighed_read_refuses_a_payload_of_grey_cells() -> None:
+    # Three wrong cells read near the threshold, but so do the 33 right ones, as on a blurred random payload:
+    # thousands of cell sets read as close, so the three are no evidence of this code.
+    payload = [(row, column) for row in range(1, 7) for column in range(1, 7)]
+    image = _toward_threshold(_scene(100, 200)[0], SCATTERED[:3], 0.1)
+    image = _toward_threshold(image, [cell for cell in payload if cell not in SCATTERED[:3]], -0.1)
+    assert NapaDetector(sharpening=0).detect(image) == []
+
+
+@pytest.mark.parametrize(("light_border", "expected"), [(5, [(100, 3)]), (6, [])])
+def test_clear_three_bit_correction_needs_a_mostly_dark_border(light_border: int, expected) -> None:
+    # Three touching cells read clearly wrong. Beside more than five light border cells that is refused.
+    border = ((0, 2), (0, 4), (7, 3), (7, 5), (2, 0), (5, 7))[:light_border]
+    image = _corrupt(_toward_threshold(_scene(100, 200)[0], border, 1.0), ((3, 3), (3, 4), (4, 4)))
+    found = NapaDetector().detect(image)
+    assert [(observation.tag_id, observation.hamming) for observation in found] == expected
+
+
 def test_reports_hamming_and_decision_margin() -> None:
     image, _corners = _scene(7, 120)
     (observation,) = NapaDetector().detect(image)

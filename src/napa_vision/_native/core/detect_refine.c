@@ -7,6 +7,7 @@ typedef struct {
     double edge_w, cell, side_widths_seen[2], side_level[4];
     edge_levels lv, final_lv;
     int lens_ok, cut, accepted_blur;
+    int weighed; /* read by the weighed ladder, after every plain read failed */
     napa_detection d;
 } refined_quad;
 
@@ -464,6 +465,83 @@ static double mean_cell_px(const vec2 q[4], int W) {
     return cell;
 }
 
+/* The final reads: the refined quad, then an independently fitted one, then for small cells the centred one. A
+ * weighed read may also weigh how wrong each cell reads; its own count bounds it instead of the bit limit. */
+static int read_refined_quad(napa_detector *det, const image_view *rview, const decode_policy *policy,
+                             const candidate_fit *fit_in, refine_attempt *att, const vec2 centred[4], int read_centred,
+                             sample_support support, const uint64_t *prior, int repair, int weigh, int *pending) {
+    const int undersized = policy->bit_limit >= 0;
+    const double cells = det->fam.cells;
+    int decoded = decode_sampled_quad(det, rview, att->q.finer, policy->decode_params, 0, &att->q.d,
+                                      att->q.side_level, &att->q.final_lv, &att->code, prior, &fit_in->lv, support,
+                                      repair ? SAMPLE_PROVISIONAL_REPAIR : SAMPLE_CALLER_LIMIT, weigh,
+                                      &fit_in->lv.compact);
+    if (decoded && ((!weigh && !within_bit_limit(policy, att->q.d.hamming)) ||
+                    breaks_one_bit_rule(policy, &att->q.d, &att->fit.early)))
+        decoded = 0;
+    /* Clear decoded so fallbacks still run; if none beat it, return provisional for border repair. */
+    *pending = decoded && repair && att->q.d.hamming > policy->decode_params->max_hamming;
+    if (*pending) decoded = 0;
+    if ((!decoded || (undersized && att->q.d.hamming > 0)) && !att->fit.frame_sides && att->q.lv.has_model) {
+        vec2 alt_q[4];
+        memcpy(alt_q, att->q.alternative, sizeof alt_q);
+        int alternative_ok = rview->invert || fit_independent_alternate(rview, att->fit.fine, alt_q,
+                                    att->fit.reach, policy->params->min_contrast, cells, &att->q.lv);
+        if (alternative_ok) {
+            wind_positive(alt_q);
+            double move = 0;
+            for (int k = 0; k < 4; k++)
+                move += fabs(alt_q[k].x - att->q.finer[k].x) + fabs(alt_q[k].y - att->q.finer[k].y);
+            napa_detection alt_d;
+            double alt_side[4];
+            edge_levels alt_lv = att->q.final_lv;
+            uint64_t alt_code = 0;
+            if (move > NAPA_MOVED_PX &&
+                decode_sampled_quad(det, rview, alt_q, policy->decode_params, 0, &alt_d, alt_side, &alt_lv,
+                                    &alt_code, prior, &fit_in->lv, support, SAMPLE_CALLER_LIMIT, weigh,
+                                    &fit_in->lv.compact) &&
+                alt_d.id == att->fit.early.id && (weigh || redecode_within_limits(det, policy, alt_d.hamming)) &&
+                (!decoded || alt_d.hamming < att->q.d.hamming)) {
+                att->q.d = alt_d;
+                memcpy(att->q.side_level, alt_side, sizeof alt_side);
+                att->q.final_lv = alt_lv;
+                att->code = alt_code;
+                att->q.accepted_blur = 1;
+                memcpy(att->q.finer, alt_q, sizeof att->q.finer);
+                memcpy(att->q.alternative, alt_q, sizeof att->q.alternative);
+                decoded = 1;
+            }
+        }
+    }
+    if (read_centred && (!decoded || (undersized && att->q.d.hamming > 0)) &&
+        memcmp(centred, att->q.finer, sizeof att->q.finer) != 0) {
+        napa_detection cd;
+        double cside[4];
+        edge_levels clv = att->q.final_lv;
+        uint64_t ccode = 0;
+        vec2 rep[4];
+        memcpy(rep, centred, sizeof rep);
+        int cok = decode_sampled_quad(det, rview, rep, policy->decode_params, 0, &cd, cside, &clv,
+                                      &ccode, prior, NULL, support, SAMPLE_CENTRED, weigh, &fit_in->lv.compact);
+        if (cok && ((!weigh && !within_bit_limit(policy, cd.hamming)) || (!undersized && cd.id != att->fit.early.id) ||
+                    breaks_one_bit_rule(policy, &cd, &att->fit.early)))
+            cok = 0;
+        if (cok && (!decoded || cd.hamming < att->q.d.hamming)) {
+            att->q.d = cd;
+            memcpy(att->q.side_level, cside, sizeof cside);
+            att->q.final_lv = clv;
+            att->code = ccode;
+            memcpy(att->q.finer, rep, sizeof att->q.finer);
+            memcpy(att->q.alternative, rep, sizeof att->q.alternative);
+            memcpy(att->q.curved, rep, sizeof att->q.curved);
+            att->q.lens_ok = 0;
+            att->second = centred[1];
+            decoded = 1;
+        }
+    }
+    return decoded;
+}
+
 static void refine_view_attempt(napa_detector *det, const image_view *rview, const decode_policy *policy,
                                 const candidate_fit *fit_in, refine_attempt *att) {
     const double cells = det->fam.cells;
@@ -488,7 +566,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
     }
     att->q.lens_ok = 0;
     att->q.side_widths_seen[0] = 1; att->q.side_widths_seen[1] = 0;
-    att->q.accepted_blur = 0;
+    att->q.accepted_blur = att->q.weighed = 0;
     vec2 centred[4];
     const int undersized = policy->bit_limit >= 0;
     const int read_centred = undersized || att->q.cell < NAPA_SMALL_CELL_PX;
@@ -511,6 +589,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
 
     att->q.final_lv.black = 255; att->q.final_lv.white = 0;
     att->q.final_lv.has_model = 0; att->q.final_lv.model_pending = 0;
+    const edge_levels initial_lv = att->q.final_lv;
     att->code = 0;
     att->second = att->q.finer[1];
     int weak;
@@ -521,72 +600,15 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
         !fit_in->lv.all_border_dark && weak && att->q.cell >= 2 &&
         (!compact_search(policy->params) || (!det->has_camera_gamma && !lens_bends(rview, att->q.finer))) &&
         policy->decode_params->max_hamming < det->fam.recommended_hamming;
-    int decoded = decode_sampled_quad(det, rview, att->q.finer, policy->decode_params, 0, &att->q.d,
-                                       att->q.side_level, &att->q.final_lv, &att->code, prior,
-                                       &fit_in->lv, support,
-                                       repair ? SAMPLE_PROVISIONAL_REPAIR : SAMPLE_CALLER_LIMIT, &fit_in->lv.compact);
-    if (decoded && (!within_bit_limit(policy, att->q.d.hamming) ||
-                    breaks_one_bit_rule(policy, &att->q.d, &att->fit.early)))
-        decoded = 0;
-    /* Clear decoded so fallbacks still run; if none beat it, return provisional for border repair. */
-    const int pending = decoded && repair && att->q.d.hamming > policy->decode_params->max_hamming;
-    if (pending) decoded = 0;
-    if ((!decoded || (undersized && att->q.d.hamming > 0)) && !att->fit.frame_sides && att->q.lv.has_model) {
-        vec2 alt_q[4];
-        memcpy(alt_q, att->q.alternative, sizeof alt_q);
-        int alternative_ok = rview->invert || fit_independent_alternate(rview, att->fit.fine, alt_q,
-                                    att->fit.reach, policy->params->min_contrast, cells, &att->q.lv);
-        if (alternative_ok) {
-            wind_positive(alt_q);
-            double move = 0;
-            for (int k = 0; k < 4; k++)
-                move += fabs(alt_q[k].x - att->q.finer[k].x) + fabs(alt_q[k].y - att->q.finer[k].y);
-            napa_detection alt_d;
-            double alt_side[4];
-            edge_levels alt_lv = att->q.final_lv;
-            uint64_t alt_code = 0;
-            if (move > NAPA_MOVED_PX &&
-                decode_sampled_quad(det, rview, alt_q, policy->decode_params, 0, &alt_d, alt_side, &alt_lv,
-                                    &alt_code, prior, &fit_in->lv, support, SAMPLE_CALLER_LIMIT,
-                                    &fit_in->lv.compact) &&
-                alt_d.id == att->fit.early.id && redecode_within_limits(det, policy, alt_d.hamming) &&
-                (!decoded || alt_d.hamming < att->q.d.hamming)) {
-                att->q.d = alt_d;
-                memcpy(att->q.side_level, alt_side, sizeof alt_side);
-                att->q.final_lv = alt_lv;
-                att->code = alt_code;
-                att->q.accepted_blur = 1;
-                memcpy(att->q.finer, alt_q, sizeof att->q.finer);
-                memcpy(att->q.alternative, alt_q, sizeof att->q.alternative);
-                decoded = 1;
-            }
-        }
-    }
-    if (read_centred && (!decoded || (undersized && att->q.d.hamming > 0)) &&
-        memcmp(centred, att->q.finer, sizeof centred) != 0) {
-        napa_detection cd;
-        double cside[4];
-        edge_levels clv = att->q.final_lv;
-        uint64_t ccode = 0;
-        vec2 rep[4];
-        memcpy(rep, centred, sizeof rep);
-        int cok = decode_sampled_quad(det, rview, rep, policy->decode_params, 0, &cd, cside, &clv,
-                                      &ccode, prior, NULL, support, SAMPLE_CENTRED, &fit_in->lv.compact);
-        if (cok && (!within_bit_limit(policy, cd.hamming) || (!undersized && cd.id != att->fit.early.id) ||
-                    breaks_one_bit_rule(policy, &cd, &att->fit.early)))
-            cok = 0;
-        if (cok && (!decoded || cd.hamming < att->q.d.hamming)) {
-            att->q.d = cd;
-            memcpy(att->q.side_level, cside, sizeof cside);
-            att->q.final_lv = clv;
-            att->code = ccode;
-            memcpy(att->q.finer, rep, sizeof att->q.finer);
-            memcpy(att->q.alternative, rep, sizeof att->q.alternative);
-            memcpy(att->q.curved, rep, sizeof att->q.curved);
-            att->q.lens_ok = 0;
-            att->second = centred[1];
-            decoded = 1;
-        }
+    int pending;
+    int decoded = read_refined_quad(det, rview, policy, fit_in, att, centred, read_centred, support, prior, repair, 0,
+                                    &pending);
+    /* Weighed reads come last, once every plain read has failed, so a weighed read never displaces a plain one and
+     * the corners it leads to. */
+    if (!decoded && !pending && weighs_final_reads(det, policy)) {
+        att->q.final_lv = initial_lv;
+        decoded = att->q.weighed = read_refined_quad(det, rview, policy, fit_in, att, centred, read_centred, support,
+                                                     prior, repair, 1, &pending);
     }
     att->provisional = pending && !decoded;
     if (pending) decoded = 1;
@@ -1113,7 +1135,8 @@ static void set_corners(napa_detection *d, const vec2 q[4]) {
 }
 
 static refinement_result refine_decoded_candidate(napa_detector *det, const image_view *view, const decode_policy *policy,
-                                    candidate_fit *fit, napa_detection *result, image_view *result_view) {
+                                    candidate_fit *fit, napa_detection *result, image_view *result_view,
+                                    int *weighed) {
     const int width = view->w, height = view->h, stride = view->stride;
     const uint8_t *img = view->p;
     vec2 measured_rim[4];
@@ -1194,10 +1217,12 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     if (try_linear) {
         refine_view_attempt(det, &lin_view, policy, fit, &chosen);
         rview = &lin_view;
-        if (chosen.status != REFINE_ACCEPTED || (policy->bit_limit == 1 && chosen.q.d.hamming > 0)) {
+        if (chosen.status != REFINE_ACCEPTED || chosen.q.weighed ||
+            (policy->bit_limit == 1 && chosen.q.d.hamming > 0)) {
             refine_attempt raw_att;
             refine_view_attempt(det, view, policy, fit, &raw_att);
-            if (raw_att.status == REFINE_ACCEPTED && (chosen.status != REFINE_ACCEPTED || raw_att.q.d.hamming == 0))
+            if (raw_att.status == REFINE_ACCEPTED && (chosen.status != REFINE_ACCEPTED || raw_att.q.d.hamming == 0 ||
+                                                      (chosen.q.weighed && !raw_att.q.weighed)))
                 chosen = raw_att, rview = view;
             else if (chosen.status != REFINE_ACCEPTED)
                 return raw_att.status;
@@ -1236,6 +1261,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
         return REFINE_DECODE_FAILED;
     *result_view = *rview;
     *result = q.d;
+    *weighed = q.weighed;
     if (!q.cut && (compact_search(policy->params) || q.cell < NAPA_SMALL_CELL_PX) && eight_cell(&det->fam)) {
         vec2 prior[4], sample[4], measured[4];
         for (int k = 0; k < 4; k++) prior[k] = (vec2){result->corners[2*k], result->corners[2*k+1]};

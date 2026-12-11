@@ -145,6 +145,42 @@ static int corrections_uncertain(const family_layout *L, const double *grid, dou
     return clearer * denominator >= agreeing * (denominator - 1);
 }
 
+/* Sum over the wrong cells of their distance from thr, each capped at the contrast. */
+static double correction_penalty(const family_layout *L, const double *grid, double thr, double contrast,
+                                 uint64_t wrong) {
+    double sum = 0;
+    while (wrong) {
+        const double d = fabs(grid[L->cell[L->nbits - 1 - napa_ctz64(wrong)]] - thr);
+        wrong &= wrong - 1;
+        sum += d < contrast ? d : contrast;
+    }
+    return sum;
+}
+
+/* Sets of at most 5 cells, from w[at..n) sorted ascending, whose sum with `sum` stays within p; stops past limit. */
+static int plausible_sets(const double *w, int n, int at, int size, double sum, double p, int limit) {
+    int count = 1;
+    for (int k = at; k < n && size < 5 && count <= limit && sum + w[k] <= p; k++)
+        count += plausible_sets(w, n, k + 1, size + 1, sum + w[k], p, limit - count);
+    return count;
+}
+
+/* A correction is weighed as likely when its penalty is under 3/4 of the contrast and at most `limit` cell sets read
+ * as near thr: the chance that a random word lands that close to one of 2348 rotated codes is then under
+ * limit * 3.4e-8, and a blurred random payload, whose many grey cells make thousands of such sets, is refused. */
+static int likely_correction(const family_layout *L, const double *grid, double thr, double contrast,
+                             double penalty, int limit) {
+    if (penalty > 0.75 * contrast) return 0;
+    double w[64];
+    for (int k = 0; k < L->nbits; k++) {
+        const double d = fabs(grid[L->cell[k]] - thr), v = d < contrast ? d : contrast;
+        int i = k;
+        for (; i > 0 && w[i - 1] > v; i--) w[i] = w[i - 1];
+        w[i] = v;
+    }
+    return plausible_sets(w, L->nbits, 0, 0, 0, penalty, limit) <= limit;
+}
+
 static void record_preliminary_read(edge_levels *levels, const family_layout *L, const napa_params *params,
                                     const double *grid, const double *unsharpened, double thr, double black,
                                     double white, uint64_t code, int bi, int best, int max_hamming, int raster,
@@ -230,7 +266,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
                                const napa_params *params, int slack, napa_detection *out, double side_level[4],
                                edge_levels *levels, uint64_t *code_out, const uint64_t *prior,
                                const edge_levels *early_samples, sample_support support, sampled_allowance allowance,
-                               const compact_cells *compact) {
+                               int weigh, const compact_cells *compact) {
     const family_layout *L = &det->fam;
     const int W = L->width, o = L->outer, G = L->grid, full_border = 4 * (W - 1);
     int weak = support == SAMPLE_WEAK || support == SAMPLE_WEAK_RESOLVED;
@@ -347,7 +383,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         }
     }
     if (side_level != NULL) border_side_levels(L, grid, black, white, side_level);
-    if (det->soft_capturing)
+    if (det->soft_capturing && !weigh)
         capture_soft_samples(det, im, q, params, slack, H, center, grid, black, white, unresolved, raster);
     if (det->grid_probe != NULL) fill_soft_candidate(det->grid_probe, q, black, white, grid, 1);
     const int supported_direct = provisional &&
@@ -477,12 +513,28 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         }
         bi = agreed, best = agreed_bits;
     }
+    /* A weighed tag36h11 final read with every border cell dark also takes the code within the recommended 3-bit
+     * limit (never exceeding max_hamming) when the bits past 2 (or past max_hamming if lower, as on undersized tags)
+     * read near thr. On clutter that reaches a final read this adds ~1e-3 of the random-word chance of the 3-bit
+     * rule; reads otherwise held to fewer bits than the family recommends are bounded more tightly. A third connected
+     * bit beside over 5 light border cells must also read near thr, which takes ~7% off the 3-bit rule's chance. */
+    const double contrast = white - black;
+    const int soft_read = slack == 0 && weigh && L->is_tag36h11 && dark == full_border && !guarded;
+    const int soft_match = bi < 0 && soft_read;
+    if (soft_match) bi = nearest_code(det, code, L->recommended_hamming, &best);
     if (bi < 0) return 0;
-    if (slack == 0 && L->nbits == 36 && best > 1 &&
+    const double penalty = slack == 0 && L->is_tag36h11 && (best > 1 || soft_read)
+        ? correction_penalty(L, grid, thr, contrast, code ^ L->codes[bi]) : 0;
+    const int near_thr = soft_read && best > (max_hamming < 2 ? max_hamming : 2) &&
+        likely_correction(L, grid, thr, contrast, penalty, max_hamming >= L->recommended_hamming ? 1000 : 100);
+    if (soft_match && !near_thr) return 0;
+    if (slack == 0 && L->nbits == 36 && best > 1 && !near_thr &&
         !corrections_corroborated(L, grid, unsharpened, thr, black, white, code, bi, best, raster, unresolved,
                                   dark == full_border, support, allowance, prior, early_samples))
         return 0;
-    if (slack == 0 && best == 3 && !errors_connected(L, code ^ L->codes[bi])) return 0;
+    if (slack == 0 && best == 3 && !near_thr && !errors_connected(L, code ^ L->codes[bi])) return 0;
+    if (slack == 0 && best == 3 && !near_thr && L->is_tag36h11 && dark < full_border - 5 &&
+        penalty > 1.75 * contrast) return 0;
     if (code_out != NULL) *code_out = slack && best > max_hamming ? code : L->codes[bi];
     int rot = L->rotations[bi];
     /* Observed == rot90(canonical, rot), so canonical corner k sits at (k - rot + 4) & 3. */
@@ -512,7 +564,7 @@ static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
                        const napa_params *params, int slack, napa_detection *out, double side_level[4],
                        edge_levels *levels, const compact_cells *compact) {
     return decode_sampled_quad(det, im, q, params, slack, out, side_level, levels, NULL, NULL, NULL, SAMPLE_NORMAL,
-                               SAMPLE_CALLER_LIMIT, compact);
+                               SAMPLE_CALLER_LIMIT, 0, compact);
 }
 
 static int inner_edge(const family_layout *L, const image_view *im, const double H[9], int side, uint64_t code,
