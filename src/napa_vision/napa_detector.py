@@ -269,11 +269,11 @@ class NapaDetector:
 
     ``split_touching`` finds tags whose border touches another dark shape at a corner, as in AprilGrid calibration
     boards and tags set in a checkerboard: such a tag and its neighbours form one blob, which isn't tag-shaped. The
-    extra tags come after the others, which are unchanged. The default, ``"auto"``, splits only frames where a tag it
-    finds has dark squares off its corners, and runs board-lattice recovery (for missing tags up to 256 px on regular
-    grids) whenever at least three decoded tags form a regular pitch; ``True`` splits every frame as well. A board whose
-    tags all merge, so that none is found, isn't split. ``True`` splits every frame, finding those boards and tags
-    touching other dark shapes too, at a cost on every frame; see the detection guide. ``False`` never splits.
+    The extra tags come after the others, which are unchanged. The default, ``"auto"``, splits only frames where a tag
+    it finds has dark squares off its corners, and runs board-lattice recovery (for missing tags up to 256 px on regular
+    grids) whenever at least three decoded tags form a regular pitch. A board whose tags all merge, so that none is
+    found, isn't split. ``True`` splits every frame, finding those boards and tags touching other dark shapes too, at a
+    cost on every frame; see the detection guide. ``False`` disables both splitting and board-lattice recovery.
 
     ``recover_shadows=True`` (experimental, off by default) adds a lower-threshold proposal pass for tags whose
     border merges into a dim background, as in shade or against a bright window. Ordinary results stay first,
@@ -319,9 +319,9 @@ class NapaDetector:
     ``fine_search=True`` (off by default) gives every blob the every-other-pixel search could not read a second look
     at full resolution, under the rules of ``min_tag_px=8``, and appends what reads after every other option has run:
     everything the detector finds without it, with the same other options, stays exactly as it was. It finds part of
-    what ``min_tag_px=8`` adds for a fraction of its extra time.
-    It needs a ``min_tag_px`` that samples every other pixel (22 to 31 for tag36h11) and no ``tag_shape``; it is
-    skipped on frames too cluttered to look at again cheaply; see the detection guide.
+    what ``min_tag_px=8`` adds for a fraction of its extra time. It needs a ``min_tag_px`` that samples every other
+    pixel (22 to 31 for tag36h11) and no ``tag_shape``; it is skipped on frames too cluttered to look at again cheaply;
+    see the detection guide.
 
     ``camera`` (unset by default) is the camera's lens: a ``CameraCalibration``, or ``(camera_matrix,
     distortion_coefficients)`` in OpenCV's standard model, or ``(camera_matrix, distortion_coefficients, "fisheye")``

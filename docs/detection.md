@@ -127,10 +127,11 @@ detector = NapaDetector(min_tag_px=16, split_touching=True, max_detections=256)
 
 Split tags come after ordinary ones. tag16h5 and tagCircle21h7 never split (their codes match random pieces too
 often). With `True`, cost is +15-30% on frames with no touching tags and 2.5-3x on boards at `min_tag_px=16`.
-Auto keeps the ordinary results when no cue is found; `False` disables splitting. With `True` and a `min_tag_px` of
-22 or more, split pieces are tried down to the size of the smallest ordinary candidate, so merged board tags below
-the default's band (11-13 px) are read too: 857 more labelled tags on the ICRA forward boards at the default size
-(9,365 to 10,222), none lost.
+Auto keeps the ordinary results when no splitting cue is found, and both `"auto"` and `True` also run board-lattice
+recovery (predicting and reading missing tags up to 256 px whenever at least three decoded tags form a regular pitch);
+`False` disables both splitting and board-lattice recovery. With `True` and a `min_tag_px` of 22 or more, split pieces
+are tried down to the size of the smallest ordinary candidate, so merged board tags below the default's band (11-13 px)
+are read too (adding 857 labelled tags on ICRA forward boards in isolation, before board-lattice recovery).
 
 On the [Locus AprilGrid renders](../benchmarks/results/2026-10-31_split_touching/report.md) (single-threaded on a
 12th-generation laptop CPU, `min_tag_px=16`, `split_touching=True`), this found 96.9% of tags (AprilTag full
@@ -237,16 +238,15 @@ other options, stays exactly as it was and in the same order, so this setting ca
 
 | Footage | Default | `fine_search=True` | `min_tag_px=8` |
 | --- | ---: | ---: | ---: |
-| GoPro hallway video, 1,040 frames, sightings of the wall's tags | 5,203 | 6,037 | 6,529 |
-| VI-Sensor, 993 frames | 694 | 840 | 1,052 |
-| Tango fisheye, top camera, 521 frames | 244 | 340 | 439 |
-| ICRA forward, 15,400 labelled tags | 9,065 | 10,792 | 13,729 |
+| GoPro hallway video, 1,040 frames, sightings of the wall's tags | 5,197 | 6,020 | 6,513 |
+| VI-Sensor, 993 frames | 694 | 834 | 1,043 |
+| Tango fisheye, top camera, 521 frames | 244 | 337 | 430 |
+| ICRA forward, 15,400 labelled tags | 9,612 | 11,198 | 13,851 |
 | Roboflow FRC boxes, 2,108 labelled | 825 | 945 | 1,001 |
 | Time on real footage, one core: 12th-generation laptop, Pi 5 | 1x | 1.23x, 1.24x | 1.96x, 1.89x |
 
-On the Raspberry Pi 5, `fine_search=True` on one core was timed head to head against the default (1.24x,
-95% CI 1.240x to 1.246x, six paired runs; four-thread Pi timing is not claimed). The laptop and `min_tag_px=8`
-time ratios and the four-thread figure below are derived from paired runs against the prior release.
+On one core of a Raspberry Pi 5, `fine_search=True` adds about 24% over the default (1.24x across six paired runs of
+real footage). The laptop and `min_tag_px=8` ratios in the table are comparable single-core ratios on the same pack.
 
 Across 58 labelled and reference sets it lost no tag, and it added no read on 692 tag-free frames. On frames with
 nothing to find it still costs its share: budget for the time whether or not small tags are in view. With
@@ -307,10 +307,11 @@ default size was small: a handful of tags across ~1,800 FRC and robot frames, ~3
 
 Real scenes where it pays: a tag's grey margin against a busy background can join the background at every search
 level, so the ordinary pass never sees the tag. Most of the tags missed in the benchmark's Drive splits die this way,
-and there the default finds 75.0% / 74.5% of the labelled tags (test / valid). `recover_shadows=True` raises that to 88.0% / 85.9%,
-`shadow_min_tag_px=32` to 85.5% / 83.9%, and `shadow_min_tag_px=64` to 81.2% / 79.8%. On ordinary footage the pass
-at 32 takes about 1.6x the default's time against about 1.9x with no floor (paired runs on one Mac), so 32 keeps
-most of the gain for about two thirds of the extra time. Start at 64 and go down to 32 if tags are still missed.
+and there the default finds 75.0% / 74.5% of the labelled tags (test / valid). `recover_shadows=True` raises that to
+88.0% / 85.9%, `shadow_min_tag_px=32` to 85.5% / 83.9%, and `shadow_min_tag_px=64` to 81.2% / 79.8%. On ordinary
+footage the pass at 32 takes about 1.6x the default's time against about 1.9x with no floor (paired runs on one Mac),
+so 32 keeps most of the gain for about two thirds of the extra time. Start at 64 and go down to 32 if tags are still
+missed.
 
 ### Soft decoding
 

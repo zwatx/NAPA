@@ -30,7 +30,7 @@ typedef struct {
     int min_contrast;     /* 1..255 */
     int min_border_cells; /* 0..NAPA_BORDER_CELLS (28), scaled to family */
     int sharpening_x100;  /* 0..100 */
-    int split_touching;   /* 0 off, 1 on (+board lattice <=256 px), 2 auto (+board lattice on regular grids) */
+    int split_touching;   /* 0 off, 1 on, 2 auto; 1/2 also run board-lattice recovery (<=256 px, regular grid) */
 } napa_params;
 
 #define NAPA_SOFT_DECODED (-1) /* hamming sentinel from soft decode */
@@ -104,13 +104,13 @@ NAPA_API int napa_set_lens(napa_detector *det, int model, const double *intrinsi
 NAPA_API int napa_set_tag_shape(napa_detector *det, int shape);
 NAPA_API int napa_set_fast_lens_guide(napa_detector *det, int on);
 NAPA_API int napa_set_regrow_small_tags(napa_detector *det, int on);
-/* tag36h11 only: 0 (default, unbounded) or NAPA_MIN_WORK_BUDGET..NAPA_MAX_WORK_BUDGET (128 recommended). */
+/* tag36h11 only: 0 (default, unbounded) or NAPA_MIN_WORK_BUDGET..NAPA_MAX_WORK_BUDGET (128 recommended). 0 or -1. */
 #define NAPA_MIN_WORK_BUDGET 16
 #define NAPA_MAX_WORK_BUDGET 65535
 NAPA_API int napa_set_work_budget(napa_detector *det, int failures);
 /* Candidates skipped by work_budget on the last call, or -1 for NULL det. */
 NAPA_API int napa_work_budget_cut(const napa_detector *det);
-/* 1: full-resolution second look around unreadable 8-64 px blobs on stride-2 searches (appends only). 0 (default) off. */
+/* 1: full-resolution second look around unreadable 8-64 px blobs (min_tag_px 22-31 for tag36h11; appends only). 0 off. */
 NAPA_API int napa_set_fine_search(napa_detector *det, int on);
 
 /* colour!=0: BGR(3)/BGRA(4) to gray; else byte 0 of pixel_bytes (1..4). det may be NULL. Returns 0 or -1. */
