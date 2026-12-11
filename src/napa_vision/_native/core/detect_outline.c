@@ -126,12 +126,9 @@ static int regrow_small(napa_detector *det, const image_view *view, const vec2 r
     return 1;
 }
 
-#if defined(NAPA_SSSE3_DISPATCH) && !defined(_MSC_VER)
-#define NAPA_ROUGH_SSSE3 1
-#endif
-#if defined(NAPA_ROUGH_SSSE3) || defined(NAPA_NEON64)
-#ifdef NAPA_ROUGH_SSSE3
-__attribute__((target("ssse3")))
+#if defined(NAPA_SSSE3_DISPATCH) || defined(NAPA_NEON64)
+#ifdef NAPA_SSSE3_DISPATCH
+NAPA_TARGET("ssse3") NAPA_NOINLINE
 #endif
 static void small_quad_indices(const component *comp, int idx[4]) {
     /* 70 ordered 4-tuples of the 8 even extremes (padded to 72); deltas fit int8_t, 2*area fits int16_t. */
@@ -146,7 +143,7 @@ static void small_quad_indices(const component *comp, int idx[4]) {
         {{2, 2, 2, 2, 2, 2, 2, 2}, {3, 3, 3, 3, 3, 4, 4, 4}, {4, 4, 5, 5, 6, 5, 5, 6}, {6, 7, 6, 7, 7, 6, 7, 7}},
         {{2, 3, 3, 3, 3, 4, 4, 4}, {5, 4, 4, 4, 5, 5, 5, 5}, {6, 5, 5, 6, 6, 6, 6, 6}, {7, 6, 7, 7, 7, 7, 7, 7}},
     };
-#ifdef NAPA_ROUGH_SSSE3
+#ifdef NAPA_SSSE3_DISPATCH
     const uint16_t (*e)[2] = comp->ext;
     const __m128i select = _mm_setr_epi8(0, 2, 8, 10, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
     __m128i p0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)e), select);
@@ -217,7 +214,8 @@ static void small_quad_indices(const component *comp, int idx[4]) {
 }
 #endif
 
-static NAPA_NOINLINE void rough_pick(const component *comp, int undersized_whole, int pick[4][2]) {
+static NAPA_NOINLINE void rough_pick(const component *comp, int undersized_whole, int ssse3, int pick[4][2]) {
+    (void)ssse3;
     const uint16_t (*E)[2] = comp->ext;
     const int x0 = comp->minx, x1 = comp->maxx, y0 = comp->miny, y1 = comp->maxy;
     if (x0 < x1 && y0 < y1 &&
@@ -233,8 +231,8 @@ static NAPA_NOINLINE void rough_pick(const component *comp, int undersized_whole
 #ifdef NAPA_NEON64
     if (x1 - x0 <= 127 && y1 - y0 <= 127) small_quad_indices(comp, idx);
     else
-#elif defined(NAPA_ROUGH_SSSE3)
-    if (x1 - x0 <= 127 && y1 - y0 <= 127 && __builtin_cpu_supports("ssse3")) small_quad_indices(comp, idx);
+#elif defined(NAPA_SSSE3_DISPATCH)
+    if (x1 - x0 <= 127 && y1 - y0 <= 127 && ssse3) small_quad_indices(comp, idx);
     else
 #endif
     {
@@ -978,8 +976,8 @@ static void choose_contour(const contour_level *det, const image_view *view, com
     if (!grow_contour(det, c, &grown, ox, oy, w, h, lw)) return;
     int a[4][2], b[4][2];
     if (memcmp(c->ext, grown.ext, sizeof grown.ext) == 0) return;
-    rough_pick(c, 0, a);
-    rough_pick(&grown, 0, b);
+    rough_pick(c, 0, view->ssse3, a);
+    rough_pick(&grown, 0, view->ssse3, b);
     if (memcmp(a, b, sizeof a) == 0) return;
     double area, perimeter;
     if (rough_quad_too_full(det->family, &grown, b, &area, &perimeter)) return;

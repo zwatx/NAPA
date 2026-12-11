@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
 
+#include <assert.h>
 #include <math.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -12,16 +13,36 @@
 #define NAPA_SSE2 1
 #endif
 
+/* MSVC proper, not clang-cl. Tests also set it under GCC (tests/msvc_shape) to build the MSVC code shape. */
+#if defined(_MSC_VER) && !defined(__clang__)
+#define NAPA_MSVC 1
+#endif
+#ifdef NAPA_MSVC
+#include <intrin.h>
+#ifdef _MSC_VER
+/* C4752 suggests /arch:AVX for AVX intrinsics; they run only behind the CPUID check. */
+#pragma warning(disable : 4752)
+#endif
+#endif
+
 #ifdef NAPA_SSE2
 #include <emmintrin.h>
-#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+/* Runtime-dispatched SSSE3/SSE4.1/POPCNT/BMI2/AVX2 kernels: GCC and clang (clang-cl too) compile them with
+ * target attributes, MSVC (x64 only) compiles the intrinsics without. */
+#if ((defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))) || \
+    (defined(NAPA_MSVC) && defined(_M_X64))
 #include <tmmintrin.h>
-#if !defined(_MSC_VER)
 #include <smmintrin.h>
-#endif
+#include <immintrin.h>
 #define NAPA_SSSE3_DISPATCH 1
-#ifdef _MSC_VER
+#define NAPA_AVX2_DISPATCH 1
+#if defined(__x86_64__) || defined(_M_X64)
+#define NAPA_SSE41_DISPATCH 1
+#endif
+#if defined(_MSC_VER)
 #include <intrin.h>
+#elif !defined(NAPA_MSVC)
+#include <cpuid.h>
 #endif
 #endif
 #elif defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)

@@ -204,7 +204,7 @@ typedef char napa_run_pack_check[(sizeof(napa_run) == 8 && offsetof(napa_run, x0
                                   offsetof(napa_run, y) == 4 && offsetof(napa_run, rows) == 6) ? 1 : -1];
 typedef char napa_link_pack_check[(sizeof(row_link) == 8 && offsetof(row_link, x0) == 0 && offsetof(row_link, x1) == 2 &&
                                    offsetof(row_link, parent) == 4) ? 1 : -1];
-static const uint16_t __attribute__((aligned(64))) napa_edge_pos16_lut[256][8] = {
+NAPA_ALIGN64 static const uint16_t napa_edge_pos16_lut[256][8] = {
     {0,0,0,0,0,0,0,0}, {0,0,0,0,0,0,0,0}, {1,0,0,0,0,0,0,0}, {0,1,0,0,0,0,0,0},
     {2,0,0,0,0,0,0,0}, {0,2,0,0,0,0,0,0}, {1,2,0,0,0,0,0,0}, {0,1,2,0,0,0,0,0},
     {3,0,0,0,0,0,0,0}, {0,3,0,0,0,0,0,0}, {1,3,0,0,0,0,0,0}, {0,1,3,0,0,0,0,0},
@@ -272,7 +272,7 @@ static const uint16_t __attribute__((aligned(64))) napa_edge_pos16_lut[256][8] =
 };
 static const uint8_t napa_edge_cnt_lut[256] = {0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4,1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5,1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5,2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5,2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5,2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,4,5,5,6,5,6,6,7,5,6,6,7,6,7,7,8};
 
-__attribute__((target("popcnt"))) static NAPA_NOINLINE int label_row_pair_fallback_x86(
+NAPA_TARGET("popcnt") static NAPA_NOINLINE int label_row_pair_fallback_x86(
     const label_context *ctx, int lw, int lh, int factor, int y, int n,
     const uint64_t *up, const uint64_t *top, const uint64_t *bot, int words,
     const row_link *prank, row_link *rank, uint64_t *mask, int32_t *prefix,
@@ -357,7 +357,7 @@ static NAPA_FORCE_INLINE int index_pair_both(
         uint64_t sum = x + t, v = sum + ct;
         ct = (uint64_t)((sum < x) | (v < sum));
         ft[w] = v & ~x;
-        n_top += __builtin_popcountll(ft[w]);
+        n_top += NAPA_HW_POPCOUNT64(ft[w]);
         sum = x + b, v = sum + cb;
         cb = (uint64_t)((sum < x) | (v < sum));
         fb[w] = v & ~x;
@@ -371,7 +371,7 @@ static NAPA_FORCE_INLINE int index_pair_both(
     return count;
 }
 
-__attribute__((target("popcnt"))) static NAPA_NOINLINE int index_pair_x86_both(
+NAPA_TARGET("popcnt") static NAPA_NOINLINE int index_pair_x86_both(
     const label_context *ctx, int lw, int lh, int factor, const uint64_t *up,
     const uint64_t *top, const uint64_t *bot, int words, int y,
     uint16_t *edges, uint64_t *ft, uint64_t *fb,
@@ -379,8 +379,8 @@ __attribute__((target("popcnt"))) static NAPA_NOINLINE int index_pair_x86_both(
     return index_pair_both(ctx, lw, lh, factor, up, top, bot, words, y, edges, ft, fb, junction, mask, prefix, top_runs);
 }
 
-#if !defined(_MSC_VER)
-__attribute__((target("popcnt,bmi2"))) static NAPA_NOINLINE int index_pair_x86_both_bmi2(
+#ifndef NAPA_MSVC
+NAPA_TARGET("popcnt,bmi2") static NAPA_NOINLINE int index_pair_x86_both_bmi2(
     const label_context *ctx, int lw, int lh, int factor, const uint64_t *up,
     const uint64_t *top, const uint64_t *bot, int words, int y,
     uint16_t *edges, uint64_t *ft, uint64_t *fb,
@@ -405,7 +405,7 @@ static NAPA_FORCE_INLINE int label_row_pair_x86_impl(
     int top_runs;
     int ne;
     if (has_bottom && up) {
-#if !defined(_MSC_VER)
+#ifndef NAPA_MSVC
         if (bmi2) ne = index_pair_x86_both_bmi2(ctx, lw, lh, factor, up, top, bot, words, y, edge, ft, fb, junction, mask, prefix, &top_runs);
         else
 #else
@@ -489,7 +489,7 @@ static NAPA_FORCE_INLINE int label_row_pair_x86_impl(
     return bottom_slot;
 }
 
-__attribute__((target("popcnt"))) static NAPA_NOINLINE int label_row_pair_x86(
+NAPA_TARGET("popcnt") static NAPA_NOINLINE int label_row_pair_x86(
     const label_context *ctx, int lw, int lh, int factor, int y, int has_bottom, int n,
     const row_link *prank, row_link *rank,
     uint64_t *mask, int32_t *prefix,
@@ -498,8 +498,8 @@ __attribute__((target("popcnt"))) static NAPA_NOINLINE int label_row_pair_x86(
     return label_row_pair_x86_impl(ctx, lw, lh, factor, y, has_bottom, n, prank, rank, mask, prefix, pmask, pprefix, scratch, tprefix, 0);
 }
 
-#if !defined(_MSC_VER)
-__attribute__((target("popcnt,bmi2"))) static NAPA_NOINLINE int label_row_pair_x86_bmi2(
+#ifndef NAPA_MSVC
+NAPA_TARGET("popcnt,bmi2") static NAPA_NOINLINE int label_row_pair_x86_bmi2(
     const label_context *ctx, int lw, int lh, int factor, int y, int has_bottom, int n,
     const row_link *prank, row_link *rank,
     uint64_t *mask, int32_t *prefix,

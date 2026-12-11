@@ -6,6 +6,7 @@ typedef struct image_view {
     const uint8_t *p;
     int w, h, stride, invert;
     const napa_lens *lens;
+    int ssse3, sse41; /* the detector's CPU features */
 } image_view;
 
 static inline double sample_bilinear(const image_view *im, double x, double y) {
@@ -112,9 +113,11 @@ static inline float64x2_t read_bilinear_pair(const image_view *im, bilinear_pair
     const float64x2_t p0 = vcvtq_f64_s64(a0), d01 = vcvtq_f64_s64(vsubq_s64(a1, a0));
     const float64x2_t p2 = vcvtq_f64_s64(b0), d23 = vcvtq_f64_s64(vsubq_s64(b1, b0));
 #else
-    const float64x2_t p0 = {pa[0], pb[0]}, d01 = {pa[1] - pa[0], pb[1] - pb[0]};
-    const float64x2_t p2 = {pa[stride], pb[stride]};
-    const float64x2_t d23 = {(pa + stride)[1] - pa[stride], (pb + stride)[1] - pb[stride]};
+    /* Not vector initializers: on big-endian targets their element order is not NEON's lane order. */
+    const float64x2_t p0 = vcombine_f64(vdup_n_f64(pa[0]), vdup_n_f64(pb[0]));
+    const float64x2_t d01 = vcombine_f64(vdup_n_f64(pa[1] - pa[0]), vdup_n_f64(pb[1] - pb[0]));
+    const float64x2_t p2 = vcombine_f64(vdup_n_f64(pa[stride]), vdup_n_f64(pb[stride]));
+    const float64x2_t d23 = vcombine_f64(vdup_n_f64((pa + stride)[1] - pa[stride]), vdup_n_f64((pb + stride)[1] - pb[stride]));
 #endif
     const float64x2_t a = vaddq_f64(p0, vmulq_f64(d01, pair.fx)), b = vaddq_f64(p2, vmulq_f64(d23, pair.fx));
     const float64x2_t val = vaddq_f64(a, vmulq_f64(vsubq_f64(b, a), pair.fy));

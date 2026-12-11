@@ -18,6 +18,23 @@
 #define NAPA_NOINLINE
 #endif
 
+#ifdef NAPA_SSSE3_DISPATCH
+/* Dispatched kernels stay NAPA_NOINLINE: MSVC has no target attribute, and a kernel inlined into its caller could
+ * have instructions scheduled ahead of the CPU check. */
+#ifdef NAPA_MSVC
+#define NAPA_TARGET(isa)
+#define NAPA_ALIGN64 __declspec(align(64))
+#define NAPA_HW_POPCOUNT64(x) ((int)__popcnt64(x))
+/* MSVC leaves upper YMM halves dirty for the legacy-SSE code that follows. */
+#define NAPA_AVX2_LEAVE() _mm256_zeroupper()
+#else
+#define NAPA_TARGET(isa) __attribute__((target(isa)))
+#define NAPA_ALIGN64 __attribute__((aligned(64)))
+#define NAPA_HW_POPCOUNT64(x) __builtin_popcountll(x)
+#define NAPA_AVX2_LEAVE() ((void)0)
+#endif
+#endif
+
 static NAPA_FORCE_INLINE uint8_t min_u8(uint8_t a, uint8_t b) { return a < b ? a : b; }
 static NAPA_FORCE_INLINE uint8_t max_u8(uint8_t a, uint8_t b) { return a > b ? a : b; }
 static NAPA_FORCE_INLINE uint8_t min3_at(const uint8_t *u, const uint8_t *m, const uint8_t *d, int x) {
@@ -27,9 +44,58 @@ static NAPA_FORCE_INLINE uint8_t max3_at(const uint8_t *u, const uint8_t *m, con
     return max_u8(max_u8(m[x], u[x]), d[x]);
 }
 
-/* Not restrict: in-place level construction passes dst == src for row 0. */
-static void gather2(uint8_t *dst, const uint8_t *src, int n) {
+/* Keep the lines cached on x86 (later stages re-read the source; NTA lines skip L2/L3); stream on AArch64. */
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(NAPA_NO_SIMD) && defined(__aarch64__)
+#define NAPA_PREFETCH(p) __builtin_prefetch((p), 0, 0)
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(NAPA_NO_SIMD)
+#define NAPA_PREFETCH(p) __builtin_prefetch((p), 0, 3)
+#elif defined(NAPA_SSE2) && defined(_MSC_VER)
+#define NAPA_PREFETCH(p) _mm_prefetch((const char *)(p), _MM_HINT_T0)
+#else
+#define NAPA_PREFETCH(p) ((void)(p))
+#endif
+
+/* Hinted gathers measured slower on Apple AArch64 (M5 Max), so there they keep the plain gathers. */
+#if defined(__aarch64__) && !defined(NAPA_LINUX_AARCH64)
+enum { GATHER_HINTS = 0 };
+#else
+enum { GATHER_HINTS = 1 };
+#endif
+
+/* Hinted gathers for a source of width * level rows `px`: on AArch64 the hardware prefetcher covers small levels. */
+static inline int gather_pf_sized(size_t px) {
+#ifdef __aarch64__
+    return GATHER_HINTS && px >= 500000;
+#else
+    (void)px;
+    return 1;
+#endif
+}
+
+#ifdef NAPA_AVX2_DISPATCH
+/* In place is safe: each store lands below every byte later iterations read. `ahead`, when not NULL, is a later
+ * source row whose same columns are hinted. */
+NAPA_TARGET("avx2") static NAPA_NOINLINE int gather2_avx2(uint8_t *dst, const uint8_t *src, const uint8_t *ahead, int n) {
+    const __m256i even = _mm256_set1_epi16(0x00ff);
     int x = 0;
+    for (; x + 32 <= n; x += 32) {
+        if (ahead) NAPA_PREFETCH(ahead + 2 * x);
+        __m256i a = _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(src + 2 * x)), even);
+        __m256i b = _mm256_and_si256(_mm256_loadu_si256((const __m256i *)(src + 2 * x + 32)), even);
+        _mm256_storeu_si256((__m256i *)(dst + x), _mm256_permute4x64_epi64(_mm256_packus_epi16(a, b), 0xd8));
+    }
+    NAPA_AVX2_LEAVE();
+    return x;
+}
+#endif
+
+/* Not restrict: in-place level construction passes dst == src for row 0. */
+static void gather2(uint8_t *dst, const uint8_t *src, int n, int avx2) {
+    int x = 0;
+    (void)avx2;
+#ifdef NAPA_AVX2_DISPATCH
+    if (avx2) x = gather2_avx2(dst, src, NULL, n);
+#endif
 #ifdef NAPA_SSE2
     const __m128i even = _mm_set1_epi16(0x00ff);
     for (; x + 16 <= n; x += 16) {
@@ -43,25 +109,41 @@ static void gather2(uint8_t *dst, const uint8_t *src, int n) {
     for (; x < n; x++) dst[x] = src[2 * x];
 }
 
-#if defined(NAPA_LINUX_AARCH64) && defined(NAPA_NEON64)
-static void gather2_pf(uint8_t *NAPA_RESTRICT dst, const uint8_t *NAPA_RESTRICT src,
-                       const uint8_t *ahead, int n) {
+/* gather2 that also hints the same columns of a later source row, one hint per 64 source bytes: hardware streamers
+ * lose every-other-row gathers at page boundaries. Reads src[0, 2n), so n <= width / 2. */
+static void gather2_pf(uint8_t *NAPA_RESTRICT dst, const uint8_t *NAPA_RESTRICT src, const uint8_t *ahead, int n, int avx2) {
     int x = 0;
+    (void)avx2;
+#ifdef NAPA_AVX2_DISPATCH
+    if (avx2) x = gather2_avx2(dst, src, ahead, n);
+#endif
+#ifdef NAPA_SSE2
+    const __m128i even = _mm_set1_epi16(0x00ff);
     for (; x + 32 <= n; x += 32) {
-        __builtin_prefetch(ahead + 2 * x, 0, 0);
+        NAPA_PREFETCH(ahead + 2 * x);
+        const __m128i *p = (const __m128i *)(src + 2 * x);
+        __m128i a0 = _mm_and_si128(_mm_loadu_si128(p), even), a1 = _mm_and_si128(_mm_loadu_si128(p + 1), even);
+        __m128i b0 = _mm_and_si128(_mm_loadu_si128(p + 2), even), b1 = _mm_and_si128(_mm_loadu_si128(p + 3), even);
+        _mm_storeu_si128((__m128i *)(dst + x), _mm_packus_epi16(a0, a1));
+        _mm_storeu_si128((__m128i *)(dst + x + 16), _mm_packus_epi16(b0, b1));
+    }
+#elif defined(NAPA_NEON64)
+    for (; x + 32 <= n; x += 32) {
+        NAPA_PREFETCH(ahead + 2 * x);
         const uint8_t *p = src + 2 * x;
         uint8x16_t a0 = vld1q_u8(p), a1 = vld1q_u8(p + 16);
         uint8x16_t b0 = vld1q_u8(p + 32), b1 = vld1q_u8(p + 48);
         vst1q_u8(dst + x, vuzp1q_u8(a0, a1));
         vst1q_u8(dst + x + 16, vuzp1q_u8(b0, b1));
     }
-    for (; x + 16 <= n; x += 16) vst1q_u8(dst + x, vld2q_u8(src + 2 * x).val[0]);
-    for (; x < n; x++) dst[x] = src[2 * x];
-}
+#else
+    (void)ahead;
 #endif
+    gather2(dst + x, src + 2 * x, n - x, 0);
+}
 
 #ifdef NAPA_SSSE3_DISPATCH
-__attribute__((target("ssse3"))) static int gather3_ssse3(uint8_t *dst, const uint8_t *src, int n) {
+NAPA_TARGET("ssse3") static NAPA_NOINLINE int gather3_ssse3(uint8_t *dst, const uint8_t *src, int n) {
     const __m128i m0 = _mm_setr_epi8(0, 3, 6, 9, 12, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
     const __m128i m1 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, 2, 5, 8, 11, 14, -1, -1, -1, -1, -1);
     const __m128i m2 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 1, 4, 7, 10, 13);
@@ -78,7 +160,7 @@ __attribute__((target("ssse3"))) static int gather3_ssse3(uint8_t *dst, const ui
 #endif
 
 /* Stop 1 sample short for SIMD: src is only guaranteed readable through src[s * (n - 1)]. */
-static void gather_row(uint8_t *dst, const uint8_t *src, int n, int s, int ssse3) {
+static void gather_row(uint8_t *dst, const uint8_t *src, int n, int s, int ssse3, int avx2) {
     int x = 0;
     if (s == 1) {
         memcpy(dst, src, (size_t)n);
@@ -86,7 +168,7 @@ static void gather_row(uint8_t *dst, const uint8_t *src, int n, int s, int ssse3
     }
     if (s == 2) {
         x = n > 1 ? n - 1 : 0;
-        gather2(dst, src, x);
+        gather2(dst, src, x, avx2);
     } else if (s == 3) {
 #ifdef NAPA_SSSE3_DISPATCH
         if (ssse3 && n > 1) x = gather3_ssse3(dst, src, n - 1);
@@ -98,16 +180,16 @@ static void gather_row(uint8_t *dst, const uint8_t *src, int n, int s, int ssse3
     for (; x < n; x++) dst[x] = src[(size_t)x * s];
 }
 
-static inline void gather_image_row(uint8_t *dst, const uint8_t *src, int n, int s, int width, int ssse3) {
+static inline void gather_image_row(uint8_t *dst, const uint8_t *src, int n, int s, int width, int ssse3, int avx2) {
 #if defined(NAPA_NEON64) || defined(NAPA_SSE2)
     if (s == 2 && n <= width / 2) {
-        gather2(dst, src, n);
+        gather2(dst, src, n, avx2);
         return;
     }
 #else
     (void)width;
 #endif
-    gather_row(dst, src, n, s, ssse3);
+    gather_row(dst, src, n, s, ssse3, avx2);
 }
 
 static void block_sums(const uint8_t *row, uint16_t *sum, int count, int kernel) {
@@ -280,8 +362,45 @@ static void box_rake(uint8_t *level, int lw, int lh, const uint8_t *img, int w, 
     }
 }
 
+#ifdef NAPA_AVX2_DISPATCH
+NAPA_TARGET("avx2") static NAPA_NOINLINE void dark_bits_avx2(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *bits) {
+    const int words = (lw + 63) / 64;
+    for (int w = 0; w < words; w++) {
+        const uint8_t *r = row + 64 * w, *t = thr + 64 * w;
+        const __m256i t0 = _mm256_loadu_si256((const __m256i *)t), t1 = _mm256_loadu_si256((const __m256i *)(t + 32));
+        const __m256i a0 = _mm256_loadu_si256((const __m256i *)r), a1 = _mm256_loadu_si256((const __m256i *)(r + 32));
+        const uint32_t g0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(a0, t0), a0));
+        const uint32_t g1 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(a1, t1), a1));
+        bits[w] = ~((uint64_t)g1 << 32 | g0);
+    }
+    NAPA_AVX2_LEAVE();
+}
+#endif
+
+#if defined(NAPA_NEON64_LE)
+static NAPA_FORCE_INLINE uint64_t dark_word_neon(const uint8_t *r, uint8x16_t t0, uint8x16_t t1, uint8x16_t t2,
+                                                 uint8x16_t t3) {
+    static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t wv = vld1q_u8(weights);
+    uint8x16_t a = vandq_u8(vcltq_u8(vld1q_u8(r), t0), wv);
+    uint8x16_t b = vandq_u8(vcltq_u8(vld1q_u8(r + 16), t1), wv);
+    uint8x16_t c = vandq_u8(vcltq_u8(vld1q_u8(r + 32), t2), wv);
+    uint8x16_t d = vandq_u8(vcltq_u8(vld1q_u8(r + 48), t3), wv);
+    uint8x16_t pairs = vpaddq_u8(vpaddq_u8(a, b), vpaddq_u8(c, d));
+    uint8x16_t octets = vpaddq_u8(pairs, pairs);
+    return vget_lane_u64(vreinterpret_u64_u8(vget_low_u8(octets)), 0);
+}
+#endif
+
 /* Requires row and zero-padded thr readable to 64-byte multiple. */
-static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *bits) {
+static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *bits, int avx2) {
+    (void)avx2;
+#ifdef NAPA_AVX2_DISPATCH
+    if (avx2) {
+        dark_bits_avx2(row, thr, lw, bits);
+        return;
+    }
+#endif
     int words = (lw + 63) / 64;
     for (int w = 0; w < words; w++) {
         const uint8_t *r = row + 64 * w, *t = thr + 64 * w;
@@ -295,20 +414,12 @@ static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *
         }
         word = ~word;
 #elif defined(NAPA_NEON64_LE)
-        static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
-        const uint8x16_t wv = vld1q_u8(weights);
-        uint8x16_t t0 = vld1q_u8(t), t1 = vld1q_u8(t + 16), t2 = vld1q_u8(t + 32), t3 = vld1q_u8(t + 48);
+        const uint8x16_t t0 = vld1q_u8(t), t1 = vld1q_u8(t + 16), t2 = vld1q_u8(t + 32), t3 = vld1q_u8(t + 48);
         if (!vmaxvq_u8(vorrq_u8(vorrq_u8(t0, t1), vorrq_u8(t2, t3)))) {
             bits[w] = 0;
             continue;
         }
-        uint8x16_t a = vandq_u8(vcltq_u8(vld1q_u8(r), t0), wv);
-        uint8x16_t b = vandq_u8(vcltq_u8(vld1q_u8(r + 16), t1), wv);
-        uint8x16_t c = vandq_u8(vcltq_u8(vld1q_u8(r + 32), t2), wv);
-        uint8x16_t d = vandq_u8(vcltq_u8(vld1q_u8(r + 48), t3), wv);
-        uint8x16_t pairs = vpaddq_u8(vpaddq_u8(a, b), vpaddq_u8(c, d));
-        uint8x16_t octets = vpaddq_u8(pairs, pairs);
-        word = vget_lane_u64(vreinterpret_u64_u8(vget_low_u8(octets)), 0);
+        word = dark_word_neon(r, t0, t1, t2, t3);
 #elif defined(NAPA_NEON)
         static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
         const uint8x16_t wv = vld1q_u8(weights);
@@ -326,10 +437,64 @@ static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *
     }
 }
 
+#if defined(NAPA_NEON64_LE)
+/* dark_bits for two rows sharing one threshold row: one zero-threshold test per word. Same requirements per row. */
+static void dark_bits_pair(const uint8_t *r0, const uint8_t *r1, const uint8_t *thr, int lw, uint64_t *b0, uint64_t *b1) {
+    const int words = (lw + 63) / 64;
+    for (int w = 0; w < words; w++) {
+        const uint8_t *t = thr + 64 * w;
+        const uint8x16_t t0 = vld1q_u8(t), t1 = vld1q_u8(t + 16), t2 = vld1q_u8(t + 32), t3 = vld1q_u8(t + 48);
+        if (!vmaxvq_u8(vorrq_u8(vorrq_u8(t0, t1), vorrq_u8(t2, t3)))) {
+            b0[w] = b1[w] = 0;
+            continue;
+        }
+        b0[w] = dark_word_neon(r0 + 64 * w, t0, t1, t2, t3);
+        b1[w] = dark_word_neon(r1 + 64 * w, t0, t1, t2, t3);
+    }
+}
+#endif
+
+#ifdef NAPA_AVX2_DISPATCH
+NAPA_TARGET("avx2") static NAPA_NOINLINE void dark_bits_half_pair_avx2(const uint8_t *NAPA_RESTRICT r0,
+                                                                     const uint8_t *NAPA_RESTRICT r1,
+                                                                     const uint8_t *NAPA_RESTRICT hthr, int lw,
+                                                                     uint64_t *NAPA_RESTRICT b0,
+                                                                     uint64_t *NAPA_RESTRICT b1) {
+    const int words = (lw + 63) / 64, full = lw / 64;
+    const uint64_t tail_mask = (lw & 63) ? (((uint64_t)1 << (lw & 63)) - 1) : ~(uint64_t)0;
+    const __m256i twice = _mm256_setr_epi8(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7,
+                                           8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15);
+    for (int w = 0; w < words; w++) {
+        const uint8_t *p0 = r0 + 64 * w, *p1 = r1 + 64 * w, *ht = hthr + 32 * w;
+        const __m256i h = _mm256_loadu_si256((const __m256i *)ht);
+        const __m256i t0 = _mm256_shuffle_epi8(_mm256_permute4x64_epi64(h, 0x50), twice);
+        const __m256i t1 = _mm256_shuffle_epi8(_mm256_permute4x64_epi64(h, 0xfa), twice);
+        const __m256i x0 = _mm256_loadu_si256((const __m256i *)p0), x1 = _mm256_loadu_si256((const __m256i *)(p0 + 32));
+        const __m256i y0 = _mm256_loadu_si256((const __m256i *)p1), y1 = _mm256_loadu_si256((const __m256i *)(p1 + 32));
+        const uint32_t g0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(x0, t0), x0));
+        const uint32_t g1 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(x1, t1), x1));
+        const uint32_t g2 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(y0, t0), y0));
+        const uint32_t g3 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(y1, t1), y1));
+        uint64_t w0 = ~((uint64_t)g1 << 32 | g0), w1 = ~((uint64_t)g3 << 32 | g2);
+        if (w == full) w0 &= tail_mask, w1 &= tail_mask;
+        b0[w] = w0;
+        b1[w] = w1;
+    }
+    NAPA_AVX2_LEAVE();
+}
+#endif
+
 /* Requires r0/r1 readable to 64-byte multiple and hthr zero-padded 32 bytes past (lw + 1) / 2. */
 static void dark_bits_half_pair(const uint8_t *NAPA_RESTRICT r0, const uint8_t *NAPA_RESTRICT r1,
                                 const uint8_t *NAPA_RESTRICT hthr, int lw,
-                                uint64_t *NAPA_RESTRICT b0, uint64_t *NAPA_RESTRICT b1) {
+                                uint64_t *NAPA_RESTRICT b0, uint64_t *NAPA_RESTRICT b1, int avx2) {
+    (void)avx2;
+#ifdef NAPA_AVX2_DISPATCH
+    if (avx2) {
+        dark_bits_half_pair_avx2(r0, r1, hthr, lw, b0, b1);
+        return;
+    }
+#endif
     const int words = (lw + 63) / 64, full = lw / 64;
 #if defined(NAPA_NEON64_LE) || defined(NAPA_SSE2)
     const uint64_t tail_mask = (lw & 63) ? (((uint64_t)1 << (lw & 63)) - 1) : ~(uint64_t)0;
@@ -485,6 +650,66 @@ static NAPA_FORCE_INLINE void sse2_pair_extrema(const uint8_t *a, const uint8_t 
 }
 #endif
 
+#ifdef NAPA_AVX2_DISPATCH
+NAPA_TARGET("avx2") static NAPA_FORCE_INLINE void avx2_pair_extrema(const uint8_t *a, const uint8_t *b,
+                                                                                const uint8_t *c, const uint8_t *d,
+                                                                                int i, __m256i *lo, __m256i *hi) {
+    const __m256i low = _mm256_set1_epi16(0x00ff);
+    __m256i mn0 = _mm256_min_epu8(_mm256_loadu_si256((const __m256i *)(a + i)), _mm256_loadu_si256((const __m256i *)(b + i)));
+    __m256i mn1 = _mm256_min_epu8(_mm256_loadu_si256((const __m256i *)(a + i + 32)), _mm256_loadu_si256((const __m256i *)(b + i + 32)));
+    __m256i mx0 = _mm256_max_epu8(_mm256_loadu_si256((const __m256i *)(c + i)), _mm256_loadu_si256((const __m256i *)(d + i)));
+    __m256i mx1 = _mm256_max_epu8(_mm256_loadu_si256((const __m256i *)(c + i + 32)), _mm256_loadu_si256((const __m256i *)(d + i + 32)));
+    mn0 = _mm256_min_epu8(mn0, _mm256_srli_epi16(mn0, 8));
+    mn1 = _mm256_min_epu8(mn1, _mm256_srli_epi16(mn1, 8));
+    mx0 = _mm256_and_si256(_mm256_max_epu8(mx0, _mm256_srli_epi16(mx0, 8)), low);
+    mx1 = _mm256_and_si256(_mm256_max_epu8(mx1, _mm256_srli_epi16(mx1, 8)), low);
+    *lo = _mm256_permute4x64_epi64(_mm256_packus_epi16(mn0, mn1), 0xd8);
+    *hi = _mm256_permute4x64_epi64(_mm256_packus_epi16(mx0, mx1), 0xd8);
+}
+
+/* The SSE2 overlapped loops at twice the width; require n >= 64 and return where the tail starts. */
+NAPA_TARGET("avx2") static NAPA_NOINLINE int pair_extrema_avx2(const uint8_t *a, const uint8_t *b, const uint8_t *c,
+                                                              const uint8_t *d, int n, uint8_t *NAPA_RESTRICT lo,
+                                                              uint8_t *NAPA_RESTRICT hi) {
+    const int remainder = n & 62;
+    int i = 0;
+    for (int next = remainder ? remainder : 64; i + 64 <= n; i = next, next += 64) {
+        __m256i l, h;
+        avx2_pair_extrema(a, b, c, d, i, &l, &h);
+        _mm256_storeu_si256((__m256i *)(lo + i / 2), l);
+        _mm256_storeu_si256((__m256i *)(hi + i / 2), h);
+    }
+    NAPA_AVX2_LEAVE();
+    return i;
+}
+
+NAPA_TARGET("avx2") static NAPA_NOINLINE int tile_and_half_row_minmax_avx2(
+    const uint8_t *a0, const uint8_t *a1, const uint8_t *a2, const uint8_t *a3, int lw,
+    uint8_t *NAPA_RESTRICT hlo0, uint8_t *NAPA_RESTRICT hhi0, uint8_t *NAPA_RESTRICT hlo1,
+    uint8_t *NAPA_RESTRICT hhi1, uint8_t *NAPA_RESTRICT tmin, uint8_t *NAPA_RESTRICT tmax) {
+    const __m256i low = _mm256_set1_epi16(0x00ff);
+    const int remainder = lw & 60;
+    int i = 0;
+    for (int next = remainder ? remainder : 64; i + 64 <= lw; i = next, next += 64) {
+        __m256i lo0, hi0, lo1, hi1;
+        avx2_pair_extrema(a0, a1, a0, a1, i, &lo0, &hi0);
+        _mm256_storeu_si256((__m256i *)(hlo0 + i / 2), lo0);
+        _mm256_storeu_si256((__m256i *)(hhi0 + i / 2), hi0);
+        avx2_pair_extrema(a2, a3, a2, a3, i, &lo1, &hi1);
+        _mm256_storeu_si256((__m256i *)(hlo1 + i / 2), lo1);
+        _mm256_storeu_si256((__m256i *)(hhi1 + i / 2), hi1);
+        __m256i lo01 = _mm256_min_epu8(lo0, lo1), hi01 = _mm256_max_epu8(hi0, hi1);
+        lo01 = _mm256_min_epu8(lo01, _mm256_srli_epi16(lo01, 8));
+        hi01 = _mm256_and_si256(_mm256_max_epu8(hi01, _mm256_srli_epi16(hi01, 8)), low);
+        const __m256i t = _mm256_permute4x64_epi64(_mm256_packus_epi16(lo01, hi01), 0xd8);
+        _mm_storeu_si128((__m128i *)(tmin + i / 4), _mm256_castsi256_si128(t));
+        _mm_storeu_si128((__m128i *)(tmax + i / 4), _mm256_extracti128_si256(t, 1));
+    }
+    NAPA_AVX2_LEAVE();
+    return i;
+}
+#endif
+
 static NAPA_FORCE_INLINE void pair_extrema_tail(const uint8_t *a, const uint8_t *b, const uint8_t *c, const uint8_t *d,
                                                 int n, int t, uint8_t *NAPA_RESTRICT lo, uint8_t *NAPA_RESTRICT hi) {
 #if !defined(NAPA_SSE2) && !defined(NAPA_NEON64)
@@ -502,8 +727,12 @@ static NAPA_FORCE_INLINE void pair_extrema_tail(const uint8_t *a, const uint8_t 
 }
 
 static void pair_extrema(const uint8_t *a, const uint8_t *b, const uint8_t *c, const uint8_t *d, int n,
-                         uint8_t *NAPA_RESTRICT lo, uint8_t *NAPA_RESTRICT hi) {
+                         uint8_t *NAPA_RESTRICT lo, uint8_t *NAPA_RESTRICT hi, int avx2) {
     int i = 0;
+    (void)avx2;
+#ifdef NAPA_AVX2_DISPATCH
+    if (avx2 && n >= 64) i = pair_extrema_avx2(a, b, c, d, n, lo, hi);
+#endif
 #ifdef NAPA_SSE2
     /* Overlap the first two vectors so the loop finishes aligned to the row end. */
     const int remainder = n & 30;
@@ -525,7 +754,7 @@ static void pair_extrema(const uint8_t *a, const uint8_t *b, const uint8_t *c, c
 static void tile_and_half_row_minmax(const uint8_t *L, int lw, int lh, int ty,
                                      uint8_t *NAPA_RESTRICT hlo0, uint8_t *NAPA_RESTRICT hhi0,
                                      uint8_t *NAPA_RESTRICT hlo1, uint8_t *NAPA_RESTRICT hhi1,
-                                     uint8_t *NAPA_RESTRICT tmin, uint8_t *NAPA_RESTRICT tmax) {
+                                     uint8_t *NAPA_RESTRICT tmin, uint8_t *NAPA_RESTRICT tmax, int avx2) {
     const int y0 = ty * TILE;
     const uint8_t *a0 = L + (size_t)y0 * lw;
     const uint8_t *a1 = a0 + lw;
@@ -533,6 +762,7 @@ static void tile_and_half_row_minmax(const uint8_t *L, int lw, int lh, int ty,
     const uint8_t *a3 = y0 + 3 < lh ? a2 + lw : a2;
     const int hw2 = (lw + 1) / 2;
     int i = 0;
+    (void)avx2;
 #ifdef NAPA_NEON64
     for (; i + 32 <= lw; i += 32) {
         uint8x16_t r0a = vld1q_u8(a0 + i), r0b = vld1q_u8(a0 + i + 16);
@@ -571,6 +801,9 @@ static void tile_and_half_row_minmax(const uint8_t *L, int lw, int lh, int ty,
         i = lw & ~3;
     }
 #elif defined(NAPA_SSE2)
+#ifdef NAPA_AVX2_DISPATCH
+    if (avx2 && lw >= 64) i = tile_and_half_row_minmax_avx2(a0, a1, a2, a3, lw, hlo0, hhi0, hlo1, hhi1, tmin, tmax);
+#endif
     const __m128i low = _mm_set1_epi16(0x00ff);
     const int remainder = lw & 28;
     for (int next = remainder ? remainder : 32; i + 32 <= lw; i = next, next += 32) {
@@ -594,9 +827,13 @@ static void tile_and_half_row_minmax(const uint8_t *L, int lw, int lh, int ty,
 }
 
 static void half_row_minmax(const uint8_t *L, int lw, int lh, int r,
-                            uint8_t *NAPA_RESTRICT lo, uint8_t *NAPA_RESTRICT hi) {
+                            uint8_t *NAPA_RESTRICT lo, uint8_t *NAPA_RESTRICT hi, int avx2) {
     const uint8_t *a = L + (size_t)(2 * r) * lw, *b = 2 * r + 1 < lh ? a + lw : a;
     int i = 0;
+    (void)avx2;
+#ifdef NAPA_AVX2_DISPATCH
+    if (avx2 && lw >= 64) i = pair_extrema_avx2(a, b, a, b, lw, lo, hi);
+#endif
 #ifdef NAPA_SSE2
     const int remainder = lw & 30;
     for (int next = remainder ? remainder : 32; i + 32 <= lw; i = next, next += 32) {

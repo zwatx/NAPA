@@ -26,7 +26,9 @@ static int bit_row_words(int lw) { return (lw + 63) / 64 + 1; }
 
 typedef struct {
     const uint8_t *gray;
-    int prev_lw, floor_stride, contrast;
+    size_t pitch; /* gray's row pitch: the caller's stride when borrowed */
+    int lw;       /* gray's row width */
+    int floor_stride, contrast;
     int boxed;
 } level_sampling;
 
@@ -54,32 +56,43 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
     if (ensure_buffers(det, pixels, tiles, (size_t)level->lw, pixels / 2 + (size_t)level->lh + 1) != 0) return -2;
 
     if (level->s == base) {
-        if (level->s == 1 && pstride == pw && !view.invert) sampling->gray = pimg;
+        if (level->s == 1 && !view.invert) sampling->gray = pimg, sampling->pitch = (size_t)pstride;
         else {
             lazy_rows = level->s > 1 && level->s <= 16;
             if (lazy_rows && pool_for(det, pixels) != NULL) lazy_rows = 2;
-            else for (int y = 0; y < level->lh; y += lazy_rows ? 8 : 1)
-                gather_image_row(det->level + (size_t)y * level->lw, pimg + (size_t)y * level->s * pstride,
-                                 level->lw, level->s, pw, det->ssse3);
+            else {
+                const int step = lazy_rows ? 8 : 1;
+                const int hint = level->s == 2 && level->lw <= pw / 2 && gather_pf_sized((size_t)pw * level->lh);
+                for (int y = 0; y < level->lh; y += step) {
+                    uint8_t *row = det->level + (size_t)y * level->lw;
+                    const uint8_t *src = pimg + (size_t)y * level->s * pstride;
+                    if (hint && y + step < level->lh)
+                        gather2_pf(row, src, src + (size_t)step * 2 * pstride, level->lw, det->avx2);
+                    else gather_image_row(row, src, level->lw, level->s, pw, det->ssse3, det->avx2);
+                }
+            }
             if (view.invert && !lazy_rows) invert_bytes(det->level, pixels);
-            sampling->gray = det->level;
+            sampling->gray = det->level, sampling->pitch = (size_t)level->lw;
         }
     } else {
         if (!coarse) coarse = det->level;
+        const int hint = level->lw <= sampling->lw / 2 && gather_pf_sized((size_t)sampling->lw * level->lh);
         for (int y = 0; y < level->lh; y++) {
-            const uint8_t *src = sampling->gray + (size_t)(2 * y) * sampling->prev_lw;
-            if (sampling->gray == det->level) gather2(coarse + (size_t)y * level->lw, src, level->lw);
+            const uint8_t *src = sampling->gray + (size_t)(2 * y) * sampling->pitch;
+            if (sampling->gray == det->level) gather2(coarse + (size_t)y * level->lw, src, level->lw, det->avx2);
+            else if (hint && y + 2 < level->lh)
+                gather2_pf(coarse + (size_t)y * level->lw, src, src + 4 * sampling->pitch, level->lw, det->avx2);
             /* Borrowed input lacks the spare trailing byte gather2 reads on odd widths. */
-            else gather_row(coarse + (size_t)y * level->lw, src, level->lw, 2, det->ssse3);
+            else gather_row(coarse + (size_t)y * level->lw, src, level->lw, 2, det->ssse3, det->avx2);
         }
-        sampling->gray = coarse;
+        sampling->gray = coarse, sampling->pitch = (size_t)level->lw;
     }
-    sampling->prev_lw = level->lw;
+    sampling->lw = level->lw;
     if (level->s == base || (base == 1 && level->s == 2 && sampling->contrast > NAPA_NOISY_FLOOR)) {
         sampling->floor_stride = level->s;
         double sigmas = level->s == 1 && !level->last ? 7.0 : NAPA_FLOOR_SIGMAS;
         int cap = level->s == 1 && !level->last ? 255 : NAPA_FLOOR_CAP;
-        sampling->contrast = contrast_floors_raked(det, sampling->gray, level->lw, level->lh, params->min_contrast, sigmas, cap,
+        sampling->contrast = contrast_floors_raked(det, sampling->gray, sampling->pitch, level->lw, level->lh, params->min_contrast, sigmas, cap,
                                                    lazy_rows == 2 ? &rake : NULL);
         if (lazy_rows == 1 && !(sampling->contrast > NAPA_NOISY_FLOOR && level->s > 1 && level->s <= 16)) {
             streamed = base == 2 && !shadow && !split && !det->extrema_wanted && pixels >= 500000;
@@ -119,6 +132,8 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
         det->rescue_floor = (uint8_t)(rf > 255 ? 255 : rf);
         det->rescue_delta = (uint8_t)(base == 1 ? (level->s == 2 ? 2 : 3) : 4);
     }
+    /* Half thresholds need the owned level (s == base == 2 gathers into det->level): their labelling and extrema
+     * paths step rows by lw, not by a borrowed pitch. */
     det->level_half = !shadow && base == 2 && level->s == base;
     det->contour_width = 0;
     if (det->level_half && !sampling->boxed && !view.invert && !config->shaped &&
@@ -138,6 +153,7 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
     }
 
     det->level_view = sampling->gray == det->level ? NULL : sampling->gray;
+    det->level_view_pitch = sampling->pitch;
     saved_extrema *saved = level->s < (int)(sizeof det->saved / sizeof det->saved[0]) ? &det->saved[level->s] : NULL;
     const int reuse = saved != NULL && saved->valid && (saved->base == base || (!saved->boxed && !sampling->boxed)) &&
         ((shadow && det->extrema_ready) || (!shadow && level->redo && det->extrema_wanted));
@@ -152,7 +168,7 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
         saved->base = base, saved->boxed = sampling->boxed, saved->valid = 0;
         det->level_extrema_out = saved->tiles;
     }
-    image_view boxed_source = {pimg, pw, ph, pstride, 0, NULL};
+    image_view boxed_source = {pimg, pw, ph, pstride, 0, NULL, det->ssse3, det->sse41};
     det->boxed_source = sampling->boxed && det->level_half && sampling->contrast > det->rescue_floor ? &boxed_source : NULL;
     if (det->boxed_source && !det->floor_uniform) {
         for (int i = 0; i < det->floor_cols * det->floor_rows; i++)
@@ -554,7 +570,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         }
 #ifdef NAPA_SSSE3_DISPATCH
         if (det->popcnt) {
-#if !defined(_MSC_VER)
+#ifndef NAPA_MSVC
             if (det->popcnt & 2) comp_add_pair_runs_bmi2(det->cands, R, list, nl, bits, stride);
             else
 #endif
@@ -609,7 +625,7 @@ static int regrow_and_fit(napa_detector *det, const image_view *view, const napa
     if (grown.maxx - grown.minx + 1 < 8 || grown.maxy - grown.miny + 1 < 8) return 0;
     int pick[4][2];
     vec2 quad[4];
-    rough_pick(&grown, 0, pick);
+    rough_pick(&grown, 0, view->ssse3, pick);
     for (int k = 0; k < 4; k++) quad[k].x = pick[k][0] + ox, quad[k].y = pick[k][1] + oy;
     *edge_width = 0;
     return fit_initial_sides(view, quad, fitted, 2.5, 1.5, params->min_contrast, edge_width,
@@ -815,7 +831,7 @@ static void decode_shape_ahead(const memo_job *j, napa_detector *wd, const compo
     dm->stage = -1, dm->ahead = 0;
     if (memo_covered(j, comp, s, 0)) return;
     int pick[4][2];
-    rough_pick(comp, undersized_whole, pick);
+    rough_pick(comp, undersized_whole, j->det->ssse3, pick);
     double best_area, perim_q;
     if (rough_quad_too_full(&wd->fam, comp, pick, &best_area, &perim_q)) return;
     const int extended_shape = whole_is_extended(base, s, last, undersized_whole, comp, bw, bh, best_area);
@@ -871,7 +887,7 @@ static void memo_pieces(void *ctx, int index, int worker) {
             m->fit = PIECE_COVERED;
             continue;
         }
-        rough_pick(p, 0, m->pick);
+        rough_pick(p, 0, det->ssse3, m->pick);
         double area, perimeter;
         if (rough_quad_too_full(&det->fam, p, m->pick, &area, &perimeter) || area < 0.3 * bw * bh) {
             m->fit = PIECE_BAD_OUTLINE;
@@ -1068,7 +1084,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         const delayed_memo *dm = delayed && pending_index < (size_t)det->dmemo_n ? &det->dmemo[pending_index] : NULL;
         int pick[4][2];
         if (mm) memcpy(pick, mm->pick, sizeof pick);
-        else rough_pick(self, undersized_whole, pick);
+        else rough_pick(self, undersized_whole, det->ssse3, pick);
         double best_area = 0, perim_q = 0;
         const int measured = !piece && mm && mm->outline;
         if (measured) best_area = mm->area, perim_q = mm->perimeter;
@@ -1245,7 +1261,8 @@ static int detect_pass(napa_detector *det, const uint8_t *img, int width, int he
     const int split = params->split_touching == 1 && det->fam.piece_hamming >= 0;
     const int watch = params->split_touching == 2 && !shadow && det->fam.piece_hamming >= 0;
     const int W = det->fam.width;
-    const image_view view = {img, width, height, stride, det->fam.f->reversed, det->lens.model ? &det->lens : NULL};
+    const image_view view = {img, width, height, stride, det->fam.f->reversed, det->lens.model ? &det->lens : NULL,
+                             det->ssse3, det->sse41};
     int base = params->min_tag_px * 3 / (4 * W);
     if (base < 1) base = 1;
     const int shaped = !shadow && det->tag_shape != 0;
@@ -1289,7 +1306,7 @@ static int detect_pass(napa_detector *det, const uint8_t *img, int width, int he
     const int overlap = det->pool != NULL && !split && !shadow;
 start:;
     outputs.fate_off = 0;
-    level_sampling sampling = {NULL, 0, base, params->min_contrast, 0};
+    level_sampling sampling = {NULL, 0, 0, base, params->min_contrast, 0};
     candidate_level ahead;
     int sampled_ahead = 0, assembled_ahead = 0, memo_ahead = 0;
     for (int s = base;; s *= 2) {

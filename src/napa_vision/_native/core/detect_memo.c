@@ -424,7 +424,7 @@ static void memo_candidates(void *ctx, int index, int worker) {
                 decode_shape_ahead(j, thread_detector(det, worker), comp, j->s, j->last, &det->dmemo[det->whole_index[ci]]);
             continue;
         }
-        rough_pick(comp, undersized_whole, m->pick);
+        rough_pick(comp, undersized_whole, det->ssse3, m->pick);
         if (memo_covered(j, comp, j->s, j->coverage_start)) continue;
         double best_area, perim_q;
         m->outline = rough_quad_too_full(&det->fam, comp, m->pick, &best_area, &perim_q) ? -1 : 1;
