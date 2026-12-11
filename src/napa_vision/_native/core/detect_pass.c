@@ -568,13 +568,16 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
         }
         P[i] = -r - 1;
     }
+    const int min_size = base > 1 && s == base ? (5 * W + 4) / 8 : lo;
+    const int max_size = level->last ? 1 << 30 : hi;
     level->npieces = 0; level->fine = 0;
     if (det->diag_n || det->neck_n) {
-        level->npieces = split_pieces(det, lo, level->last ? 1 << 30 : hi, !level->last && base == 1 && s <= 2, &level->fine);
+        /* A forced split proposes pieces down to the wholes' undersized band: a small board tag merged at its
+         * corners exists only as a piece. Auto splits after reading a tag in band; there they only cost time. */
+        level->npieces = split_pieces(det, det->split_from_necks ? lo : min_size, max_size,
+                                      !level->last && base == 1 && s <= 2, &level->fine);
         if (level->npieces < 0) return -2;
     }
-    int min_size = base > 1 && s == base ? (5 * W + 4) / 8 : lo;
-    int max_size = level->last ? 1 << 30 : hi;
     level->ncand = 0;
     /* Atlas blobs are tested against every earlier output once they are in frame coordinates. */
     level->covered_prefix = !split && !det->fine.pass ? kept_found(outputs) : 0;

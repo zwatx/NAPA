@@ -539,6 +539,21 @@ def test_split_touching_finds_aprilgrid_tags(tag_px: int, angle: float, min_tag_
     ]
 
 
+@pytest.mark.parametrize(("tag_px", "at_least"), [(11, 14), (12, 24)])
+def test_split_touching_reads_aprilgrid_tags_below_the_default_band(tag_px: int, at_least: int) -> None:
+    # 5-6 samples at stride two: a whole of that size is tried as undersized, so its piece must be too.
+    ids = list(range(100, 136))
+    image, corners = _aprilgrid(ids, columns=6, tag_px=tag_px, angle_deg=0.0)
+    assert NapaDetector(max_detections=128, split_touching=False).detect(image) == []
+    found = NapaDetector(max_detections=128, split_touching=True).detect(image)
+    assert len(found) >= at_least
+    for observation in found:
+        assert observation.tag_id in corners
+        assert np.abs(observation.corners - corners[observation.tag_id]).max() < 1.0
+    four = NapaDetector(max_detections=128, split_touching=True, threads=4).detect(image)
+    assert [(o.tag_id, o.corners.tolist()) for o in four] == [(o.tag_id, o.corners.tolist()) for o in found]
+
+
 @pytest.mark.parametrize("shape", ["square", "bar", "bar_neck"])
 @pytest.mark.parametrize("tag_px", [48, 96, 160])
 def test_split_touching_finds_a_tag_touching_one_shape(shape: str, tag_px: int) -> None:
