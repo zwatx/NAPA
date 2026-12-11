@@ -330,14 +330,13 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
             for (int c = 1; c < 7; c++)
                 grid[8 * r + c] = sample_tiny_cell(im, project(H, center[c], center[r]), gain);
     } else if (!raster) {
-#ifdef NAPA_LINUX_AARCH64
         if (eight_cell(L)) {
             double val[36];
             sample_points(im, H, grid8_payload_u, grid8_payload_v, 36, val);
             for (int k = 0; k < 36; k++) grid[grid8_payload_index[k]] = val[k];
-        } else
-#endif
+        } else {
             sample_inner_cells(im, H, W, G, o, center, grid);
+        }
     }
     if (o > 0) {
         for (int r = -o; r < W + o; r++) {
@@ -364,13 +363,12 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     memcpy(unsharpened, grid, sizeof(double) * (size_t)(G * G));
     if (!raster && params->sharpening_x100 > 0 && binary_threshold < 0) {
         double k = params->sharpening_x100 / 100.0;
-#ifdef NAPA_LINUX_AARCH64
         if (eight_cell(L)) {
             for (int r = 1; r < 7; r++)
                 for (int c = 1; c < 7; c++) grid[r * 8 + c] = sharpened_cell(unsharpened, r * 8 + c, k);
-        } else
-#endif
-        sharpen_cells(unsharpened, grid, G, k);
+        } else {
+            sharpen_cells(unsharpened, grid, G, k);
+        }
     }
 
     const int confirmed_direct = supported_direct || (calibrated && support == SAMPLE_EXACT_SEED &&

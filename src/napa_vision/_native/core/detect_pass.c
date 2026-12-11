@@ -835,7 +835,7 @@ static void decode_shape_ahead(const memo_job *j, napa_detector *wd, const compo
     const double big_px = s * (bw * config->sx > bh * config->sy ? bw * config->sx : bh * config->sy);
     const decode_policy policy = {config->params, decode_params, shadow, 0, undersized_whole ? 0 : -1};
     const double regrow_extent = regrow_extent_for(regrown, shadow, 0, base, config->shaped, s, big_px);
-    dm->ahead = decode_lens_ahead(j->det, wd, j->view, &policy, &fit, dm->rough, regrow_extent,
+    dm->ahead = decode_lens_ahead(j->det, wd, j->fits, j->view, &policy, &fit, dm->rough, regrow_extent,
                                   &dm->outcome, &wd->lens_wholes, &dm->replay) == 0;
 }
 
@@ -1119,8 +1119,9 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             outcome = &mm->outcome;
         } else if (dm && dm->ahead && (view.lens == NULL || take_lens_replay(det, dm->replay, 1))) {
             outcome = &dm->outcome;
-        } else if (decode_and_refine(det, &view, &policy, &fit, rough,
-                                     regrow_extent_for(regrown, shadow, piece, base, shaped, s, big_px), &computed) < 0) {
+        } else if (decode_and_refine_memo(config->fits, det, &view, &policy, &fit, rough,
+                                          regrow_extent_for(regrown, shadow, piece, base, shaped, s, big_px),
+                                          &computed) < 0) {
             return -2;
         }
         if (retry && (!outcome->decoded || outcome->refined != REFINE_ACCEPTED))
@@ -1321,6 +1322,9 @@ start:;
             outputs.redone = s;
             goto start;
         }
+        /* A touching tag makes napa_detect repeat the frame with splitting, replacing these outputs. Recovery fits,
+         * soft candidates and the lens memo outlive the pass, so those modes finish it. */
+        if (watch && outputs.touching && !det->recovery_capture && !det->soft_capturing && !view.lens) break;
         if (level.last) break;
     }
     det->touching_seen = watch && outputs.touching;
@@ -1334,14 +1338,17 @@ int napa_detect(napa_detector *det, const uint8_t *img, int width, int height, i
         FIRST_FIT_RECORD : FIRST_FIT_OFF;
     if (fits->mode && fits->entries == NULL)
         fits->entries = (first_fit_entry *)malloc(FIRST_FIT_MEMO_CAP * sizeof *fits->entries);
+    if (fits->mode && fits->decodes == NULL)
+        fits->decodes = (decode_entry *)malloc(DECODE_MEMO_CAP * sizeof *fits->decodes);
     if (fits->entries == NULL) fits->mode = FIRST_FIT_OFF;
-    fits->frame = img, fits->pool = det->pool, fits->n = 0;
+    fits->frame = img, fits->pool = det->pool, fits->n = 0, fits->decode_n = 0;
     int n = detect_pass(det, img, width, height, stride, params, out, max_out, 0, 0);
     fits->split_before = 0;
     if (n >= 0 && params->split_touching == 2 && det->touching_seen) {
         napa_params split = *params;
         split.split_touching = 1;
         det->split_from_necks = 1;
+        if (fits->decodes != NULL && !(fits->mode == FIRST_FIT_RECORD && decode_index(fits))) fits->decode_n = 0;
         fits->mode = fits->mode == FIRST_FIT_RECORD && first_fit_index(fits) ? FIRST_FIT_REPLAY : FIRST_FIT_OFF;
         fits->split_before = 1;
         n = detect_pass(det, img, width, height, stride, &split, out, max_out, 0, 0);

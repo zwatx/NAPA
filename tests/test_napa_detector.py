@@ -556,6 +556,8 @@ def test_split_touching_auto_changes_nothing_without_touching_tags() -> None:
 
 @pytest.mark.parametrize("threads", [1, 4])
 def test_split_touching_auto_board_runs_match_fresh_detectors(threads: int) -> None:
+    # After a frame that needed the split pass, a detector replays its ordinary pass's first fits and decode
+    # outcomes in the split pass.
     frames = [
         _aprilgrid(list(range(100, 136)), columns=6, tag_px=tag_px, angle_deg=angle)[0]
         for tag_px, angle in ((90, 25.0), (90, 25.0), (48, 0.0), (36, 8.0), (90, 25.0))

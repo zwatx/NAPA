@@ -234,7 +234,8 @@ static NAPA_FORCE_INLINE void prefer_strong_line(const double *px0, const double
     }
     if (nstrong >= 3 && l_smax > NAPA_STRONG_SPREAD_PX) {
         double spx[INITIAL_SIDE_POINTS], spy[INITIAL_SIDE_POINTS], swt[INITIAL_SIDE_POINTS];
-        for (int i = 0; i < good; i++) spx[i] = px0[i], spy[i] = py0[i], swt[i] = wt0[i] * wt0[i];
+        memcpy(spx, px0, sizeof spx), memcpy(spy, py0, sizeof spy);
+        for (int i = 0; i < good; i++) swt[i] = wt0[i] * wt0[i];
         double strong_lx, strong_ly, strong_dx, strong_dy;
         if (fit_side_line(spx, spy, swt, good, reach, &strong_lx, &strong_ly, &strong_dx, &strong_dy) &&
             fabs(*dx * strong_dy - *dy * strong_dx) >= NAPA_STRONG_TURN) {
@@ -381,7 +382,13 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
         const double guard = profile_reach + 2;
         const int interior = !use_lens && a.x >= guard && b.x >= guard && a.y >= guard && b.y >= guard &&
                              a.x <= w - guard && b.x <= w - guard && a.y <= h - guard && b.y <= h - guard;
-        unsigned char zone[MAXP];
+        unsigned char zone[MAXP], alternate_at[MAXP], observed_at[MAXP];
+        /* Profiles whose lobe is wide enough for the local-level crossing wait until the side is sampled: their
+         * iterations then run round by round across profiles, so independent profiles overlap. */
+        uint32_t late_prof[MAXP][(KMAX + 3) & ~3];
+        int late_at[MAXP], late_index[MAXP], late_left[MAXP], late_right[MAXP];
+        double late_cj[MAXP], late_mass[MAXP], late_mid[MAXP], late_x[MAXP], late_y[MAXP], late_nx[MAXP], late_ny[MAXP];
+        unsigned char late_crossed[MAXP];
         int tried[3] = {0, 0, 0}, got[3] = {0, 0, 0}, retaken = 0;
         uint32_t profiles[2][(KMAX + 3) & ~3];
         int previous = 0, cached_left = 0, cached_right = 0;
@@ -389,6 +396,7 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
         double cached_center = 0;
 retake:
         side_crossed = 0;
+        int late = 0;
         if (use_lens) lens_profiles(&lside, fit_a, plane[(k + 1) & 3], margin, dt, np, step, &lprof);
         for (int i = 0; i < np && good + (np - i) >= 3; i++) {
             double t = margin + dt * (i + 0.5);
@@ -528,27 +536,10 @@ retake:
                         if (alternate_crossing && cell_len >= NAPA_BALANCE_MIN_CELL) acj = balanced_crossing(prof, K, step, acj, mid);
                     }
                 }
-                double last_mid = 0;
-                int crossed = 0;
-                for (int iter = 0; iter < 3; iter++) {
-                    double pos0 = -r_out + cj * step, level[2];
-                    const double level_x[2] = {bx + pnx * (pos0 - half_cell), bx + pnx * (pos0 + half_cell)};
-                    const double level_y[2] = {by + pny * (pos0 - half_cell), by + pny * (pos0 + half_cell)};
-#ifdef NAPA_NEON64
-                    vst1q_f64(level, sample_bilinear_pair(im, vld1q_f64(level_x), vld1q_f64(level_y)));
-#else
-                    sample_at(im, level_x, level_y, 2, level);
-#endif
-                    double mid = 0.5 * (level[0] + level[1]) * 16777216.0;
-                    double best_c = nearest_midpoint_crossing(prof, K, jl, jr, mid, cj);
-                    if (best_c < 0) break;
-                    const double move = fabs(best_c - cj);
-                    cj = best_c;
-                    last_mid = mid;
-                    crossed = 1;
-                    if (move < 1e-3) break;
-                }
-                if (crossed && cell_len >= NAPA_BALANCE_MIN_CELL) cj = balanced_crossing(prof, K, step, cj, last_mid);
+                memcpy(late_prof[late], prof, (size_t)K * sizeof *prof);
+                late_at[late] = good, late_index[late] = i, late_left[late] = jl, late_right[late] = jr, late_cj[late] = late_mass[late] = cj;
+                late_x[late] = bx, late_y[late] = by, late_nx[late] = pnx, late_ny[late] = pny, late_crossed[late] = 0;
+                late++;
             }
             width_sum += (jr - jl + 1) * step;
             width_n++;
@@ -560,7 +551,6 @@ retake:
                 const double mass_pos = -r_out + mass_cj * step;
                 if (use_lens) cpx[good] = q.x + back_x * mass_pos, cpy[good] = q.y + back_y * mass_pos;
                 else cpx[good] = bx + pnx * mass_pos, cpy[good] = by + pny * mass_pos;
-                side_crossed |= cj != mass_cj;
             }
             wt[good] = (double)best * (1.0 / (1 << 24));
             if (track_lens) {
@@ -568,6 +558,7 @@ retake:
                 samples.w[k][good] = complete ? wt[good] : 0;
                 crossing_samples.x[k][good] = px[good], crossing_samples.y[k][good] = py[good];
                 crossing_samples.w[k][good] = 0;
+                observed_at[good] = 0;
                 if (partial_possible && levels != NULL && levels->white > levels->black) {
                     if (!partial_levels_ready) {
                         if (partial_family != NULL) {
@@ -586,24 +577,68 @@ retake:
                                                   r_out, step, mid, min_edge, &offset, &weight)) {
                             crossing_samples.x[k][good] = bx + pnx * offset, crossing_samples.y[k][good] = by + pny * offset;
                             crossing_samples.w[k][good] = weight;
+                            observed_at[good] = 1;
                         }
                     }
                 }
             }
-            if (alternate != NULL && (alternate_crossing || side_changed)) {
-                if (!side_changed) {
-                    memcpy(apx, px, (size_t)good * sizeof(double));
-                    memcpy(apy, py, (size_t)good * sizeof(double));
-                    memcpy(awt, wt, (size_t)good * sizeof(double));
-                }
-                double apos = alternate_crossing ? -r_out + acj * step : pos;
+            if (alternate_crossing) {
+                const double apos = -r_out + acj * step;
                 if (use_lens) apx[good] = q.x + back_x * apos, apy[good] = q.y + back_y * apos;
                 else apx[good] = bx + pnx * apos, apy[good] = by + pny * apos;
-                awt[good] = wt[good];
-                side_changed |= alternate_crossing;
             }
+            alternate_at[good] = (unsigned char)alternate_crossing;
+            side_changed |= alternate_crossing;
             zone[good] = (unsigned char)z, got[z]++;
             good++;
+        }
+        enum { ROUND = 16 };
+        int active[MAXP], na = late;
+        for (int m = 0; m < late; m++) active[m] = m;
+        for (int iter = 0; iter < 3 && na > 0; iter++) {
+            int still = 0;
+            for (int from = 0; from < na; from += ROUND) {
+                const int count = na - from < ROUND ? na - from : ROUND;
+                double level_x[2 * ROUND], level_y[2 * ROUND], level[2 * ROUND];
+                for (int j = 0; j < count; j++) {
+                    const int m = active[from + j];
+                    const double pos0 = -r_out + late_cj[m] * step;
+                    level_x[2 * j] = late_x[m] + late_nx[m] * (pos0 - half_cell);
+                    level_x[2 * j + 1] = late_x[m] + late_nx[m] * (pos0 + half_cell);
+                    level_y[2 * j] = late_y[m] + late_ny[m] * (pos0 - half_cell);
+                    level_y[2 * j + 1] = late_y[m] + late_ny[m] * (pos0 + half_cell);
+                }
+                sample_at(im, level_x, level_y, 2 * count, level);
+                for (int j = 0; j < count; j++) {
+                    const int m = active[from + j];
+                    const double mid = 0.5 * (level[2 * j] + level[2 * j + 1]) * 16777216.0;
+                    const double best_c = nearest_midpoint_crossing(late_prof[m], K, late_left[m], late_right[m], mid, late_cj[m]);
+                    if (best_c < 0) continue;
+                    const double move = fabs(best_c - late_cj[m]);
+                    late_cj[m] = best_c, late_mid[m] = mid, late_crossed[m] = 1;
+                    if (!(move < 1e-3)) active[still++] = m;
+                }
+            }
+            na = still;
+        }
+        for (int m = 0; m < late; m++) {
+            if (!late_crossed[m]) continue;
+            const int n = late_at[m], i = late_index[m];
+            const double cj = cell_len >= NAPA_BALANCE_MIN_CELL ?
+                balanced_crossing(late_prof[m], K, step, late_cj[m], late_mid[m]) : late_cj[m];
+            const double pos = -r_out + cj * step;
+            if (use_lens) px[n] = lprof.q[i].x + lprof.back[i].x * pos, py[n] = lprof.q[i].y + lprof.back[i].y * pos;
+            else px[n] = late_x[m] + late_nx[m] * pos, py[n] = late_y[m] + late_ny[m] * pos;
+            if (centred != NULL) side_crossed |= cj != late_mass[m];
+            if (track_lens) {
+                samples.x[k][n] = px[n], samples.y[k][n] = py[n];
+                if (!observed_at[n]) crossing_samples.x[k][n] = px[n], crossing_samples.y[k][n] = py[n];
+            }
+        }
+        if (side_changed) {
+            for (int n = 0; n < good; n++)
+                if (!alternate_at[n]) apx[n] = px[n], apy[n] = py[n];
+            memcpy(awt, wt, (size_t)good * sizeof(double));
         }
         if (good < 3) {
             width_sum = side_width_sum, width_n = side_width_n;
@@ -654,9 +689,10 @@ retake:
         double wlo = 0, whi = 0, px0[INITIAL_SIDE_POINTS], py0[INITIAL_SIDE_POINTS], wt0[INITIAL_SIDE_POINTS];
         const int check_strong = initial && good >= 4 && good <= INITIAL_SIDE_POINTS;
         if (check_strong || coarse) {
+            /* Whole-array copies stay inline (a good-length loop becomes three memcpy calls); the tail is unused. */
+            memcpy(px0, px, sizeof px0), memcpy(py0, py, sizeof py0), memcpy(wt0, wt, sizeof wt0);
             wlo = whi = wt[0];
             for (int i = 0; i < good; i++) {
-                px0[i] = px[i], py0[i] = py[i], wt0[i] = wt[i];
                 if (wt[i] < wlo) wlo = wt[i];
                 if (wt[i] > whi) whi = wt[i];
             }

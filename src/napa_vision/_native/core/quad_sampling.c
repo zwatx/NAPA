@@ -222,7 +222,81 @@ static void quad_sample_line(const image_view *im, const quad_map *m, const doub
     sample_points_impl(im, identity, xs, ys, n, out, raw);
 }
 
+/* Compare-exchange: branch-free, and exact because it only moves values. */
+#define NAPA_CE(a, b) do { const double lo_ = x[a] < x[b] ? x[a] : x[b], hi_ = x[a] < x[b] ? x[b] : x[a]; \
+    x[a] = lo_, x[b] = hi_; } while (0)
+/* Ranks 13 and 14 of 28: Batcher merge network over 32 wires, pads of +inf removed, pruned (131 exchanges). */
+static double median_28(const double *v) {
+    double x[28];
+    memcpy(x, v, sizeof x);
+    NAPA_CE(0, 1); NAPA_CE(2, 3); NAPA_CE(4, 5); NAPA_CE(6, 7); NAPA_CE(8, 9); NAPA_CE(10, 11); NAPA_CE(12, 13);
+    NAPA_CE(14, 15); NAPA_CE(16, 17); NAPA_CE(18, 19); NAPA_CE(20, 21); NAPA_CE(22, 23); NAPA_CE(24, 25);
+    NAPA_CE(26, 27); NAPA_CE(0, 2); NAPA_CE(1, 3); NAPA_CE(4, 6); NAPA_CE(5, 7); NAPA_CE(8, 10); NAPA_CE(9, 11);
+    NAPA_CE(12, 14); NAPA_CE(13, 15); NAPA_CE(16, 18); NAPA_CE(17, 19); NAPA_CE(20, 22); NAPA_CE(21, 23);
+    NAPA_CE(24, 26); NAPA_CE(25, 27); NAPA_CE(1, 2); NAPA_CE(5, 6); NAPA_CE(9, 10); NAPA_CE(13, 14);
+    NAPA_CE(17, 18); NAPA_CE(21, 22); NAPA_CE(25, 26); NAPA_CE(0, 4); NAPA_CE(1, 5); NAPA_CE(2, 6); NAPA_CE(3, 7);
+    NAPA_CE(8, 12); NAPA_CE(9, 13); NAPA_CE(10, 14); NAPA_CE(11, 15); NAPA_CE(16, 20); NAPA_CE(17, 21);
+    NAPA_CE(18, 22); NAPA_CE(19, 23); NAPA_CE(2, 4); NAPA_CE(3, 5); NAPA_CE(10, 12); NAPA_CE(11, 13);
+    NAPA_CE(18, 20); NAPA_CE(19, 21); NAPA_CE(1, 2); NAPA_CE(3, 4); NAPA_CE(5, 6); NAPA_CE(9, 10); NAPA_CE(11, 12);
+    NAPA_CE(13, 14); NAPA_CE(17, 18); NAPA_CE(19, 20); NAPA_CE(21, 22); NAPA_CE(25, 26); NAPA_CE(0, 8);
+    NAPA_CE(1, 9); NAPA_CE(2, 10); NAPA_CE(3, 11); NAPA_CE(4, 12); NAPA_CE(5, 13); NAPA_CE(6, 14); NAPA_CE(7, 15);
+    NAPA_CE(16, 24); NAPA_CE(17, 25); NAPA_CE(18, 26); NAPA_CE(19, 27); NAPA_CE(4, 8); NAPA_CE(5, 9);
+    NAPA_CE(6, 10); NAPA_CE(7, 11); NAPA_CE(20, 24); NAPA_CE(21, 25); NAPA_CE(22, 26); NAPA_CE(23, 27);
+    NAPA_CE(2, 4); NAPA_CE(3, 5); NAPA_CE(6, 8); NAPA_CE(7, 9); NAPA_CE(10, 12); NAPA_CE(11, 13); NAPA_CE(18, 20);
+    NAPA_CE(19, 21); NAPA_CE(22, 24); NAPA_CE(23, 25); NAPA_CE(1, 2); NAPA_CE(3, 4); NAPA_CE(5, 6); NAPA_CE(7, 8);
+    NAPA_CE(9, 10); NAPA_CE(11, 12); NAPA_CE(13, 14); NAPA_CE(17, 18); NAPA_CE(19, 20); NAPA_CE(21, 22);
+    NAPA_CE(23, 24); NAPA_CE(25, 26); NAPA_CE(0, 16); NAPA_CE(1, 17); NAPA_CE(2, 18); NAPA_CE(3, 19);
+    NAPA_CE(4, 20); NAPA_CE(5, 21); NAPA_CE(6, 22); NAPA_CE(7, 23); NAPA_CE(8, 24); NAPA_CE(9, 25); NAPA_CE(10, 26);
+    NAPA_CE(11, 27); NAPA_CE(8, 16); NAPA_CE(9, 17); NAPA_CE(10, 18); NAPA_CE(11, 19); NAPA_CE(12, 20);
+    NAPA_CE(13, 21); NAPA_CE(14, 22); NAPA_CE(7, 11); NAPA_CE(12, 16); NAPA_CE(13, 17); NAPA_CE(14, 18);
+    NAPA_CE(11, 13); NAPA_CE(14, 16); NAPA_CE(13, 14);
+    return 0.5 * (x[13] + x[14]);
+}
+/* Ranks 17 and 18 of 36: Batcher merge network over 64 wires, pads of +inf removed, pruned (214 exchanges). */
+static double median_36(const double *v) {
+    double x[36];
+    memcpy(x, v, sizeof x);
+    NAPA_CE(0, 1); NAPA_CE(2, 3); NAPA_CE(4, 5); NAPA_CE(6, 7); NAPA_CE(8, 9); NAPA_CE(10, 11); NAPA_CE(12, 13);
+    NAPA_CE(14, 15); NAPA_CE(16, 17); NAPA_CE(18, 19); NAPA_CE(20, 21); NAPA_CE(22, 23); NAPA_CE(24, 25);
+    NAPA_CE(26, 27); NAPA_CE(28, 29); NAPA_CE(30, 31); NAPA_CE(32, 33); NAPA_CE(34, 35); NAPA_CE(0, 2);
+    NAPA_CE(1, 3); NAPA_CE(4, 6); NAPA_CE(5, 7); NAPA_CE(8, 10); NAPA_CE(9, 11); NAPA_CE(12, 14); NAPA_CE(13, 15);
+    NAPA_CE(16, 18); NAPA_CE(17, 19); NAPA_CE(20, 22); NAPA_CE(21, 23); NAPA_CE(24, 26); NAPA_CE(25, 27);
+    NAPA_CE(28, 30); NAPA_CE(29, 31); NAPA_CE(32, 34); NAPA_CE(33, 35); NAPA_CE(1, 2); NAPA_CE(5, 6);
+    NAPA_CE(9, 10); NAPA_CE(13, 14); NAPA_CE(17, 18); NAPA_CE(21, 22); NAPA_CE(25, 26); NAPA_CE(29, 30);
+    NAPA_CE(33, 34); NAPA_CE(0, 4); NAPA_CE(1, 5); NAPA_CE(2, 6); NAPA_CE(3, 7); NAPA_CE(8, 12); NAPA_CE(9, 13);
+    NAPA_CE(10, 14); NAPA_CE(11, 15); NAPA_CE(16, 20); NAPA_CE(17, 21); NAPA_CE(18, 22); NAPA_CE(19, 23);
+    NAPA_CE(24, 28); NAPA_CE(25, 29); NAPA_CE(26, 30); NAPA_CE(27, 31); NAPA_CE(2, 4); NAPA_CE(3, 5);
+    NAPA_CE(10, 12); NAPA_CE(11, 13); NAPA_CE(18, 20); NAPA_CE(19, 21); NAPA_CE(26, 28); NAPA_CE(27, 29);
+    NAPA_CE(1, 2); NAPA_CE(3, 4); NAPA_CE(5, 6); NAPA_CE(9, 10); NAPA_CE(11, 12); NAPA_CE(13, 14); NAPA_CE(17, 18);
+    NAPA_CE(19, 20); NAPA_CE(21, 22); NAPA_CE(25, 26); NAPA_CE(27, 28); NAPA_CE(29, 30); NAPA_CE(33, 34);
+    NAPA_CE(0, 8); NAPA_CE(1, 9); NAPA_CE(2, 10); NAPA_CE(3, 11); NAPA_CE(4, 12); NAPA_CE(5, 13); NAPA_CE(6, 14);
+    NAPA_CE(7, 15); NAPA_CE(16, 24); NAPA_CE(17, 25); NAPA_CE(18, 26); NAPA_CE(19, 27); NAPA_CE(20, 28);
+    NAPA_CE(21, 29); NAPA_CE(22, 30); NAPA_CE(23, 31); NAPA_CE(4, 8); NAPA_CE(5, 9); NAPA_CE(6, 10); NAPA_CE(7, 11);
+    NAPA_CE(20, 24); NAPA_CE(21, 25); NAPA_CE(22, 26); NAPA_CE(23, 27); NAPA_CE(2, 4); NAPA_CE(3, 5); NAPA_CE(6, 8);
+    NAPA_CE(7, 9); NAPA_CE(10, 12); NAPA_CE(11, 13); NAPA_CE(18, 20); NAPA_CE(19, 21); NAPA_CE(22, 24);
+    NAPA_CE(23, 25); NAPA_CE(26, 28); NAPA_CE(27, 29); NAPA_CE(1, 2); NAPA_CE(3, 4); NAPA_CE(5, 6); NAPA_CE(7, 8);
+    NAPA_CE(9, 10); NAPA_CE(11, 12); NAPA_CE(13, 14); NAPA_CE(17, 18); NAPA_CE(19, 20); NAPA_CE(21, 22);
+    NAPA_CE(23, 24); NAPA_CE(25, 26); NAPA_CE(27, 28); NAPA_CE(29, 30); NAPA_CE(33, 34); NAPA_CE(0, 16);
+    NAPA_CE(1, 17); NAPA_CE(2, 18); NAPA_CE(3, 19); NAPA_CE(4, 20); NAPA_CE(5, 21); NAPA_CE(6, 22); NAPA_CE(7, 23);
+    NAPA_CE(8, 24); NAPA_CE(9, 25); NAPA_CE(10, 26); NAPA_CE(11, 27); NAPA_CE(12, 28); NAPA_CE(13, 29);
+    NAPA_CE(14, 30); NAPA_CE(15, 31); NAPA_CE(8, 16); NAPA_CE(9, 17); NAPA_CE(10, 18); NAPA_CE(11, 19);
+    NAPA_CE(12, 20); NAPA_CE(13, 21); NAPA_CE(14, 22); NAPA_CE(15, 23); NAPA_CE(4, 8); NAPA_CE(5, 9);
+    NAPA_CE(6, 10); NAPA_CE(7, 11); NAPA_CE(12, 16); NAPA_CE(13, 17); NAPA_CE(14, 18); NAPA_CE(15, 19);
+    NAPA_CE(20, 24); NAPA_CE(21, 25); NAPA_CE(22, 26); NAPA_CE(23, 27); NAPA_CE(2, 4); NAPA_CE(3, 5); NAPA_CE(7, 9);
+    NAPA_CE(10, 12); NAPA_CE(11, 13); NAPA_CE(14, 16); NAPA_CE(15, 17); NAPA_CE(18, 20); NAPA_CE(19, 21);
+    NAPA_CE(22, 24); NAPA_CE(23, 25); NAPA_CE(1, 2); NAPA_CE(3, 4); NAPA_CE(9, 10); NAPA_CE(11, 12);
+    NAPA_CE(13, 14); NAPA_CE(15, 16); NAPA_CE(17, 18); NAPA_CE(19, 20); NAPA_CE(21, 22); NAPA_CE(23, 24);
+    NAPA_CE(33, 34); NAPA_CE(0, 32); NAPA_CE(1, 33); NAPA_CE(2, 34); NAPA_CE(3, 35); NAPA_CE(16, 32);
+    NAPA_CE(17, 33); NAPA_CE(18, 34); NAPA_CE(19, 35); NAPA_CE(9, 17); NAPA_CE(10, 18); NAPA_CE(11, 19);
+    NAPA_CE(12, 20); NAPA_CE(13, 21); NAPA_CE(14, 22); NAPA_CE(15, 23); NAPA_CE(24, 32); NAPA_CE(13, 17);
+    NAPA_CE(14, 18); NAPA_CE(15, 19); NAPA_CE(20, 24); NAPA_CE(15, 17); NAPA_CE(18, 20); NAPA_CE(17, 18);
+    return 0.5 * (x[17] + x[18]);
+}
+#undef NAPA_CE
+
 static double median_even(const double *v, int n) {
+    if (n == 28) return median_28(v);
+    if (n == 36) return median_36(v);
     double buf[3][68];
     const double *src = v;
     int m = n, k = n / 2 - 1, cur = -1;

@@ -80,6 +80,104 @@ typedef struct {
 static int decode_and_refine(napa_detector *det, const image_view *view, const decode_policy *policy, candidate_fit *fit,
                              const vec2 rough[4], double regrow_extent, candidate_outcome *out);
 
+/* Outcomes of decode_and_refine for the split re-pass, keyed by every input it reads (as the first-fit memo). */
+typedef struct decode_entry {
+    int whole[18];
+    double value[19];
+    candidate_outcome outcome;
+} decode_entry;
+
+static void decode_key(decode_entry *e, const image_view *view, const decode_policy *policy, const candidate_fit *fit,
+                       const vec2 rough[4], double regrow_extent) {
+    const napa_params *p = policy->params, *q = policy->decode_params;
+    const int whole[18] = {view->w, view->h, view->stride, view->invert, policy->shadow, policy->piece,
+                           policy->bit_limit, fit->frame_sides, p->min_tag_px, p->max_hamming, p->min_contrast,
+                           p->min_border_cells, p->sharpening_x100, q->min_tag_px, q->max_hamming, q->min_contrast,
+                           q->min_border_cells, q->sharpening_x100};
+    memcpy(e->whole, whole, sizeof whole);
+    for (int k = 0; k < 4; k++) {
+        e->value[2 * k] = fit->fine[k].x, e->value[2 * k + 1] = fit->fine[k].y;
+        e->value[8 + 2 * k] = rough[k].x, e->value[9 + 2 * k] = rough[k].y;
+    }
+    e->value[16] = fit->reach, e->value[17] = fit->edge_w, e->value[18] = regrow_extent;
+}
+
+static uint64_t decode_hash(const decode_entry *e) {
+    uint64_t h = (uint64_t)(uint32_t)e->whole[5] << 32 | (uint32_t)e->whole[7];
+    for (int i = 0; i < 8; i++) {
+        uint64_t bits;
+        memcpy(&bits, &e->value[i], sizeof bits);
+        h = (h ^ bits) * UINT64_C(0x9e3779b97f4a7c15);
+        h ^= h >> 29;
+    }
+    return h;
+}
+
+static int decode_index(first_fit_memo *memo) {
+    if (memo->decode_n > DECODE_MEMO_CAP) memo->decode_n = DECODE_MEMO_CAP;
+    if (memo->decode_n == 0) return 0;
+    size_t need = 64;
+    while (need < 2 * memo->decode_n) need *= 2;
+    if (need > memo->decode_slot_capacity) {
+        uint32_t *slots = (uint32_t *)grown(memo->decode_slots, &memo->decode_slot_capacity, need, sizeof *slots);
+        if (slots == NULL) return 0;
+        memo->decode_slots = slots;
+    }
+    memset(memo->decode_slots, 0, need * sizeof *memo->decode_slots);
+    memo->decode_slot_mask = need - 1;
+    for (size_t i = 0; i < memo->decode_n; i++) {
+        size_t at = decode_hash(&memo->decodes[i]) & memo->decode_slot_mask;
+        while (memo->decode_slots[at]) at = (at + 1) & memo->decode_slot_mask;
+        memo->decode_slots[at] = (uint32_t)(i + 1);
+    }
+    return 1;
+}
+
+static size_t decode_claim(first_fit_memo *memo) {
+    if (memo->pool == NULL) return memo->decode_n++;
+#ifdef NAPA_ATOMIC_POOL
+    return __atomic_fetch_add(&memo->decode_n, 1, __ATOMIC_RELAXED);
+#else
+    napa_mutex_lock(&memo->pool->lock);
+    const size_t at = memo->decode_n++;
+    napa_mutex_unlock(&memo->pool->lock);
+    return at;
+#endif
+}
+
+/* Same purity conditions as can_decode_ahead: no decode/refine path reads or writes order-dependent det state. */
+static int decode_and_refine_memo(first_fit_memo *memo, napa_detector *det, const image_view *view,
+                                  const decode_policy *policy, candidate_fit *fit, const vec2 rough[4],
+                                  double regrow_extent, candidate_outcome *out) {
+    if (memo == NULL || memo->decodes == NULL || view->p != memo->frame || view->lens != NULL ||
+        det->has_camera_gamma || det->regrow_left > 0 || det->soft_capturing || det->grid_probe != NULL ||
+        !tone_prepare(det))
+        return decode_and_refine(det, view, policy, fit, rough, regrow_extent, out);
+    decode_entry spare;
+    decode_entry *e = &spare;
+    if (memo->mode == FIRST_FIT_RECORD) {
+        const size_t at = decode_claim(memo);
+        if (at < DECODE_MEMO_CAP) e = &memo->decodes[at];
+    }
+    decode_key(e, view, policy, fit, rough, regrow_extent);
+    if (memo->mode == FIRST_FIT_REPLAY) {
+        for (size_t at = decode_hash(e) & memo->decode_slot_mask; memo->decode_n && memo->decode_slots[at];
+             at = (at + 1) & memo->decode_slot_mask) {
+            const decode_entry *r = &memo->decodes[memo->decode_slots[at] - 1];
+            if (memcmp(r->whole, e->whole, sizeof e->whole) == 0 && memcmp(r->value, e->value, sizeof e->value) == 0) {
+                *out = r->outcome;
+                return 0;
+            }
+        }
+        return decode_and_refine(det, view, policy, fit, rough, regrow_extent, out);
+    }
+    const int status = decode_and_refine(det, view, policy, fit, rough, regrow_extent, out);
+    /* A failed allocation aborts the pass; never replay it. */
+    if (status < 0) e->whole[0] = -1;
+    e->outcome = *out;
+    return status;
+}
+
 static int whole_is_extended(int base, int s, int last, int undersized_whole, const component *comp, int bw, int bh,
                              double best_area) {
     return undersized_whole || dense_whole_needs_deferral(base, s, last, bw, bh) || box_is_sparse(comp->count, bw, bh) ||
@@ -195,12 +293,12 @@ static void reset_lens_replays(napa_detector *det, int whole) {
     }
 }
 
-static int decode_lens_ahead(napa_detector *det, napa_detector *wd, const image_view *view,
+static int decode_lens_ahead(napa_detector *det, napa_detector *wd, first_fit_memo *fits, const image_view *view,
                              const decode_policy *policy, candidate_fit *fit, const vec2 rough[4],
                              double regrow_extent, candidate_outcome *out,
                              replay_arena *arena, uint32_t *handle) {
     if (view->lens == NULL)
-        return decode_and_refine(wd, view, policy, fit, rough, regrow_extent, out);
+        return decode_and_refine_memo(fits, wd, view, policy, fit, rough, regrow_extent, out);
     lens_memo memo = {0};
     lens_query query;
     query.queried = 0;
@@ -250,7 +348,7 @@ static void decode_ahead(const memo_job *j, napa_detector *wd, cand_memo *m, con
     const double big_px = s * (bw * j->sx > bh * j->sy ? bw * j->sx : bh * j->sy);
     const decode_policy policy = {j->params, decode_params, j->shadow, 0, -1};
     const double regrow_extent = regrow_extent_for(0, j->shadow, 0, j->base, j->shaped, s, big_px);
-    m->ahead = decode_lens_ahead(j->det, wd, j->view, &policy, &fit, rough, regrow_extent,
+    m->ahead = decode_lens_ahead(j->det, wd, j->fits, j->view, &policy, &fit, rough, regrow_extent,
                                  &m->outcome, &wd->lens_candidates, &m->replay) == 0;
 }
 
