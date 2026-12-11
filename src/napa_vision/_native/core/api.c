@@ -401,6 +401,52 @@ static int lattice_corners_in_frame(const napa_detection *d, const image_view *v
     return 1;
 }
 
+typedef struct {
+    const double *H;
+    double du, dv, side;
+    vec2 site;
+    candidate_outcome result;
+    lattice_site found;
+    int status;
+} lattice_work;
+
+typedef struct {
+    napa_detector *det;
+    const image_view *view;
+    const napa_params *params;
+    const decode_policy *policy;
+    double max_side;
+    lattice_work *work;
+} lattice_job;
+
+static void lattice_eval_job(void *arg, int index, int worker) {
+    const lattice_job *job = (const lattice_job *)arg;
+    lattice_work *w = &job->work[index];
+    w->status = 0;
+    vec2 rough[4];
+    rough[0] = project(w->H, w->du, w->dv), rough[1] = project(w->H, 1 + w->du, w->dv);
+    rough[2] = project(w->H, 1 + w->du, 1 + w->dv), rough[3] = project(w->H, w->du, 1 + w->dv);
+    candidate_fit fit;
+    const double outer_r = 0.15 * w->side > 2.5 ? 0.15 * w->side : 2.5;
+    const double inner_r = 0.10 * w->side > 1.5 ? 0.10 * w->side : 1.5;
+    fit.edge_w = 0, fit.frame_sides = 0, fit.reach = outer_r;
+    if (!fit_initial_sides(job->view, rough, fit.fine, outer_r, inner_r, job->params->min_contrast, &fit.edge_w,
+                           job->det->fam.cells, &fit.frame_sides, 0, 0)) return;
+    napa_detector *td = thread_detector(job->det, worker);
+    if (decode_and_refine(td, job->view, job->policy, &fit, rough, 0, &w->result) < 0) {
+        w->status = -2;
+        return;
+    }
+    if (!w->result.decoded || w->result.refined != REFINE_ACCEPTED) return;
+    const int one_bit = w->result.d.hamming <= 1 ||
+        (w->result.weighed && fit.early.hamming <= 1 && fit.early.id == w->result.d.id);
+    if (!one_bit || !lattice_site_of(&w->result.d, &w->found, job->max_side) || w->found.side < 0.8 * w->side ||
+        w->found.side > 1.25 * w->side || fabs(w->found.center.x - w->site.x) > 0.25 * w->side ||
+        fabs(w->found.center.y - w->site.y) > 0.25 * w->side ||
+        (w->side >= LATTICE_TINY_MAX_SIDE && !lattice_corners_in_frame(&w->result.d, job->view))) return;
+    w->status = 1;
+}
+
 /* Tags on a board whose blobs merged or whose reads failed: every qualifying output predicts the sites one board pitch
    away along its axes. An empty site is fitted and read like a candidate, and kept only as a read of the predicted
    size whose centre lands on the site and that corrected at most one bit, or that the weighed ladder accepted for
@@ -460,12 +506,17 @@ static int lattice_recover(napa_detector *det, const image_view *view, const nap
         for (int i = 0; i < nsites; i++) lattice_grid_add(&sgrid, i, sites[i].center);
     }
     const decode_policy policy = {params, params, 0, 0, -1};
+    const int parallel = det->pool != NULL && !view->lens && can_decode_ahead(det);
+    lattice_work stack_work[64];
+    lattice_work *work = stack_work;
+    int work_cap = 64;
     for (int round = 0, first = 0; round < LATTICE_ROUNDS && n < max_out; round++) {
         const int last = nsites;
-        for (int a = first; a < last && n < max_out; a++) {
+        int nwork = 0;
+        for (int a = first; a < last; a++) {
             if (!sites[a].tiny) continue;
             const double *H = sites[a].H, side = sites[a].side;
-            for (int dir = 0; dir < 4 && n < max_out; dir++) {
+            for (int dir = 0; dir < 4; dir++) {
                 const double du = dir == 0 ? pitch : dir == 1 ? -pitch : 0, dv = dir == 2 ? pitch : dir == 3 ? -pitch : 0;
                 const vec2 site = project(H, 0.5 + du, 0.5 + dv);
                 if (!(site.x >= 0 && site.y >= 0 && site.x <= view->w - 1 && site.y <= view->h - 1) ||
@@ -475,44 +526,58 @@ static int lattice_recover(napa_detector *det, const image_view *view, const nap
                 if (use_grid) lattice_grid_add(&tgrid, ntried, site);
                 tried[ntried++] = site;
                 if (side >= 20.0 && !lattice_site_quiet_pass(view, H, du, dv, params->min_contrast)) continue;
-                vec2 rough[4];
-                rough[0] = project(H, du, dv), rough[1] = project(H, 1 + du, dv);
-                rough[2] = project(H, 1 + du, 1 + dv), rough[3] = project(H, du, 1 + dv);
-                candidate_fit fit;
-                const double outer_r = 0.15 * side > 2.5 ? 0.15 * side : 2.5;
-                const double inner_r = 0.10 * side > 1.5 ? 0.10 * side : 1.5;
-                fit.edge_w = 0, fit.frame_sides = 0, fit.reach = outer_r;
-                if (!fit_initial_sides(view, rough, fit.fine, outer_r, inner_r, params->min_contrast, &fit.edge_w,
-                                       det->fam.cells, &fit.frame_sides, 0, 0)) continue;
-                candidate_outcome result;
-                if (decode_and_refine(det, view, &policy, &fit, rough, 0, &result) < 0) {
-                    free(sites), free(tried), free(snext), free(tnext);
-                    return -2;
+                if (nwork == work_cap) {
+                    const int next_cap = work_cap * 2;
+                    lattice_work *nw = (lattice_work *)(work == stack_work ? malloc((size_t)next_cap * sizeof *nw)
+                                                                           : realloc(work, (size_t)next_cap * sizeof *nw));
+                    if (nw == NULL) {
+                        if (work != stack_work) free(work);
+                        free(sites), free(tried), free(snext), free(tnext);
+                        return -2;
+                    }
+                    if (work == stack_work) memcpy(nw, stack_work, (size_t)work_cap * sizeof *nw);
+                    work = nw;
+                    work_cap = next_cap;
                 }
-                if (!result.decoded || result.refined != REFINE_ACCEPTED) continue;
-                const int one_bit = result.d.hamming <= 1 ||
-                    (result.weighed && fit.early.hamming <= 1 && fit.early.id == result.d.id);
-                lattice_site found;
-                if (!one_bit || !lattice_site_of(&result.d, &found, max_side) || found.side < 0.8 * side ||
-                    found.side > 1.25 * side || fabs(found.center.x - site.x) > 0.25 * side ||
-                    fabs(found.center.y - site.y) > 0.25 * side ||
-                    (side >= LATTICE_TINY_MAX_SIDE && !lattice_corners_in_frame(&result.d, view)) ||
-                    recovery_duplicate(out, n, &result.d)) continue;
-                /* A shadow pass after this one tests coverage against every output's saved centre; a soft read
-                 * of the same tag may replace a lattice read's corners. */
-                if (!save_center(&det->out_centers, &det->out_center_capacity, n, &result.d) ||
-                    (soft && !keep_soft_replaceable(det, &result.d))) {
-                    free(sites), free(tried), free(snext), free(tnext);
-                    return -2;
-                }
-                out[n++] = result.d;
-                if (use_grid) lattice_grid_add(&sgrid, nsites, found.center);
-                sites[nsites++] = found;
+                work[nwork].H = H;
+                work[nwork].du = du, work[nwork].dv = dv, work[nwork].side = side;
+                work[nwork].site = site;
+                work[nwork].status = 0;
+                nwork++;
             }
+        }
+        if (nwork == 0) break;
+        lattice_job job = {det, view, params, &policy, max_side, work};
+        if (parallel && nwork >= 4) {
+            prepare_workers(det);
+            pool_run(det->pool, lattice_eval_job, &job, nwork);
+        } else {
+            for (int i = 0; i < nwork; i++) lattice_eval_job(&job, i, 0);
+        }
+        for (int i = 0; i < nwork && n < max_out; i++) {
+            if (work[i].status < 0) {
+                if (work != stack_work) free(work);
+                free(sites), free(tried), free(snext), free(tnext);
+                return -2;
+            }
+            if (work[i].status == 0) continue;
+            if (recovery_duplicate(out, n, &work[i].result.d)) continue;
+            /* A shadow pass after this one tests coverage against every output's saved centre; a soft read
+             * of the same tag may replace a lattice read's corners. */
+            if (!save_center(&det->out_centers, &det->out_center_capacity, n, &work[i].result.d) ||
+                (soft && !keep_soft_replaceable(det, &work[i].result.d))) {
+                if (work != stack_work) free(work);
+                free(sites), free(tried), free(snext), free(tnext);
+                return -2;
+            }
+            out[n++] = work[i].result.d;
+            if (use_grid) lattice_grid_add(&sgrid, nsites, work[i].found.center);
+            sites[nsites++] = work[i].found;
         }
         if (nsites == last) break;
         first = last;
     }
+    if (work != stack_work) free(work);
     free(sites), free(tried), free(snext), free(tnext);
     return n;
 }
