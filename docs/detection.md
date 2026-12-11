@@ -127,7 +127,10 @@ detector = NapaDetector(min_tag_px=16, split_touching=True, max_detections=256)
 
 Split tags come after ordinary ones. tag16h5 and tagCircle21h7 never split (their codes match random pieces too
 often). With `True`, cost is +15-30% on frames with no touching tags and 2.5-3x on boards at `min_tag_px=16`.
-Auto keeps the ordinary results when no cue is found; `False` disables splitting.
+Auto keeps the ordinary results when no cue is found; `False` disables splitting. With `True` and a `min_tag_px` of
+22 or more, split pieces are tried down to the size of the smallest ordinary candidate, so merged board tags below
+the default's band (11-13 px) are read too: 857 more labelled tags on the ICRA forward boards at the default size
+(9,365 to 10,222), none lost.
 
 On the [Locus AprilGrid renders](../benchmarks/results/2026-10-31_split_touching/report.md) (single-threaded on a
 12th-generation laptop CPU, `min_tag_px=16`, `split_touching=True`), this found 96.9% of tags (AprilTag full
