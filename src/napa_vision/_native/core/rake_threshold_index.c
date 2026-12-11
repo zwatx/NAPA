@@ -461,7 +461,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
             const int d = (r0 + 2 < hh2 ? r0 + 2 : has_two ? r0 + 1 : r0) & 7;
             half_rows_threshold(hmin + u * hs, hmin + m0 * hs, hmin + m1 * hs, hmin + d * hs,
                                 hmax + u * hs, hmax + m0 * hs, hmax + m1 * hs, hmax + d * hs,
-                                tt, half_floors, hthr, hthr + hs, hw2, has_two, contrast_min, ctx->limit_half_cap);
+                                tt, half_floors, hthr, hthr + hs, hw2, has_two, contrast_min, ctx->limit_half_cap, ctx->avx2);
         } else if (any) {
             expand4(trow, tt, tw);
             memset(trow + lw, 0, (size_t)(4 * tw + 64 - lw));

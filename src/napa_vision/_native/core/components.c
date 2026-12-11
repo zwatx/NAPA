@@ -102,6 +102,40 @@ static inline void update_extrema(component *c, int y, int lx, int rx, int ly, i
     c->has_extrema = 1;
 }
 
+#ifdef NAPA_AVX2_DISPATCH
+NAPA_TARGET("avx2")
+static NAPA_FORCE_INLINE void update_extrema_avx2(component *c, int y, int lx, int rx, int ly, int lx2, int rx2, int aspect) {
+    if (!aspect) {
+        const __m256i zero = _mm256_setzero_si256();
+        const __m256i left = _mm256_set1_epi32((int)((uint32_t)y << 16 | (uint16_t)lx));
+        const __m256i right = _mm256_set1_epi32((int)((uint32_t)y << 16 | (uint16_t)rx));
+        const __m256i d01 = _mm256_loadu_si256((const __m256i *)&comp_dirs[0][0]);
+        const __m256i d23 = _mm256_loadu_si256((const __m256i *)&comp_dirs[8][0]);
+        const __m256i sel23 = _mm256_setr_epi32(0, 0, 0, 0, 0, -1, -1, -1);
+        __m256i p01 = _mm256_permute2x128_si256(right, left, 0x20);
+        __m256i p23 = _mm256_blendv_epi8(left, right, sel23);
+        if (ly != y) {
+            const __m256i left2 = _mm256_set1_epi32((int)((uint32_t)ly << 16 | (uint16_t)lx2));
+            const __m256i right2 = _mm256_set1_epi32((int)((uint32_t)ly << 16 | (uint16_t)rx2));
+            const __m256i b01 = _mm256_permute2x128_si256(right2, left2, 0x20);
+            const __m256i b23 = _mm256_blendv_epi8(left2, right2, sel23);
+            p01 = _mm256_blendv_epi8(p01, b01, _mm256_cmpgt_epi32(_mm256_madd_epi16(_mm256_sub_epi16(b01, p01), d01), zero));
+            p23 = _mm256_blendv_epi8(p23, b23, _mm256_cmpgt_epi32(_mm256_madd_epi16(_mm256_sub_epi16(b23, p23), d23), zero));
+        }
+        if (c->has_extrema) {
+            const __m256i o01 = _mm256_loadu_si256((const __m256i *)&c->ext[0][0]);
+            const __m256i o23 = _mm256_loadu_si256((const __m256i *)&c->ext[8][0]);
+            p01 = _mm256_blendv_epi8(o01, p01, _mm256_cmpgt_epi32(_mm256_madd_epi16(_mm256_sub_epi16(p01, o01), d01), zero));
+            p23 = _mm256_blendv_epi8(o23, p23, _mm256_cmpgt_epi32(_mm256_madd_epi16(_mm256_sub_epi16(p23, o23), d23), zero));
+        }
+        _mm256_storeu_si256((__m256i *)&c->ext[0][0], p01);
+        _mm256_storeu_si256((__m256i *)&c->ext[8][0], p23);
+        c->has_extrema = 1;
+        return;
+    }
+    update_extrema(c, y, lx, rx, ly, lx2, rx2, aspect);
+}
+#endif
 
 static void comp_flush_row(component *c) {
     int x0 = c->work.rows.x0, x1 = c->work.rows.x1, y = c->work.rows.y;
@@ -236,6 +270,79 @@ static NAPA_FORCE_INLINE void comp_add_pair_run_impl(component *c, const napa_ru
     }
 }
 
+#ifdef NAPA_AVX2_DISPATCH
+NAPA_TARGET("avx2")
+static NAPA_FORCE_INLINE void comp_flush_pair_avx2(component *c, const uint64_t *bits, int stride) {
+    if (c->work.rows.pair_y == -2) {
+        const int bottom = c->work.rows.y;
+        for (int k = 0; k < 16; k++) {
+            c->ext[k][0] = (uint16_t)(comp_dirs[k][0] > 0 ? c->maxx : c->minx);
+            c->ext[k][1] = (uint16_t)(comp_dirs[k][1] > 0 ? bottom : c->miny);
+        }
+        c->has_extrema = 1;
+        c->work.rows.pair_y = -1;
+        return;
+    }
+    if (c->work.rows.pair_y < 0) return;
+    const uint64_t *t = bits + (size_t)c->work.rows.pair_y * stride;
+    const int y = c->work.rows.pair_y;
+    const int tx0 = c->work.rows.top_x0, bx0 = c->work.rows.bot_x0;
+    const int top_x1 = c->work.rows.top_x1, bot_x1 = c->work.rows.bot_x1;
+    const int tx1 = tx0 < 0 ? 0 : top_x1 >= 0 ? top_x1 : last_bit(t, -top_x1 - 1);
+    const int bx1 = bx0 < 0 ? 0 : bot_x1 >= 0 ? bot_x1 : last_bit(t + stride, -bot_x1 - 1);
+    if (tx0 >= 0 && bx0 >= 0) {
+        update_extrema_avx2(c, y, tx0, tx1, y + 1, bx0, bx1, c->work.rows.aspect);
+        c->work.rows.y = y + 1, c->work.rows.x0 = bx0, c->work.rows.x1 = bx1;
+        return;
+    }
+    if (tx0 >= 0) c->work.rows.y = y, c->work.rows.x0 = tx0, c->work.rows.x1 = tx1;
+    else if (bx0 >= 0) c->work.rows.y = y + 1, c->work.rows.x0 = bx0, c->work.rows.x1 = bx1;
+    else return;
+    update_extrema_avx2(c, c->work.rows.y, c->work.rows.x0, c->work.rows.x1, c->work.rows.y, c->work.rows.x0, c->work.rows.x1, c->work.rows.aspect);
+}
+
+NAPA_TARGET("avx2,popcnt,bmi2")
+static NAPA_FORCE_INLINE void comp_add_pair_run_avx2(component *c, const napa_run *r, const uint64_t *bits, int stride) {
+    const int pair_y = r->y & ~1;
+    if (c->count == 0 || c->work.rows.pair_y == -2) {
+        const int first_y = r->y + (r->rows == 2);
+        const int expected_y = c->count ? c->work.rows.y + 1 : c->miny;
+        if (first_y == expected_y && r->x0 == c->minx && r->x1 == c->maxx) {
+            const int width = r->x1 - r->x0 + 1;
+            const uint64_t *top = bits + (size_t)r->y * stride;
+            if (r->rows != 3 || PAIR_COUNT_BOTH(1, top, top + stride, r->x0, r->x1) == width) {
+                c->count += r->rows == 3 ? 2 * width : width;
+                c->work.rows.y = first_y + (r->rows == 3);
+                c->work.rows.pair_y = -2;
+                return;
+            }
+        }
+    }
+    if (pair_y != c->work.rows.pair_y) {
+        comp_flush_pair_avx2(c, bits, stride);
+        c->work.rows.pair_y = pair_y, c->work.rows.top_x0 = c->work.rows.bot_x0 = -1;
+    }
+    if (r->rows == 3) {
+        const uint64_t *t = bits + (size_t)r->y * stride, *b = t + stride;
+        c->count += r->x1 - r->x0 + 1 + PAIR_COUNT_BOTH(1, t, b, r->x0, r->x1);
+        if (c->work.rows.top_x0 < 0) c->work.rows.top_x0 = first_bit(t, r->x0);
+        c->work.rows.top_x1 = -r->x1 - 1;
+        if (c->work.rows.bot_x0 < 0) c->work.rows.bot_x0 = first_bit(b, r->x0);
+        c->work.rows.bot_x1 = -r->x1 - 1;
+        return;
+    }
+    c->count += r->x1 - r->x0 + 1;
+    if (!(r->y & 1) && r->rows == 1) {
+        if (c->work.rows.top_x0 < 0) c->work.rows.top_x0 = r->x0;
+        c->work.rows.top_x1 = r->x1;
+    } else if (c->work.rows.bot_x0 < 0) {
+        c->work.rows.bot_x0 = r->x0, c->work.rows.bot_x1 = r->x1;
+    } else {
+        if (r->x0 < c->work.rows.bot_x0) c->work.rows.bot_x0 = r->x0;
+        if (r->x1 > (c->work.rows.bot_x1 >= 0 ? c->work.rows.bot_x1 : -c->work.rows.bot_x1 - 1)) c->work.rows.bot_x1 = r->x1;
+    }
+}
+#endif
 
 static NAPA_FORCE_INLINE void comp_add_pair_run(component *c, const napa_run *r, const uint64_t *bits, int stride) {
     comp_add_pair_run_impl(c, r, bits, stride, 0);

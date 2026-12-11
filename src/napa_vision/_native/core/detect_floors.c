@@ -43,6 +43,14 @@ NAPA_TARGET("popcnt,bmi2") static NAPA_NOINLINE void comp_add_pair_runs_bmi2(
     for (int k = 0; k < nl; k++) comp_add_pair_run_impl(&cands[list[2 * k + 1]], &R[list[2 * k]], bits, stride, 1);
 }
 #endif
+#ifdef NAPA_AVX2_DISPATCH
+NAPA_TARGET("avx2,popcnt,bmi2") static NAPA_NOINLINE void comp_add_pair_runs_avx2(
+    component *cands, int ncand, const napa_run *R, const int32_t *list, int nl, const uint64_t *bits, int stride) {
+    for (int k = 0; k < nl; k++) comp_add_pair_run_avx2(&cands[list[2 * k + 1]], &R[list[2 * k]], bits, stride);
+    for (int ci = 0; ci < ncand; ci++) comp_flush_pair_avx2(&cands[ci], bits, stride);
+    NAPA_AVX2_LEAVE();
+}
+#endif
 #endif
 
 static void pair_diffs(const uint8_t *row, int n, uint8_t *out) {

@@ -701,14 +701,124 @@ static inline uint8_t half_threshold(uint8_t lo, uint8_t hi, uint8_t tile, uint8
     return cap < tile ? cap : tile;
 }
 
+#ifdef NAPA_AVX2_DISPATCH
+NAPA_TARGET("avx2") static NAPA_FORCE_INLINE __m256i avx2_half_threshold(
+    __m256i lo, __m256i hi, __m256i floor, __m256i tile, int limit_half_cap) {
+    const __m256i range = _mm256_sub_epi8(hi, lo);
+    const __m256i cap = _mm256_avg_epu8(hi, _mm256_avg_epu8(lo, _mm256_avg_epu8(hi, lo)));
+    __m256i use_cap = _mm256_cmpeq_epi8(_mm256_max_epu8(range, floor), range);
+    if (limit_half_cap) {
+        const __m256i bright = _mm256_avg_epu8(hi, _mm256_avg_epu8(hi, _mm256_avg_epu8(hi, lo)));
+        use_cap = _mm256_and_si256(use_cap, _mm256_cmpeq_epi8(_mm256_max_epu8(tile, bright), tile));
+    }
+    const __m256i no_cap = _mm256_cmpeq_epi8(use_cap, _mm256_setzero_si256());
+    return _mm256_min_epu8(tile, _mm256_or_si256(cap, no_cap));
+}
+
+NAPA_TARGET("avx2") static NAPA_FORCE_INLINE void avx2_half_column_extrema(
+    const uint8_t *lu, const uint8_t *lm0, const uint8_t *lm1, const uint8_t *ld,
+    const uint8_t *hu, const uint8_t *hm0, const uint8_t *hm1, const uint8_t *hd, int x,
+    __m256i *l0, __m256i *h0, __m256i *l1, __m256i *h1) {
+    const __m256i ml = _mm256_min_epu8(_mm256_loadu_si256((const __m256i *)(lm0 + x)), _mm256_loadu_si256((const __m256i *)(lm1 + x)));
+    const __m256i mh = _mm256_max_epu8(_mm256_loadu_si256((const __m256i *)(hm0 + x)), _mm256_loadu_si256((const __m256i *)(hm1 + x)));
+    *l0 = _mm256_min_epu8(_mm256_loadu_si256((const __m256i *)(lu + x)), ml);
+    *l1 = _mm256_min_epu8(ml, _mm256_loadu_si256((const __m256i *)(ld + x)));
+    *h0 = _mm256_max_epu8(_mm256_loadu_si256((const __m256i *)(hu + x)), mh);
+    *h1 = _mm256_max_epu8(mh, _mm256_loadu_si256((const __m256i *)(hd + x)));
+}
+
+NAPA_TARGET("avx2") static NAPA_NOINLINE int half_rows_threshold_avx2(
+    const uint8_t *NAPA_RESTRICT lu, const uint8_t *NAPA_RESTRICT lm0,
+    const uint8_t *NAPA_RESTRICT lm1, const uint8_t *NAPA_RESTRICT ld,
+    const uint8_t *NAPA_RESTRICT hu, const uint8_t *NAPA_RESTRICT hm0,
+    const uint8_t *NAPA_RESTRICT hm1, const uint8_t *NAPA_RESTRICT hd,
+    const uint8_t *NAPA_RESTRICT tt, const uint8_t *NAPA_RESTRICT fl,
+    uint8_t *NAPA_RESTRICT out0, uint8_t *NAPA_RESTRICT out1,
+    int hw2, uint8_t contrast_min, int limit_half_cap) {
+    const __m256i vcmin = _mm256_set1_epi8((char)contrast_min), zero = _mm256_setzero_si256();
+    __m256i cur_l0, cur_h0, cur_l1, cur_h1;
+    avx2_half_column_extrema(lu, lm0, lm1, ld, hu, hm0, hm1, hd, 0, &cur_l0, &cur_h0, &cur_l1, &cur_h1);
+    __m256i prev_l0 = _mm256_broadcastb_epi8(_mm256_castsi256_si128(cur_l0));
+    __m256i prev_l1 = _mm256_broadcastb_epi8(_mm256_castsi256_si128(cur_l1));
+    __m256i prev_h0 = _mm256_broadcastb_epi8(_mm256_castsi256_si128(cur_h0));
+    __m256i prev_h1 = _mm256_broadcastb_epi8(_mm256_castsi256_si128(cur_h1));
+    int tx = 0;
+    for (; tx + 32 <= hw2; tx += 32) {
+        __m256i nxt_l0, nxt_l1, nxt_h0, nxt_h1;
+        if (tx + 64 <= hw2) {
+            avx2_half_column_extrema(lu, lm0, lm1, ld, hu, hm0, hm1, hd, tx + 32, &nxt_l0, &nxt_h0, &nxt_l1, &nxt_h1);
+        } else {
+            const int c1 = tx + 32 < hw2 ? tx + 32 : hw2 - 1;
+            const uint8_t nml = min_u8(lm0[c1], lm1[c1]), nmh = max_u8(hm0[c1], hm1[c1]);
+            nxt_l0 = _mm256_set1_epi8((char)min_u8(lu[c1], nml));
+            nxt_l1 = _mm256_set1_epi8((char)min_u8(nml, ld[c1]));
+            nxt_h0 = _mm256_set1_epi8((char)max_u8(hu[c1], nmh));
+            nxt_h1 = _mm256_set1_epi8((char)max_u8(nmh, hd[c1]));
+        }
+        const __m128i tt16 = _mm_loadu_si128((const __m128i *)(tt + (tx >> 1)));
+        if (_mm_testz_si128(tt16, tt16)) {
+            _mm256_storeu_si256((__m256i *)(out0 + tx), zero);
+            _mm256_storeu_si256((__m256i *)(out1 + tx), zero);
+        } else {
+            const __m256i l0 = _mm256_min_epu8(_mm256_min_epu8(avx2_left(prev_l0, cur_l0), cur_l0), avx2_right(cur_l0, nxt_l0));
+            const __m256i h0 = _mm256_max_epu8(_mm256_max_epu8(avx2_left(prev_h0, cur_h0), cur_h0), avx2_right(cur_h0, nxt_h0));
+            const __m256i l1 = _mm256_min_epu8(_mm256_min_epu8(avx2_left(prev_l1, cur_l1), cur_l1), avx2_right(cur_l1, nxt_l1));
+            const __m256i h1 = _mm256_max_epu8(_mm256_max_epu8(avx2_left(prev_h1, cur_h1), cur_h1), avx2_right(cur_h1, nxt_h1));
+            const __m128i fl16 = _mm_loadu_si128((const __m128i *)(fl + (tx >> 1)));
+            const __m256i tt256 = _mm256_permute4x64_epi64(_mm256_castsi128_si256(tt16), 0x50);
+            const __m256i fl256 = _mm256_permute4x64_epi64(_mm256_castsi128_si256(fl16), 0x50);
+            const __m256i htile = _mm256_unpacklo_epi8(tt256, tt256);
+            const __m256i floor = _mm256_max_epu8(_mm256_unpacklo_epi8(fl256, fl256), vcmin);
+            _mm256_storeu_si256((__m256i *)(out0 + tx), avx2_half_threshold(l0, h0, floor, htile, limit_half_cap));
+            _mm256_storeu_si256((__m256i *)(out1 + tx), avx2_half_threshold(l1, h1, floor, htile, limit_half_cap));
+        }
+        prev_l0 = cur_l0, cur_l0 = nxt_l0;
+        prev_h0 = cur_h0, cur_h0 = nxt_h0;
+        prev_l1 = cur_l1, cur_l1 = nxt_l1;
+        prev_h1 = cur_h1, cur_h1 = nxt_h1;
+    }
+    if ((hw2 & ~1) > tx) {
+        const int j = (hw2 & ~1) - 32, p = j - 1, r = j + 32 < hw2 ? j + 32 : hw2 - 1;
+        const uint8_t pml = min_u8(lm0[p], lm1[p]), pmh = max_u8(hm0[p], hm1[p]);
+        const uint8_t rml = min_u8(lm0[r], lm1[r]), rmh = max_u8(hm0[r], hm1[r]);
+        __m256i cl0, ch0, cl1, ch1;
+        avx2_half_column_extrema(lu, lm0, lm1, ld, hu, hm0, hm1, hd, j, &cl0, &ch0, &cl1, &ch1);
+        const __m256i l0 = _mm256_min_epu8(_mm256_min_epu8(avx2_left(_mm256_set1_epi8((char)min_u8(lu[p], pml)), cl0), cl0),
+                                           avx2_right(cl0, _mm256_set1_epi8((char)min_u8(lu[r], rml))));
+        const __m256i h0 = _mm256_max_epu8(_mm256_max_epu8(avx2_left(_mm256_set1_epi8((char)max_u8(hu[p], pmh)), ch0), ch0),
+                                           avx2_right(ch0, _mm256_set1_epi8((char)max_u8(hu[r], rmh))));
+        const __m256i l1 = _mm256_min_epu8(_mm256_min_epu8(avx2_left(_mm256_set1_epi8((char)min_u8(pml, ld[p])), cl1), cl1),
+                                           avx2_right(cl1, _mm256_set1_epi8((char)min_u8(rml, ld[r]))));
+        const __m256i h1 = _mm256_max_epu8(_mm256_max_epu8(avx2_left(_mm256_set1_epi8((char)max_u8(pmh, hd[p])), ch1), ch1),
+                                           avx2_right(ch1, _mm256_set1_epi8((char)max_u8(rmh, hd[r]))));
+        const __m128i tt16 = _mm_loadu_si128((const __m128i *)(tt + (j >> 1)));
+        const __m128i fl16 = _mm_loadu_si128((const __m128i *)(fl + (j >> 1)));
+        const __m256i tt256 = _mm256_permute4x64_epi64(_mm256_castsi128_si256(tt16), 0x50);
+        const __m256i fl256 = _mm256_permute4x64_epi64(_mm256_castsi128_si256(fl16), 0x50);
+        const __m256i htile = _mm256_unpacklo_epi8(tt256, tt256);
+        const __m256i floor = _mm256_max_epu8(_mm256_unpacklo_epi8(fl256, fl256), vcmin);
+        _mm256_storeu_si256((__m256i *)(out0 + j), avx2_half_threshold(l0, h0, floor, htile, limit_half_cap));
+        _mm256_storeu_si256((__m256i *)(out1 + j), avx2_half_threshold(l1, h1, floor, htile, limit_half_cap));
+        tx = hw2 & ~1;
+    }
+    NAPA_AVX2_LEAVE();
+    return tx;
+}
+#endif
+
 static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, const uint8_t *NAPA_RESTRICT lm0,
                                               const uint8_t *NAPA_RESTRICT lm1, const uint8_t *NAPA_RESTRICT ld,
                                               const uint8_t *NAPA_RESTRICT hu, const uint8_t *NAPA_RESTRICT hm0,
                                               const uint8_t *NAPA_RESTRICT hm1, const uint8_t *NAPA_RESTRICT hd,
                                               const uint8_t *NAPA_RESTRICT tt, const uint8_t *NAPA_RESTRICT fl,
                                               uint8_t *NAPA_RESTRICT out0, uint8_t *NAPA_RESTRICT out1,
-                                              int hw2, int has_two, uint8_t contrast_min, int limit_half_cap) {
+                                              int hw2, int has_two, uint8_t contrast_min, int limit_half_cap, int avx2) {
     int tx = 0;
+    (void)avx2;
+#ifdef NAPA_AVX2_DISPATCH
+    if (avx2 && has_two && hw2 >= 32)
+        tx = half_rows_threshold_avx2(lu, lm0, lm1, ld, hu, hm0, hm1, hd, tt, fl, out0, out1, hw2, contrast_min, limit_half_cap);
+#endif
 #ifdef NAPA_NEON64
     if (has_two && hw2 >= 16) {
         const uint8x16_t vcmin = vdupq_n_u8(contrast_min);
@@ -783,7 +893,7 @@ static NAPA_NOINLINE void half_rows_threshold(const uint8_t *NAPA_RESTRICT lu, c
         }
     }
 #elif defined(NAPA_SSE2)
-    if (has_two && hw2 >= 16) {
+    if (tx == 0 && has_two && hw2 >= 16) {
         const __m128i vcmin = _mm_set1_epi8((char)contrast_min), zero = _mm_setzero_si128();
         __m128i cur_l0, cur_h0, cur_l1, cur_h1;
         sse2_half_column_extrema(lu, lm0, lm1, ld, hu, hm0, hm1, hd, 0, &cur_l0, &cur_h0, &cur_l1, &cur_h1);

@@ -353,6 +353,149 @@ static NAPA_NOINLINE void profile_fixed_sse41(const uint8_t *img, int stride, in
     else profile_fixed_sse41_impl(img, stride, x, y, dx, dy, REFINEMENT_PROFILE_POINTS, prof);
 }
 #endif
+#ifdef NAPA_AVX2_DISPATCH
+NAPA_TARGET("avx2")
+static NAPA_FORCE_INLINE __m256i profile8_avx2_eval(uint16_t a0, uint16_t a1, uint16_t a2, uint16_t a3,
+                                                    uint16_t a4, uint16_t a5, uint16_t a6, uint16_t a7,
+                                                    uint16_t b0, uint16_t b1, uint16_t b2, uint16_t b3,
+                                                    uint16_t b4, uint16_t b5, uint16_t b6, uint16_t b7,
+                                                    __m256i px, __m256i py) {
+#if defined(__x86_64__) || defined(_M_X64)
+    const uint64_t u0 = ((uint64_t)a0 | ((uint64_t)a1 << 16)) | (((uint64_t)a2 | ((uint64_t)a3 << 16)) << 32);
+    const uint64_t u1 = ((uint64_t)a4 | ((uint64_t)a5 << 16)) | (((uint64_t)a6 | ((uint64_t)a7 << 16)) << 32);
+    const uint64_t d0 = ((uint64_t)b0 | ((uint64_t)b1 << 16)) | (((uint64_t)b2 | ((uint64_t)b3 << 16)) << 32);
+    const uint64_t d1 = ((uint64_t)b4 | ((uint64_t)b5 << 16)) | (((uint64_t)b6 | ((uint64_t)b7 << 16)) << 32);
+    const __m128i u128 = _mm_unpacklo_epi64(_mm_cvtsi64_si128((int64_t)u0), _mm_cvtsi64_si128((int64_t)u1));
+    const __m128i d128 = _mm_unpacklo_epi64(_mm_cvtsi64_si128((int64_t)d0), _mm_cvtsi64_si128((int64_t)d1));
+#else
+    const __m128i u128 = _mm_setr_epi16((short)a0, (short)a1, (short)a2, (short)a3, (short)a4, (short)a5, (short)a6, (short)a7);
+    const __m128i d128 = _mm_setr_epi16((short)b0, (short)b1, (short)b2, (short)b3, (short)b4, (short)b5, (short)b6, (short)b7);
+#endif
+    const __m256i one = _mm256_set1_epi32(4096);
+    const __m256i fx = _mm256_srli_epi32(_mm256_slli_epi32(px, 16), 20);
+    const __m256i fy = _mm256_srli_epi32(_mm256_slli_epi32(py, 16), 20);
+    const __m256i wx = _mm256_or_si256(_mm256_sub_epi32(one, fx), _mm256_slli_epi32(fx, 16));
+    const __m256i top = _mm256_madd_epi16(_mm256_cvtepu8_epi16(u128), wx);
+    const __m256i bot = _mm256_madd_epi16(_mm256_cvtepu8_epi16(d128), wx);
+    return _mm256_add_epi32(_mm256_slli_epi32(top, 12), _mm256_mullo_epi32(_mm256_sub_epi32(bot, top), fy));
+}
+
+NAPA_TARGET("avx2")
+static NAPA_FORCE_INLINE uint32_t profile_fixed_and_grad_avx2_impl(const uint8_t *img, int stride, int32_t fxp,
+                                                                   int32_t fyp, int32_t ixp, int32_t iyp, int invert,
+                                                                   const int K, uint32_t min_g, uint32_t *prof,
+                                                                   uint32_t *g) {
+    const uint8_t *ptrs[REFINEMENT_PROFILE_POINTS];
+    uint32_t cx = (uint32_t)fxp, cy = (uint32_t)fyp, sx = (uint32_t)ixp, sy = (uint32_t)iyp;
+    for (int j = 0; j < K; j++, cx += sx, cy += sy)
+        ptrs[j] = img + (size_t)((int32_t)cy >> 16) * stride + ((int32_t)cx >> 16);
+    const __m256i idx0 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    const __m256i px0 = _mm256_add_epi32(_mm256_set1_epi32(fxp), _mm256_mullo_epi32(_mm256_set1_epi32(ixp), idx0));
+    const __m256i py0 = _mm256_add_epi32(_mm256_set1_epi32(fyp), _mm256_mullo_epi32(_mm256_set1_epi32(iyp), idx0));
+    uint16_t a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7;
+    memcpy(&a0, ptrs[0], 2), memcpy(&b0, ptrs[0] + stride, 2);
+    memcpy(&a1, ptrs[1], 2), memcpy(&b1, ptrs[1] + stride, 2);
+    memcpy(&a2, ptrs[2], 2), memcpy(&b2, ptrs[2] + stride, 2);
+    memcpy(&a3, ptrs[3], 2), memcpy(&b3, ptrs[3] + stride, 2);
+    memcpy(&a4, ptrs[4], 2), memcpy(&b4, ptrs[4] + stride, 2);
+    memcpy(&a5, ptrs[5], 2), memcpy(&b5, ptrs[5] + stride, 2);
+    memcpy(&a6, ptrs[6], 2), memcpy(&b6, ptrs[6] + stride, 2);
+    memcpy(&a7, ptrs[7], 2), memcpy(&b7, ptrs[7] + stride, 2);
+    __m256i p0 = profile8_avx2_eval(a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7, px0, py0);
+    __m256i p1;
+    if (K == INITIAL_PROFILE_POINTS) {
+        memcpy(&a0, ptrs[8], 2), memcpy(&b0, ptrs[8] + stride, 2);
+        memcpy(&a1, ptrs[9], 2), memcpy(&b1, ptrs[9] + stride, 2);
+        memcpy(&a2, ptrs[10], 2), memcpy(&b2, ptrs[10] + stride, 2);
+#if defined(__x86_64__) || defined(_M_X64)
+        const uint64_t u = (uint64_t)a0 | ((uint64_t)a1 << 16) | ((uint64_t)a2 << 32);
+        const uint64_t d = (uint64_t)b0 | ((uint64_t)b1 << 16) | ((uint64_t)b2 << 32);
+        const __m128i u128 = _mm_cvtsi64_si128((int64_t)u), d128 = _mm_cvtsi64_si128((int64_t)d);
+#else
+        const __m128i u128 = _mm_setr_epi16((short)a0, (short)a1, (short)a2, 0, 0, 0, 0, 0);
+        const __m128i d128 = _mm_setr_epi16((short)b0, (short)b1, (short)b2, 0, 0, 0, 0, 0);
+#endif
+        const __m128i one = _mm_set1_epi32(4096);
+        const __m128i px1 = _mm_add_epi32(_mm256_castsi256_si128(px0), _mm_set1_epi32((int)(sx * 8)));
+        const __m128i py1 = _mm_add_epi32(_mm256_castsi256_si128(py0), _mm_set1_epi32((int)(sy * 8)));
+        const __m128i fx = _mm_srli_epi32(_mm_slli_epi32(px1, 16), 20);
+        const __m128i fy = _mm_srli_epi32(_mm_slli_epi32(py1, 16), 20);
+        const __m128i wx = _mm_or_si128(_mm_sub_epi32(one, fx), _mm_slli_epi32(fx, 16));
+        const __m128i top = _mm_madd_epi16(_mm_cvtepu8_epi16(u128), wx);
+        const __m128i bot = _mm_madd_epi16(_mm_cvtepu8_epi16(d128), wx);
+        const __m128i v1 = _mm_add_epi32(_mm_slli_epi32(top, 12), _mm_mullo_epi32(_mm_sub_epi32(bot, top), fy));
+        p1 = _mm256_castsi128_si256(v1);
+    } else {
+        memcpy(&a0, ptrs[8], 2), memcpy(&b0, ptrs[8] + stride, 2);
+        memcpy(&a1, ptrs[9], 2), memcpy(&b1, ptrs[9] + stride, 2);
+        memcpy(&a2, ptrs[10], 2), memcpy(&b2, ptrs[10] + stride, 2);
+        memcpy(&a3, ptrs[11], 2), memcpy(&b3, ptrs[11] + stride, 2);
+        memcpy(&a4, ptrs[12], 2), memcpy(&b4, ptrs[12] + stride, 2);
+        memcpy(&a5, ptrs[13], 2), memcpy(&b5, ptrs[13] + stride, 2);
+        memcpy(&a6, ptrs[14], 2), memcpy(&b6, ptrs[14] + stride, 2);
+        const __m256i px1 = _mm256_add_epi32(px0, _mm256_set1_epi32((int)(sx * 8)));
+        const __m256i py1 = _mm256_add_epi32(py0, _mm256_set1_epi32((int)(sy * 8)));
+        p1 = profile8_avx2_eval(a0, a1, a2, a3, a4, a5, a6, 0, b0, b1, b2, b3, b4, b5, b6, 0, px1, py1);
+    }
+    if (invert) {
+        const __m256i c255 = _mm256_set1_epi32((int)(255u << 24));
+        p0 = _mm256_sub_epi32(c255, p0);
+        p1 = _mm256_sub_epi32(c255, p1);
+    }
+    const __m256i p01 = _mm256_permute2x128_si256(p0, p1, 0x21);
+    const __m256i after0 = _mm256_alignr_epi8(p01, p0, 8);
+    const __m256i g1_8 = _mm256_sub_epi32(_mm256_max_epu32(p0, after0), after0);
+    if (K == INITIAL_PROFILE_POINTS) {
+        const __m128i p1lo = _mm256_castsi256_si128(p1);
+        const uint32_t v8 = (uint32_t)_mm_cvtsi128_si32(p1lo);
+        const uint32_t v10 = (uint32_t)_mm_extract_epi32(p1lo, 2);
+        const uint32_t g9 = v8 > v10 ? v8 - v10 : 0;
+        __m128i m = _mm_max_epu32(_mm256_castsi256_si128(g1_8), _mm256_extracti128_si256(g1_8, 1));
+        m = _mm_max_epu32(m, _mm_shuffle_epi32(m, _MM_SHUFFLE(1, 0, 3, 2)));
+        m = _mm_max_epu32(m, _mm_shuffle_epi32(m, _MM_SHUFFLE(2, 3, 0, 1)));
+        uint32_t best = (uint32_t)_mm_cvtsi128_si32(m);
+        if (g9 > best) best = g9;
+        if (best == 0 || best < min_g) {
+            NAPA_AVX2_LEAVE();
+            return 0;
+        }
+        _mm256_storeu_si256((__m256i *)prof, p0);
+        _mm_storeu_si128((__m128i *)(prof + 8), p1lo);
+        _mm256_storeu_si256((__m256i *)(g + 1), g1_8);
+        g[9] = g9;
+        NAPA_AVX2_LEAVE();
+        return best;
+    } else {
+        const __m256i before1 = _mm256_alignr_epi8(p1, p01, 4);
+        const __m256i after1 = _mm256_alignr_epi8(p1, p01, 12);
+        const __m256i g6_13 = _mm256_sub_epi32(_mm256_max_epu32(before1, after1), after1);
+        const __m256i mv = _mm256_max_epu32(g1_8, g6_13);
+        __m128i m = _mm_max_epu32(_mm256_castsi256_si128(mv), _mm256_extracti128_si256(mv, 1));
+        m = _mm_max_epu32(m, _mm_shuffle_epi32(m, _MM_SHUFFLE(1, 0, 3, 2)));
+        m = _mm_max_epu32(m, _mm_shuffle_epi32(m, _MM_SHUFFLE(2, 3, 0, 1)));
+        const uint32_t best = (uint32_t)_mm_cvtsi128_si32(m);
+        if (best == 0 || best < min_g) {
+            NAPA_AVX2_LEAVE();
+            return 0;
+        }
+        _mm256_storeu_si256((__m256i *)prof, p0);
+        _mm256_storeu_si256((__m256i *)(prof + 8), p1);
+        _mm256_storeu_si256((__m256i *)(g + 1), g1_8);
+        _mm256_storeu_si256((__m256i *)(g + 6), g6_13);
+        NAPA_AVX2_LEAVE();
+        return best;
+    }
+}
+
+NAPA_TARGET("avx2")
+static NAPA_NOINLINE uint32_t profile_fixed_and_grad_avx2(const uint8_t *img, int stride, int32_t x, int32_t y,
+                                                          int32_t dx, int32_t dy, int invert, int count,
+                                                          uint32_t min_g, uint32_t *prof, uint32_t *g) {
+    if (count == INITIAL_PROFILE_POINTS)
+        return profile_fixed_and_grad_avx2_impl(img, stride, x, y, dx, dy, invert, INITIAL_PROFILE_POINTS, min_g, prof, g);
+    return profile_fixed_and_grad_avx2_impl(img, stride, x, y, dx, dy, invert, REFINEMENT_PROFILE_POINTS, min_g, prof, g);
+}
+#endif
 static NAPA_NOINLINE void profile_fixed_at_edge(const uint8_t *img, int stride, int32_t x, int32_t y,
                                                 int32_t dx, int32_t dy, int count, uint32_t *prof) {
     if (count == INITIAL_PROFILE_POINTS) profile_fixed(img, stride, x, y, dx, dy, INITIAL_PROFILE_POINTS, prof);

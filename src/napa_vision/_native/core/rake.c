@@ -1,39 +1,6 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-#ifdef _MSC_VER
-#define NAPA_RESTRICT __restrict
-#else
-#define NAPA_RESTRICT restrict
-#endif
-
-#if defined(__GNUC__) || defined(__clang__)
-#define NAPA_FORCE_INLINE inline __attribute__((always_inline))
-#define NAPA_NOINLINE __attribute__((noinline))
-#elif defined(_MSC_VER)
-#define NAPA_FORCE_INLINE __forceinline
-#define NAPA_NOINLINE __declspec(noinline)
-#else
-#define NAPA_FORCE_INLINE inline
-#define NAPA_NOINLINE
-#endif
-
-#ifdef NAPA_SSSE3_DISPATCH
-/* Dispatched kernels stay NAPA_NOINLINE: MSVC has no target attribute, and a kernel inlined into its caller could
- * have instructions scheduled ahead of the CPU check. */
-#ifdef NAPA_MSVC
-#define NAPA_TARGET(isa)
-#define NAPA_ALIGN64 __declspec(align(64))
-#define NAPA_HW_POPCOUNT64(x) ((int)__popcnt64(x))
-/* MSVC leaves upper YMM halves dirty for the legacy-SSE code that follows. */
-#define NAPA_AVX2_LEAVE() _mm256_zeroupper()
-#else
-#define NAPA_TARGET(isa) __attribute__((target(isa)))
-#define NAPA_ALIGN64 __attribute__((aligned(64)))
-#define NAPA_HW_POPCOUNT64(x) __builtin_popcountll(x)
-#define NAPA_AVX2_LEAVE() ((void)0)
-#endif
-#endif
 
 static NAPA_FORCE_INLINE uint8_t min_u8(uint8_t a, uint8_t b) { return a < b ? a : b; }
 static NAPA_FORCE_INLINE uint8_t max_u8(uint8_t a, uint8_t b) { return a > b ? a : b; }

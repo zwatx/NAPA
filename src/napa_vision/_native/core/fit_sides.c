@@ -328,6 +328,9 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
 #ifdef NAPA_SSE41_DISPATCH
     const int use_sse41 = im->sse41;
 #endif
+#ifdef NAPA_AVX2_DISPATCH
+    const int use_avx2 = im->avx2;
+#endif
     double side_width[4] = {0, 0, 0, 0};
     int side_widths[4] = {0, 0, 0, 0};
     for (int k = 0; k < 4; k++) {
@@ -370,6 +373,9 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
             if (margin > NAPA_SIDE_MARGIN) margin = NAPA_SIDE_MARGIN;
         }
         double dt = (1 - 2 * margin) / np, min_g = min_edge * 0.5 * step * 16777216.0;
+#ifdef NAPA_AVX2_DISPATCH
+        const uint32_t min_g_u32 = min_g > 0.0 && min_g < 4294967295.0 ? (uint32_t)min_g : 0;
+#endif
         if (partial_possible && (clipped_seed || (levels && levels->weak_small_border)) && !im->lens &&
             (a.x < -.5 || b.x < -.5 || a.y < -.5 || b.y < -.5 ||
              a.x > w - .5 || b.x > w - .5 || a.y > h - .5 || b.y > h - .5))
@@ -430,14 +436,26 @@ retake:
                     inside = endx >= 0 && endy >= 0 && endx < ((int64_t)(w - 1) << 16) && endy < ((int64_t)(h - 1) << 16);
                 }
             }
+            int fused = 0;
+            uint32_t g[(KMAX + 3) & ~3];
+            uint32_t best = 0;
             if (inside) {
-#ifdef NAPA_SSE41_DISPATCH
-                if (use_sse41) profile_fixed_sse41(img, stride, fxp, fyp, pixp, piyp, K, prof);
-                else
+#ifdef NAPA_AVX2_DISPATCH
+                if (use_avx2) {
+                    best = profile_fixed_and_grad_avx2(img, stride, fxp, fyp, pixp, piyp, im->invert, K, min_g_u32, prof, g);
+                    if (best == 0 || (double)best < min_g) continue;
+                    fused = 1;
+                } else
 #endif
-                profile_fixed_at_edge(img, stride, fxp, fyp, pixp, piyp, K, prof);
-                if (im->invert)
-                    for (int j = 0; j < K; j++) prof[j] = (255u << 24) - prof[j];
+                {
+#ifdef NAPA_SSE41_DISPATCH
+                    if (use_sse41) profile_fixed_sse41(img, stride, fxp, fyp, pixp, piyp, K, prof);
+                    else
+#endif
+                    profile_fixed_at_edge(img, stride, fxp, fyp, pixp, piyp, K, prof);
+                    if (im->invert)
+                        for (int j = 0; j < K; j++) prof[j] = (255u << 24) - prof[j];
+                }
             } else {
                 for (int j = 0; j < K; j++) {
                     double o = -r_out + j * step;
@@ -446,12 +464,11 @@ retake:
             }
             int jl, jr;
             double cj;
-            uint32_t best;
             if (cached_peak && prof[K / 2] == profiles[previous][K / 2] &&
                 memcmp(prof, profiles[previous], (size_t)K * sizeof *prof) == 0) {
                 jl = cached_left, jr = cached_right, cj = cached_center, best = cached_peak;
             } else {
-                uint32_t g[KMAX];
+                if (!fused) {
                 best = 0;
 #ifdef NAPA_NEON64
                 uint32x4_t max_g = vdupq_n_u32(0);
@@ -495,6 +512,7 @@ retake:
                 }
 #endif
                 if (best == 0 || (double)best < min_g) continue;
+                }
                 int bj;
                 if (initial) {
                     bj = initial_plateau_peak(prof, K, min_g);

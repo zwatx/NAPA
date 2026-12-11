@@ -59,6 +59,40 @@
 #include "napa_core.h"
 #include "families.h"
 
+#ifdef _MSC_VER
+#define NAPA_RESTRICT __restrict
+#else
+#define NAPA_RESTRICT restrict
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define NAPA_FORCE_INLINE inline __attribute__((always_inline))
+#define NAPA_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define NAPA_FORCE_INLINE __forceinline
+#define NAPA_NOINLINE __declspec(noinline)
+#else
+#define NAPA_FORCE_INLINE inline
+#define NAPA_NOINLINE
+#endif
+
+#ifdef NAPA_SSSE3_DISPATCH
+/* Dispatched kernels stay NAPA_NOINLINE: MSVC has no target attribute, and a kernel inlined into its caller could
+ * have instructions scheduled ahead of the CPU check. */
+#ifdef NAPA_MSVC
+#define NAPA_TARGET(isa)
+#define NAPA_ALIGN64 __declspec(align(64))
+#define NAPA_HW_POPCOUNT64(x) ((int)__popcnt64(x))
+/* MSVC leaves upper YMM halves dirty for the legacy-SSE code that follows. */
+#define NAPA_AVX2_LEAVE() _mm256_zeroupper()
+#else
+#define NAPA_TARGET(isa) __attribute__((target(isa)))
+#define NAPA_ALIGN64 __attribute__((aligned(64)))
+#define NAPA_HW_POPCOUNT64(x) __builtin_popcountll(x)
+#define NAPA_AVX2_LEAVE() ((void)0)
+#endif
+#endif
+
 /* Single-TU build: core/ units are order-dependent and compiled only via these includes. */
 #include "core/threads.c"
 #include "core/types.c"
