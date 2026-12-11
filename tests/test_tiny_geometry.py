@@ -717,6 +717,10 @@ def test_board_lattice_recovers_default_sized_board_and_rejects_decoys() -> None
         for hit in hits:
             centre = np.asarray(anchors[hit.tag_id]) - 0.5
             assert np.linalg.norm(hit.corners.mean(axis=0) - centre) < 1.0
+    mt_hits = NapaDetector(min_tag_px=22, threads=4).detect(frame)
+    assert [(h.tag_id, h.hamming, h.decision_margin, h.corners.tolist()) for h in mt_hits] == [
+        (h.tag_id, h.hamming, h.decision_margin, h.corners.tolist()) for h in auto_hits
+    ]
 
 
 def test_board_lattice_skips_edge_clipped_default_sized_tag() -> None:
