@@ -113,6 +113,15 @@ int napa_set_regrow_small_tags(napa_detector *det, int on) {
     return 0;
 }
 
+int napa_set_work_budget(napa_detector *det, int failures) {
+    if (det == NULL || (failures != 0 && (failures < NAPA_MIN_WORK_BUDGET || failures > NAPA_MAX_WORK_BUDGET ||
+                                          !det->fam.is_tag36h11))) return -1;
+    det->work_budget = failures;
+    return 0;
+}
+
+int napa_work_budget_cut(const napa_detector *det) { return det == NULL ? -1 : det->budget_cut; }
+
 int napa_set_camera_gamma(napa_detector *det, double gamma) {
     if (det == NULL || !isfinite(gamma) || gamma < 1 || gamma > 4 || !det->fam.is_tag36h11) return -1;
     det->has_camera_gamma = gamma > 1;

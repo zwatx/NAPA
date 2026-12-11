@@ -269,6 +269,13 @@ static memo_job memo_job_for(napa_detector *det, const pass_config *config, cons
     return j;
 }
 
+/* The failure allowance for the level's whole candidates, or 0. The score is tag36h11's, from the ordinary pass in
+ * square sampling; in a split pass a whole's fate decides its pieces', so those verify everything. */
+static int level_budget(const napa_detector *det, const pass_config *config, const candidate_level *level) {
+    return det->fam.is_tag36h11 && !config->shadow && !config->split && !config->shaped && !level->redo ?
+        det->work_budget : 0;
+}
+
 static void order_largest_first(napa_detector *det, int ncand) {
     int at[33] = {0};
     for (int ci = 0; ci < ncand; ci++) at[area_rank(&det->cands[ci]) + 1]++;
@@ -300,6 +307,7 @@ static void sample_next_level(next_level_job *job, int worker) {
             memo_job *c = &job->coarse;
             *c = memo_job_for(det, config, level, ncand, NULL);
             c->order = det->memo_order, c->fit_only = 1, c->ordinary_jobs = ncand;
+            c->scored = level_budget(det, config, level) > 0;
             if (level->extremes_deferred) c->runs = det->runs;
             c->bits = det->level_bits, c->bit_stride = bit_row_words(level->lw);
             job->memo_ready = 1;
@@ -344,8 +352,22 @@ static void keep_uncovered(napa_detector *det, const pass_config *config, const 
     level->covered_prefix = kept_found(outputs);
     level->extremes_deferred = 0;
     int nk = 0;
-    if (memo && can_decode_ahead(det))
+    if (memo && can_decode_ahead(det)) {
+        const int limit = level_budget(det, config, level);
+        const int entrants = limit > 0 ? rank_entrants(det->memo, n, det->memo_order) : 0;
+        if (limit > 0 && 2 * entrants >= limit) {
+            /* The first fits are in the memo: decode by rank. */
+            budget_walk walk = walk_for(det, n, limit);
+            walk.n = walk.slots = entrants, walk.ready = 1;
+            memo_job job = memo_job_for(det, config, level, n, NULL);
+            job.walk = &walk;
+            prepare_workers(det);
+            pool_run(det->pool, memo_candidates, &job, entrants);
+            walk_cut(&walk);
+            return;
+        }
         for (int ci = 0; ci < n; ci++) nk += det->memo[ci].fit > 0;
+    }
     if (nk >= 2) {
         int32_t *list = det->memo_order;
         nk = 0;
@@ -966,14 +988,17 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
     int memo_level = 0;
     det->dmemo_n = terminal_level ? det->dmemo_ready : 0;
     const size_t pending = terminal_level ? outputs->fine_whole_count : 0;
+    const int allowance = memo_ready ? 0 : level_budget(det, config, level);
+    /* A level stops after that many failed units and a candidate fails at most two. */
+    const int bounded = allowance > 0 && 2 * ncand >= allowance && can_decode_ahead(det);
     if (memo_ready) {
         memo_level = 1;
-    } else if (level->extremes_deferred || level_pre_pass(det, level) ||
+    } else if (bounded || level->extremes_deferred || level_pre_pass(det, level) ||
         (det->pool != NULL && !redo && ((next != NULL && ncand >= 1) || pending > 0))) {
         if (memo_reserve(det, ncand)) {
             int ahead = can_decode_ahead(det);
             if (ahead && view.lens) reset_lens_replays(det, 0);
-            if (ahead && pending > 0 && pending <= (size_t)INT32_MAX / 2 && reserve_dmemo(det, pending))
+            if (ahead && det->pool != NULL && pending > 0 && pending <= (size_t)INT32_MAX / 2 && reserve_dmemo(det, pending))
                 det->dmemo_n = (int)pending;
             int wholes_now = 0, wholes_all = 0;
             const int ready = det->dmemo_ready;
@@ -997,16 +1022,25 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
                 if (wholes_now) det->dmemo_ready = ready + count;
             }
             memo_job job = memo_job_for(det, config, level, ncand, outputs);
-            if (ahead) {
-                prepare_workers(det);
-                order_largest_first(det, ncand);
-                job.ahead = 1, job.order = det->memo_order;
-            }
+            if (ahead) prepare_workers(det);
             if (level->extremes_deferred) job.runs = det->runs;
             job.bits = det->level_bits, job.bit_stride = bit_row_words(level->lw);
-            job.next = next, job.wholes_now = wholes_now, job.whole_base = det->dmemo_ready;
-            job.ordinary_jobs = ahead ? ncand : (ncand + MEMO_CHUNK - 1) / MEMO_CHUNK;
-            const int jobs = (next != NULL) + job.ordinary_jobs + (terminal_level ? det->dmemo_n - job.whole_base : 0);
+            job.wholes_now = wholes_now, job.whole_base = det->dmemo_ready;
+            budget_walk walk = {0};
+            if (bounded) {
+                walk = walk_for(det, ncand, allowance);
+                walk.chunks = walk.prefit_left = (ncand + MEMO_CHUNK - 1) / MEMO_CHUNK, walk.slots = ncand;
+                job.scored = 1, job.walk = &walk, job.ordinary_jobs = walk.chunks;
+            } else {
+                if (ahead) {
+                    order_largest_first(det, ncand);
+                    job.ahead = 1, job.order = det->memo_order;
+                }
+                job.ordinary_jobs = ahead ? ncand : (ncand + MEMO_CHUNK - 1) / MEMO_CHUNK;
+            }
+            job.next = next;
+            const int jobs = (next != NULL) + job.ordinary_jobs + walk.slots +
+                (terminal_level ? det->dmemo_n - job.whole_base : 0);
             const int early = next != NULL && ahead && wholes_all && next->level->last && view.lens == NULL;
             if (early) next->early = 1, next->pool_ctx = &job, job.coarse = &next->coarse, job.coarse_from = jobs;
             /* Fine workers no longer read det->parent; lend it as next's coarse raster and swap spare sets for concurrent assembly. */
@@ -1015,6 +1049,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             if (early) cand_set_swap(det);
             pool_run(det->pool, memo_candidates, &job, jobs);
             if (early) cand_set_swap(det);
+            if (bounded) walk_cut(&walk);
             if (level->contours_deferred && wholes_now) {
                 int kept = ready;
                 for (int ci = 0; ci < ncand; ci++) {
@@ -1138,6 +1173,10 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         napa_params strict_border;
         const napa_params *decode_params = candidate_decode_params(det, params, extended_shape, undersized_whole,
                                                                    &strict_border);
+        if (mm && !piece && mm->budget == BUDGET_CUT) {
+            det->budget_cut++;
+            continue;
+        }
         int regrown = 0, fitted;
         if (dm && dm->stage >= 0) {
             fitted = dm->stage, regrown = dm->regrown;
@@ -1162,6 +1201,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         if (retry) memcpy(&initial, &fit, sizeof initial);
         candidate_outcome computed;
         const candidate_outcome *outcome = &computed;
+        if (mm && mm->ahead < 0) return -2;
         if (mm && mm->ahead && (view.lens == NULL || take_lens_replay(det, mm->replay, 0))) {
             outcome = &mm->outcome;
         } else if (dm && dm->ahead && (view.lens == NULL || take_lens_replay(det, dm->replay, 1))) {
@@ -1394,6 +1434,7 @@ int napa_detect(napa_detector *det, const uint8_t *img, int width, int height, i
         fits->decodes = (decode_entry *)malloc(DECODE_MEMO_CAP * sizeof *fits->decodes);
     if (fits->entries == NULL) fits->mode = FIRST_FIT_OFF;
     fits->frame = img, fits->pool = det->pool, fits->n = 0, fits->decode_n = 0;
+    det->budget_cut = 0;
     int n = detect_pass(det, img, width, height, stride, params, out, max_out, 0, 0);
     fits->split_before = 0;
     if (n >= 0 && params->split_touching == 2 && det->touching_seen) {
@@ -1403,6 +1444,7 @@ int napa_detect(napa_detector *det, const uint8_t *img, int width, int height, i
         if (fits->decodes != NULL && !(fits->mode == FIRST_FIT_RECORD && decode_index(fits))) fits->decode_n = 0;
         fits->mode = fits->mode == FIRST_FIT_RECORD && first_fit_index(fits) ? FIRST_FIT_REPLAY : FIRST_FIT_OFF;
         fits->split_before = 1;
+        det->budget_cut = 0;
         n = detect_pass(det, img, width, height, stride, &split, out, max_out, 0, 0);
         det->split_from_necks = 0;
     }

@@ -97,6 +97,7 @@ for poses.
 | `tag_shape` | `None` | `"tall"`/`"wide"`: halve sampled rows/columns for turned tags. Needs `min_tag_px` ≤ 31. |
 | `fast_lens_guide` | `False` | Crop large, sparse frames to a contrast-guided search rectangle. Can miss tags. See [Fast lens guide](#fast-lens-guide). |
 | `regrow_small_tags` | `False` | Regrow small fragmented candidates at full resolution and try them again. Bounded to 32 attempts per pass. |
+| `work_budget` | `None` | Stop each search level after this many failed fits and decodes, most tag-like candidates first: 128 bounds a cluttered frame's time. Can miss a tag that clutter outranks. See [Work budget](#work-budget). |
 | `camera` | `None` | The lens, from the camera's calibration: corners follow distortion. See [Lens distortion](#lens-distortion). |
 | `threads` | 1 | Threads per `detect` call, for lower latency. Same results. See [Threads](#threads). |
 
@@ -174,6 +175,36 @@ threads took the default (`min_tag_px=22`) from 1.43 to 0.71 ms per frame (mean)
 It also runs on one thread below about 50,000 samples on 64-bit ARM Linux and 100,000 samples on other builds.
 Decoding ahead is off with `camera_gamma` or `soft_decode`, and with `regrow_small_tags` until the frame's regrowth
 budget is spent. With several cameras already keeping the cores busy, leave it at 1 and run one detector per camera instead.
+
+## Work budget
+
+A frame full of texture, text, noise or compression blocks proposes hundreds of candidates for a handful of tags, and
+every one that passes the quick screens is fitted and decoded: the slowest 1% of 1920x1080 frames take about ten times
+the median. `NapaDetector(work_budget=128)` bounds that. Each search level scores its candidates from what is known
+before the first fit (the quiet zone's contrast on all four sides and its weakest side, how full the outline is, how
+square it is), tries them best first, and stops once 128 fits and decodes have failed since its last decoded tag. Every
+decoded tag allows 16 more, so a board of tags is read to the end. Detections are still reported in the usual order,
+and they are identical at every thread count.
+
+A frame where no level stops gives exactly the results it gives without the budget. After each call
+`detector.work_budget_cut` is the number of candidates left untried: 0 means nothing was skipped. When it is not 0,
+any tag that scored below that much clutter on its level is missing, unless another level read it. On the benchmark's
+41,000 frames at `min_tag_px` 22 and 8, 128 changed no detection (the largest allowance any tag needed was 77), while
+600 to 1,000 frames stopped early. Scenes built to defeat it do lose tags: a half-contrast tag among a hundred crisp
+black squares, or a 16-pixel tag inside a page of dense text. Check `work_budget_cut` where a missed tag matters, and
+call again without the budget if it is not 0.
+
+On the 48 slowest-scene frames of the latency pack (1280x720 and 1920x1080 texture, noise, JPEG and blur), 128 took
+the 95th-percentile frame from 2.62 to 1.79 ms and the slowest from 2.81 to 2.08 ms on an i7-12700H, one thread, with
+the same detections; 64 took them to 1.53 and 1.69 ms. It shortens only frames whose time goes to clutter: a frame of
+several megapixels or a board of a hundred tags takes as long as before, and ordinary footage runs about 0.5% slower
+with the budget on (1% with four threads).
+
+The budget covers tag36h11's ordinary pass only. These settings turn it off for the whole frame, so every candidate
+is verified and `work_budget_cut` stays 0: `split_touching=True`, `tag_shape`, `camera_gamma`, `soft_decode`, and
+`regrow_small_tags` on every frame that does not use up its 32 regrowth attempts, which is nearly every frame. With
+the default `split_touching`, a frame that needs the pass that splits touching tags is read again in full by that
+pass, and `recover_shadows` adds a shadow pass that verifies everything: neither frame is bounded.
 
 ## Tag families
 

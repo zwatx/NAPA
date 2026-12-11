@@ -218,9 +218,12 @@ static double regrow_extent_for(int regrown, int shadow, int piece, int base, in
         big_px + s : 0;
 }
 
+/* cand_memo.budget: a candidate that reached the first fit, verified in score order, or left out by the budget. */
+enum { BUDGET_ENTRANT = 1, BUDGET_VERIFIED, BUDGET_CUT };
+
 typedef struct cand_memo {
     int pick[4][2];
-    signed char screen, fit, ahead, outline;
+    signed char screen, fit, ahead, outline, budget, score;
     double area, perimeter;
     int frame_sides;
     vec2 fine[4];
@@ -238,6 +241,57 @@ typedef struct delayed_memo {
 } delayed_memo;
 
 enum { MEMO_CHUNK = 4 };
+
+/* Tag-likeness of a tag36h11 candidate from what is known before its first fit: the quiet zone's contrast (all four
+ * sides and the weakest), dark samples over the rough quad's area, and the quad's perimeter squared over its area
+ * (16 for a square). Each table holds one integer weight per interval between its edges: log2 likelihood ratios of
+ * decoded tags against other first-fit entrants, made monotone. */
+enum { SCORE_MIN = -38, SCORE_MAX = 14 };
+
+static int score_bin(double x, const double *edges, int n) {
+    int b = 0;
+    while (b < n && x >= edges[b]) b++;
+    return b;
+}
+
+static int tag_score(const double sides[4], int count, double area, double perimeter) {
+    static const double sum_edges[10] = {91, 109, 125, 150, 185, 235, 304, 703, 1058, 1489};
+    static const signed char sum_w[11] = {-14, -12, -10, -8, -7, -5, -3, -2, 0, 3, 5};
+    static const double min_edges[7] = {9, 20, 32, 54, 94, 168, 350};
+    static const signed char min_w[8] = {-8, -7, -6, -3, -1, 1, 3, 5};
+    static const double fill_edges[5] = {0.866, 0.940, 1.023, 1.076, 1.154};
+    static const signed char fill_w[6] = {0, -1, -2, -3, -4, -8};
+    static const double compact_edges[9] = {16.027, 16.125, 16.83, 17.63, 18.10, 21.61, 23.71, 27.42, 35.17};
+    static const signed char compact_w[10] = {4, 2, 0, -1, -2, -3, -4, -5, -6, -8};
+    double total = 0, least = sides[0];
+    for (int k = 0; k < 4; k++) {
+        total += sides[k];
+        if (sides[k] < least) least = sides[k];
+    }
+    const double inside = area > 1.0 ? area : 1.0;
+    return sum_w[score_bin(total, sum_edges, 10)] + min_w[score_bin(least, min_edges, 7)] +
+        fill_w[score_bin(count / (area + 1.0), fill_edges, 5)] +
+        compact_w[score_bin(perimeter * perimeter / inside, compact_edges, 9)];
+}
+
+/* A level's first-fit entrants in descending score, ties in candidate order, verified until the failed units (one
+ * per first fit, one per decode) since the last decoded tag reach the limit plus NAPA_BUDGET_REFILL per decoded
+ * tag. The stop is a function of the frame alone: workers may verify past it, and those results are dropped.
+ * Jobs: `chunks` of MEMO_CHUNK candidates up to the first fit, then one per rank, which wait for the ranking. */
+#define NAPA_BUDGET_REFILL 16
+
+typedef struct budget_walk {
+    napa_pool *pool;
+    struct cand_memo *memo;
+    int32_t *order;
+    int ncand, limit;
+    int chunks, slots;
+    int prefit_left, ready;
+    int n; /* entrants ranked in order, once ready */
+    int scan, fails, accepted, busy;
+    int failed; /* a ranked decode ran out of memory: the walk cuts nothing and the commit loop returns -2 */
+    int stop; /* ranks from here on are left out */
+} budget_walk;
 
 typedef struct memo_job {
     napa_detector *det;
@@ -267,6 +321,8 @@ typedef struct memo_job {
     contour_level contour;
     int fit_only;
     first_fit_memo *fits;
+    int scored; /* score every candidate that reaches the first fit */
+    budget_walk *walk; /* the candidate jobs stop before the first fit: fits and decodes go by rank */
 } memo_job;
 
 struct next_level_job;
@@ -359,8 +415,18 @@ static void decode_ahead(const memo_job *j, napa_detector *wd, cand_memo *m, con
     const double big_px = s * (bw * j->sx > bh * j->sy ? bw * j->sx : bh * j->sy);
     const decode_policy policy = {j->params, decode_params, j->shadow, 0, -1};
     const double regrow_extent = regrow_extent_for(0, j->shadow, 0, j->base, j->shaped, s, big_px);
-    m->ahead = decode_lens_ahead(j->det, wd, j->fits, j->view, &policy, &fit, rough, regrow_extent,
-                                 &m->outcome, &wd->lens_candidates, &m->replay) == 0;
+    const int status = decode_lens_ahead(j->det, wd, j->fits, j->view, &policy, &fit, rough, regrow_extent,
+                                         &m->outcome, &wd->lens_candidates, &m->replay);
+    m->ahead = status < 0 ? -1 : status == 0; /* -1: out of memory, never replayed */
+}
+
+static void memo_fit(const memo_job *j, cand_memo *m, const vec2 rough[4], int piece) {
+    m->frame_sides = 0;
+    m->edge_w = 0;
+    m->fit = (signed char)fit_initial_memo(j->fits, j->view, rough, m->fine, j->s, j->smax,
+                                           j->params->min_contrast, &m->edge_w, j->cells, &m->frame_sides,
+                                           compact_search(j->params) && eight_cell(&j->det->fam),
+                                           first_fit_coarse(j->base, &j->det->fam, piece, j->shadow));
 }
 
 static void memo_first_fit(const memo_job *j, cand_memo *m, const vec2 rough[4],
@@ -371,12 +437,139 @@ static void memo_first_fit(const memo_job *j, cand_memo *m, const vec2 rough[4],
                                                    j->params->min_contrast, screen == QUIET_ZONE_STRICT, j->shadow);
         if (!m->screen) return;
     }
-    m->frame_sides = 0;
-    m->edge_w = 0;
-    m->fit = (signed char)fit_initial_memo(j->fits, j->view, rough, m->fine, j->s, j->smax,
-                                           j->params->min_contrast, &m->edge_w, j->cells, &m->frame_sides,
-                                           compact_search(j->params) && eight_cell(&j->det->fam),
-                                           first_fit_coarse(j->base, &j->det->fam, piece, j->shadow));
+    memo_fit(j, m, rough, piece);
+}
+
+/* The whole candidate's screen as memo_first_fit runs it, from side contrasts that also give its score. */
+static int memo_scored_screen(const memo_job *j, cand_memo *m, const component *comp, const vec2 rough[4],
+                              int undersized_whole) {
+    const int screen = rough_screen_mode(j->s, j->last, j->shadow, 0, undersized_whole, j->params->min_border_cells);
+    vec2 q[4];
+    double H[9], sides[4];
+    grow_quad(rough, 0.5 * j->s * j->smax, q);
+    square_to_quad(q, H);
+    quiet_sides8(j->view, H, sides);
+    if (screen != QUIET_ZONE_SKIP) {
+        m->screen = (signed char)quiet_sides8_pass(sides, j->params->min_contrast, screen == QUIET_ZONE_STRICT, j->shadow);
+        if (!m->screen) return 0;
+    }
+    m->score = (signed char)tag_score(sides, comp->count, m->area,
+                                      m->perimeter < 0 ? rough_perimeter(m->pick) : m->perimeter);
+    m->budget = BUDGET_ENTRANT;
+    return 1;
+}
+
+/* Entrants by rank into order; returns how many. */
+static int rank_entrants(const cand_memo *memo, int ncand, int32_t *order) {
+    int at[SCORE_MAX - SCORE_MIN + 2] = {0}, n = 0;
+    for (int ci = 0; ci < ncand; ci++)
+        if (memo[ci].budget) at[SCORE_MAX - memo[ci].score + 1]++, n++;
+    for (int b = 0; b < SCORE_MAX - SCORE_MIN; b++) at[b + 1] += at[b];
+    for (int ci = 0; ci < ncand; ci++)
+        if (memo[ci].budget) order[at[SCORE_MAX - memo[ci].score]++] = ci;
+    return n;
+}
+
+static budget_walk walk_for(napa_detector *det, int ncand, int limit) {
+    budget_walk w = {0};
+    w.pool = det->pool, w.memo = det->memo, w.order = det->memo_order;
+    w.ncand = ncand, w.limit = limit, w.stop = INT32_MAX;
+    return w;
+}
+
+/* The walk's shared fields: atomic where the pool claims jobs that way, otherwise under the pool's lock. */
+static int walk_stop(budget_walk *w) {
+#ifdef NAPA_ATOMIC_POOL
+    return __atomic_load_n(&w->stop, __ATOMIC_RELAXED);
+#else
+    if (w->pool == NULL) return w->stop;
+    napa_mutex_lock(&w->pool->lock);
+    const int stop = w->stop;
+    napa_mutex_unlock(&w->pool->lock);
+    return stop;
+#endif
+}
+
+/* Ends a prefit job; the last one ranks the entrants and releases the rank jobs. Without workers a level too
+ * small to stop keeps its fits and decodes for the commit loop, which skips what its own outputs cover. */
+static void walk_prefit_done(budget_walk *w) {
+#ifdef NAPA_ATOMIC_POOL
+    if (__atomic_sub_fetch(&w->prefit_left, 1, __ATOMIC_SEQ_CST) != 0) return;
+#else
+    if (w->pool != NULL) napa_mutex_lock(&w->pool->lock);
+    const int left = --w->prefit_left;
+    if (w->pool != NULL) napa_mutex_unlock(&w->pool->lock);
+    if (left != 0) return;
+#endif
+    const int entrants = rank_entrants(w->memo, w->ncand, w->order);
+    w->n = w->pool != NULL || 2 * entrants >= w->limit ? entrants : 0;
+    if (w->pool != NULL) napa_mutex_lock(&w->pool->lock);
+#ifdef NAPA_ATOMIC_POOL
+    __atomic_store_n(&w->ready, 1, __ATOMIC_RELEASE);
+#else
+    w->ready = 1;
+#endif
+    if (w->pool != NULL) {
+        napa_cond_broadcast(&w->pool->progress);
+        napa_mutex_unlock(&w->pool->lock);
+    }
+}
+
+static void walk_await(budget_walk *w) {
+#ifdef NAPA_ATOMIC_POOL
+    /* The prefit jobs still running are a few microseconds from done: cheaper to watch than to sleep. */
+    for (int spin = 0; spin < 4096; spin++)
+        if (__atomic_load_n(&w->ready, __ATOMIC_ACQUIRE)) return;
+#endif
+    pool_await(w->pool, &w->ready, 0, 1);
+}
+
+/* Extends the walk over the verified prefix, in rank order whatever order the workers finish in. The caller
+ * holds the walk. */
+static void walk_extend(budget_walk *w) {
+    while (w->scan < w->n && w->scan < w->stop) {
+        const cand_memo *m = &w->memo[w->order[w->scan]];
+#ifdef NAPA_ATOMIC_POOL
+        if (__atomic_load_n(&m->budget, __ATOMIC_SEQ_CST) != BUDGET_VERIFIED) break;
+#else
+        if (m->budget != BUDGET_VERIFIED) break;
+#endif
+        w->scan++;
+        if (m->ahead < 0) w->failed = 1;
+        else if (m->ahead && m->outcome.decoded && m->outcome.refined == REFINE_ACCEPTED) w->accepted++, w->fails = 0;
+        else w->fails += 1 + (m->fit > 0);
+        if (!w->failed && w->fails >= w->limit + NAPA_BUDGET_REFILL * w->accepted) {
+#ifdef NAPA_ATOMIC_POOL
+            __atomic_store_n(&w->stop, w->scan, __ATOMIC_RELAXED);
+#else
+            w->stop = w->scan;
+#endif
+        }
+    }
+}
+
+static void walk_report(budget_walk *w, cand_memo *done) {
+#ifdef NAPA_ATOMIC_POOL
+    __atomic_store_n(&done->budget, BUDGET_VERIFIED, __ATOMIC_SEQ_CST);
+    while (!__atomic_exchange_n(&w->busy, 1, __ATOMIC_SEQ_CST)) {
+        walk_extend(w);
+        const cand_memo *next = w->scan < w->n && w->scan < w->stop ? &w->memo[w->order[w->scan]] : NULL;
+        __atomic_store_n(&w->busy, 0, __ATOMIC_SEQ_CST);
+        /* A worker that finished `next` meanwhile found the walk busy and left it to this one. */
+        if (next == NULL || __atomic_load_n(&next->budget, __ATOMIC_SEQ_CST) != BUDGET_VERIFIED) break;
+    }
+#else
+    if (w->pool != NULL) napa_mutex_lock(&w->pool->lock);
+    done->budget = BUDGET_VERIFIED;
+    walk_extend(w);
+    if (w->pool != NULL) napa_mutex_unlock(&w->pool->lock);
+#endif
+}
+
+/* After the jobs: completes the walk and marks what it leaves out. */
+static void walk_cut(budget_walk *w) {
+    walk_extend(w);
+    for (int k = w->stop; k < w->n; k++) w->memo[w->order[k]].budget = BUDGET_CUT;
 }
 
 static void finish_candidate_extrema(component *c, const napa_run *runs, const int32_t *next_run, int head,
@@ -394,6 +587,21 @@ static void finish_candidate_extrema(component *c, const napa_run *runs, const i
     comp_flush_pair(c, bits, stride);
 }
 
+static void verify_ranked(const memo_job *j, budget_walk *w, int rank, int worker) {
+    walk_await(w);
+    if (rank >= w->n || rank >= walk_stop(w)) return;
+    const int ci = w->order[rank];
+    cand_memo *m = &j->memo[ci];
+    const component *comp = &j->cands[ci];
+    vec2 rough[4];
+    rough_corners(m->pick, j->s, j->sx, j->sy, j->offx, j->offy, rough);
+    if (m->fit < 0) memo_fit(j, m, rough, 0);
+    if (m->fit > 0)
+        decode_ahead(j, thread_detector(j->det, worker), m, comp, comp->maxx - comp->minx + 1,
+                     comp->maxy - comp->miny + 1, m->area, m->perimeter, rough);
+    walk_report(w, m);
+}
+
 static void memo_candidates(void *ctx, int index, int worker) {
     const memo_job *j = (const memo_job *)ctx;
     napa_detector *det = j->det;
@@ -404,6 +612,13 @@ static void memo_candidates(void *ctx, int index, int worker) {
     if (j->next != NULL && index-- == 0) {
         sample_next_level(j->next, worker);
         return;
+    }
+    if (j->walk != NULL && index >= j->walk->chunks) {
+        if (index < j->walk->chunks + j->walk->slots) {
+            verify_ranked(j, j->walk, index - j->walk->chunks, worker);
+            return;
+        }
+        index -= j->walk->slots;
     }
     if (index >= j->ordinary_jobs) {
         const int w = j->whole_base + index - j->ordinary_jobs;
@@ -427,6 +642,7 @@ static void memo_candidates(void *ctx, int index, int worker) {
         m->outline = 0;
         m->screen = m->fit = -1;
         m->ahead = 0;
+        m->budget = 0;
         m->frame_sides = 0;
         const int bw = comp->maxx - comp->minx + 1, bh = comp->maxy - comp->miny + 1;
         const int undersized_whole = j->base > 1 && (bw < j->lo || bh < j->lo);
@@ -445,10 +661,14 @@ static void memo_candidates(void *ctx, int index, int worker) {
             extended_shape_rejected(comp, m->pick, best_area, perim_q, compact_search(j->params) && eight_cell(&j->det->fam))) continue;
         vec2 rough[4];
         rough_corners(m->pick, j->s, j->sx, j->sy, j->offx, j->offy, rough);
-        memo_first_fit(j, m, rough, 0, undersized_whole);
+        if (j->scored) {
+            if (!memo_scored_screen(j, m, comp, rough, undersized_whole) || j->walk != NULL) continue;
+            memo_fit(j, m, rough, 0);
+        } else memo_first_fit(j, m, rough, 0, undersized_whole);
         if (j->ahead && m->fit > 0)
             decode_ahead(j, thread_detector(det, worker), m, comp, bw, bh, best_area, perim_q, rough);
     }
+    if (j->walk != NULL) walk_prefit_done(j->walk);
 }
 
 /* Require no decode/refine path to mutate shared det state across workers. */

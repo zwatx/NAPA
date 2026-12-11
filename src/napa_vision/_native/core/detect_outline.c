@@ -335,6 +335,28 @@ static int restore_rough_corner(const component *comp, int pick[4][2], double st
 #define QUIET_SIDE_SHARE 0.25
 #define QUIET_STRICT_SUM(shadow) ((shadow) ? 6.0 : 4.8)
 
+/* Eight-cell tags: each side's quiet-zone contrast, white minus black over two sample pairs half a cell apart. */
+static void quiet_sides8(const image_view *view, const double H[9], double sides[4]) {
+    static const double u[16] = {.25,.25,.75,.75, 1.0625,.9375,1.0625,.9375,
+                                 .25,.25,.75,.75, -.0625,.0625,-.0625,.0625};
+    static const double v[16] = {-.0625,.0625,-.0625,.0625, .25,.25,.75,.75,
+                                 1.0625,.9375,1.0625,.9375, .25,.25,.75,.75};
+    double values[16];
+    sample_points(view, H, u, v, 16, values);
+    for (int k = 0; k < 4; k++)
+        sides[k] = (values[4 * k] - values[4 * k + 1]) + (values[4 * k + 2] - values[4 * k + 3]);
+}
+
+static int quiet_sides8_pass(const double sides[4], int min_contrast, int strict, int shadow) {
+    double total = 0;
+    int good = 0;
+    for (int k = 0; k < 4; k++) {
+        good += sides[k] >= min_contrast * QUIET_SIDE_SHARE;
+        total += sides[k];
+    }
+    return good >= 3 && (!strict || total >= QUIET_STRICT_SUM(shadow) * min_contrast);
+}
+
 static NAPA_NOINLINE int quiet_zone_passes(const image_view *view, const vec2 rough[4], double grow, double cells,
                                            int min_contrast, int strict, int shadow) {
     vec2 q[4];
@@ -342,19 +364,9 @@ static NAPA_NOINLINE int quiet_zone_passes(const image_view *view, const vec2 ro
     grow_quad(rough, grow, q);
     square_to_quad(q, H);
     if (cells == 8) {
-        static const double u[16] = {.25,.25,.75,.75, 1.0625,.9375,1.0625,.9375,
-                                     .25,.25,.75,.75, -.0625,.0625,-.0625,.0625};
-        static const double v[16] = {-.0625,.0625,-.0625,.0625, .25,.25,.75,.75,
-                                     1.0625,.9375,1.0625,.9375, .25,.25,.75,.75};
-        double values[16], total = 0;
-        sample_points(view, H, u, v, 16, values);
-        int good = 0;
-        for (int k = 0; k < 16; k += 4) {
-            double contrast = (values[k] - values[k + 1]) + (values[k + 2] - values[k + 3]);
-            good += contrast >= min_contrast * QUIET_SIDE_SHARE;
-            total += contrast;
-        }
-        return good >= 3 && (!strict || total >= QUIET_STRICT_SUM(shadow) * min_contrast);
+        double sides[4];
+        quiet_sides8(view, H, sides);
+        return quiet_sides8_pass(sides, min_contrast, strict, shadow);
     }
     int good_sides = 0;
     double all_sides = 0;

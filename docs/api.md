@@ -69,7 +69,8 @@ the camera. [Uncertainty](#uncertainty) explains how the numbers are computed.
 NapaDetector(*, family="tag36h11", min_tag_px=22, max_hamming=None, min_contrast=20, min_border_cells=22,
              sharpening=0.25, max_detections=64, split_touching="auto", recover_shadows=False,
              shadow_min_tag_px=None, soft_decode=False, align_corners=False, recover_small_tags=False,
-             camera_gamma=None, tag_shape=None, fast_lens_guide=False, regrow_small_tags=False, camera=None, threads=1)
+             camera_gamma=None, tag_shape=None, fast_lens_guide=False, regrow_small_tags=False, camera=None, threads=1,
+             work_budget=None)
 ```
 
 The native detector for one tag family. [Choosing settings](detection.md#choosing-settings) and
@@ -97,6 +98,7 @@ feature the loaded native library does not have raises `NativeLibraryError`.
 | `regrow_small_tags` | `bool` | Off by default. Regrow small fragmented candidates (up to about 28 px) at full resolution and try fitting and decoding again, with a budget of 32 attempts per pass. |
 | `camera` | `None`, `CameraCalibration`, `(camera_matrix, distortion)`, `(camera_matrix, distortion, "fisheye")` | The camera's lens. Each tag side is fitted as a straight line through it (a tag the frame cuts is fitted in pixels), so corners on distorted tags land where the lens put them; corners stay in the frame's pixels. OpenCV conventions: the standard model takes 4, 5, 8, 12, or 14 coefficients (tilt terms 0), `"fisheye"` takes `cv2.fisheye`'s 4. A `CameraCalibration` that records `image_size` makes `detect` reject frames of another size. See [Lens distortion](detection.md#lens-distortion). |
 | `threads` | 1 to 16 | Threads one `detect` call may use, the caller's included. Results are identical at every count; only latency changes. See [Threads](detection.md#threads). |
+| `work_budget` | `None`, 16 to 65535 | Off by default; 128 recommended. tag36h11 only. Each search level tries its candidates most tag-like first and stops after this many failed fits and decodes since its last decoded tag, plus 16 per decoded tag, which bounds the time of cluttered frames. Frames where no level stops are unchanged. `work_budget_cut` holds the candidates the last call left untried. `split_touching=True`, `tag_shape`, `camera_gamma`, `soft_decode` and `regrow_small_tags` turn it off. See [Work budget](detection.md#work-budget). |
 
 **`detect(image) -> list[FiducialImageObservation]`** detects tags in a `uint8` greyscale (HxW), BGR (HxWx3), or
 BGRA (HxWx4) array. Strided views are accepted, so a YUYV frame's luma is `frame[..., 0]` (UYVY: `frame[..., 1]`).
@@ -111,7 +113,8 @@ One instance reuses buffers between calls. Use one instance per camera stream, a
 at once. The native call releases the GIL, so separate instances run in parallel. The settings in force are readable
 as attributes (`family`, `min_tag_px`, `max_hamming`, `split_touching`, `recover_shadows`, `shadow_min_tag_px`,
 `soft_decode`, `align_corners`, `recover_small_tags`, `camera_gamma`, `tag_shape`, `fast_lens_guide`,
-`regrow_small_tags`, `camera`, `threads`).
+`regrow_small_tags`, `camera`, `threads`, `work_budget`). `work_budget_cut` is the number of candidates the last
+`detect` call left untried because of `work_budget`, 0 when its results are those of an unbounded call.
 
 ### `FiducialImageObservation`
 

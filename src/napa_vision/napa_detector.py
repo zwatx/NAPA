@@ -203,6 +203,11 @@ def _library() -> ctypes.CDLL:
         if hasattr(library, "napa_set_regrow_small_tags"):
             library.napa_set_regrow_small_tags.restype = ctypes.c_int
             library.napa_set_regrow_small_tags.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        if hasattr(library, "napa_set_work_budget"):
+            library.napa_set_work_budget.restype = ctypes.c_int
+            library.napa_set_work_budget.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            library.napa_work_budget_cut.restype = ctypes.c_int
+            library.napa_work_budget_cut.argtypes = [ctypes.c_void_p]
         if hasattr(library, "napa_border_bias_cells"):
             library.napa_border_bias_cells.restype = ctypes.c_int
             library.napa_border_bias_cells.argtypes = [
@@ -317,6 +322,12 @@ class NapaDetector:
     reached a first fit and appends reads with up to two corrected bits. It has no effect below ``max_hamming=2`` and
     can add wrong IDs; see the detection guide.
 
+    ``work_budget`` (unset by default; 128 recommended, 16 to 65535) bounds the time a cluttered frame can take. Each
+    search level then tries its candidates most tag-like first and stops once that many fits and decodes have failed
+    since its last decoded tag, with 16 more allowed per decoded tag. Frames where no level stops give the same
+    results as without it; after each call ``work_budget_cut`` holds the number of candidates left untried, 0 when
+    the results are those of an unbounded call. tag36h11 only; see the detection guide.
+
     ``threads`` (1 by default, up to 16) lets one call use that many threads, the caller's included, for lower latency
     on a frame. Results are identical at every count. With several cameras already keeping the cores busy, leave it
     at 1; see the detection guide.
@@ -347,6 +358,7 @@ class NapaDetector:
         regrow_small_tags: bool = False,
         camera: Any = None,
         threads: int = 1,
+        work_budget: int | None = None,
     ) -> None:
         if isinstance(min_tag_px, bool) or not isinstance(min_tag_px, int) or not 8 <= min_tag_px <= _MAX_SIDE:
             raise ValueError(f"min_tag_px must be an integer from 8 to {_MAX_SIDE}")
@@ -408,6 +420,11 @@ class NapaDetector:
             raise ValueError('tag_shape must be None, "tall" or "wide"')
         if isinstance(threads, bool) or not isinstance(threads, int) or not 1 <= threads <= _MAX_THREADS:
             raise ValueError(f"threads must be an integer from 1 to {_MAX_THREADS}")
+        if work_budget is not None:
+            if isinstance(work_budget, bool) or not isinstance(work_budget, int) or not 16 <= work_budget <= 65535:
+                raise ValueError("work_budget must be None or an integer from 16 to 65535")
+            if family != "tag36h11":
+                raise ValueError("work_budget is calibrated for tag36h11 only")
         lens = None if camera is None else _lens_arguments(camera)
         library = _library()
         if hasattr(library, "napa_params_size"):
@@ -481,6 +498,10 @@ class NapaDetector:
                         "regrow_small_tags requires an updated native library; rebuild napa-vision"
                     )
                 _accepted(library.napa_set_regrow_small_tags(self._handle, 1), "regrow_small_tags")
+            if work_budget is not None:
+                if not hasattr(library, "napa_set_work_budget"):
+                    raise NativeLibraryError("work_budget requires an updated native library; rebuild napa-vision")
+                _accepted(library.napa_set_work_budget(self._handle, work_budget), "work_budget")
             if lens is not None:
                 if not hasattr(library, "napa_set_lens"):
                     raise NativeLibraryError("camera requires an updated native library; rebuild napa-vision")
@@ -520,6 +541,9 @@ class NapaDetector:
         self.camera = camera
         self._camera_size = getattr(camera, "image_size", None)
         self.threads = threads
+        self.work_budget = work_budget
+        self.work_budget_cut = 0
+        self._budget_cut = library.napa_work_budget_cut if work_budget is not None else None
 
     def detect(self, image: np.ndarray) -> list[FiducialImageObservation]:
         if not self._finalizer.alive:
@@ -530,6 +554,7 @@ class NapaDetector:
                 f"camera calibration was measured at {self._camera_size[0]}x{self._camera_size[1]}, "
                 f"not {gray.shape[1]}x{gray.shape[0]}"
             )
+        self.work_budget_cut = 0
         if gray.shape[0] < 16 or gray.shape[1] < 16:
             return []
         count = self._detect(
@@ -547,6 +572,8 @@ class NapaDetector:
             raise MemoryError("the native detector could not allocate working buffers (status -2)")
         if count < 0:
             raise RuntimeError(f"the native detector rejected the frame or settings (status {count})")
+        if self._budget_cut is not None:
+            self.work_budget_cut = self._budget_cut(self._handle)
         if count == len(self._results):
             warnings.warn(
                 f"a frame filled all {count} results (max_detections), so any further tags in it were dropped; "
