@@ -84,6 +84,21 @@ payload's four 9-bit blocks exactly, so a table lookup narrows 2,348 candidates 
 allows 5: any such code is within one bit of one of three 12-bit blocks, and each block's table lists every code under
 its one-bit neighbours too, so it is still one lookup per block.
 
+## Threads
+
+With `threads` above 1, one `detect` call shares its work and returns exactly what one thread returns.
+
+Each level's blobs are labelled in horizontal bands that are joined exactly afterwards, taller bands first so the threads
+finish together. On the finest level one thread reads the frame a strip at a time while the others measure the noise
+floors and label each band once the strips around it are read. On a Raspberry Pi 5 one thread reads a frame from memory
+about as fast as several, so labelling runs alongside the reading instead of after it.
+
+Each candidate's extremes, decode and refinement run ahead on every thread, and the results are then taken in the usual
+order, so a frame with several tags refines them in parallel. A level with another after it also decodes ahead the
+blobs it sets aside to try last. While a level is fitted, the next is sampled and labelled, and when that is the
+coarsest level its candidates are found and fitted too. Once the current level's tags are known, the candidates they
+cover are dropped and the rest are decoded across the threads.
+
 ## Obstructions
 
 NAPA corrects up to 3 wrong bits, but a third bit counts only when the wrong cells touch, as under a finger or glare
