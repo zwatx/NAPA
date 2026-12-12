@@ -127,6 +127,23 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def native_sources(native: Path) -> list[Path]:
+    """The files the native core compiles from: ``napa_core.c``, the parts it includes, and their headers."""
+    return sorted(
+        path
+        for pattern in ("napa_core.[ch]", "families.h", "families/*.h", "core/*.c")
+        for path in native.glob(pattern)
+    )
+
+
+def core_source_sha256(native: Path) -> str:
+    """One hash over every native source's path and bytes, so an edit to any part of the core changes it."""
+    digest = hashlib.sha256()
+    for path in native_sources(native):
+        digest.update(path.relative_to(native).as_posix().encode() + b"\0" + path.read_bytes())
+    return digest.hexdigest()
+
+
 def _git_head(path: Path) -> str | None:
     try:
         root, head = subprocess.run(
