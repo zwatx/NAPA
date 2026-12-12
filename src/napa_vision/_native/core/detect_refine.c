@@ -338,6 +338,14 @@ static void select_curve_geometry(napa_detector *det, const image_view *rview, c
     }
 }
 
+/* The corner of `quad` nearest to p. */
+static int nearest_corner(const vec2 quad[4], vec2 p) {
+    int best = 0;
+    for (int k = 1; k < 4; k++)
+        if (vec_length(quad[k].x - p.x, quad[k].y - p.y) < vec_length(quad[best].x - p.x, quad[best].y - p.y)) best = k;
+    return best;
+}
+
 static int polish_decoded_corners(napa_detector *det, const image_view *rview, const decode_policy *policy,
                                     refined_quad *q, border_correction *c) {
     if (q->cut) return 0;
@@ -365,8 +373,8 @@ static int polish_decoded_corners(napa_detector *det, const image_view *rview, c
     for (int k = 0; k < 4; k++) {
         vec2 fitted;
         corner_sides sides;
-        /* Note: corner_out uses q->finer order while start uses decoded order (may differ after rotation). */
-        if (c->corner_out[k]) continue;
+        /* corner_out follows q->finer; the decode may have turned the corners, so match them by position. */
+        if (c->corner_out[nearest_corner(q->finer, start[k])]) continue;
         if (refittable && measure_corner_sides(start, k, one_cell, &sides)) {
             double weight = bowed_weight;
             if (weight < 1 && straight_weight > 0) {

@@ -37,7 +37,8 @@ of the authors and should not be interpreted as representing official policies,
 either expressed or implied, of the Regents of The University of Michigan.
 
 ------------------------------------------------------------------------------------------------------------
-Synthetic benchmark test crops (tests/fixtures/locus-rim-11.png, tests/fixtures/locus-split-4.png)
+Synthetic benchmark test crops (tests/fixtures/locus-rim-11.png, tests/fixtures/locus-split-4.png,
+tests/fixtures/locus-kannala-cut-3.npz)
 
 These synthetic regression crops come from Locus-Tag Bench
 (https://huggingface.co/datasets/NoeFontana/locus-tag-bench, revision 5346835a9ed350828472a4c83d6e3999cf94fefb),

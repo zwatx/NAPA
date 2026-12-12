@@ -257,6 +257,16 @@ def test_lens_distorted_tag_cut_by_frame_keeps_subpixel_corners(fixture_name: st
     )  # measured 0.017-0.066 px (pincushion), 0.339 px (barrel)
 
 
+def test_a_turned_tag_beside_the_frame_refits_its_visible_corners() -> None:
+    # Locus-Tag Bench kannala-brandt frame 00559, top right: tag 3 decodes turned from its fitted corners, with one
+    # corner past the right edge. Truth is projected from the scene's board pose. Matching the out-of-frame flag by
+    # index instead of position refit the hidden corner and left a visible one (4.065 px).
+    with np.load(Path(__file__).parent / "fixtures" / "locus-kannala-cut-3.npz") as fixture:
+        image, expected = fixture["image"], fixture["truth"]
+    (tag,) = [observation for observation in NapaDetector().detect(image) if observation.tag_id == 3]
+    assert worst_corner_error(tag.corners, expected) < 1.8  # measured 1.724 px
+
+
 def test_large_uncalibrated_tag_with_bowed_sides() -> None:
     side, bend, center = 260, 0.00055, 256.2
     angle = 0.4
