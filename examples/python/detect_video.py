@@ -38,9 +38,9 @@ def main() -> None:
             if not ok:
                 if args.camera is not None or frame_index == 0:
                     parser.error("capture source did not return a frame")
-                break
+                break  # End of a recorded video.
             start = perf_counter()
-            detections = detector.detect(frame)
+            detections = detector.detect(frame)  # One detector reuses its buffers for every frame.
             detection_ms = (perf_counter() - start) * 1000
             print(
                 json.dumps(

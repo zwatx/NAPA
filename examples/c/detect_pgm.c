@@ -1,6 +1,14 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
+/* Detect tag36h11 tags in a binary PGM (P5) image and print one line per tag.
+ *
+ *   napa_detect_pgm frame.pgm
+ *   id 7 hamming 0 margin 201.3 corners 120.52,80.31 220.47,80.12 220.66,180.40 120.71,180.58
+ *
+ * Corners are in Napa's order: on the official tag artwork, its bottom-right, bottom-left, top-left, and
+ * top-right corners (OpenCV's order for its own tag drawings, which are turned 180 degrees). Coordinates
+ * put (0, 0) at the centre of the top-left pixel. */
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -35,6 +43,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "%s: not an 8-bit binary PGM\n", argv[1]);
         return 2;
     }
+    /* The values NapaDetector defaults to in Python, except split_touching: Python's
+     * "auto" default sends 2; this example leaves it off. */
     napa_params params = {.min_tag_px = 22, .max_hamming = 3, .min_contrast = 20, .min_border_cells = 22,
                           .sharpening_x100 = 25, .split_touching = 0};
     napa_detection found[64];
