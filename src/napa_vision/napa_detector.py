@@ -493,11 +493,11 @@ class NapaDetector:
             raise ValueError(f"family must be one of {', '.join(families())}")
         layout = _FamilyLayout()
         _accepted(library.napa_family_info(family.encode(), ctypes.byref(layout)), "family")
-        if tag_shape is not None and min_tag_px * 3 // (4 * layout.width) > 2:
-            limit = (12 * layout.width - 1) // 3
+        if tag_shape is not None and _search_stride(min_tag_px, layout.width) > 2:
+            limit = _min_tag_px_band(2, layout.width)[1]
             raise ValueError(f"tag_shape needs fine sampling: min_tag_px from 8 to {limit} for {family}")
-        if fine_search and min_tag_px * 3 // (4 * layout.width) != 2:
-            first, last = (8 * layout.width + 2) // 3, (12 * layout.width - 1) // 3
+        if fine_search and _search_stride(min_tag_px, layout.width) != 2:
+            first, last = _min_tag_px_band(2, layout.width)
             raise ValueError(f"fine_search needs min_tag_px from {first} to {last} for {family}")
         max_hamming = layout.recommended_hamming if max_hamming is None else min(max_hamming, layout.max_hamming)
         handle = library.napa_create_family(family.encode())
