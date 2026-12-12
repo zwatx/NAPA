@@ -52,7 +52,7 @@ A custom-only invocation runs only the custom sources.
 | Insta360 X4 | 384 frozen original-lens field frames from three clips, the recorded turn sequence, field photos, seam webcam MJPEG, and the complete JPEGs in the dual-head capture. The known dual-head recording ends in one partial JPEG. |
 | November image packs | All 26 original entries, including the Basler originals, FRC collections, Roboflow and Drive splits, PennCOSYVIO GoPro and three other viewpoints, ICRA forward/circle/random/rotation, Locus, VK, BD, Indoor67, fresh negatives, and the frozen synthetic/range/stress sets |
 | Generated | Current matrix, range, stress, occlusion, all nine NAPA families, and the archived tag-shaped grid/checker decoys |
-| Photometric | Pinhole, fisheye and equirectangular high-fidelity renders, plus their reserved holdouts. The catalog retains the historical pilot entry and reports missing frames if that archive is incomplete. |
+| Photometric | Pinhole, fisheye and equirectangular high-fidelity renders, plus their reserved holdouts. The catalog retains the historical pilot entry and reports missing frames if that archive is incomplete. `phototone` holds 960 frames blurred, moved and clipped in linear light, each scene under five tone curves (see below). |
 | ArUco3-CUDA | 640p/720p/1080p/4K generated and balanced packs, ICRA subsets, four FRC reference packs, and the original sequence runner |
 | Public | ViSP regression references, Locus and Vulkan tag16h5, NASA Swarmathon detector references, official FTC print samples, and the independent 25-scene AprilTag generator |
 
@@ -141,6 +141,20 @@ cancelled by one that disappears on another. A dataset whose inputs are missing 
 scorecard, and `--strict` turns that into a failure. Time is the candidate's mean per frame against the base's,
 through the Python wrapper on this host. It is reported, not judged, unless `--max-slowdown PERCENT` is given: judge
 speed on the target hardware with a controlled run.
+
+## Measuring corner bias
+
+The matrix renderer blurs encoded 8-bit values, as only a linear camera would. `benchmarks.photometric` composes,
+blurs, moves and clips in linear light and then applies a tone curve (`linear`, `gamma1.8`, `gamma2.2`, `srgb`,
+`rec709`), adding noise after encoding. Each scene is rendered once per curve from the same seed, so a difference
+between curves is the curve's alone. The frozen `phototone` pack is its output. To check a regeneration, compare
+each row's `pixel_sha256` in `master-truth.jsonl`; `SHA256SUMS` hashes the PNG files, whose bytes can differ
+between OpenCV builds.
+
+```bash
+python -m benchmarks.photometric work/synth-phototone-2026-12-09 --cases 48
+python -m benchmarks.master ab master . phototone --settings default,min8 --output work/master-bench/tone
+```
 
 ## Specialized protocols
 
