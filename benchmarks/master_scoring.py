@@ -153,6 +153,7 @@ def score_frame(frame: Frame, detections: Sequence[Detection]) -> dict:
     return gated_corners(frame, detections)
 
 
+# Policies whose labels are not places in the picture, so no read can be paired with one.
 UNPLACED = frozenset({"observations", "negative", "ids", "wall-ids"})
 
 
@@ -175,6 +176,7 @@ def truth_hits(frame: Frame, detections: Sequence[Detection]) -> dict[int, float
         return {k: max(errors[4 * n : 4 * n + 4]) for n, k in enumerate(score["matched_truth"])}
     if policy == "render":
         tags = [t if isinstance(t, pm.TagTruth) else pm.TagTruth(t["id"], np.asarray(t["corners"])) for t in truth]
+        # The scorer keeps one label per ID: the last.
         position = {tag.tag_id: k for k, tag in enumerate(tags)}
         return {position[i]: hit["worst_px"] for i, hit in cc.score_detail(tags, detections)["matched"].items()}
     result = gated_corners(frame, detections)

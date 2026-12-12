@@ -210,7 +210,7 @@ def convert_pack(path: Path, policy: str, *, refresh: bool = False) -> int:
         "generic-box-IoU0.25": "boxes",
     }
 
-    # Archived pickles reference performance_matrix as a top-level module.
+    # Older archives used both import spellings of the same renderer class.
     sys.modules.setdefault("performance_matrix", pm)
     with (path / "meta.pkl").open("rb") as stream:
         metadata = MetadataUnpickler(stream).load()
@@ -242,6 +242,7 @@ def convert_pack(path: Path, policy: str, *, refresh: bool = False) -> int:
         if refresh:
             temp.replace(target)
         else:
+            # Publish the complete file without overwriting an existing conversion.
             target.hardlink_to(temp)
     finally:
         temp.unlink(missing_ok=True)
@@ -266,6 +267,7 @@ def generated_frames(adapter: str, seed: int, count: int) -> Iterator[Frame]:
             panel = f"{f.details['region']}/{f.details['fraction']}/{f.details['mask_value']}"
             yield Frame(f.name, panel, "tag36h11", f.image, "render", f.tags, f.details)
     elif adapter == "grid":
+        # The archived generator has the exact board artwork and seed schedule.
         import runpy
 
         script = Path(__file__).parent / "results/2026-10-31_split_touching/grid_decoys.py"
@@ -300,6 +302,7 @@ def family_frame(family: str, panel: str, index: int, seed: int) -> Frame:
     cell = {"small": 4, "large": 16, "rotated": 8, "noise": 8}[panel]
     tag = tag_image(tag_id, family=family, cell_px=cell)
     total = tag.shape[0]
+    # The raster's outer canvas may contain a quiet zone or cells outside the fitted border.
     inset = (total - cells * cell) / 2
     quad = (
         np.array([[inset, inset], [total - inset, inset], [total - inset, total - inset], [inset, total - inset]]) - 0.5
@@ -497,7 +500,7 @@ def mjpeg_frames(path: Path) -> Iterator[Frame]:
                 )
                 index += 1
     if buffer:
-        # Allow the known truncated tail in the archived dual-head capture.
+        # The exact historical dual-head capture was deliberately cut mid-packet.
         digest = "90569f5647bb960323b334808eba4018350c3730a847ede2b02f8af41e9c989d"
         if index != 21 or sha256(path) != digest:
             raise ValueError(f"incomplete MJPEG packet {index}")

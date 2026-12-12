@@ -35,6 +35,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from time import perf_counter_ns, process_time_ns
 
+# OpenBLAS starts its pool at NumPy import, before CLI thread configuration.
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import numpy as np  # noqa: E402
 
@@ -47,6 +48,8 @@ from benchmarks import performance_matrix as pm  # noqa: E402
 
 SCHEMA_VERSION = 1
 GROSS_CORNER_PX = 2.0
+
+# ------------------------------------------------------------------------------------ stress cases
 
 
 def _stress_tiny(rng: np.random.Generator, width: int, height: int):
@@ -172,6 +175,10 @@ def real_frames(paths: Sequence[Path]) -> Iterator[pm.Frame]:
         yield frame
 
 
+# ----------------------------------------------------------------------------------------- scoring
+
+# The eight ways to read four cyclic corners: (reflected, shift). (False, 0) is the truth's order, which is
+# OpenCV's DICT_APRILTAG_36h11 marker order (top-left of the marker image first, clockwise).
 ALIGNMENTS = tuple((reflected, shift) for reflected in (False, True) for shift in range(4))
 
 
@@ -221,6 +228,9 @@ def _canonical_ids(detections: Sequence[cb.Detection]) -> list[tuple[int, tuple[
     return sorted((int(i), tuple(np.round(np.asarray(c, np.float64).ravel(), 6))) for i, c in detections)
 
 
+# ------------------------------------------------------------------------------------------ runner
+
+
 def run_interleaved(
     frames: Iterator[pm.Frame] | Sequence[pm.Frame],
     *,
@@ -241,7 +251,7 @@ def run_interleaved(
     shuffler = random.Random(seed)
     rows: list[dict[str, object]] = []
     observed: dict[str, object] = {}
-    gc.disable()
+    gc.disable()  # collections run between frames, never inside a timed call
     try:
         for count, frame in enumerate(frames, start=1):
             image = frame.image
@@ -345,7 +355,7 @@ def aggregate(rows: Sequence[dict[str, object]], baseline: str = "napa") -> dict
         tags = sum(int(row["tags"]) for row in members)
         found = sum(int(row["true_positive"]) for row in members)
         modal = alignments.most_common(1)[0] if alignments else None
-        if scenario == REAL:
+        if scenario == REAL:  # no truth: only timing and what was reported
             results.append(
                 {
                     "scenario": scenario,
@@ -430,6 +440,9 @@ def common_corners(rows: Sequence[dict[str, object]], baseline: str) -> list[dic
     ]
 
 
+# --------------------------------------------------------------------------------------- validation
+
+
 def validation_frames() -> list[pm.Frame]:
     """Known geometry: one clean 120 px tag, every quarter turn plus odd angles, flat and tilted; blank frames."""
 
@@ -462,8 +475,9 @@ def validation_frames() -> list[pm.Frame]:
                 {"roll_deg": roll_deg, "tilt_deg": tilt_deg},
             )
         )
+    # A whole frame turned by numpy: the tag's corner order must turn with it.
     base = frames[4]
-    turned = np.ascontiguousarray(np.rot90(base.image))
+    turned = np.ascontiguousarray(np.rot90(base.image))  # 90 degrees counter-clockwise: (x, y) -> (y, W-1-x)
     corners = np.stack([base.tags[0].corners[:, 1], 639 - base.tags[0].corners[:, 0]], axis=1)
     frames.append(
         pm.Frame("known-geometry", len(frames), (480, 640), turned, [pm.TagTruth(586, corners)], {"rot90": True})
@@ -525,6 +539,9 @@ def validate(backends: Sequence[cb.Backend]) -> dict[str, object]:
     return report
 
 
+# ---------------------------------------------------------------------------------------- metadata
+
+
 def machine_metadata() -> dict[str, object]:
     def read(path: str) -> str | None:
         try:
@@ -571,6 +588,9 @@ def _temperatures() -> dict[str, float]:
         except (OSError, ValueError):
             continue
     return temps
+
+
+# -------------------------------------------------------------------------------------------- CLI
 
 
 def _write_rows(path: Path, rows: Sequence[dict[str, object]]) -> None:
@@ -732,7 +752,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     cpus = sorted(os.sched_getaffinity(0))
     env = cb.configure_threads(args.threads, cpus)
-    import cv2
+    import cv2  # the renderer's OpenCV; its pool must not run beside a timed call
 
     cv2.setNumThreads(args.threads)
     backends, skipped = cb.build_backends(list(args.backends), args.threads)
@@ -1083,6 +1103,7 @@ def published_tables(rows: Sequence[dict[str, object]], baseline: str = "napa") 
             if exact is not None:
                 smallest[backend] = f"{exact:g} px"
                 continue
+            # Not one size from which every tag was found: say so, unless a single missed tag is what prevents it.
             near = next((s for s in sides if sum(misses[t] for t in sides if t >= s) == 1), None)
             missed = next((t for t in sides if near is not None and t >= near and misses[t]), None)
             smallest[backend] = f"{near:g} px (one {missed:g} px tag missed)" if near is not None else "—"
@@ -1243,6 +1264,7 @@ def run_resources(args: argparse.Namespace) -> int:
     worker = ROOT / "benchmarks" / "cpu_backends.py"
     env = {k: v for k, v in os.environ.items() if k not in ("RAYON_NUM_THREADS", "OMP_NUM_THREADS", "RAPIDTAG_CORES")}
     env["PYTHONPATH"] = os.pathsep.join([str(ROOT), str(ROOT / "src")])
+    # NumPy starts OpenBLAS's pool at import, before the worker can configure anything: limit it here.
     env["OPENBLAS_NUM_THREADS"] = "1"
     for round_index in range(args.rounds):
         order = list(args.backends)

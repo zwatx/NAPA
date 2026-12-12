@@ -47,6 +47,8 @@ WORK = ROOT / "work"
 VERSION = 1
 SIZES = (16, 20, 24, 32, 48, 64, 96)
 
+# These protocols own their calibration, input preparation, backend workers, or timing.
+# Arguments after the suite name go directly to the existing CLI.
 SUITES = {
     "wpilib": ("-m", "benchmarks.performance_matrix"),
     "cpu": ("-m", "benchmarks.cpu_comparison"),
@@ -191,6 +193,7 @@ def run_source(source: Source, args: argparse.Namespace, planned: dict, rows, rn
         if frame.family not in detectors:
             active = {}
             for name, peer in planned.items():
+                # A peer is one tag36h11 backend. A NAPA setting (None) or a build (a callable) is made per family.
                 if isinstance(peer, cb.Backend) and frame.family != "tag36h11":
                     unsupported[frame.family].append(name)
                     continue
