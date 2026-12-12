@@ -167,6 +167,13 @@ from their seed and the result records a digest of their pixels.
 python -m benchmarks.false_reads work/fp/random.json --kind random --frames 14000
 ```
 
+`benchmarks.board_consistency` estimates corner scale without labels on planar multi-tag boards: it fits the board
+to the reads' centres and compares each read with the corners the fit predicts.
+
+```bash
+python -m benchmarks.board_consistency RUN/icra.jsonl.gz base icra-layout.json --layout-from frames/00000.png
+```
+
 ## Specialized protocols
 
 The master command also exposes the original WPILib matrix, CPU matrix, resource and throughput worker, original

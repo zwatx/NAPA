@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import gzip
 import json
 import math
 from pathlib import Path
 from types import SimpleNamespace
 
+import cv2
 import numpy as np
 import pytest
 
+from benchmarks import board_consistency
 from benchmarks import false_reads as fr
 from benchmarks import performance_matrix as pm
 from benchmarks import photometric as ph
+from benchmarks.board_consistency import board_fit, centre
 from benchmarks.master_inputs import CATALOG, pack_frames
 from napa_vision import NapaDetector
 from napa_vision.tags import family_layout, tag_cells
@@ -131,3 +135,53 @@ def test_a_read_off_the_planted_grid_counts_as_other() -> None:
     result = fr.run(detector, [(np.zeros((960, 1280), np.uint8), squares)], start=40)
     assert result["reads"] == {"other/h0": 1}
     assert result["witnesses"][0]["frame"] == 40
+
+
+BOARD_VIEW = np.array([[60.0, 8.0, 200.0], [-5.0, 55.0, 150.0], [0.02, 0.03, 1.0]])  # a homography with perspective
+
+
+def shrunk_board() -> tuple[dict[int, np.ndarray], dict[int, np.ndarray], list[tuple[int, np.ndarray]]]:
+    """A 6 x 5 board through BOARD_VIEW: its layout, each tag's image, and reads with every side 0.2 px in."""
+    layout = {
+        6 * r + c: np.array([[0, 0], [1, 0], [1, 1], [0, 1]], float) + [1.5 * c, 1.5 * r] for r, c in np.ndindex(5, 6)
+    }
+    image = {tag: cv2.perspectiveTransform(square[None], BOARD_VIEW)[0] for tag, square in layout.items()}
+    reads = []
+    for tag, quad in image.items():
+        middle = centre(quad)
+        reads.append((tag, quad + 0.2 * (middle - quad) / np.linalg.norm(middle - quad, axis=1, keepdims=True)))
+    return layout, image, reads
+
+
+def test_board_fit_finds_a_uniform_shrink_without_labels() -> None:
+    layout, image, reads = shrunk_board()
+    # The diagonals' crossing is the image of the tag's centre, which the shrink leaves in place.
+    for tag, quad in image.items():
+        assert centre(quad) == pytest.approx(
+            cv2.perspectiveTransform(layout[tag].mean(0)[None, None], BOARD_VIEW)[0, 0]
+        )
+    fit = board_fit(layout, reads)
+    assert len(fit) == 30
+    assert np.mean([terms.scale_px for terms in fit.values()]) == pytest.approx(-0.2, abs=0.01)
+    assert board_fit(layout, reads[:5]) is None
+
+
+def test_board_consistency_reads_a_run_and_refuses_what_it_cannot_measure(tmp_path: Path, capsys) -> None:
+    _, image, reads = shrunk_board()
+    row = {
+        "frame": "0.png",
+        "truth": [{"id": tag, "corners": quad.tolist()} for tag, quad in image.items()],
+        "backends": {"base": {"detections": [[tag, quad.tolist()] for tag, quad in reads]}},
+    }
+    rows = tmp_path / "board.jsonl.gz"
+    with gzip.open(rows, "wt") as stream:
+        stream.write(json.dumps(row) + "\n")
+    layout = tmp_path / "layout.json"
+    assert board_consistency.main([str(rows), "base", str(layout), "--layout-from", "0.png"]) == 0
+    assert capsys.readouterr().out.startswith("30 reads: board scale px mean -0.2")
+    with pytest.raises(SystemExit):
+        board_consistency.main([str(rows), "napa", str(layout)])
+    assert "'napa' is not a backend in board.jsonl.gz; it has base" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        board_consistency.main([str(rows), "base", str(layout), "--layout-from", "1.png"])
+    assert "has no frame '1.png'" in capsys.readouterr().err
