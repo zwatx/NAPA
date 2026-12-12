@@ -342,7 +342,7 @@ def provenance(threads: int, uses_napa: bool) -> dict:
             for file in ("napa_detector.py", "solvers.py", "types.py", "geometry.py", "tags.py")
         ),
         ROOT / "benchmarks/results/2026-10-31_split_touching/grid_decoys.py",
-        ROOT / "src/napa_vision/_native/napa_core.c",
+        *cb.native_sources(ROOT / "src/napa_vision/_native"),
     ]
     return {
         "system": platform.system(),

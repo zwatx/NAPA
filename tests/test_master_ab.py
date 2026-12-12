@@ -118,7 +118,7 @@ def write_run(
     frame takes the base 1 ms and the candidate 2 ms, once.
     """
     directory.mkdir()
-    config = {"build": "x", "commit": None, "version": "0"}
+    config = {"build": "x", "commit": None, "version": "0", **dict.fromkeys(master_ab.HASHES, "0" * 64)}
     summary = {"threads_requested": 1, "repetitions": 1, "datasets": {}}
     for name, (policy, frames) in datasets.items():
         failures = 0
@@ -524,7 +524,7 @@ def test_ab_runs_each_build_on_its_own_wrapper_and_core(tmp_path: Path, monkeypa
     changed = tmp_path / "changed"
     package = changed / "src/napa_vision"
     shutil.copytree(ROOT / "src/napa_vision", package, ignore=shutil.ignore_patterns("__pycache__", "*.so"))
-    with (package / "_native/napa_core.c").open("a") as core:
+    with (package / "_native/core/api.c").open("a") as core:
         core.write("\nint napa_ab_marker(void) { return 1; }\n")
     # This wrapper reads nothing, and fails at one setting, but only on the core built from the source beside it.
     with (package / "napa_detector.py").open("a") as wrapper:
@@ -542,6 +542,9 @@ def test_ab_runs_each_build_on_its_own_wrapper_and_core(tmp_path: Path, monkeypa
     out = tmp_path / "ab"
     command = ["ab", "HEAD", str(changed), "--corpus", f"camera={tag_corpus(tmp_path)}", "--warmup", "0"]
     assert master.main([*command, "--repetitions", "1", "--settings", "default,min16", "--output", str(out)]) == 1
+    builds = json.loads((out / "scorecard.json").read_text())["builds"]
+    for name in master_ab.HASHES:
+        assert builds["base"][name] != builds["candidate"][name], name
     report = json.loads((out / "scorecard.json").read_text())["settings"]
     camera = report["default"]["datasets"]["camera"]
     assert (camera["base_labelled_found"], camera["candidate_labelled_found"]) == (1, 0)

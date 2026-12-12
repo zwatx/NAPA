@@ -328,7 +328,7 @@ def evaluate(root: Path, configs: list[str], names: list[str], repeats: int) -> 
         "settings": settings,
         "input_hashes": provenance,
         "core_libraries": {cb.public_text(p): cb.sha256(Path(p)) for p in libraries},
-        "working_tree_core_source_sha256": cb.sha256(ROOT / "src/napa_vision/_native/napa_core.c"),
+        "working_tree_core_source_sha256": cb.core_source_sha256(ROOT / "src/napa_vision/_native"),
         "summary": {k: summarize(v) for k, v in grouped.items()},
         "rows": rows,
     }

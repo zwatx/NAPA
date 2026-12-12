@@ -41,6 +41,7 @@ from benchmarks.master_scoring import (
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE = "src/napa_vision/_native/napa_core.c"
+HASHES = ("core_source_sha256", "wrapper_sha256", "binary_sha256")
 CFLAGS = ("-O3", "-std=c99", "-ffp-contract=off", "-fvisibility=hidden", "-fno-wrapv", "-pthread")
 SETTINGS = {
     "default": {},
@@ -153,7 +154,7 @@ def prepare(role: str, spec: str, directory: Path) -> Build:
         "build": spec,
         "commit": commit,
         "version": module.__version__,
-        "core_source_sha256": cb.sha256(checkout / CORE),
+        "core_source_sha256": cb.core_source_sha256(checkout / "src/napa_vision/_native"),
         "wrapper_sha256": cb.sha256(package / "napa_detector.py"),
         "binary_sha256": cb.sha256(library),
         "compiler": compiler,
@@ -543,7 +544,7 @@ def scorecard(run: Path, settings: list[str], limits: argparse.Namespace) -> dic
                     continue
                 for config in entry["settings"].values():
                     for role in ("base", "candidate"):
-                        build = {k: config[role + suffix][k] for k in ("build", "commit", "version")}
+                        build = {k: config[role + suffix][k] for k in ("build", "commit", "version", *HASHES)}
                         report["builds"].setdefault(role, build)
                 tallies, witnesses = compare_dataset(
                     run / entry["rows"], f"base{suffix}", f"candidate{suffix}", limits.corner_tolerance
