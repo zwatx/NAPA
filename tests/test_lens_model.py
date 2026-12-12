@@ -116,6 +116,17 @@ def test_rejects_invalid_cameras(camera) -> None:
         NapaDetector(camera=camera)
 
 
+def test_the_detector_and_a_calibration_agree_on_the_pinhole_form() -> None:
+    nearly = K.copy()
+    nearly[1, 0] = 1e-13
+    NapaDetector(camera=_calibration(BROWN_CONRADY)).close()
+    NapaDetector(camera=(nearly, BROWN_CONRADY)).close()
+    stretched = K.copy()
+    stretched[2, 2] = 1.000009
+    with pytest.raises(ValueError, match="camera matrix"):
+        NapaDetector(camera=(stretched, BROWN_CONRADY))
+
+
 def test_native_setter_validates_and_clears() -> None:
     library = _library()
     handle = ctypes.c_void_p(library.napa_create_family(b"tag36h11"))

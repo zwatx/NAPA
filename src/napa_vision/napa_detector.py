@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 
+from .geometry import _canonical_pinhole
 from .types import FiducialImageObservation
 
 _LIBRARY_ENV = "NAPA_CORE_LIBRARY"
@@ -52,8 +53,7 @@ def _lens_arguments(camera: Any) -> tuple[int, Any, Any, int]:
     if (
         matrix.shape != (3, 3)
         or not np.all(np.isfinite(matrix))
-        or not np.allclose(matrix[2], [0.0, 0.0, 1.0])
-        or matrix[1, 0] != 0.0
+        or not _canonical_pinhole(matrix)
         or matrix[0, 0] <= 0.0
         or matrix[1, 1] <= 0.0
     ):

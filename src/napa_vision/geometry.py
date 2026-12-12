@@ -21,6 +21,11 @@ OPENCV_TO_WPILIB_BASIS[:3, :3] = OPENCV_TO_WPILIB_ROTATION
 OPENCV_TO_WPILIB_BASIS.setflags(write=False)
 
 
+def _canonical_pinhole(matrix: np.ndarray) -> bool:
+    """Whether a 3x3 camera matrix has the form [[fx, s, cx], [0, fy, cy], [0, 0, 1]], each zero and one to 1e-12."""
+    return bool(np.allclose(matrix[2], [0.0, 0.0, 1.0], rtol=0.0, atol=1e-12) and abs(float(matrix[1, 0])) <= 1e-12)
+
+
 def euler_xyz_to_matrix(roll: float, pitch: float, yaw: float) -> np.ndarray:
     cr, sr = math.cos(roll), math.sin(roll)
     cp, sp = math.cos(pitch), math.sin(pitch)
