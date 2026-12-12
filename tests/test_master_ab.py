@@ -16,11 +16,18 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from benchmarks import master, master_ab  # noqa: E402
 from benchmarks.master_inputs import Frame  # noqa: E402
-from benchmarks.master_scoring import evaluated_labels, score_frame, truth_hits  # noqa: E402
+from benchmarks.master_scoring import (  # noqa: E402
+    evaluated_labels,
+    score_frame,
+    tag_geometry,
+    truth_pairs,
+)
 from napa_vision.tags import tag_image  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-LIMITS = argparse.Namespace(corner_tolerance=0.5, allow_lost=0, allow_worse=0, max_slowdown=None, strict=False)
+LIMITS = argparse.Namespace(
+    corner_tolerance=0.5, shift_tolerance=0.02, allow_lost=0, allow_worse=0, max_slowdown=None, strict=False
+)
 
 
 def square(x: float, y: float, side: float = 40.0) -> np.ndarray:
@@ -38,42 +45,62 @@ def labels(policy: str) -> list:
 
 
 @pytest.mark.parametrize("policy", ["render", "corners", "vk", "hq", "bd", "aruco-corners", "reference"])
-def test_truth_hits_name_the_labels_the_scorer_matched(policy: str) -> None:
+def test_truth_pairs_name_the_labels_and_reads_the_scorer_matched(policy: str) -> None:
     frame = Frame("key", "panel", "tag36h11", None, policy, labels(policy), {"decoys": []})
-    found = [(2, square(210.3, 10)), (0, square(10, 10)), (9, square(10, 200))]
-    hits = truth_hits(frame, found)
-    assert sorted(hits) == [0, 2]
-    assert len(hits) == score_frame(frame, found)["matched"]
+    # Tag 0 exactly, tag 2 shifted by 0.3 px, tag 1 missed, and one ID the frame does not hold. Tag 0 is read again
+    # at read 3, slightly off: every scorer pairs label 0 with read 1, the exact one.
+    found = [(2, square(210.3, 10)), (0, square(10, 10)), (9, square(10, 200)), (0, square(10.2, 10))]
+    pairs = truth_pairs(frame, found)
+    assert {k: j for k, (j, _) in pairs.items()} == {0: 1, 2: 0}
+    assert len(pairs) == score_frame(frame, found)["matched"]
     assert evaluated_labels(frame) == [0, 1, 2]
     if policy == "bd":
-        assert all(math.isnan(error) for error in hits.values())
+        assert all(math.isnan(error) for _, error in pairs.values())
     else:
-        assert hits[0] == pytest.approx(0.0, abs=1e-9)
-        assert hits[2] == pytest.approx(0.3, abs=1e-9)
+        assert pairs[0][1] == pytest.approx(0.0, abs=1e-9)
+        assert pairs[2][1] == pytest.approx(0.3, abs=1e-9)
 
 
-def test_truth_hits_leave_out_labels_the_scorer_does_not_count() -> None:
+def test_tag_geometry_splits_scale_centre_and_turn() -> None:
+    label = square(100, 100)
+    centre = label.mean(axis=0)
+    # Every corner 0.2 px nearer the centre, the whole tag 0.1 px right, read from another corner and mirrored.
+    toward = (centre - label) / np.linalg.norm(centre - label, axis=1, keepdims=True)
+    shrunk = label + 0.2 * toward + [0.1, 0.0]
+    geometry = tag_geometry(np.roll(shrunk[::-1], 1, axis=0), label)
+    assert geometry.scale_px == pytest.approx(-0.2, abs=1e-12)
+    assert (geometry.centre_x_px, geometry.centre_y_px, geometry.rotation_deg) == pytest.approx((0.1, 0, 0), abs=1e-12)
+    assert geometry.scale_rel == pytest.approx(-0.2 / (20 * math.sqrt(2)))
+    angle = math.radians(0.5)
+    rotation = np.array([[math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]])
+    turned = (label - centre) @ rotation.T + centre
+    assert tag_geometry(turned, label).rotation_deg == pytest.approx(0.5)
+    assert tag_geometry(turned, label).scale_px == pytest.approx(0.0, abs=1e-12)
+
+
+def test_truth_pairs_leave_out_labels_the_scorer_does_not_count() -> None:
     truth = labels("corners")
     truth[0]["eval_complete"] = False
     frame = Frame("key", "panel", "tag36h11", None, "corners", truth)
     found = [(0, square(10, 10)), (1, square(110, 10))]
-    assert sorted(truth_hits(frame, found)) == [1]
+    assert sorted(truth_pairs(frame, found)) == [1]
     assert evaluated_labels(frame) == [1, 2]
-    assert truth_hits(Frame("key", "panel", "tag36h11", None, "observations"), found) is None
+    assert truth_pairs(Frame("key", "panel", "tag36h11", None, "observations"), found) is None
     assert evaluated_labels(Frame("key", "panel", "tag36h11", None, "negative")) is None
 
 
-def test_truth_hits_follow_the_scorer_on_boxes_and_repeated_ids() -> None:
+def test_truth_pairs_follow_the_scorer_on_boxes_and_repeated_ids() -> None:
     boxes = Frame("key", "panel", "tag36h11", None, "boxes", [[10, 10, 40, 40], [110, 10, 40, 40]])
     found = [(5, square(110, 10))]
-    assert sorted(truth_hits(boxes, found)) == [1]
+    assert truth_pairs(boxes, found).keys() == {1} and truth_pairs(boxes, found)[1][0] == 0
     assert evaluated_labels(boxes) == [0, 1]
     crowded = Frame("key", "panel", "tag36h11", None, "boxes", [[0, 0, 40, 40], [20, 0, 40, 40], [0, 20, 40, 40]])
     reads = [(1, square(10, 0)), (2, square(0, 10))]
-    assert list(truth_hits(crowded, reads)) == list(truth_hits(crowded, reads[::-1]))
+    assert list(truth_pairs(crowded, reads)) == list(truth_pairs(crowded, reads[::-1]))
+    # The render scorer keeps the last label of an ID, so that is the one a read can find.
     twice = [{"id": 5, "corners": square(10, 10).tolist()}, {"id": 5, "corners": square(110, 10).tolist()}]
     repeated = Frame("key", "panel", "tag36h11", None, "render", twice)
-    assert sorted(truth_hits(repeated, found)) == [1]
+    assert sorted(truth_pairs(repeated, found)) == [1]
     assert score_frame(repeated, found)["matched"] == 1
 
 
@@ -371,6 +398,69 @@ def test_scorecard_statistics_and_limits_sit_where_the_report_says(tmp_path: Pat
     under_the_limit = argparse.Namespace(**{**vars(LIMITS), "max_slowdown": 99.0, "allow_worse": 1})
     assert default(run, under_the_limit)["reasons"] == ["slower than allowed: renders +100.0%"]
     assert "The geometric mean of Time over 2 datasets is +0.0%." in (run / "scorecard.md").read_text()
+
+
+def shrink(quad: np.ndarray, px: float) -> np.ndarray:
+    centre = quad.mean(axis=0)
+    return quad + px * (centre - quad) / np.linalg.norm(centre - quad, axis=1, keepdims=True)
+
+
+def test_scorecard_reviews_a_systematic_shrink_the_corner_tolerance_passes(tmp_path: Path) -> None:
+    rng = np.random.default_rng(3)
+    frames = []
+    for _ in range(40):
+        quads = [square(10 + 100 * k, 10) + rng.normal(0, 0.05, (4, 2)) for k in range(3)]
+        frames.append(
+            (
+                labels("render"),
+                [(k, q) for k, q in enumerate(quads)],
+                [(k, shrink(q, 0.2)) for k, q in enumerate(quads)],
+            )
+        )
+    run = tmp_path / "shrunk"
+    write_run(run, {"renders": ("render", frames)})
+    report = default(run)
+    geometry = report["datasets"]["renders"]["geometry"]
+    assert geometry["tags"] == 120
+    assert geometry["shift"]["scale_px"]["mean"] == pytest.approx(-0.2)
+    assert geometry["base"]["scale_px"]["sd"] > 0.01
+    assert "labelled_corners_worse" not in report["datasets"]["renders"]
+    assert report["verdict"] == "REVIEW"
+    assert report["reasons"] == [
+        "systematic corner shift beyond 0.02 px: renders scale_px -0.200 (away from the labels)"
+    ]
+    assert "| renders | 120 |" in (run / "scorecard.md").read_text()
+
+    # Undoing the same shrink is just as systematic, but it brings the reads back to the labels.
+    fixed = tmp_path / "fixed"
+    write_run(fixed, {"renders": ("render", [(truth, shrunk, base) for truth, base, shrunk in frames])})
+    assert default(fixed)["reasons"] == [
+        "systematic corner shift beyond 0.02 px: renders scale_px +0.200 (toward the labels)"
+    ]
+
+    # The same tags read again: no shift.
+    same = tmp_path / "same"
+    write_run(same, {"renders": ("render", [(truth, base, base) for truth, base, _ in frames])})
+    assert default(same)["verdict"] == "IDENTICAL"
+    assert default(same)["datasets"]["renders"]["geometry"]["shift"]["scale_px"] == {"mean": 0.0, "se": 0.0}
+    loose = argparse.Namespace(**{**vars(LIMITS), "shift_tolerance": 0.25})
+    assert default(run, loose)["verdict"] == "PASS"
+
+
+def test_scorecard_reviews_a_shift_past_the_tolerance_only_beyond_four_standard_errors(tmp_path: Path) -> None:
+    rng = np.random.default_rng(5)
+    base = [(k, square(10 + 100 * k, 10)) for k in range(3)]
+    for name, scatter, verdict in (("scattered", 0.1, "PASS"), ("tight", 0.002, "REVIEW")):
+        frames = [
+            (labels("render"), base, [(k, shrink(q, 0.04) + rng.normal(0, scatter, (4, 2))) for k, q in base])
+            for _ in range(2)
+        ]
+        write_run(tmp_path / name, {"renders": ("render", frames)})
+        report = default(tmp_path / name)
+        shift = report["datasets"]["renders"]["geometry"]["shift"]["scale_px"]
+        assert abs(shift["mean"]) > LIMITS.shift_tolerance, name
+        assert (abs(shift["mean"]) >= master_ab.SHIFT_Z * shift["se"]) == (verdict == "REVIEW"), name
+        assert report["verdict"] == verdict, name
 
 
 def tag_corpus(directory: Path) -> Path:

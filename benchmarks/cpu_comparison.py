@@ -190,7 +190,7 @@ def score_detail(truth: Sequence[pm.TagTruth], detections: Sequence[cb.Detection
     expected = {tag.tag_id: tag for tag in truth}
     matched: dict[int, dict[str, object]] = {}
     false_ids = duplicates = 0
-    for tag_id, corners in detections:
+    for index, (tag_id, corners) in enumerate(detections):
         tag = expected.get(tag_id)
         if tag is None:
             false_ids += 1
@@ -202,6 +202,7 @@ def score_detail(truth: Sequence[pm.TagTruth], detections: Sequence[cb.Detection
         best = min(ALIGNMENTS, key=lambda a: float(np.linalg.norm(_aligned(corners, *a) - tag.corners, axis=1).max()))
         distances = np.linalg.norm(_aligned(corners, *best) - tag.corners, axis=1)
         matched[tag_id] = {
+            "detection": index,
             "worst_px": float(distances.max()),
             "rms_px": float(np.sqrt(np.mean(distances**2))),
             "alignment": f"{'r' if best[0] else ''}s{best[1]}",

@@ -120,13 +120,19 @@ replay plus three files:
   ran from, not either build.
 - `witnesses.jsonl`: every frame behind a count that went the wrong way, with the tag ID where the labels name one.
 
+Each labelled dataset with corner labels also gets a geometry row. Every tag both builds found is fitted to its
+label as one similarity: scale (the mean change in the corners' distance from the tag centre, positive when the read
+is larger), relative scale, centre offset and rotation. The row gives the base's distribution and the candidate's
+mean change with its standard error. The worst-corner tolerance cannot see a change that moves every corner of every
+tag by 0.3 px; the mean change can.
+
 Labels are paired one by one with the scorer's own matching, so a tag one build finds and the other misses shows as
 lost or gained even when the totals agree. The verdict for each setting is the strongest of:
 
 | Verdict | Meaning |
 | --- | --- |
 | `FAIL` | A labelled tag was lost, or a shared tag's worst corner moved more than `--corner-tolerance` (0.5 px) further from its label. `--allow-lost` and `--allow-worse` set how many are accepted. Also: a tag-free frame gained a detection, a wrong ID, duplicate, decoy hit or turned corner order appeared, a fully labelled render or ID sheet gained a read that matches no label, a detector call failed, or a dataset failed. |
-| `REVIEW` | Something changed where nothing can judge it. A read disappeared from unlabelled footage, a tag another detector reported is no longer matched, or a new read matches no label in a dataset whose labels can leave a real tag out (a board tag cut by the image edge, for one). Look at the witnesses. |
+| `REVIEW` | Something changed where nothing can judge it. A read disappeared from unlabelled footage, a tag another detector reported is no longer matched, or a new read matches no label in a dataset whose labels can leave a real tag out (a board tag cut by the image edge, for one). Look at the witnesses. Also: a dataset's mean tag scale or centre moved by more than `--shift-tolerance` (0.02 px) and by at least four standard errors. |
 | `PASS` | None of the above, and some detections differ. |
 | `IDENTICAL` | Every frame gives the same IDs and corners, as a refactor should. |
 

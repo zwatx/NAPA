@@ -101,7 +101,7 @@ def score(truth: list[dict], detections: list[cb.Detection]) -> dict:
     """
     order = sorted(range(len(truth)), key=lambda k: not truth[k]["eval_complete"])
     remaining = set(range(len(detections)))
-    matched, matched_truth, errors, ignored, localized = [], [], [], 0, 0
+    matched, matched_truth, matched_detections, errors, ignored, localized = [], [], [], [], 0, 0
     for k in order:
         tag = truth[k]
         candidates = [
@@ -119,6 +119,7 @@ def score(truth: list[dict], detections: list[cb.Detection]) -> dict:
         d = corner_distances(np.asarray(detections[j][1]), np.asarray(tag["corners"]))
         matched.append(tag["tag_id"])
         matched_truth.append(k)
+        matched_detections.append(j)
         errors.extend(d.tolist())
         localized += int(d.max() <= 1.0)
     expected = sum(bool(t["eval_complete"]) for t in truth)
@@ -130,6 +131,7 @@ def score(truth: list[dict], detections: list[cb.Detection]) -> dict:
         "ignored": ignored,
         "matched_ids": matched,
         "matched_truth": matched_truth,
+        "matched_detections": matched_detections,
         "unmatched_detections": sorted(remaining),
         "localized_1px": localized,
         "corner_errors_px": errors,
