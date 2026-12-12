@@ -77,6 +77,8 @@ class Build:
     role: str
     detector: type
     info: dict
+    checkout: Path | None = None
+    library: Path | None = None
 
 
 def _output(command: list[str]) -> bytes:
@@ -104,6 +106,50 @@ def revision(spec: str) -> str | None:
     return commit
 
 
+def _import_build(role: str, checkout: Path, library: Path, info: dict) -> Build:
+    """Import one already-compiled build's wrapper under a private module alias."""
+    checkout = checkout.resolve()
+    library = library.resolve()
+    package = checkout / "src/napa_vision"
+    alias = f"_napa_ab_{next(_LOADS)}_{role}"
+    module_spec = importlib.util.spec_from_file_location(
+        alias, package / "__init__.py", submodule_search_locations=[str(package)]
+    )
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[alias] = module
+    # The wrapper reads the override once, when it first loads its library.
+    previous = os.environ.get("NAPA_CORE_LIBRARY")
+    os.environ["NAPA_CORE_LIBRARY"] = str(library)
+    try:
+        module_spec.loader.exec_module(module)
+        wrapper = importlib.import_module(f"{alias}.napa_detector")
+        loaded = Path(wrapper._library()._name).resolve()
+    finally:
+        if previous is None:
+            del os.environ["NAPA_CORE_LIBRARY"]
+        else:
+            os.environ["NAPA_CORE_LIBRARY"] = previous
+    if loaded != library:
+        raise RuntimeError(f"{role} loaded {loaded}, not the core built for it")
+    if "version" not in info:
+        info = {**info, "version": module.__version__}
+    return Build(role, wrapper.NapaDetector, info, checkout=checkout, library=library)
+
+
+def load_plan(spec: dict) -> dict:
+    """Reconstruct a pre-compiled A/B backend plan inside a worker process."""
+    builds = [
+        _import_build(entry["role"], Path(entry["checkout"]), Path(entry["library"]), entry["info"])
+        for entry in spec["ab_builds"]
+    ]
+    plan = {}
+    for setting in spec["settings"]:
+        for build in builds:
+            name = build.role if setting == "default" else f"{build.role}-{setting}"
+            plan[name] = backend(build, name, SETTINGS[setting])
+    return plan
+
+
 def prepare(role: str, spec: str, directory: Path) -> Build:
     """Export one build's Python package, compile its core, and import its wrapper under a private name."""
     commit = revision(spec)
@@ -128,39 +174,16 @@ def prepare(role: str, spec: str, directory: Path) -> Build:
     library = (directory / f"{role}.so").resolve()
     compiler = os.environ.get("CC", "cc")
     _output([compiler, *CFLAGS, "-shared", "-fPIC", str(checkout / CORE), "-lm", "-o", str(library)])
-
-    # A name of its own per call: a later build in this process must not meet an earlier one's modules or library.
-    alias = f"_napa_ab_{next(_LOADS)}_{role}"
-    module_spec = importlib.util.spec_from_file_location(
-        alias, package / "__init__.py", submodule_search_locations=[str(package)]
-    )
-    module = importlib.util.module_from_spec(module_spec)
-    sys.modules[alias] = module
-    # The wrapper reads the override once, when it first loads its library.
-    previous = os.environ.get("NAPA_CORE_LIBRARY")
-    os.environ["NAPA_CORE_LIBRARY"] = str(library)
-    try:
-        module_spec.loader.exec_module(module)
-        wrapper = importlib.import_module(f"{alias}.napa_detector")
-        loaded = Path(wrapper._library()._name).resolve()
-    finally:
-        if previous is None:
-            del os.environ["NAPA_CORE_LIBRARY"]
-        else:
-            os.environ["NAPA_CORE_LIBRARY"] = previous
-    if loaded != library:
-        raise RuntimeError(f"{role} loaded {loaded}, not the core built for it")
     info = {
         "build": spec,
         "commit": commit,
-        "version": module.__version__,
         "core_source_sha256": cb.core_source_sha256(checkout / "src/napa_vision/_native"),
         "wrapper_sha256": cb.sha256(package / "napa_detector.py"),
         "binary_sha256": cb.sha256(library),
         "compiler": compiler,
         "cflags": " ".join(CFLAGS),
     }
-    return Build(role, wrapper.NapaDetector, info)
+    return _import_build(role, checkout, library, info)
 
 
 def backend(build: Build, name: str, options: dict):
@@ -618,7 +641,13 @@ def main(args: argparse.Namespace) -> int:
             plan[name] = backend(build, name, SETTINGS[setting])
     args.backends = list(plan)
     args.stability = False
-    status = master.run(args, (plan, {}), into_existing=True)
+    worker_spec = {
+        "ab_builds": [
+            {"role": b.role, "checkout": str(b.checkout), "library": str(b.library), "info": b.info} for b in builds
+        ],
+        "settings": list(args.settings),
+    }
+    status = master.run(args, (plan, {}), into_existing=True, worker_plan_spec=worker_spec)
     report = scorecard(args.output, args.settings, args)
     for setting, part in report["settings"].items():
         print(f"{setting}: {part['verdict']}: {'; '.join(part['reasons'])}")

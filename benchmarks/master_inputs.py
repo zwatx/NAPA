@@ -17,6 +17,7 @@ import numpy as np
 from benchmarks import cpu_comparison as cc
 from benchmarks import external as ex
 from benchmarks import performance_matrix as pm
+from benchmarks import torture
 from benchmarks.cpu_backends import sha256
 from benchmarks.master_pack_import import MetadataUnpickler
 from napa_vision import families
@@ -75,6 +76,10 @@ CATALOG = {
     "obstruction": Source("synthetic", "obstruction", policy="render"),
     "families": Source("synthetic", "families", policy="render"),
     "grid-decoys": Source("synthetic", "grid", policy="negative"),
+    "torture-optical": Source("torture", "torture-optical", policy="render"),
+    "torture-geometry": Source("torture", "torture-geometry", policy="render"),
+    "torture-families": Source("torture", "torture-families", policy="render"),
+    "torture-negatives": Source("torture", "torture-negatives", policy="negative"),
     **{
         name: Source(
             "basler" if name.startswith("basler") else "historical",
@@ -112,6 +117,12 @@ CATALOG = {
     "visp": Source("public", "visp", Path("external/visp-reference/manifest.json"), "reference"),
     "locus-16h5": Source("public", "locus", Path("external/locus/locus_v1_tag16h5_1920x1080"), "corners"),
     "vk-16h5": Source("public", "vk", Path("external/vkapriltag-corpus/family16h5/gt.json"), "vk"),
+    "strix-frc": Source("frc", "strix", Path("strix-bench/data/metadata.jsonl"), "reference"),
+    "strix-frc-600": Source("frc", "strix-subset", Path("strix-bench/timing_frames.txt"), "reference"),
+    "youtube-frc": Source("frc", "image-manifest", Path("external/youtube-frc/manifest.json"), "observations"),
+    "photonvision-frc": Source(
+        "frc", "image-manifest", Path("external/photonvision-frc/manifest.json"), "observations"
+    ),
 }
 
 
@@ -160,6 +171,20 @@ def input_status(source: Source, root: Path) -> str | None:
         missing = [name for name in assets if not (path / name).is_file()]
         if missing:
             return f"missing {path / missing[0]}; use fetch"
+    elif source.adapter == "strix":
+        if not path.is_file() or not (path.parent / "img").is_dir():
+            return f"missing {path} or img directory"
+        return None
+    elif source.adapter == "strix-subset":
+        meta = path.parent / "data/metadata.jsonl"
+        if not path.is_file() or not meta.is_file() or not (path.parent / "data/img").is_dir():
+            return f"missing {path} or strix data"
+        return None
+    elif source.adapter == "image-manifest" and path.is_file():
+        rows = json.loads(path.read_text()).get("frames", [])
+        missing = [row["path"] for row in rows if not (path.parent / row["path"]).is_file()]
+        if missing:
+            return f"{len(missing)} missing frame files (first: {missing[0]})"
     if not path.exists():
         return f"missing {path}"
     return None
@@ -290,6 +315,18 @@ def generated_frames(adapter: str, seed: int, count: int) -> Iterator[Frame]:
                 rng = np.random.default_rng((seed, i, layout == "grid"))
                 image, decoys = render(rng, layout, small=i % 2 == 1)
                 yield Frame(f"{layout}-{i:03d}", layout, "tag36h11", image, "negative", source_frame={"decoys": decoys})
+    elif adapter == "torture-optical":
+        for key, panel, family, image, tags, details in torture.iter_optical(count, seed):
+            yield Frame(key, panel, family, image, "render", tags, details)
+    elif adapter == "torture-geometry":
+        for key, panel, family, image, tags, details in torture.iter_geometry(count, seed):
+            yield Frame(key, panel, family, image, "render", tags, details)
+    elif adapter == "torture-families":
+        for key, panel, family, image, tags, details in torture.iter_families(count, seed):
+            yield Frame(key, panel, family, image, "render", tags, details)
+    elif adapter == "torture-negatives":
+        for key, panel, family, image, _, details in torture.iter_negatives(count, seed):
+            yield Frame(key, panel, family, image, "negative", source_frame=details)
     else:
         for family in families():
             for i in range(count):
@@ -389,6 +426,57 @@ def manifest_frames(source: Source, path: Path) -> Iterator[Frame]:
         for name, row in sorted(data.items()):
             truth = [{**t, "corners": (np.asarray(t["corners"]) - 0.5).tolist()} for t in row["tags"]]
             yield Frame(name, path.parent.name, "tag16h5", read_image(path.parent / name), "vk", truth)
+    elif source.adapter == "image-manifest":
+        for row in data["frames"]:
+            image = read_image(path.parent / row["path"], row.get("file_sha256"))
+            yield Frame(
+                row["path"],
+                row.get("panel", path.parent.name),
+                row.get("family", "tag36h11"),
+                image,
+                source.policy,
+                row.get("truth"),
+                {k: v for k, v in row.items() if k not in {"path", "panel", "family", "truth"}},
+            )
+
+
+def strix_frames(path: Path, *, subset: Path | None = None) -> Iterator[Frame]:
+    """Stream the wt200999/apriltag-dataset FRC frames with AprilTag 3 reference corners shifted to pixel centres."""
+    img_dir = path.parent / "img"
+    allow = set(subset.read_text().splitlines()) if subset is not None else None
+    yielded = 0
+    for row in json_lines(path):
+        name = row["file_name"].split("/", 1)[-1]
+        if allow is not None and name not in allow:
+            continue
+        image_path = img_dir / name
+        if not image_path.is_file():
+            if allow is not None:
+                raise FileNotFoundError(f"missing requested subset frame {image_path}")
+            # Upstream metadata.jsonl includes rows whose image files are absent from the archive.
+            continue
+        image = read_image(image_path, row.get("image_sha256"))
+        truth = [
+            {
+                "id": int(det["tag_id"]),
+                "corners": (np.asarray(det["corners"], dtype=float) - 0.5).tolist(),
+            }
+            for det in row.get("detections", [])
+            if det.get("tag_family", "tag36h11") == "tag36h11"
+        ]
+        res_panel = f"{image.shape[1]}x{image.shape[0]}"
+        yielded += 1
+        yield Frame(
+            name,
+            res_panel,
+            "tag36h11",
+            image,
+            "reference",
+            truth,
+            {"image_sha256": row.get("image_sha256"), "num_detections": len(truth)},
+        )
+    if yielded == 0:
+        raise FileNotFoundError(f"no strix frames found under {img_dir}")
 
 
 def frames_for(source: Source, root: Path, seed: int, count: int) -> Iterator[Frame]:
@@ -425,6 +513,10 @@ def frames_for(source: Source, root: Path, seed: int, count: int) -> Iterator[Fr
             values = np.asarray(reference.split(), dtype=float).reshape(-1, 9)
             truth = [{"id": int(v[0]), "corners": v[1:].reshape(4, 2).tolist()} for v in values]
             yield Frame(image_path.name, "visp", row["family"], image, "reference", truth)
+    elif source.adapter == "strix":
+        yield from strix_frames(path)
+    elif source.adapter == "strix-subset":
+        yield from strix_frames(path.parent / "data/metadata.jsonl", subset=path)
     else:
         yield from manifest_frames(source, path)
 

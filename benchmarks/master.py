@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from statistics import median
 
@@ -391,7 +392,35 @@ def chosen_sources(args: argparse.Namespace) -> dict[str, Source]:
     return chosen
 
 
-def run(args: argparse.Namespace, plan: tuple[dict, dict] | None = None, into_existing: bool = False) -> int:
+def _run_dataset_worker(name: str, source: Source, worker_args: dict, plan_spec: dict | None) -> tuple[str, dict]:
+    """Execute one dataset inside a worker process and write its compressed JSONL rows."""
+    cv2.setNumThreads(1)
+    ns = argparse.Namespace(**worker_args)
+    entry = {"group": source.group, "score_policy": source.policy, "holdout": source.holdout}
+    partial = ns.output / f"{name}.jsonl.gz.partial"
+    try:
+        if plan_spec is not None and "ab_builds" in plan_spec:
+            planned = master_ab.load_plan(plan_spec)
+        else:
+            planned, _ = backend_plan(ns.backends, ns.threads)
+        output = ns.output / f"{name}.jsonl.gz"
+        with gzip.open(partial, "xt", compresslevel=3) as rows:
+            entry.update(run_source(source, ns, planned, rows, ns.seed))
+        partial.rename(output)
+        entry["rows"] = output.name
+    except Exception as exc:
+        entry.update(status="failed", reason=f"{type(exc).__name__}: {exc}")
+        if partial.exists():
+            entry["partial"] = partial.name
+    return name, entry
+
+
+def run(
+    args: argparse.Namespace,
+    plan: tuple[dict, dict] | None = None,
+    into_existing: bool = False,
+    worker_plan_spec: dict | None = None,
+) -> int:
     """Replay the selected datasets.
 
     ``plan``, when given, replaces the backends that ``--backends`` names (see ``backend_plan``). ``into_existing``
@@ -400,6 +429,7 @@ def run(args: argparse.Namespace, plan: tuple[dict, dict] | None = None, into_ex
     chosen = chosen_sources(args)
     if len(set(args.backends)) != len(args.backends):
         raise ValueError("duplicate backend in --backends")
+    workers = getattr(args, "workers", 1)
     host = provenance(args.threads, any(name.startswith("napa") or name == "all" for name in args.backends))
     planned, skipped = plan or backend_plan(args.backends, args.threads)
     args.output.mkdir(parents=True, exist_ok=into_existing)
@@ -410,6 +440,7 @@ def run(args: argparse.Namespace, plan: tuple[dict, dict] | None = None, into_ex
         "repetitions": args.repetitions,
         "warmup": args.warmup,
         "threads_requested": args.threads,
+        "workers": workers,
         "generated_cases": args.generated_cases,
         "limit_per_dataset": args.limit,
         "requested_backends": args.backends,
@@ -420,29 +451,83 @@ def run(args: argparse.Namespace, plan: tuple[dict, dict] | None = None, into_ex
         "complete": False,
         "datasets": {},
     }
-    for name, source in chosen.items():
-        entry = {"group": source.group, "score_policy": source.policy, "holdout": source.holdout}
-        partial = args.output / f"{name}.jsonl.gz.partial"
-        try:
+    if workers > 1 and len(chosen) > 1 and planned:
+        pending = []
+        for name, source in chosen.items():
+            entry = {"group": source.group, "score_policy": source.policy, "holdout": source.holdout}
             missing = input_status(source, args.work_root)
-            print(f"{name}: {missing or 'running'}", flush=True)
-            if missing or not planned:
-                entry.update(status="skipped", reason=missing or "no requested backends available")
+            if missing:
+                print(f"{name}: {missing}", flush=True)
+                entry.update(status="skipped", reason=missing)
+                report["datasets"][name] = entry
+                checkpoint(args.output, report)
             else:
-                output = args.output / f"{name}.jsonl.gz"
-                with gzip.open(partial, "xt", compresslevel=3) as rows:
-                    entry.update(run_source(source, args, planned, rows, args.seed))
-                partial.rename(output)
-                entry["rows"] = output.name
-                if entry["status"] == "failed":
-                    print(f"{name}: {entry['backend_errors']} backend/frame errors", file=sys.stderr, flush=True)
-        except Exception as exc:
-            entry.update(status="failed", reason=f"{type(exc).__name__}: {exc}")
-            if partial.exists():
-                entry["partial"] = partial.name
-            print(f"{name}: {entry['reason']}", file=sys.stderr, flush=True)
-        report["datasets"][name] = entry
-        checkpoint(args.output, report)
+                pending.append((name, source))
+        if pending:
+            worker_args = {
+                "work_root": args.work_root,
+                "output": args.output,
+                "threads": args.threads,
+                "seed": args.seed,
+                "repetitions": args.repetitions,
+                "warmup": args.warmup,
+                "generated_cases": args.generated_cases,
+                "limit": args.limit,
+                "backends": list(args.backends),
+                "stability": args.stability,
+            }
+            print(f"running {len(pending)} datasets across {min(workers, len(pending))} workers...", flush=True)
+            with ProcessPoolExecutor(max_workers=min(workers, len(pending))) as pool:
+                futures = {
+                    pool.submit(_run_dataset_worker, name, source, worker_args, worker_plan_spec): (name, source)
+                    for name, source in pending
+                }
+                for fut in as_completed(futures):
+                    fallback_name, fallback_source = futures[fut]
+                    try:
+                        name, entry = fut.result()
+                    except Exception as exc:
+                        name = fallback_name
+                        entry = {
+                            "group": fallback_source.group,
+                            "score_policy": fallback_source.policy,
+                            "holdout": fallback_source.holdout,
+                            "status": "failed",
+                            "reason": f"{type(exc).__name__}: {exc}",
+                        }
+                    if entry.get("status") == "failed":
+                        reason = entry.get("reason") or f"{entry.get('backend_errors')} backend/frame errors"
+                        print(f"{name}: {reason}", file=sys.stderr, flush=True)
+                    else:
+                        print(f"{name}: complete ({entry.get('frames', 0)} frames)", flush=True)
+                    report["datasets"][name] = entry
+                    checkpoint(args.output, report)
+            # Preserve canonical chosen-source ordering so parallel and serial outputs match.
+            report["datasets"] = {name: report["datasets"][name] for name in chosen if name in report["datasets"]}
+    else:
+        for name, source in chosen.items():
+            entry = {"group": source.group, "score_policy": source.policy, "holdout": source.holdout}
+            partial = args.output / f"{name}.jsonl.gz.partial"
+            try:
+                missing = input_status(source, args.work_root)
+                print(f"{name}: {missing or 'running'}", flush=True)
+                if missing or not planned:
+                    entry.update(status="skipped", reason=missing or "no requested backends available")
+                else:
+                    output = args.output / f"{name}.jsonl.gz"
+                    with gzip.open(partial, "xt", compresslevel=3) as rows:
+                        entry.update(run_source(source, args, planned, rows, args.seed))
+                    partial.rename(output)
+                    entry["rows"] = output.name
+                    if entry["status"] == "failed":
+                        print(f"{name}: {entry['backend_errors']} backend/frame errors", file=sys.stderr, flush=True)
+            except Exception as exc:
+                entry.update(status="failed", reason=f"{type(exc).__name__}: {exc}")
+                if partial.exists():
+                    entry["partial"] = partial.name
+                print(f"{name}: {entry['reason']}", file=sys.stderr, flush=True)
+            report["datasets"][name] = entry
+            checkpoint(args.output, report)
     statuses = [d["status"] for d in report["datasets"].values()]
     report["complete"] = not skipped and all(status == "complete" for status in statuses)
     checkpoint(args.output, report)
@@ -483,6 +568,12 @@ def replay_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("datasets", nargs="*", help="dataset names, groups or all (default)")
     parser.add_argument("--output", required=True, type=Path, help="new directory for the run")
     parser.add_argument("--threads", type=pm._positive_int, default=1)
+    parser.add_argument(
+        "--workers",
+        type=pm._positive_int,
+        default=1,
+        help="parallel dataset processes for accuracy sweeps (use 1 for clean timing)",
+    )
     parser.add_argument("--seed", type=pm._nonnegative_int, default=2468)
     parser.add_argument("--repetitions", type=pm._positive_int, default=3)
     parser.add_argument("--warmup", type=pm._nonnegative_int, default=1)
