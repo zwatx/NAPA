@@ -81,6 +81,38 @@ def test_native_rejects_non_positive_dimensions(entry, dims):
         detector.close()
 
 
+@pytest.mark.parametrize(
+    "entry",
+    ["napa_detect", "napa_detect_shadows", "napa_detect_shadows_configured", "napa_detect_soft", "napa_detect_options"],
+)
+@pytest.mark.parametrize("missing", ["detector", "params"])
+def test_native_rejects_a_missing_detector_or_params(entry, missing):
+    image = scene(42, 96)[0]
+    detector = NapaDetector()
+    extra = {
+        "napa_detect": (),
+        "napa_detect_shadows": (),
+        "napa_detect_shadows_configured": (0,),
+        "napa_detect_soft": (0, 0),
+        "napa_detect_options": (0, 0, 0),
+    }[entry]
+    try:
+        status = getattr(detector._library, entry)(
+            None if missing == "detector" else detector._handle,
+            image.ctypes.data,
+            image.shape[1],
+            image.shape[0],
+            image.strides[0],
+            None if missing == "params" else ctypes.byref(detector._params),
+            detector._results,
+            len(detector._results),
+            *extra,
+        )
+        assert status == -1
+    finally:
+        detector.close()
+
+
 @pytest.fixture(scope="module")
 def fault_library(tmp_path_factory):
     compiler = shutil.which("cc")
@@ -173,3 +205,4 @@ def test_behavior_allocations_fail_explicitly_and_can_retry(fault_library, monke
             detector.close()
     finally:
         napa_detector._library.cache_clear()
+
