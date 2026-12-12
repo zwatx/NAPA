@@ -123,11 +123,11 @@ def _mixed_frame() -> np.ndarray:
 )
 def test_everything_the_ordinary_pass_found_stays_as_it_was(options: dict) -> None:
     image = _mixed_frame()
-    ordinary = _detect(image, **{k: v for k, v in options.items() if k != "recover_shadows"})
+    ordinary = _detect(image, **options)
     assert len(ordinary) >= 5
     with_fine = _detect(image, fine_search=True, **options)
     assert 48 not in {o.tag_id for o in ordinary} and 48 in {o.tag_id for o in with_fine}
-    assert all(_same(a, b) for a, b in zip(ordinary, with_fine, strict=False))
+    assert all(_same(a, b) for a, b in zip(ordinary, with_fine[: len(ordinary)], strict=True))
     assert len({o.tag_id for o in with_fine}) == len(with_fine)
     assert {o.tag_id for o in with_fine} <= set(range(40, 49))
 
@@ -213,11 +213,12 @@ def test_a_frame_too_cluttered_to_look_at_again_is_left_to_the_ordinary_pass() -
 
 
 def test_fine_search_is_off_by_default() -> None:
-    image = _scene(23, 12)[0]
+    image = _saved_tag_frame()
     detector = NapaDetector()
     try:
         assert detector.fine_search is False
         assert detector.detect(image) == []
+        assert [o.tag_id for o in _detect(image, fine_search=True)] == [48]
     finally:
         detector.close()
 
