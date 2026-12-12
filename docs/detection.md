@@ -94,11 +94,11 @@ for poses.
 | `soft_decode` | `False` | Read tiny or patched-over tags as whole pictures. tag36h11, experimental. |
 | `align_corners` | `False` | Re-fit blurred tags' corners onto their picture. tag36h11, experimental. |
 | `recover_small_tags` | `False` | Retry undersized fits and append guarded tag36h11 detections. Experimental. |
-| `camera_gamma` | `None` | Fit corners in linear light for gamma-encoded cameras. tag36h11 only. |
+| `camera_gamma` | `None` | Fit corners in linear light for gamma-encoded cameras. tag36h11, experimental. |
 | `tag_shape` | `None` | `"tall"`/`"wide"`: halve sampled rows/columns for turned tags. Needs `min_tag_px` ≤ 31. |
-| `fast_lens_guide` | `False` | Crop large, sparse frames to a contrast-guided search rectangle. Can miss tags. See [Fast lens guide](#fast-lens-guide). |
+| `fast_lens_guide` | `False` | Crop large, sparse frames to a contrast-guided search rectangle. Can miss tags. Experimental. See [Fast lens guide](#fast-lens-guide). |
 | `regrow_small_tags` | `False` | Regrow small fragmented candidates at full resolution and try them again. Bounded to 32 attempts per pass. |
-| `fine_search` | `False` | Look again at full resolution where the grid saw a blob it could not read. Needs `min_tag_px` 22 to 31. See [Fine search](#fine-search). |
+| `fine_search` | `False` | Look again at full resolution where the grid saw a blob it could not read. Needs `min_tag_px` 22 to 31; not for tag16h5 or tagCircle21h7. See [Fine search](#fine-search). |
 | `work_budget` | `None` | Stop each search level after this many failed fits and decodes, most tag-like candidates first: 128 bounds a cluttered frame's time. Can miss a tag that clutter outranks. See [Work budget](#work-budget). |
 | `camera` | `None` | The lens, from the camera's calibration: corners follow distortion. See [Lens distortion](#lens-distortion). |
 | `threads` | 1 | Threads per `detect` call, for lower latency. Same results. See [Threads](#threads). |
@@ -128,8 +128,8 @@ detector = NapaDetector(min_tag_px=16, split_touching=True, max_detections=256)
 Split tags come after ordinary ones. tag16h5 and tagCircle21h7 never split (their codes match random pieces too
 often). With `True`, cost is +15-30% on frames with no touching tags and 2.5-3x on boards at `min_tag_px=16`.
 Auto keeps the ordinary results when no splitting cue is found, and both `"auto"` and `True` also run board-lattice
-recovery (predicting and reading missing tags up to 256 px whenever at least three decoded tags form a regular pitch);
-`False` disables both splitting and board-lattice recovery. With `True` and a `min_tag_px` of 22 or more, split pieces
+recovery (predicting and reading missing tags up to 256 px whenever at least three decoded tags form a regular pitch).
+`False` turns splitting off, and board-lattice recovery off from `min_tag_px=16` up; below 16 it always runs. With `True` and a `min_tag_px` of 22 or more, split pieces
 are tried down to the size of the smallest ordinary candidate, so merged board tags below the default's band (11-13 px)
 are read too (adding 857 labelled tags on ICRA forward boards in isolation, before board-lattice recovery).
 

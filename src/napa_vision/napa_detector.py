@@ -282,11 +282,12 @@ class NapaDetector:
 
     ``split_touching`` finds tags whose border touches another dark shape at a corner, as in AprilGrid calibration
     boards and tags set in a checkerboard: such a tag and its neighbours form one blob, which isn't tag-shaped. The
-    The extra tags come after the others, which are unchanged. The default, ``"auto"``, splits only frames where a tag
+    extra tags come after the others, which are unchanged. The default, ``"auto"``, splits only frames where a tag
     it finds has dark squares off its corners, and runs board-lattice recovery (for missing tags up to 256 px on regular
     grids) whenever at least three decoded tags form a regular pitch. A board whose tags all merge, so that none is
     found, isn't split. ``True`` splits every frame, finding those boards and tags touching other dark shapes too, at a
-    cost on every frame; see the detection guide. ``False`` disables both splitting and board-lattice recovery.
+    cost on every frame; see the detection guide. ``False`` turns splitting off, and board-lattice recovery off from
+    ``min_tag_px=16`` up; below 16 the lattice recovery always runs.
 
     ``recover_shadows=True`` (experimental, off by default) adds a lower-threshold proposal pass for tags whose
     border merges into a dim background, as in shade or against a bright window. Ordinary results stay first,
@@ -320,9 +321,10 @@ class NapaDetector:
     its extra time; at 22 it takes about as long as ``min_tag_px=32`` and finds more of the narrow tags. The wrong
     direction is worse than not setting it; see the detection guide.
 
-    ``fast_lens_guide=True`` (off by default) speeds up large, mostly empty frames such as lens-calibration shots: at
-    two megapixels or more, with ``min_tag_px`` 22 to 31 for tag36h11 and no ``tag_shape``, the search covers only a
-    rectangle around contrast found on a sparse grid. Tags between its samples can be missed; see the detection guide.
+    ``fast_lens_guide=True`` (experimental, off by default) speeds up large, mostly empty frames such as
+    lens-calibration shots: at two megapixels or more, with ``min_tag_px`` 22 to 31 for tag36h11 and no ``tag_shape``,
+    the search covers only a rectangle around contrast found on a sparse grid. Tags between its samples can be missed;
+    see the detection guide.
 
     ``regrow_small_tags=True`` (off by default) finds more small tags, up to about 28 pixels across, whose thin
     border comes apart when the search samples every other pixel: a candidate that doesn't fit or read is regrown
@@ -333,8 +335,9 @@ class NapaDetector:
     at full resolution, under the rules of ``min_tag_px=8``, and appends what reads after every other option has run:
     everything the detector finds without it, with the same other options, stays exactly as it was. It finds part of
     what ``min_tag_px=8`` adds for a fraction of its extra time. It needs a ``min_tag_px`` that samples every other
-    pixel (22 to 31 for tag36h11) and no ``tag_shape``; it is skipped on frames too cluttered to look at again cheaply;
-    see the detection guide.
+    pixel (22 to 31 for tag36h11) and no ``tag_shape``. It does nothing for tag16h5 and tagCircle21h7, whose codes
+    random patterns match too easily, or on a frame ``fast_lens_guide`` crops, and it skips frames too cluttered to
+    look at again cheaply; see the detection guide.
 
     ``camera`` (unset by default) is the camera's lens: a ``CameraCalibration``, or ``(camera_matrix,
     distortion_coefficients)`` in OpenCV's standard model, or ``(camera_matrix, distortion_coefficients, "fisheye")``
@@ -351,6 +354,10 @@ class NapaDetector:
     since its last decoded tag, with 16 more allowed per decoded tag. Frames where no level stops give the same
     results as without it; after each call ``work_budget_cut`` holds the number of candidates left untried, 0 when
     the results are those of an unbounded call. tag36h11 only; see the detection guide.
+
+    ``max_hamming``, ``min_contrast``, ``min_border_cells``, ``sharpening`` and ``max_detections`` set how many bits a
+    read may correct, the faintest border accepted, how much of the border must read dark, payload sharpening and the
+    most tags returned; docs/api.md gives their ranges.
 
     ``threads`` (1 by default, up to 16) lets one call use that many threads, the caller's included, for lower latency
     on a frame. Results are identical at every count. With several cameras already keeping the cores busy, leave it
@@ -589,6 +596,12 @@ class NapaDetector:
         self._budget_cut = library.napa_work_budget_cut if work_budget is not None else None
 
     def detect(self, image: np.ndarray) -> list[FiducialImageObservation]:
+        """Tags in a ``uint8`` greyscale (HxW), BGR (HxWx3) or BGRA (HxWx4) array, which may be a strided view.
+
+        Colour is converted as OpenCV's ``BGR2GRAY`` converts it. Frames under 16 px on a side give ``[]``. A side over
+        30000 px, or a size other than the ``image_size`` of the ``CameraCalibration`` given as ``camera``, raises
+        ``ValueError``; a failed native allocation raises ``MemoryError``; a closed detector raises ``RuntimeError``.
+        """
         if not self._finalizer.alive:
             raise RuntimeError("NapaDetector.detect() called after close()")
         gray = _grayscale(image, self._handle)

@@ -32,9 +32,10 @@ Experimental options have separate entry points:
 | `napa_detect` | Ordinary detection |
 | `napa_detect_shadows` | Shadow recovery at full sensitivity. Same arguments and error codes as `napa_detect`. |
 | `napa_detect_shadows_configured` | A final `shadow_min_tag_px` argument. 0 keeps full sensitivity. Otherwise a value from `params->min_tag_px` to 30000 trades sensitivity for speed. |
-| `napa_detect_soft`, `napa_detect_options` | Soft decoding, and with `NAPA_OPTION_ALIGN_CORNERS`, corner alignment. tag36h11 only. Soft-decoded tags carry `hamming == NAPA_SOFT_DECODED`. |
+| `napa_detect_soft`, `napa_detect_options` | Soft decoding, and with `NAPA_OPTION_ALIGN_CORNERS` corner alignment and with `NAPA_OPTION_RECOVER_SMALL_TAGS` retried undersized fits. tag36h11 only. Soft-decoded tags carry `hamming == NAPA_SOFT_DECODED`. |
 | `napa_set_camera_gamma` | Gamma-aware corner fitting for every later call on the detector. tag36h11 only. |
 | `napa_set_tag_shape` | Tall or wide search sampling for every later call on the detector. |
+| `napa_set_fast_lens_guide` | Opt-in search of only a contrast-guided rectangle on large, sparse frames. Can miss tags. |
 | `napa_set_regrow_small_tags` | Opt-in full-resolution regrowth of small fragmented candidates, bounded to 32 attempts per pass. |
 | `napa_set_work_budget`, `napa_work_budget_cut` | Opt-in bound on the failed fits and decodes each search level spends on clutter, and the candidates the last call left untried. tag36h11 only. |
 | `napa_set_fine_search` | Opt-in second look at full resolution at blobs the every-other-pixel search could not read, appended after the ordinary results. |
