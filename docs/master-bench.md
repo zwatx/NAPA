@@ -142,7 +142,7 @@ scorecard, and `--strict` turns that into a failure. Time is the candidate's mea
 through the Python wrapper on this host. It is reported, not judged, unless `--max-slowdown PERCENT` is given: judge
 speed on the target hardware with a controlled run.
 
-## Measuring corner bias
+## Measuring corner bias and false reads
 
 The matrix renderer blurs encoded 8-bit values, as only a linear camera would. `benchmarks.photometric` composes,
 blurs, moves and clips in linear light and then applies a tone curve (`linear`, `gamma1.8`, `gamma2.2`, `srgb`,
@@ -154,6 +154,17 @@ between OpenCV builds.
 ```bash
 python -m benchmarks.photometric work/synth-phototone-2026-12-09 --cases 48
 python -m benchmarks.master ab master . phototone --settings default,min8 --output work/master-bench/tone
+```
+
+`benchmarks.false_reads` counts reads of tags that are not there: on tag-free frames (master-bench packs and the
+matrix's clutter and decoy scenes), and on generated grids of tag-shaped squares whose payloads are random words,
+valid codes with `k` bits flipped, or another family's tags. Reads are tallied by outcome and corrected bits. On the
+grids every square reaches the decoder, so the candidates are known, and reads per candidate bound the detector's
+false reads per code lookup from above, the rate the uniform model in the result predicts. Frames are regenerated
+from their seed and the result records a digest of their pixels.
+
+```bash
+python -m benchmarks.false_reads work/fp/random.json --kind random --frames 14000
 ```
 
 ## Specialized protocols

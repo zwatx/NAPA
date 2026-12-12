@@ -138,19 +138,35 @@ def render_tag(
     white: float = 235.0,
     occlusion: Occlusion | None = None,
 ) -> None:
-    """Composite one tag (with its white quiet zone) into a float32 image, in place.
+    """Composite one tag36h11 tag, with its white quiet zone, into a float32 image, in place; see ``render_cells``."""
 
-    ``corners`` are the black square's corners in pixel-centre coordinates. Each output pixel is
-    the mean of a 4x4 grid of exact point samples, so edges are integrated like a real sensor.
+    render_cells(image, tag_pattern(tag_id), corners, black=black, white=white, occlusion=occlusion)
+
+
+def render_cells(
+    image: np.ndarray,
+    cells: np.ndarray,
+    corners: Corners,
+    *,
+    black: float = 30.0,
+    white: float = 235.0,
+    occlusion: Occlusion | None = None,
+) -> None:
+    """Composite an n x n pattern of cells (0 black, 255 white) into a float32 image, in place.
+
+    The pattern's outer ring is the quiet zone, so ``corners`` are the corners of the square one cell inside it (a
+    tag's black square), in pixel-centre coordinates. Each output pixel is the mean of a 4x4 grid of exact point
+    samples, so edges are integrated like a real sensor.
     """
 
     height, width = image.shape
-    source = np.array([[0.5, 0.5], [8.5, 0.5], [8.5, 8.5], [0.5, 8.5]], np.float64)
+    n = cells.shape[0]
+    source = np.array([[0.5, 0.5], [n - 1.5, 0.5], [n - 1.5, n - 1.5], [0.5, n - 1.5]], np.float64)
     to_image = cv2.getPerspectiveTransform(source.astype(np.float32), np.asarray(corners, np.float32)).astype(
         np.float64
     )
     outer = cv2.perspectiveTransform(
-        np.array([[[-0.5, -0.5], [9.5, -0.5], [9.5, 9.5], [-0.5, 9.5]]], np.float64), to_image
+        np.array([[[-0.5, -0.5], [n - 0.5, -0.5], [n - 0.5, n - 0.5], [-0.5, n - 0.5]]], np.float64), to_image
     )[0]
     x0 = max(0, int(math.floor(outer[:, 0].min())) - 1)
     y0 = max(0, int(math.floor(outer[:, 1].min())) - 1)
@@ -168,9 +184,8 @@ def render_tag(
     v = (to_cells[1, 0] * grid_x + to_cells[1, 1] * grid_y + to_cells[1, 2]) / w
     column = np.floor(u + 0.5).astype(np.int64)
     row = np.floor(v + 0.5).astype(np.int64)
-    inside = (column >= 0) & (column < 10) & (row >= 0) & (row < 10)
-    pattern = tag_pattern(tag_id)
-    values = np.where(inside, pattern[np.clip(row, 0, 9), np.clip(column, 0, 9)], 255).astype(np.float32)
+    inside = (column >= 0) & (column < n) & (row >= 0) & (row < n)
+    values = np.where(inside, cells[np.clip(row, 0, n - 1), np.clip(column, 0, n - 1)], 255).astype(np.float32)
     values = black + (white - black) * values / 255.0
     if occlusion is not None:
         covered = inside & (u >= occlusion.x0) & (u < occlusion.x1) & (v >= occlusion.y0) & (v < occlusion.y1)
@@ -325,18 +340,8 @@ def _decoys(rng: np.random.Generator, width: int, height: int) -> np.ndarray:
         cells[2:8, 2:8] = rng.integers(0, 2, (6, 6)) * 255
         side = float(rng.uniform(40, min(160, min(width, height) / 3)))
         center = (float(rng.uniform(side, width - side)), float(rng.uniform(side, height - side)))
-        _render_cells(image, cells, tag_pose(rng, side, center))
+        render_cells(image, cells, tag_pose(rng, side, center))
     return image
-
-
-def _render_cells(image: np.ndarray, cells: np.ndarray, corners: Corners) -> None:
-    """Render an arbitrary 10x10 cell pattern, reusing render_tag's sampler via a temporary pattern."""
-
-    _PATTERNS[-1] = cells
-    try:
-        render_tag(image, -1, corners)
-    finally:
-        _PATTERNS.pop(-1, None)
 
 
 BACKGROUNDS: dict[str, Callable[[np.random.Generator, int, int], np.ndarray]] = {
