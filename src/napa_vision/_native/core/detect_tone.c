@@ -48,7 +48,7 @@ static int tone_side_visible(const image_view *view, vec2 a, vec2 b, vec2 center
     const int rows = full_rows < VISIBLE_ROWS ? full_rows : VISIBLE_ROWS;
     const double row_gap = rows == full_rows ? TONE_ROW_GAP_PX : TONE_ROW_GAP_PX * (full_rows - 1) / (rows - 1);
     if (rows < 3 || offsets < 8 || offsets > MAX_OFFSETS) return 0;
-    const double far_offset = -TONE_BAND_CELLS * c + 0.25 * floor(2 * TONE_BAND_CELLS * c / 0.25 + 1e-6), far_row = 0.2 * length + TONE_ROW_GAP_PX * (full_rows - 1);
+    const double far_offset = -TONE_BAND_CELLS * c + dp * (offsets - 1), far_row = 0.2 * length + TONE_ROW_GAP_PX * (full_rows - 1);
     for (int corner = 0; corner < 4; corner++) {
         const double o = corner & 1 ? far_offset : -TONE_BAND_CELLS * c, d = corner & 2 ? far_row : 0.2 * length, x = a.x + ex * d + px * o, y = a.y + ey * d + py * o;
         if (x < 1 || y < 1 || x > view->w - 2 || y > view->h - 2) return 0;
