@@ -206,3 +206,31 @@ def test_behavior_allocations_fail_explicitly_and_can_retry(fault_library, monke
     finally:
         napa_detector._library.cache_clear()
 
+
+def test_set_threads_fails_whole_and_leaves_the_detector_as_it_was(fault_library, monkeypatch):
+    monkeypatch.setenv("NAPA_CORE_LIBRARY", str(fault_library))
+    napa_detector._library.cache_clear()
+    try:
+        library = napa_detector._library()
+        library.napa_test_fail_allocation.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        library.napa_test_fail_allocation.restype = None
+        library.napa_test_allocation_hits.restype = ctypes.c_int
+        image = scene(42, 96)[0]
+        detector = NapaDetector()
+        try:
+            expected = detector.detect(image)
+            library.napa_test_fail_allocation(b"new_workers", 1)
+            assert library.napa_set_threads(detector._handle, 4) == -2
+            # Still on one thread, so a second request tries again rather than finding four already set.
+            assert library.napa_set_threads(detector._handle, 4) == -2
+            assert library.napa_test_allocation_hits() == 2
+            assert [o.tag_id for o in detector.detect(image)] == [o.tag_id for o in expected]
+            library.napa_test_fail_allocation(None, 0)
+            assert library.napa_set_threads(detector._handle, 4) == 0
+            for a, b in zip(detector.detect(image), expected, strict=True):
+                np.testing.assert_array_equal(a.corners, b.corners)
+        finally:
+            library.napa_test_fail_allocation(None, 0)
+            detector.close()
+    finally:
+        napa_detector._library.cache_clear()
