@@ -1,6 +1,7 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
+/* Independent scalar oracle for paired samples and their unclamped coordinates. */
 #ifdef NDEBUG
 #error "Assertions required"
 #endif
@@ -15,8 +16,9 @@ static uint64_t bits(double x) { uint64_t b; memcpy(&b, &x, sizeof b); return b;
 static void same(double a, double b) {
     if (isnan(a)) assert(isnan(b));
     else if (isinf(a)) assert(isinf(b) && !!signbit(a) == !!signbit(b));
-    else assert(bits(a) == bits(b));
+    else assert(bits(a) == bits(b)); /* includes the sign of zero */
 }
+/* Keep this scalar operation order independent of the implementation under test. */
 static vec2 project_reference(const double H[9], double u, double v) {
     double iz = 1.0 / (H[6] * u + H[7] * v + H[8]);
     vec2 p = {(H[0] * u + H[1] * v + H[2]) * iz, (H[3] * u + H[4] * v + H[5]) * iz};
@@ -110,6 +112,7 @@ int main(void) {
                 ub[j+1] = j < 14 ? special[j] : ((int32_t)rnd()) / 1048576.0;
                 vb[j+1] = j < 14 ? special[(j+7)%14] : ((int32_t)rnd()) / 1048576.0;
             }
+            /* Both coordinates +0 ensure the all-negative-zero homography returns raw -0. */
             if (n && t == 1) ub[1] = vb[1] = 0.0;
             memcpy(saved_u,ub,sizeof ub); memcpy(saved_v,vb,sizeof vb);
             sample_points_impl(&im,H,ub+1,vb+1,n,out+1,raw+1);
@@ -149,6 +152,7 @@ int main(void) {
                 same(prof[j],sample_reference(&im,p.x,p.y));
                 profile_points++;
             }
+            /* A rejected payload must not publish a partial profile. */
             memset(prof,0xa5,sizeof prof); memset(pts,0xa5,sizeof pts);
             assert(border_profile(&im,&M,&layout,side,c,256,prof,pts) == 0);
             const uint8_t *values = (const uint8_t *)prof, *coords = (const uint8_t *)pts;

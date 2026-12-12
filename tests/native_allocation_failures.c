@@ -1,6 +1,7 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
+/* Fail one allocation in a named processing stage without changing its normal implementation. */
 #include <stdlib.h>
 #include <string.h>
 

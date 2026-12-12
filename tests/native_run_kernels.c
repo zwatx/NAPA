@@ -1,9 +1,12 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
+/* Independent pixel scan, including append offsets and untouched buffer suffixes. */
 #include "../src/napa_vision/_native/napa_core.c"
 #include <stdio.h>
 
+/* An empty upper-row rank map isolates fused emission and self-parent writes.
+ * The pixel connectivity oracle separately covers actual nonempty-row unions. */
 static int isolated_labeled_runs(const uint64_t *bits, int width, int y, napa_run *runs,
                                  int prefix, int capacity) {
     label_context det = {0};

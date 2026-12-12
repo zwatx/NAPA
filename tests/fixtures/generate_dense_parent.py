@@ -10,6 +10,7 @@ side, body, gap = 12, 80, 1
 x, y = 216, 192
 bx, by = x - gap - body, y - gap - body
 block = np.zeros((body, body), np.uint8)
+# Small white holes keep local contrast throughout a connected black body.
 for j in range(2, body - 2, 4):
     for i in range(2, body - 2, 4):
         block[j : j + 2, i : i + 2] = 255
