@@ -1501,7 +1501,7 @@ static int detect_pass(napa_detector *det, const uint8_t *img, int width, int he
         /* Cropped tile extrema do not match full-frame shadow recovery coordinates. */
         det->extrema_wanted = 0;
         int x0, y0, x1, y1;
-        if (!lens_guide_bounds(img, pw, ph, stride, params->min_contrast, &x0, &y0, &x1, &y1)) return 0;
+        if (!lens_guide_bounds(img, pw, ph, stride, params->min_contrast, &x0, &y0, &x1, &y1)) return found;
         pimg += (size_t)y0 * stride + x0;
         pw = x1 - x0, ph = y1 - y0;
         offx = x0, offy = y0;
