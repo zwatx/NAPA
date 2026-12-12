@@ -76,7 +76,8 @@ build = ["cp311-*", "cp313-android_*"]
 skip = "*-musllinux_*"
 test-requires = ["pytest", "opencv-python-headless"]
 # The tests import `tests._helpers` and `benchmarks.performance_matrix`. Only these sources are copied, without
-# pyproject.toml's pytest `pythonpath`, so `python -m` puts the copy's root on the import path instead.
+# pyproject.toml's pytest `pythonpath`, so `python -m` puts the copy's root on the import path instead. CI's
+# native-core job runs the same command the same way.
 test-sources = ["tests", "benchmarks/performance_matrix.py"]
 test-command = "python -m pytest tests/test_napa_detector.py"
 

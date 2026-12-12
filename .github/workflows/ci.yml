@@ -61,7 +61,20 @@ jobs:
           cache: pip
       - run: python -m pip install -e ".[headless,test]"
       - run: python -c "import napa_vision; assert napa_vision.native_available(), 'native core did not build'"
-      - run: pytest tests/test_napa_detector.py
+      - name: Detector tests as the wheel builds run them
+        # Wheels build only on tags, so run their test command here, in a copy holding only their test sources.
+        shell: python
+        run: |
+          import shutil, subprocess, tempfile, tomllib
+          from pathlib import Path
+
+          wheels = tomllib.loads(Path("pyproject.toml").read_text())["tool"]["cibuildwheel"]
+          with tempfile.TemporaryDirectory() as root:
+              for source in map(Path, wheels["test-sources"]):
+                  target = Path(root, source)
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  (shutil.copytree if source.is_dir() else shutil.copy)(source, target)
+              subprocess.run(wheels["test-command"], shell=True, cwd=root, check=True)
 
   c-library:
     # The core on its own, as C and C++ programs build it: CMake, no Python in the library.
