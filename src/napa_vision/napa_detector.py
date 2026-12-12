@@ -19,8 +19,8 @@ from .types import FiducialImageObservation
 
 _LIBRARY_ENV = "NAPA_CORE_LIBRARY"
 _LIBRARY_PATTERNS = ("_napa_core*.so", "_napa_core*.pyd")
-_MAX_STRIDE = (1 << 31) - 1
-# Mirrored from napa_core.h; verified by tests/test_native_constants.py.
+_MAX_STRIDE = (1 << 31) - 1  # native row strides are signed C ints
+# Copies of the C core's constants. tests/test_native_constants.py compares them with the C definitions.
 _MAX_SIDE = 30000
 _MAX_THREADS = 16
 _BORDER_CELLS = 28
@@ -76,7 +76,7 @@ def _lens_arguments(camera: Any) -> tuple[int, Any, Any, int]:
         raise ValueError(f"camera {model} distortion must be {' or '.join(map(str, counts))} finite values")
     if len(distortion) == 14 and np.any(distortion[12:] != 0.0):
         raise ValueError("camera tilted-sensor terms (tau_x, tau_y) are not supported; they must be 0")
-    if np.any(np.abs(distortion) > 1e6):
+    if np.any(np.abs(distortion) > 1e6):  # napa_set_lens's limit
         raise ValueError("camera distortion coefficients must be at most 1e6 in magnitude")
     intrinsics = (ctypes.c_double * 5)(matrix[0, 0], matrix[1, 1], matrix[0, 2], matrix[1, 2], matrix[0, 1])
     coefficients = (ctypes.c_double * len(distortion))(*distortion.tolist())
@@ -134,6 +134,7 @@ def _library() -> ctypes.CDLL:
     override = os.environ.get(_LIBRARY_ENV)
     native_dir = Path(__file__).resolve().parent / "_native"
     if override:
+        # An explicit override is used or fails loudly; falling back would hide a broken build.
         candidates = [Path(override)]
     else:
         candidates = [path for pattern in _LIBRARY_PATTERNS for path in sorted(native_dir.glob(pattern))]
@@ -501,6 +502,7 @@ class NapaDetector:
         layout = _FamilyLayout()
         _accepted(library.napa_family_info(family.encode(), ctypes.byref(layout)), "family")
         if tag_shape is not None and _search_stride(min_tag_px, layout.width) > 2:
+            # Sampling every pixel or every other one across: coarser loses more than it saves.
             limit = _min_tag_px_band(2, layout.width)[1]
             raise ValueError(f"tag_shape needs fine sampling: min_tag_px from 8 to {limit} for {family}")
         if fine_search and _search_stride(min_tag_px, layout.width) != 2:
@@ -515,7 +517,8 @@ class NapaDetector:
         self._handle = ctypes.c_void_p(handle)
         try:
             if recover_small_tags:
-                # Probe 1x1 frame: older cores export napa_detect_options without _OPTION_RECOVER_SMALL_TAGS.
+                # Older cores may export napa_detect_options without recognising the recovery flag.
+                # Probe only the recovery flag with known-good parameters and no shadow threshold.
                 pixel = ctypes.c_uint8()
                 probe_params = _Params(22, 0, 20, 22, 25, 2)
                 status = self._detect(
@@ -574,7 +577,7 @@ class NapaDetector:
             2 if split_touching == "auto" else int(split_touching),
         )
         self._results = (_Detection * max_detections)()
-        self._rows = np.ctypeslib.as_array(self._results)
+        self._rows = np.ctypeslib.as_array(self._results)  # a numpy view of the same buffer
         self.min_tag_px = min_tag_px
         self.max_hamming = max_hamming
         self.split_touching = split_touching
@@ -589,6 +592,7 @@ class NapaDetector:
         self.regrow_small_tags = regrow_small_tags
         self.fine_search = fine_search
         self.camera = camera
+        # A calibration that records its resolution only holds at that resolution: check every frame against it.
         self._camera_size = getattr(camera, "image_size", None)
         self.threads = threads
         self.work_budget = work_budget
@@ -683,7 +687,7 @@ class CameraGammaEstimate:
 
 _GAMMA_GRID = (1.0, 1.3, 1.6, 1.9, 2.2, 2.5, 2.8, 3.1)
 _LINEAR_BELOW = 1.15
-_MAX_EDGE_CELLS = 1.0
+_MAX_EDGE_CELLS = 1.0  # blur wider than this makes the border read narrow at any gamma
 
 
 def _bias_crossing(means: dict[float, float]) -> float | None:
@@ -722,7 +726,7 @@ def estimate_camera_gamma(
     detector = NapaDetector(family="tag36h11", **detector_options)
     grid = _GAMMA_GRID
     tables = [np.rint(255.0 * (np.arange(256) / 255.0) ** g).astype(np.uint8) for g in grid]
-    sums, counts = [], []
+    sums, counts = [], []  # per frame with a usable tag: bias sum and tag count at each gamma
     corners = (ctypes.c_double * 8)()
     bias, edge = ctypes.c_double(), ctypes.c_double()
     try:
@@ -771,7 +775,11 @@ def estimate_camera_gamma(
 
 
 def _grayscale(image: np.ndarray, handle: ctypes.c_void_p | None = None) -> np.ndarray:
-    """Return a uint8 grayscale frame with contiguous rows (converting BGR(A) via OpenCV's BGR2GRAY weights)."""
+    """A uint8 greyscale frame with contiguous rows: grey as given, BGR(A) converted with OpenCV's BGR2GRAY values.
+
+    Strided greyscale views, such as the luma of a YUYV frame (``frame[..., 0]``; ``frame[..., 1]`` for UYVY), are
+    copied natively. ``handle`` lends a detector's threads to large colour frames.
+    """
 
     image = np.asarray(image)
     if image.dtype != np.uint8:
@@ -809,7 +817,7 @@ def _native_gray(image: np.ndarray, *, colour: bool, handle: ctypes.c_void_p | N
         and image.strides[0] >= (width - 1) * step + (3 if colour else 1)
     )
     if not readable:
-        # copy=True (not ascontiguousarray): singleton axes can carry arbitrary strides on "contiguous" views.
+        # Copy even a view NumPy marks contiguous: its singleton axes may still carry arbitrary strides.
         image = np.array(image, copy=True, order="C")
         step = image.strides[1]
     gray = np.empty((height, width), np.uint8)
@@ -830,12 +838,15 @@ def _bgr_to_gray(image: np.ndarray) -> np.ndarray:
         gray = np.empty(image.shape[:2], dtype=np.uint8)
         if gray.size == 0:
             return gray
+        # Keep the two uint32 scratch blocks within 256 KiB for ordinary frame widths,
+        # instead of allocating full-resolution channel arrays and arithmetic temporaries.
         rows = min(image.shape[0], max(1, 32768 // image.shape[1]))
         total = np.empty((rows, image.shape[1]), dtype=np.uint32)
         scratch = np.empty_like(total)
         for y in range(0, image.shape[0], rows):
             block = image[y : y + rows]
             acc, tmp = total[: len(block)], scratch[: len(block)]
+            # OpenCV's 15-bit fixed-point weights and rounding, so the result equals cv2.cvtColor's.
             np.multiply(block[..., 0], _GRAY_BGR_WEIGHTS[0], out=acc, dtype=np.uint32)
             np.multiply(block[..., 1], _GRAY_BGR_WEIGHTS[1], out=tmp, dtype=np.uint32)
             acc += tmp

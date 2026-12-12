@@ -8,7 +8,9 @@ import numpy as np
 
 from . import _import_cv2
 
-# OpenCV (+X right, +Y down, +Z forward) <-> WPILib (+X forward, +Y left, +Z up).
+# OpenCV camera coordinates are +X right, +Y down, +Z forward. WPILib uses
+# +X forward, +Y left, +Z up. These matrices convert vector coordinates and
+# conjugate full transforms between the two right-handed bases.
 WPILIB_TO_OPENCV_ROTATION = np.array(
     [[0.0, -1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]],
     dtype=np.float64,
@@ -132,6 +134,8 @@ def tag_object_points(tag_size_m: float) -> np.ndarray:
     return points
 
 
+# Upstream AprilTag's tag coordinates for each of Napa's corners. Napa returns corners in OpenCV's order, which is
+# upstream's p[1], p[0], p[3], p[2]; upstream maps p[0..3] from (-1, 1), (1, 1), (1, -1), (-1, -1).
 _HOMOGRAPHY_TAG_POINTS = np.array([[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]])
 _HOMOGRAPHY_TAG_POINTS.setflags(write=False)
 
