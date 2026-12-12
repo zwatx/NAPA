@@ -168,6 +168,7 @@ def test_scores_report_metres_degrees_and_the_covariance_weighted_error():
 
     assert row["translation_error_m"] == pytest.approx(0.5)
     assert row["rotation_error_deg"] == pytest.approx(10.0)
+    # 0.3^2 / 0.01 + 0.4^2 / 0.04 + 4 from the yaw.
     assert row["conditional_nees"] == pytest.approx(17.0)
 
 
@@ -177,6 +178,7 @@ def _mono(transform: np.ndarray, variances: list[float], time: float) -> StereoP
 
 
 def test_independent_fusion_weights_each_camera_by_its_information():
+    # Right is three times less certain along X and equally certain in yaw.
     left = _mono(np.eye(4), [0.01] * 6, 1.0)
     right = _mono(transform_matrix([1.0, 0.0, 0.0], [0.0, 0.0, 0.2]), [0.03] + [0.01] * 5, 1.002)
     stereo = StereoPoseResult(1.001, "rejected", (), StereoSolveDiagnostics(0.002))
@@ -204,6 +206,7 @@ def test_replay_runs_real_detector_calibration_io_and_joint_solver(tmp_path):
     from napa_vision.tags import tag_image
 
     calibration, layout, truth, _ = stereo_scene()
+    # A planar homography renderer assumes a pinhole image; distortion is covered in the numerical solver tests.
     calibration = replace(
         calibration,
         left=replace(calibration.left, distortion_coefficients=np.zeros(5)),
@@ -213,6 +216,7 @@ def test_replay_runs_real_detector_calibration_io_and_joint_solver(tmp_path):
         ("left", calibration.left, calibration.rig_to_left),
         ("right", calibration.right, calibration.rig_to_right),
     ):
+        # Integrate subpixel edges instead of quantizing each projected corner to a single pixel.
         scale = 4
         image = np.full((720 * scale, 1280 * scale), 255, np.uint8)
         for tag_id, tag in layout.items():

@@ -49,6 +49,7 @@ def test_compact_integer_raster(turns: int, side: int, sharpening: float) -> Non
     ],
 )
 def test_compact_reads_without_sharpening(name: str, tag_id: int) -> None:
+    # Dense-board tags of about 9-11 pixels that min 8 reads with sharpening off.
     frame = cv2.imread(str(FIXTURES / f"compact-gain0-{name}.png"), cv2.IMREAD_GRAYSCALE)
     hits = NapaDetector(min_tag_px=8, max_hamming=3, sharpening=0).detect(frame)
     assert [hit.tag_id for hit in hits] == [tag_id]
@@ -110,11 +111,13 @@ def test_projected_corner_of_clipped_tag() -> None:
 
 @pytest.mark.parametrize("tag_id", [33, 40, 132])
 def test_compact_print_at_one_native_pixel_per_cell(tag_id: int) -> None:
+    # Lossless 32x32 crops from the first two ICRA-forward frames.
     frame = cv2.imread(str(FIXTURES / f"icra-{tag_id}.png"), cv2.IMREAD_GRAYSCALE)
     assert tag_id in [hit.tag_id for hit in NapaDetector(min_tag_px=8).detect(frame)]
 
 
 def test_adjacent_weak_compact_reads() -> None:
+    # Lossless crop from ICRA-forward frame 0016. Both partial pixel grids share the same exposure.
     frame = cv2.imread(str(FIXTURES / "icra-11-12.png"), cv2.IMREAD_GRAYSCALE)
     hits = NapaDetector(min_tag_px=8).detect(frame)
     assert {11, 12} <= {hit.tag_id for hit in hits}
@@ -122,6 +125,7 @@ def test_adjacent_weak_compact_reads() -> None:
 
 @pytest.mark.parametrize(("row", "tag_id"), list(enumerate([159, 112, 0, 44, 90, 50, 33])))
 def test_refined_compact_read_preserves_payload(row: int, tag_id: int) -> None:
+    # Each 32x32 tile is an independent lossless ICRA-forward crop.
     tiles = cv2.imread(str(FIXTURES / "compact-refined.png"), cv2.IMREAD_GRAYSCALE)
     hits = NapaDetector(min_tag_px=8).detect(tiles[32 * row : 32 * (row + 1)])
     assert tag_id in [hit.tag_id for hit in hits]
@@ -145,12 +149,14 @@ def test_slender_tag_uses_border_levels_from_its_payload_grid() -> None:
 
 
 def test_resolved_invalid_payload_cannot_calibrate_its_own_decode() -> None:
+    # The original 6x6 payload differs from the nearest family code in five cells.
     frame = cv2.imread(str(FIXTURES / "invalid-compact.png"), cv2.IMREAD_GRAYSCALE)
     assert NapaDetector(min_tag_px=8).detect(frame) == []
 
 
 @pytest.mark.parametrize("max_hamming", [0, 1, 2, 3])
 def test_resolved_tilted_tag_decodes_exactly_at_every_hamming_limit(max_hamming) -> None:
+    # The narrow side still has enough pixels to sample the cells on the fitted quad.
     frame = cv2.imread(str(FIXTURES / "compact-resolved-tilt.png"), cv2.IMREAD_GRAYSCALE)
     hits = NapaDetector(min_tag_px=8, max_hamming=max_hamming).detect(frame)
     assert [(hit.tag_id, hit.hamming) for hit in hits] == [(520, 0)]
@@ -161,6 +167,7 @@ def test_resolved_tilted_tag_decodes_exactly_at_every_hamming_limit(max_hamming)
 @pytest.mark.parametrize(("dy", "dx"), [(0, 0), (1, 0), (0, 1), (1, 1)])
 def test_first_fit_reads_tags_in_every_stride_two_phase(fixture, tag_id, turns, dy, dx) -> None:
     frame = cv2.imread(str(FIXTURES / f"{fixture}.png"), cv2.IMREAD_GRAYSCALE)
+    # Shift the print by one native pixel without changing the image dimensions.
     shifted = np.full_like(frame, frame[0, 0])
     shifted[dy:, dx:] = frame[: frame.shape[0] - dy, : frame.shape[1] - dx]
     hits = NapaDetector().detect(np.rot90(shifted, turns))
@@ -169,6 +176,7 @@ def test_first_fit_reads_tags_in_every_stride_two_phase(fixture, tag_id, turns, 
 
 @pytest.mark.parametrize("turns", range(4))
 def test_first_fit_accounts_for_pixel_extent_at_frame_boundary(turns) -> None:
+    # The observed corner is the edge pixel's centre, half a pixel inside the sensor boundary.
     frame = cv2.imread(str(FIXTURES / "clipped-438.png"), cv2.IMREAD_GRAYSCALE)
     hits = NapaDetector(min_tag_px=8).detect(np.rot90(frame, turns))
     assert [(hit.tag_id, hit.hamming) for hit in hits] == [(438, 0)]
@@ -185,6 +193,7 @@ def test_default_first_fit_preserves_small_tag_on_dense_print() -> None:
     [(148, 22, (12, 12)), (220, 22, (16, 16)), (344, 32, (16, 16))],
 )
 def test_coarse_first_fit_preserves_border_on_dense_print(tag_id, minimum, center) -> None:
+    # Nearby prints can place more than one border crossing in a wide profile.
     frame = cv2.imread(str(FIXTURES / f"coarse-dense-{tag_id}.png"), cv2.IMREAD_GRAYSCALE)
     hits = NapaDetector(min_tag_px=minimum, max_hamming=3).detect(frame)
     near = [hit for hit in hits if np.linalg.norm(hit.corners.mean(axis=0) - center) < 3]
@@ -228,6 +237,7 @@ def test_filtered_raster_preserves_integer_cell_phases() -> None:
 @pytest.mark.parametrize(("tag", "hamming", "sharpening"), [(340, 0, 0.25), (22, 2, 0.25), (340, 0, 0), (22, 0, 0)])
 @pytest.mark.parametrize("turns", range(4))
 def test_integrated_board_cells(tag: int, hamming: int, sharpening: float, turns: int) -> None:
+    # Each print is an unflipped code: a read may only need fewer corrections.
     frame = cv2.imread(str(FIXTURES / f"compact-board-{tag}.png"), cv2.IMREAD_GRAYSCALE)
     hits = NapaDetector(min_tag_px=8, sharpening=sharpening).detect(np.ascontiguousarray(np.rot90(frame, turns)))
     found = [hit.hamming for hit in hits if hit.tag_id == tag]
@@ -236,23 +246,31 @@ def test_integrated_board_cells(tag: int, hamming: int, sharpening: float, turns
 
 @pytest.mark.parametrize("tag_id", [66, 399])
 def test_mixture_keeps_clearly_measured_cells(tag_id: int) -> None:
+    # Board tags under ten pixels whose integrated cells measure the exact code: shared mixtures classify only
+    # cells measured below the read's mean level.
     frame = cv2.imread(str(FIXTURES / f"compact-decided-{tag_id}.png"), cv2.IMREAD_GRAYSCALE)
     hits = NapaDetector(min_tag_px=8, max_hamming=0).detect(frame)
     assert [(hit.tag_id, hit.hamming) for hit in hits] == [(tag_id, 0)]
 
 
 def test_native_raster_preserves_three_disconnected_errors() -> None:
+    # The print differs from ID 455 in three disconnected cells. Erasing
+    # one disagreement would turn it into an admissible two-bit correction.
     frame = cv2.imread(str(FIXTURES / "compact-three-error-raster.png"), cv2.IMREAD_GRAYSCALE)
     assert NapaDetector(min_tag_px=8, max_hamming=3).detect(frame) == []
 
 
 @pytest.mark.parametrize("max_hamming", [2, 3])
 def test_integrated_read_rejects_uncorroborated_clear_errors(max_hamming: int) -> None:
+    # A blurred random payload seven bits from its nearest code must not pass as
+    # an integrated two-bit match when its disagreements are strong and uncorroborated.
     frame = cv2.imread(str(FIXTURES / "compact-integrated-random-308.png"), cv2.IMREAD_GRAYSCALE)
     assert NapaDetector(min_tag_px=8, max_hamming=max_hamming).detect(frame) == []
 
 
 def test_provisional_sample_check_requires_connected_three_bit_budget() -> None:
+    # Leaving three disconnected provisional errors must not bypass compact unmixing
+    # on the refined quad and fall back to a worse centred geometry.
     frame = cv2.imread(str(FIXTURES / "compact-provisional-44.png"), cv2.IMREAD_GRAYSCALE)
     truth = np.array([[19.0595, 20.2241], [10.342, 25.942], [11.1145, 15.8876], [17.5736, 10.5001]])
     (hit,) = NapaDetector(min_tag_px=8, max_hamming=3).detect(frame)
@@ -261,6 +279,7 @@ def test_provisional_sample_check_requires_connected_three_bit_budget() -> None:
 
 
 def test_refinement_keeps_independently_confirmed_exact_read() -> None:
+    # Both fits read the intact ICRA-forward tag exactly before compact calibration.
     frame = cv2.imread(str(FIXTURES / "compact-confirmed-23.png"), cv2.IMREAD_GRAYSCALE)
     hits = NapaDetector(min_tag_px=8, max_hamming=0).detect(frame)
     assert [(hit.tag_id, hit.hamming) for hit in hits] == [(23, 0)]
@@ -274,6 +293,7 @@ def test_compact_remains_exact_with_a_side_near_the_sensor_axis(fixture, tag_id)
 
 
 def test_blurred_random_payload_does_not_decode() -> None:
+    # The 9 px print at the center of this crop has a random payload six bits from its nearest code and must not decode.
     frame = cv2.imread(str(FIXTURES / "blurred-random-payload.png"), cv2.IMREAD_GRAYSCALE)
     assert NapaDetector(min_tag_px=8).detect(frame) == []
 
@@ -287,6 +307,8 @@ def test_weighs_an_undersized_tag_read_only_as_an_exact_code() -> None:
 
 
 def test_compact_calibration_does_not_erase_a_stable_wrong_cell() -> None:
+    # Three cells differ from the nearest code. Two reads of the
+    # extra wrong cell prevent calibration from turning this into an H2 match.
     frame = cv2.imread(str(FIXTURES / "blurred-random-three-bit.png"), cv2.IMREAD_GRAYSCALE)
     assert NapaDetector(min_tag_px=8, max_hamming=3).detect(frame) == []
 
@@ -320,6 +342,7 @@ def test_five_flipped_cells_on_an_unresolved_print() -> None:
     ],
 )
 def test_compact_axis_aligned_rim(row, tag_id, hamming, bounds) -> None:
+    # Independent 40x40 crops from ICRA frames 00013 and 00014.
     tiles = cv2.imread(str(FIXTURES / "compact-axis-rims.png"), cv2.IMREAD_GRAYSCALE)
     frame = tiles[40 * row : 40 * (row + 1)]
     left, top, right, bottom = bounds
@@ -332,6 +355,9 @@ def test_compact_axis_aligned_rim(row, tag_id, hamming, bounds) -> None:
 
 @pytest.mark.parametrize("regrow", [False, True])
 def test_rim_majority_side_on_compact_tag(regrow: bool) -> None:
+    # 48x48 crop of ICRA frame 00017 around tag 36 (12 px, 1.5 px cells). Its right
+    # border straddles two pixels, so two of the six refinement profiles on that side
+    # find the stronger payload edge two cells in.
     frame = cv2.imread(str(FIXTURES / "rim-majority-36.png"), cv2.IMREAD_GRAYSCALE)
     hits = [hit for hit in NapaDetector(regrow_small_tags=regrow).detect(frame) if hit.tag_id == 36]
     assert [hit.hamming for hit in hits] == [0]
@@ -342,6 +368,9 @@ def test_rim_majority_side_on_compact_tag(regrow: bool) -> None:
 
 @pytest.mark.parametrize("min_tag_px", [8, 16])
 def test_rim_majority_side_kept_when_fit_keeps_rim(min_tag_px: int) -> None:
+    # 48x48 crop of a dense synthetic board around tag 2 (10 px, 1.25 px cells). In the
+    # first refinement pass its bottom side has five profiles on the rim and one on the
+    # payload edge, and the ordinary fit keeps all six, so that fit must stand.
     frame = cv2.imread(str(FIXTURES / "rim-crossing-board-2.png"), cv2.IMREAD_GRAYSCALE)
     hits = [hit for hit in NapaDetector(min_tag_px=min_tag_px).detect(frame) if hit.tag_id == 2]
     assert [hit.hamming for hit in hits] == [0]
@@ -369,12 +398,14 @@ def test_coarse_profiles_on_oblique_board_tag() -> None:
 
 
 def test_oblique_rim_split_between_overlapping_fragments() -> None:
+    # Penn Tango Bottom frame 00432. The two narrow strips overlap in projection.
     frame = cv2.imread(str(FIXTURES / "oblique-fragment-pair.png"), cv2.IMREAD_GRAYSCALE)
     hits = _threaded_digest(frame)
     assert (45, 2) in [(tag_id, hamming) for tag_id, hamming, _, _ in hits]
 
 
 def render_clipped_print(tag_id, corners, blur):
+    # Both the template and destination use pixel centres. Downsampling integrates ink coverage.
     dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
     marker = cv2.aruco.generateImageMarker(dictionary, tag_id, 128)
     source = np.float32([[0, 0], [128, 0], [128, 128], [0, 128]]) - 0.5
@@ -446,6 +477,7 @@ def test_clipped_rim_preserves_corner_accuracy(tag_id, corners, blur, limit) -> 
 
 @pytest.mark.parametrize("side", [217, 218, 219])
 def test_large_clipped_print_uses_resolved_outer_edges(side) -> None:
+    # The interior cells round to unequal pixel widths. The visible outer edges remain straight.
     dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
     marker = cv2.aruco.generateImageMarker(dictionary, 37, 8)
     frame = np.full((320, 320), 235, np.uint8)
@@ -481,6 +513,9 @@ def test_offset_border_applies_hamming_limit_after_repair(tag_id, limit, bits) -
 
 
 def test_ordinary_rough_read_may_resolve_to_another_id() -> None:
+    # Generated board 9401479 (no ID 326 on it): one corner of a 15-pixel tag's first fit is 4.5 px off, and that
+    # quad reads ID 326 at four bits, within the H2 limit plus slack. Refinement reads ID 540 exactly; only
+    # provisional reads must keep their ID.
     frame = cv2.imread(str(FIXTURES / "rough-id-switch-540.png"), cv2.IMREAD_GRAYSCALE)
     hits = NapaDetector(min_tag_px=22, max_hamming=2, max_detections=4096).detect(frame)
     assert (540, 0) in [(hit.tag_id, hit.hamming) for hit in hits]
@@ -489,6 +524,7 @@ def test_ordinary_rough_read_may_resolve_to_another_id() -> None:
 
 @pytest.mark.parametrize("limit", [0, 1, 3])
 def test_internally_exact_candidate_retains_rough_read(limit) -> None:
+    # The 40-pixel crop needs the larger frame's sampling stride.
     crop = cv2.imread(str(FIXTURES / "gopro-rough-8.png"), cv2.IMREAD_GRAYSCALE)
     frame = np.pad(crop, 172, constant_values=240)
     hits = NapaDetector(max_hamming=limit).detect(frame)
@@ -497,6 +533,8 @@ def test_internally_exact_candidate_retains_rough_read(limit) -> None:
 
 @pytest.mark.parametrize("limit", [0, 1])
 def test_closed_border_rough_read_at_strict_limits(limit) -> None:
+    # A 13-pixel board tag at the frame edge (generated board 9401561) whose first fit is 1.3 px short: its closed
+    # border earns the family's rough allowance, and the refined read is exact.
     frame = cv2.imread(str(FIXTURES / "closed-rough-449.png"), cv2.IMREAD_GRAYSCALE)
     hits = NapaDetector(min_tag_px=22, max_hamming=limit, max_detections=4096).detect(frame)
     assert (449, 0) in [(hit.tag_id, hit.hamming) for hit in hits]
@@ -507,6 +545,8 @@ def test_closed_border_rough_read_at_strict_limits(limit) -> None:
     [("basler-rough-14.png", 32, 1, 14, 1), ("locus-split-4.png", 0, 0, 4, 0)],
 )
 def test_strict_rough_read_preserves_supported_rims(fixture, pad, limit, tag_id, bits) -> None:
+    # An isolated bright edge sample still supports the Basler outline. The
+    # contiguous gap on Locus leaves the independently fitted split piece eligible.
     crop = cv2.imread(str(FIXTURES / fixture), cv2.IMREAD_GRAYSCALE)
     frame = np.pad(crop, pad, constant_values=160)
     hits = NapaDetector(max_hamming=limit).detect(frame)
@@ -515,12 +555,14 @@ def test_strict_rough_read_preserves_supported_rims(fixture, pad, limit, tag_id,
 
 @pytest.mark.parametrize(("row", "tag_id", "hamming"), [(0, 46, 1), (1, 46, 2), (2, 46, 1), (3, 15, 0)])
 def test_compact_payload_on_tilted_field_rims(row, tag_id, hamming) -> None:
+    # Independent 24x24 crops from GoPro frames 402, 826, 1192 and RF-test frame 239.
     tiles = cv2.imread(str(FIXTURES / "compact-mixed-rims.png"), cv2.IMREAD_GRAYSCALE)
     (hit,) = NapaDetector(min_tag_px=8).detect(tiles[row * 24 : (row + 1) * 24])
     assert (hit.tag_id, hit.hamming) == (tag_id, hamming)
 
 
 def test_touching_strip_keeps_its_split_tags() -> None:
+    # A connected row from raw ICRA 00066 qualifies as one elongated candidate.
     frame = cv2.imread(str(FIXTURES / "touching-strip.png"), cv2.IMREAD_GRAYSCALE)
     hits = _threaded_digest(frame, min_tag_px=8)
     assert {0, 4, 6, 7, 8, 12, 14, 15, 16, 17, 18, 20, 21, 24, 29, 36} <= {tid for tid, _, _, _ in hits}
@@ -544,6 +586,7 @@ def test_field_payload_on_resolved_geometry(name: str, tag_id: int, hamming: int
         ("tilted", 246, 0, [[15.4190, 6.3943], [22.8176, 12.8196], [14.1710, 13.7723], [6.4645, 7.0991]], 0.790),
         ("icra", 43, 1, [[18.99, 18.98], [8.79, 18.98], [8.79, 8.79], [18.99, 8.79]], 0.6),
         ("icra", 134, 1, [[81.44, 59.994], [71.01, 59.994], [71.01, 49.562], [81.44, 49.562]], 0.5),
+        # Labelled camera crops whose ordinary fits already close to a parallelogram.
         ("locus", 11, 0, [[40.69021, 25.5047], [28.38921, 34.65034], [12.09871, 22.12113], [24.42248, 12.84734]], 0.5),
         ("vk", 279, 0, [[13.7737, 12.9981], [25.5962, 14.8025], [23.9946, 26.3984], [12.1221, 24.598]], 0.1),
     ],

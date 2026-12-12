@@ -12,7 +12,7 @@ SQUARE = np.array([[10.0, 10.0], [50.0, 10.0], [50.0, 50.0], [10.0, 50.0]])
 
 def test_a_tag_is_found_by_id_and_a_nearby_centre() -> None:
     truth = [(1, SQUARE)]
-    assert bdcudatag.score(truth, [(1, SQUARE + [29.0, 0.0])])[1] != []
+    assert bdcudatag.score(truth, [(1, SQUARE + [29.0, 0.0])])[1] != []  # centre within 0.75 of the 40 px side
     assert bdcudatag.score(truth, [(1, SQUARE + [31.0, 0.0])])[1] == []
     assert bdcudatag.score(truth, [(2, SQUARE)]) == (1, [])
 

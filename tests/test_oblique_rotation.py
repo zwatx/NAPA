@@ -12,6 +12,7 @@ from tests._helpers import DICTIONARY
 
 @pytest.mark.parametrize("angle", [15, 105])
 def test_sampled_component_corner_survives_rough_quad_selection(angle: int) -> None:
+    # The pair below rendered with OpenCV 4.7. Its component keeps a corner that the largest-area quad omits.
     with np.load(Path(__file__).parent / "fixtures" / f"oblique-retreated-corner-{angle}.npz") as data:
         image, truth = data["image"], data["truth"]
     detector = NapaDetector(min_tag_px=16)
@@ -70,6 +71,7 @@ def test_rotated_oblique_tags_keep_ids_and_corners(minimum, angle, ids):
     np.testing.assert_array_equal(image, before)
 
 
+# These angles exercise rotated foreshortened shapes; misses at 15/75/105 degrees stem from grid sampling.
 @pytest.mark.parametrize("angle", [30, 45, 60, 120, 135, 150])
 def test_rotated_short_code_with_complete_border_is_retained(angle):
     dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_16h5)

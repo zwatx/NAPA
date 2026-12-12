@@ -15,6 +15,7 @@ from napa_vision.workflows import tag_main
 DICTIONARY = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
 
 
+# AprilRobotics' official tag36h11 image for ID 0 (tag36_11_00000.png), "#" black.
 OFFICIAL_TAG_0 = [
     "..........",
     ".########.",
@@ -32,6 +33,7 @@ OFFICIAL_TAG_0 = [
 def test_tags_are_drawn_as_the_official_artwork() -> None:
     official = np.array([[cell == "." for cell in row] for row in OFFICIAL_TAG_0])
     np.testing.assert_array_equal(tag_cells(0), official)
+    # OpenCV draws every tag turned 180 degrees from the official artwork.
     for tag_id in range(TAG36H11_COUNT):
         opencv = cv2.aruco.generateImageMarker(DICTIONARY, tag_id, 8, borderBits=1) > 127
         np.testing.assert_array_equal(tag_cells(tag_id, quiet_zone_cells=0), np.rot90(opencv, 2), err_msg=f"{tag_id}")
@@ -95,7 +97,7 @@ def test_png_round_trips() -> None:
     assert data.startswith(b"\x89PNG")
     decoded = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_GRAYSCALE)
     np.testing.assert_array_equal(decoded, image)
-    assert zlib.crc32(data[12:29]) == int.from_bytes(data[29:33], "big")
+    assert zlib.crc32(data[12:29]) == int.from_bytes(data[29:33], "big")  # IHDR checksum
 
 
 def test_tag_command_writes_files(tmp_path) -> None:
@@ -153,12 +155,14 @@ def test_a_printed_tag_in_the_field_yields_the_field_layout_corners() -> None:
     profile = example_profile()
     camera = profile.camera
     field_to_camera = transform_matrix([0.0, 0.0, 0.5], [0.0, 0.0, 0.0])
+    # The tag 2 m ahead, a little left and above the camera, facing it (yawed 180 degrees) and turned slightly.
     field_to_tag = transform_matrix([2.0, 0.3, 0.8], [0.0, 0.0, np.pi + 0.3])
     expected = project_field_tag(
         field_to_camera, field_to_tag, profile.tag_size_m, camera.calibration_matrix, camera.distortion_coefficients
     )
-    artwork = tag_image(3, cell_px=40)
+    artwork = tag_image(3, cell_px=40)  # black square from pixel 40 to 360
     source = np.array([[40, 40], [360, 40], [360, 360], [40, 360]], np.float32) - 0.5
+    # tag_field_corners lists the official artwork's bottom-right, bottom-left, top-left, top-right.
     destination = expected[[2, 3, 0, 1]].astype(np.float32)
     warp = cv2.getPerspectiveTransform(source, destination)
     image = cv2.warpPerspective(artwork, warp, (1280, 720), flags=cv2.INTER_AREA, borderValue=255)

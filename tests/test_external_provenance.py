@@ -74,7 +74,7 @@ def test_napa_config_reads_effective_custom_parameters_and_family_stride():
     assert config["split_touching"] is False
     assert config["threads"] == 2
     assert config["max_detections"] == 64
-    assert config["base_sampling_stride_px"] == 4
+    assert config["base_sampling_stride_px"] == 4  # tag16h5's detected square is six cells wide
 
 
 def test_bdcudatag_main_records_effective_settings_core_and_selected_inputs(tmp_path, monkeypatch):

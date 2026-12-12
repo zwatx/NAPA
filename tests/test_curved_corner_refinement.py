@@ -14,6 +14,8 @@ from tests._helpers import scene, worst_corner_error
     [("local-edge-motion-blurred-535.npz", 535, 3.1), ("local-edge-fisheye-466.npz", 466, 5.0)],
 )
 def test_extrapolated_corner_follows_nearby_edges(fixture: str, tag_id: int, limit: float) -> None:
+    # Cropped synthetic tags with projected vertex truth. On the blurred edge an unsupported
+    # extrapolation misses by 5.02 px. On the bowed edge discarding a supported one misses by 6.31 px.
     with np.load(Path(__file__).parent / "fixtures" / fixture) as data:
         image, corners = data["image"], data["corners"]
         camera = (data["camera_matrix"], data["distortion"]) if "camera_matrix" in data else None
@@ -32,6 +34,8 @@ def test_extrapolated_corner_follows_nearby_edges(fixture: str, tag_id: int, lim
 @pytest.mark.parametrize("recovery", [False, True])
 @pytest.mark.parametrize("radial", [0.0, 0.2], ids=["straight", "curved"])
 def test_radially_warped_tag_corners(minimum: int, recovery: bool, radial: float) -> None:
+    # Own artwork, 4x4 area sampling, integer pixel centers. Truth uses the analytic forward
+    # radial map of the square's vertices; it is independent of the detector's curve fit.
     fixture = Path(__file__).parent / "fixtures" / f"radial-tag23-{radial:.1f}.npz"
     with np.load(fixture) as data:
         image, expected, tag_id = data["image"], data["corners"], int(data["tag_id"])
@@ -41,9 +45,10 @@ def test_radially_warped_tag_corners(minimum: int, recovery: bool, radial: float
     finally:
         detector.close()
     assert [observation.tag_id for observation in observations] == [tag_id]
+    # Compare physical vertices independently of the artwork's canonical starting corner.
     assert worst_corner_error(observations[0].corners, expected) < (
         0.02 if radial == 0 else 0.5
-    )  # measured 0.0033 / 0.254 px
+    )  # measured 0.0033 px (0.0) and 0.254 px (0.2)
 
 
 def _warped(side: int, angle: float, k: float) -> tuple[np.ndarray, np.ndarray]:
@@ -80,10 +85,11 @@ def _warped(side: int, angle: float, k: float) -> tuple[np.ndarray, np.ndarray]:
     ],
 )
 def test_bowed_gamma_tag_corners_follow_their_edges(angle: float, k: float, limit: float, fixture: str | None) -> None:
+    # Bowed enough that a whole-side fit misses the corners, and gamma-encoded so the half level is off the edge.
     if fixture is None:
         image, expected = _warped(240, angle, k)
     else:
-        # frozen OpenCV 4.7 render; newer interpolation hides the regression
+        # _warped(240, 20, 0.1) under OpenCV 4.7; later interpolation changes hide the small-refit regression.
         with np.load(Path(__file__).parent / "fixtures" / fixture) as data:
             image, expected = data["image"], data["truth"]
     detector = NapaDetector(min_tag_px=32)
@@ -137,6 +143,7 @@ def _crossing_frame(
 
 @pytest.mark.parametrize("side,overhang,limit", [(80, 1.0, 1.5), (80, 2.0, 2.5), (128, 2.0, 1.5)])
 def test_straight_tags_cut_by_the_frame_do_not_extrapolate_a_curve(side: int, overhang: float, limit: float) -> None:
+    # A side cut by the frame has no samples at its true end; a curve fitted to the rest bends freely past it.
     rng = np.random.default_rng(20261109)
     detector = NapaDetector(max_detections=16)
     worst = 0.0
@@ -153,6 +160,9 @@ def test_straight_tags_cut_by_the_frame_do_not_extrapolate_a_curve(side: int, ov
 
 @pytest.mark.parametrize("noise", [6.0, 10.0])
 def test_small_straight_tags_at_the_frame_take_no_lens_from_noise(noise: float) -> None:
+    # One corner half a pixel inside the frame makes a small tag eligible for the shared radial lens estimate, and its
+    # noisy sides must not pass for a bow. Straight fits keep these corners near 0.3 px;
+    # a spurious lens estimate can move them 1-2 px.
     rng = np.random.default_rng(20261117)
     detector = NapaDetector(max_detections=16)
     worst = 0.0
@@ -168,6 +178,7 @@ def test_small_straight_tags_at_the_frame_take_no_lens_from_noise(noise: float) 
 
 
 def test_straight_tag_nearly_parallel_to_frame_keeps_its_corners() -> None:
+    # Mixing gradient centroids with intensity crossings can invent a lens on this straight tag.
     fixture = Path(__file__).parent / "fixtures" / "straight-frame-cut-shallow.npz"
     with np.load(fixture) as data:
         image, expected, tag_id = data["image"], data["truth"], int(data["tag_id"])
@@ -218,6 +229,7 @@ def _bowed_crossing_frame(
 
 
 def test_a_side_cut_by_the_frame_takes_its_bow_from_the_others() -> None:
+    # A shared radial term carries the bow of the fully seen sides onto the cut one.
     rng = np.random.default_rng(20261109)
     detector = NapaDetector(max_detections=16)
     errors = []
@@ -230,7 +242,7 @@ def test_a_side_cut_by_the_frame_takes_its_bow_from_the_others() -> None:
     finally:
         detector.close()
     assert len(errors) == 16
-    assert max(errors) < 0.15  # measured max 0.064 px
+    assert max(errors) < 0.15  # measured median 0.022 px, max 0.064 px
 
 
 @pytest.mark.parametrize(
@@ -244,6 +256,9 @@ def test_a_side_cut_by_the_frame_takes_its_bow_from_the_others() -> None:
     ids=["complete", "partial", "physical", "barrel"],
 )
 def test_lens_distorted_tag_cut_by_frame_keeps_subpixel_corners(fixture_name: str, limit: float) -> None:
+    # _bowed_crossing_frame supplies analytic corner truth for both signs of radial distortion.
+    # The physical case blurs before cropping; the others retain the original renderer's reflected boundary.
+    # Freeze the pixels so interpolation changes between OpenCV versions cannot hide the regression.
     with np.load(Path(__file__).parent / "fixtures" / fixture_name) as fixture:
         image, expected = fixture["image"], fixture["truth"]
     detector = NapaDetector(max_detections=16)
@@ -254,10 +269,12 @@ def test_lens_distorted_tag_cut_by_frame_keeps_subpixel_corners(fixture_name: st
     assert [observation.tag_id for observation in observations] == [57]
     assert (
         worst_corner_error(observations[0].corners, expected) < limit
-    )  # measured 0.017-0.066 px (pincushion), 0.339 px (barrel)
+    )  # measured 0.017-0.066 px (pincushion) and 0.339 px (barrel)
 
 
 def test_large_uncalibrated_tag_with_bowed_sides() -> None:
+    # Two quadratic shears give a smooth image warp with an exact inverse. The native
+    # binary edges have pixel-wide quantization, and the physical vertices are known.
     side, bend, center = 260, 0.00055, 256.2
     angle = 0.4
     rotation = np.array([[np.cos(angle), np.sin(angle)], [-np.sin(angle), np.cos(angle)]])
@@ -280,10 +297,12 @@ def test_large_uncalibrated_tag_with_bowed_sides() -> None:
     finally:
         detector.close()
     assert [observation.tag_id for observation in observations] == [57]
+    # tag_image uses the official artwork's 180-degree rotation relative to OpenCV.
     assert np.linalg.norm(observations[0].corners - np.roll(expected, 2, axis=0), axis=1).max() < 0.2
 
 
 def test_occluded_straight_rim_keeps_native_corners() -> None:
+    # Preserve the sampling phase of vk/00288 while storing only its tag patch.
     with np.load(Path(__file__).parent / "fixtures" / "vk-00288-tag181.npz") as data:
         patch, (x, y) = data["image"], data["xy"]
         frame = np.full((480, 640), int(data["background"]), np.uint8)

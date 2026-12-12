@@ -22,7 +22,7 @@ SQUARE = np.array([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]])
 
 def test_scoring_separates_false_ids_duplicates_geometry_and_order() -> None:
     truth = [matrix.TagTruth(1, SQUARE), matrix.TagTruth(2, SQUARE + 20)]
-    reflected = np.roll(SQUARE[::-1], 1, axis=0) + 0.3
+    reflected = np.roll(SQUARE[::-1], 1, axis=0) + 0.3  # same square, another corner order, shifted 0.3 px
     score = cc.score_detail(truth, [(1, reflected), (1, SQUARE), (99, SQUARE)])
 
     assert (score["true_positive"], score["false_id"], score["duplicate"], score["false_negative"]) == (1, 1, 1, 1)
@@ -353,10 +353,10 @@ def test_published_tables_report_recall_wrong_ids_speedups_and_range() -> None:
         row("r1", "range", "locus", 1.0, 1, 1, side="16.0"),
     ]
     text = cc.published_tables(rows)
-    assert "| Tags found | 75.0% | 100.0% |" in text
+    assert "| Tags found | 75.0% | 100.0% |" in text  # Locus first (label order), NAPA last
     assert "| Smallest tag found every time (range test) | 12 px | 16 px |" in text
     assert "| Wrong IDs in 2 frames | 1 | 0 |" in text
-    assert "| All frames | 2.8× (1.5×) |" in text
+    assert "| All frames | 2.8× (1.5×) |" in text  # per-frame ratios 4.0 and 1.5: median 2.75, slowest 1.5
     assert "| one-tag | 2 | 1 (1) | 2 |" in text
 
 
