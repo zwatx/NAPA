@@ -258,6 +258,10 @@ def test_native_raster_preserves_three_disconnected_errors() -> None:
     # one disagreement would turn it into an admissible two-bit correction.
     frame = cv2.imread(str(FIXTURES / "compact-three-error-raster.png"), cv2.IMREAD_GRAYSCALE)
     assert NapaDetector(min_tag_px=8, max_hamming=3).detect(frame) == []
+    # The candidate is reached: compared whole, it is tag 455; bit by bit its errors are too far apart to correct.
+    assert [(hit.tag_id, hit.hamming) for hit in NapaDetector(min_tag_px=8, soft_decode=True).detect(frame)] == [
+        (455, None)
+    ]
 
 
 @pytest.mark.parametrize("max_hamming", [2, 3])

@@ -15,6 +15,12 @@ def test_guide_returns_bowed_tag_in_frame_coordinates(threads: int) -> None:
     frame = np.full((1081, 1921), crop[0, 0], np.uint8)
     x, y = 984, 332
     frame[y : y + crop.shape[0], x : x + crop.shape[1]] = crop
+    # A 14 px tag with its one sampled row blanked, as in the blind-spot test below: only an uncropped search reads it.
+    frame[160:174, 128:142] = cv2.resize(
+        tag_image(0, quiet_zone_cells=0, cell_px=12), (14, 14), interpolation=cv2.INTER_AREA
+    )
+    frame[160, 128:142] = crop[0, 0]
+    assert sorted(o.tag_id for o in NapaDetector(threads=threads).detect(frame)) == [0, 23]
     detector = NapaDetector(fast_lens_guide=True, threads=threads)
     assert detector.detect(np.full_like(frame, 128)) == []
     (tag,) = detector.detect(frame)
