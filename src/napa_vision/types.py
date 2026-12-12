@@ -83,7 +83,12 @@ def fingerprint(*values: np.ndarray | None) -> tuple[bytes, ...] | None:
 
 
 class _DeferredCovariances:
-    """Lazy ``covariance_0``/``covariance_1`` with atomic tuple replacement for safe concurrent reads."""
+    """``covariance_0``/``covariance_1``, computed from the solver's deferred work the first time either is read.
+
+    Resolved state is one immutable tuple, replaced whole: concurrent first reads may both compute, but neither sees a
+    partial result, and copies never share later assignments. An assigned covariance, or a pose that no longer matches
+    what was solved, makes the pose methods build a plain pose from the current values.
+    """
 
     __slots__ = ()
 

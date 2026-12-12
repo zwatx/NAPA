@@ -38,12 +38,12 @@ Start with the default. It fits most cameras.
 detector = NapaDetector()  # min_tag_px=22, no recovery passes
 ```
 
-On a Raspberry Pi 5, one core, that takes 1.44 ms per 1280x960 frame at the median, 2.25 ms at p99.
+On a Raspberry Pi 5, one core, that takes 1.05 ms per 1280x960 robot-camera frame at the median, 1.68 ms at p99.
 
 | You want | Use |
 | --- | --- |
 | Most cameras | `NapaDetector()` |
-| More small and distant tags for about a fifth more time | `NapaDetector(fine_search=True)` |
+| More small and distant tags for a quarter to a third more time | `NapaDetector(fine_search=True)` |
 | The speed of NAPA 0.5.1 | `NapaDetector(min_tag_px=32, recover_shadows=False)` |
 | Tags in shade or against a bright window | `NapaDetector(recover_shadows=True, shadow_min_tag_px=64)` |
 | Calibration boards, tags touching other tags | `NapaDetector(min_tag_px=16, split_touching=True, max_detections=256)` |
@@ -53,8 +53,8 @@ Two things the default gives up. It misses 1-3.5% of the 22-37 px tags `min_tag_
 them differently), though it still finds more tags overall on every set measured. And it misses more tags whose border
 merges into a dim background. That is what the shadow pass in the table is for.
 
-The 0.5.1 settings above keep 0.5.1's speed (1.08x its time on a Pi 5, 1.5x on small crowded frames) with the newer
-corner fitting, and found at least as many tags as 0.5.1 everywhere.
+The 0.5.1 settings above run faster than 0.5.1 (0.85x its mean time on those Pi 5 frames) with the newer corner
+fitting, and found at least as many tags as 0.5.1 everywhere.
 
 ### High-accuracy preset
 
@@ -68,8 +68,8 @@ detector = NapaDetector(
 )
 ```
 
-Finds tags down to about 16 px, touching tags, and tags merged into dim backgrounds. Costs 3-5x the default (6.6 ms
-per Pi 5 frame above), more on dense boards. Found up to 17 points more tags than `min_tag_px=16` alone on boards and
+Finds tags down to about 16 px, touching tags, and tags merged into dim backgrounds. Costs about 5.5x the default
+(5.9 ms per Pi 5 frame above), more on dense boards. Found up to 17 points more tags than `min_tag_px=16` alone on boards and
 real footage. Dropping `shadow_min_tag_px` finds ~2 points more for 1.2-1.8x more time.
 
 Cheaper near-equivalents: drop `split_touching` and use `shadow_min_tag_px=22` (10% faster, equal except on boards),
@@ -94,11 +94,11 @@ for poses.
 | `soft_decode` | `False` | Read tiny or patched-over tags as whole pictures. tag36h11, experimental. |
 | `align_corners` | `False` | Re-fit blurred tags' corners onto their picture. tag36h11, experimental. |
 | `recover_small_tags` | `False` | Retry undersized fits and append guarded tag36h11 detections. Experimental. |
-| `camera_gamma` | `None` | Fit corners in linear light for gamma-encoded cameras. tag36h11 only. |
+| `camera_gamma` | `None` | Fit corners in linear light for gamma-encoded cameras. tag36h11, experimental. |
 | `tag_shape` | `None` | `"tall"`/`"wide"`: halve sampled rows/columns for turned tags. Needs `min_tag_px` ≤ 31. |
-| `fast_lens_guide` | `False` | Crop large, sparse frames to a contrast-guided search rectangle. Can miss tags. See [Fast lens guide](#fast-lens-guide). |
+| `fast_lens_guide` | `False` | Crop large, sparse frames to a contrast-guided search rectangle. Can miss tags. Experimental. See [Fast lens guide](#fast-lens-guide). |
 | `regrow_small_tags` | `False` | Regrow small fragmented candidates at full resolution and try them again. Bounded to 32 attempts per pass. |
-| `fine_search` | `False` | Look again at full resolution where the grid saw a blob it could not read. Needs `min_tag_px` 22 to 31. See [Fine search](#fine-search). |
+| `fine_search` | `False` | Look again at full resolution where the grid saw a blob it could not read. Needs `min_tag_px` 22 to 31; not for tag16h5 or tagCircle21h7. See [Fine search](#fine-search). |
 | `work_budget` | `None` | Stop each search level after this many failed fits and decodes, most tag-like candidates first: 128 bounds a cluttered frame's time. Can miss a tag that clutter outranks. See [Work budget](#work-budget). |
 | `camera` | `None` | The lens, from the camera's calibration: corners follow distortion. See [Lens distortion](#lens-distortion). |
 | `threads` | 1 | Threads per `detect` call, for lower latency. Same results. See [Threads](#threads). |
@@ -128,8 +128,8 @@ detector = NapaDetector(min_tag_px=16, split_touching=True, max_detections=256)
 Split tags come after ordinary ones. tag16h5 and tagCircle21h7 never split (their codes match random pieces too
 often). With `True`, cost is +15-30% on frames with no touching tags and 2.5-3x on boards at `min_tag_px=16`.
 Auto keeps the ordinary results when no splitting cue is found, and both `"auto"` and `True` also run board-lattice
-recovery (predicting and reading missing tags up to 256 px whenever at least three decoded tags form a regular pitch);
-`False` disables both splitting and board-lattice recovery. With `True` and a `min_tag_px` of 22 or more, split pieces
+recovery (predicting and reading missing tags up to 256 px whenever at least three decoded tags form a regular pitch).
+`False` turns splitting off, and board-lattice recovery off from `min_tag_px=16` up; below 16 it always runs. With `True` and a `min_tag_px` of 22 or more, split pieces
 are tried down to the size of the smallest ordinary candidate, so merged board tags below the default's band (11-13 px)
 are read too (adding 857 labelled tags on ICRA forward boards in isolation, before board-lattice recovery).
 
@@ -165,15 +165,8 @@ detection got faster.
 ## Threads
 
 `NapaDetector(threads=4)` lets one `detect` call use four threads, the caller's included, for lower latency on each
-frame. The detections are identical at every thread count. Each level is labelled in horizontal bands, taller ones first
-so the threads finish together, that are joined exactly. On the finest search level, one thread reads the frame a strip at
-a time while the others measure the noise floors and then label the bands, each band starting once the strips around it
-are read. On a Raspberry Pi 5, one thread reads a frame from memory about as fast as several, so the labelling runs
-alongside the reading rather than after it. Each candidate's extremes, decode and refinement also run ahead on every
-thread, and the candidates are then taken in their usual order, so a frame with several tags refines them in parallel.
-A level followed by another also works out ahead the blobs it sets aside to try last. Meanwhile the next
-level is sampled and labelled, and when that is the coarsest level, its candidates are found and fitted too; once this
-level's tags are known, the candidates they cover are dropped and the rest are decoded across the threads.
+frame. The detections are identical at every thread count. [How NAPA works](how-it-works.md#threads) describes how the
+work is shared.
 
 On a Raspberry Pi 5 across 500 mixed-resolution FRC frames (mostly 1920x1080, with 640x360 to 1280x720 clips), four
 threads took the default (`min_tag_px=22`) from 1.43 to 0.71 ms per frame (mean) and `min_tag_px=8` from 2.86 to

@@ -251,6 +251,7 @@ class StereoPoseSolver:
         for view in views:
             if not view.observations:
                 continue
+            # Keep both alternatives from the best single tag, even if a mono acceptance gate would reject it.
             pairs = [
                 (
                     observation,
@@ -327,7 +328,7 @@ class StereoPoseSolver:
     def _poses(fits: Sequence[_Fit]) -> tuple[tuple[PoseWithCovariance, ...], tuple[float, ...]]:
         distinct: list[_Fit] = []
         for fit in fits:
-            # Deduplicate converged seeds so repeated minima don't double-weight a mode.
+            # Repeated seeds near the same minimum must not give that mode extra probability mass.
             if any(
                 np.linalg.norm(other.jacobian @ pose_difference(other.rig_from_field, fit.rig_from_field)) < 1e-3
                 for other in distinct
@@ -342,6 +343,7 @@ class StereoPoseSolver:
         weights = likelihood_weights(np.array([fit.cost for fit in distinct]), 1.0)
         retained = [index for index, ok in enumerate(valid) if ok and weights[index] >= 0.01 * weights[0]]
         components = [(distinct[index].rig_from_field, covariances[index], weights[index]) for index in retained]
+        # Each candidate carries the others' spread; inversion moves every mixture component exactly.
         poses = tuple(
             mixture_pose(components[index:] + components[:index]).inverse() for index in range(len(components))
         )
@@ -428,6 +430,7 @@ class StereoPoseSolver:
                 continue
             camera_to_rig = invert_transform(view.rig_to_camera)
             poses = [mono.field_to_camera().transform_by(camera_to_rig)]
+            # As in the joint solve, a single tag's mirror is a candidate only while it fits within the limit.
             if (
                 mono.field_to_camera_1 is not None
                 and mono.covariance_1 is not None
@@ -438,6 +441,7 @@ class StereoPoseSolver:
             diagnostics.fallback_reason = diagnostics.rejection_reason
             diagnostics.rejection_reason = None
             diagnostics.accepted_groups = [(view.camera_id, tag_id) for tag_id in mono.tag_ids]
+            # The groups the joint fit dropped may be the ones this camera's own pose is built from.
             for group in diagnostics.accepted_groups:
                 diagnostics.rejected_group_reasons.pop(group, None)
             diagnostics.rejected_group_reasons.update(

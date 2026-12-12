@@ -223,7 +223,7 @@ def napa_config(detector) -> dict[str, object]:
     """Effective settings and loaded core of an already constructed public NAPA detector."""
 
     from napa_vision import __version__
-    from napa_vision.napa_detector import _FamilyLayout
+    from napa_vision.napa_detector import _FamilyLayout, _search_stride
 
     library, params = detector._library, detector._params
     core = napa_library_path(library)
@@ -250,7 +250,7 @@ def napa_config(detector) -> dict[str, object]:
         "tag_shape": detector.tag_shape,
         "camera": None,
         "max_detections": len(detector._results),
-        "base_sampling_stride_px": max(1, params.min_tag_px * 3 // (4 * layout.width)),
+        "base_sampling_stride_px": _search_stride(params.min_tag_px, layout.width),
         "noisy_frame_box_averaging": (
             "noisy frames: original stride 1; centred 3x3 at stride 2 following stride 1; stride-sized blocks otherwise"
         ),

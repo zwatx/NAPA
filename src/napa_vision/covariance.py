@@ -23,18 +23,30 @@ from . import _import_cv2
 from .geometry import WPILIB_TO_OPENCV_ROTATION, invert_transform
 
 DEFAULT_CORNER_NOISE_PX = 1.0
-# Diagonal variance inflation capping correlations at 1/1.1 to keep curved-surface NEES calibrated.
+# Fraction of each variance added back to the diagonal, capping every correlation at 1 / 1.1. Linearization can make
+# a combination of axes look almost exactly known (a far or wide wall of tags, a lone tag at range) while the true
+# error surface is curved; in Monte Carlo tests that left mean NEES at 50-90 for 6 dimensions with every per-axis
+# variance right. Over 144 random wall geometries, this cap kept at most 9% of errors outside the 95% ellipse (0.02
+# left up to 21%), at the cost of 5% on each axis's standard deviation.
 CORRELATION_SLACK = 0.1
-# Tempering T in exp(-SSR / (2*T*sigma^2)) for non-quadratic single-tag mirror ambiguity.
+# A single tag's two solutions are weighted by their corner likelihood tempered by this factor,
+# exp(-SSR / (2 T sigma^2)): the error surface between them isn't quadratic, and untempered weights left ambiguous
+# poses overconfident in Monte Carlo tests.
 LIKELIHOOD_TEMPERING = 2.0
+# Steps along a multi-tag pose's mirror path are re-solved against the true points, so their likelihoods need less.
 MIRROR_PATH_TEMPERING = 1.0
+# Steps along the rotation from a planar target's solved pose (0) to its mirror solution (1), for multi-tag poses.
 MIRROR_PATH_STEPS = (-0.25, 0.0, 0.25, 0.5, 0.75, 1.0, 1.25)
+# The path is skipped when the mirror is both this many standard deviations away along its rotation and fits this
+# many sigma^2 worse. Over 4,080 frames of 144 random walls, that skipped 61% of paths, and none of the skipped ones
+# would have changed any standard deviation.
 MIRROR_SKIP_SIGMAS = 30.0
 MIRROR_SKIP_SSR = 100.0
 
-Component = tuple[np.ndarray, np.ndarray, float]
+Component = tuple[np.ndarray, np.ndarray, float]  # (4x4 transform, its own 6x6 covariance, weight)
 
 
+# The generators of rotation: [v]x = sum_k v_k E_k, flattened so stacks of vectors map with one matrix product.
 _GENERATORS = np.array(
     [
         [0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0],
@@ -112,11 +124,13 @@ def _rotation_vectors(rotations: np.ndarray) -> np.ndarray:
     rotations = np.asarray(rotations, dtype=np.float64)
     shape = rotations.shape[:-2]
     rotations = rotations.reshape(-1, 3, 3)
+    # The axis scaled by the sine is the antisymmetric part's vector: half of each generator's inner product with R.
     sine_axis = 0.5 * rotations.reshape(-1, 9) @ _GENERATORS.T
     sine = np.sqrt(np.einsum("mi,mi->m", sine_axis, sine_axis))
     cosine = (np.trace(rotations, axis1=1, axis2=2) - 1.0) / 2.0
     positive = sine > 0.0
     vectors = sine_axis * np.where(positive, np.arctan2(sine, cosine) / np.where(positive, sine, 1.0), 1.0)[:, None]
+    # Near a half turn the antisymmetric part vanishes; OpenCV handles this case well.
     for index in np.flatnonzero((cosine < 0.0) & (sine < 1e-6)):
         vectors[index] = _import_cv2().Rodrigues(rotations[index])[0].reshape(3)
     return vectors.reshape(*shape, 3)
@@ -129,6 +143,7 @@ def _rotation_matrices(vectors: np.ndarray) -> np.ndarray:
     angles = np.linalg.norm(vectors, axis=1)
     small = angles < 1e-4
     safe = np.where(small, 1.0, angles)
+    # sin(a)/a and (1 - cos(a))/a^2, by their series where the closed forms lose precision.
     first = np.where(small, 1.0 - angles**2 / 6.0, np.sin(safe) / safe)[:, None, None]
     second = np.where(small, 0.5 - angles**2 / 24.0, (1.0 - np.cos(safe)) / (safe * safe))[:, None, None]
     skew = _skew(vectors)
@@ -173,6 +188,7 @@ class Pose2dWithCovariance:
         object.__setattr__(self, "covariance", covariance)
 
     def __reduce__(self) -> tuple:
+        # Rebuild through the constructor, so copies and unpickled poses keep a read-only covariance.
         return Pose2dWithCovariance, (self.x, self.y, self.yaw, np.array(self.covariance))
 
     def std_devs(self) -> np.ndarray:
@@ -211,7 +227,7 @@ def _planar(transforms: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         raise ValueError("yaw is undefined: the pose's +X axis is vertical")
     jacobians = np.zeros((len(transforms), 3, 6), dtype=np.float64)
     jacobians[:, 0, 0] = jacobians[:, 1, 1] = 1.0
-    # Left-perturbation r turns heading c by r x c; differentiate atan2(c_y, c_x).
+    # A small rotation r turns the heading c by r x c; differentiate atan2(c_y, c_x).
     jacobians[:, 2, 3:] = (
         np.stack((-heading[:, 0] * heading[:, 2], -heading[:, 1] * heading[:, 2], planar), axis=1) / planar[:, None]
     )
@@ -241,7 +257,8 @@ class PoseWithCovariance:
 
     transform: np.ndarray
     covariance: np.ndarray
-    # init=False makes dataclasses.replace() drop stale mixture components.
+    # Set only by mixture_pose and its batched form; dataclasses.replace() drops it, so a replaced covariance is never
+    # overridden.
     _components: _Components | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -255,6 +272,7 @@ class PoseWithCovariance:
         object.__setattr__(self, "covariance", covariance)
 
     def __reduce__(self) -> tuple:
+        # Rebuild through the constructor, so copies and unpickled poses keep read-only arrays.
         components = None if self._components is None else tuple(np.array(part) for part in self._components)
         return _restored_pose, (np.array(self.transform), np.array(self.covariance), components)
 
@@ -380,6 +398,7 @@ def _mixtures(transforms: np.ndarray, covariances: np.ndarray, weights: np.ndarr
     transforms, covariances, weights = _frozen(transforms), _frozen(covariances), _frozen(weights)
     poses = []
     for index, summary in enumerate(summaries):
+        # The arrays are already checked, read-only copies, so skip the constructor's validation.
         pose = object.__new__(PoseWithCovariance)
         object.__setattr__(pose, "transform", transforms[index, 0])
         object.__setattr__(pose, "covariance", summary)
@@ -432,11 +451,12 @@ def _projection_terms(
         camera_points.reshape(-1, 1, 3), np.zeros(3), np.zeros(3), camera_matrix, distortion_coefficients
     )
     stacked = np.empty((count, rotated.shape[1], 2, 6))
+    # With a zero pose, d(pixel)/d(tvec) is d(pixel)/d(point).
     pixel_from_point = stacked[..., :3]
     pixel_from_point[...] = jacobian[:, 3:6].reshape(count, -1, 2, 3)
     if opencv_from_camera is not None:
         pixel_from_point[...] = pixel_from_point @ np.asarray(opencv_from_camera, dtype=np.float64)
-    # Small rotation r moves p by r x p, so pixel row a gains a . (r x p) = (p x a) . r.
+    # A small rotation r moves a point p by r x p, so each pixel row a gains a . (r x p) = (p x a) . r.
     x, y, z = (rotated[..., None, axis] for axis in range(3))
     a, b, c = (pixel_from_point[..., axis] for axis in range(3))
     stacked[..., 3], stacked[..., 4], stacked[..., 5] = y * c - z * b, z * a - x * c, x * b - y * a
@@ -501,7 +521,10 @@ def _reprojection_fit(
     corner_noise_px: float,
     opencv_from_camera: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Stacked ``reprojection_covariances``, validity mask, and per-pose squared pixel residuals."""
+    """``reprojection_covariances``, stacked with whether each is defined, and each pose's squared corner residuals.
+
+    ``image_points`` is ``(K, 2)``, shared by every pose, or ``(M, K, 2)``; the residuals are summed in px^2.
+    """
 
     projected, jacobians = _reprojection_terms(
         camera_from_points, points, camera_matrix, distortion_coefficients, opencv_from_camera
@@ -514,7 +537,13 @@ def _reprojection_fit(
 def _pair_mixtures(
     transforms: np.ndarray, covariances: np.ndarray, squared_residuals: np.ndarray, corner_noise_px: float
 ) -> list[tuple[PoseWithCovariance, PoseWithCovariance]]:
-    """Each of a planar target's two solutions as a mixture pose covering the other, for stacked pairs."""
+    """Each of a planar target's two solutions as a pose whose covariance also covers the other, for stacked pairs.
+
+    Takes ``(P, 2, 4, 4)`` transforms, ``(P, 2, 6, 6)`` covariances and ``(P, 2)`` squared residuals, and returns each
+    pair's two poses. Solutions are weighted by ``likelihood_weights``. A clearly worse alternative adds nothing; an
+    equally good one adds the full spread, which also covers the linearization's failure when the target is seen
+    nearly head-on.
+    """
 
     weights = likelihood_weights(squared_residuals, corner_noise_px)
     both = _mixtures(
@@ -565,6 +594,7 @@ def mirror_path_pose(
         and mirror_ssr - start_ssr > MIRROR_SKIP_SSR * corner_noise_px * corner_noise_px
     ):
         return mixture_pose([(start, linear, 1.0)])
+    # Free directions: all of translation, and rotation about the two axes perpendicular to the path's.
     axis = direction[3:] / angle
     _, _, frame = np.linalg.svd(axis.reshape(1, 3))
     free = np.zeros((6, 5))
@@ -575,6 +605,7 @@ def mirror_path_pose(
         """Squared error, residuals, and Jacobians of each pose; infinite error for poses that can't be projected."""
 
         rotated, camera_points = _camera_points(poses, points, opencv_from_camera)
+        # Projecting points behind the camera gives meaningless pixels.
         valid = np.all(camera_points[..., 2] > 1e-3, axis=1) & np.all(np.isfinite(camera_points), axis=(1, 2))
         if valid.all():
             projected, jacobians = _projection_terms(rotated, camera_points, *intrinsics, opencv_from_camera)
@@ -597,19 +628,22 @@ def mirror_path_pose(
         out[:, :3, 3] += deltas[:, :3]
         return out
 
-    steps = np.array(sorted(MIRROR_PATH_STEPS, key=lambda step: step != 0.0))
+    # Start each step on the straight path between the two solutions, then run damped Gauss-Newton on the free
+    # directions for every step at once.
+    steps = np.array(sorted(MIRROR_PATH_STEPS, key=lambda step: step != 0.0))  # the solved pose first
     poses = np.repeat(start[None], len(steps), axis=0)
     poses[:, :3, :3] = _rotation_matrices(steps[:, None] * direction[3:]) @ start[:3, :3]
     poses[:, :3, 3] = start[:3, 3] + steps[:, None] * direction[:3]
     errors, residuals, jacobians = squared_errors(poses)
     if not np.isfinite(errors[0]):
         return mixture_pose([(start, linear, 1.0)])
-    active = (steps != 0.0) & np.isfinite(errors)
+    active = (steps != 0.0) & np.isfinite(errors)  # steps that still improve; the solved pose stays fixed
     for _ in range(iterations):
         if not active.any():
             break
         reduced = jacobians[active] @ free
         normal = np.swapaxes(reduced, 1, 2) @ reduced
+        # Levenberg-style damping scaled to each step's own information keeps a near-singular step well posed.
         damping = 1e-9 * np.trace(normal, axis1=1, axis2=2)[:, None, None] / 5.0 + 1e-12
         rhs = np.swapaxes(reduced, 1, 2) @ residuals[active][..., None]
         updates = np.zeros((len(steps), 5))
@@ -625,7 +659,7 @@ def mirror_path_pose(
             pending[indices] = False
             if not pending.any():
                 break
-        active &= ~pending
+        active &= ~pending  # a step no damped update improves has converged
     usable = np.isfinite(errors)
     covariances, valid = _covariances_from_jacobians(jacobians[usable], corner_noise_px)
     if not valid[0]:
@@ -649,6 +683,7 @@ def center_angle_covariances(
     _, jacobian = cv2.projectPoints(
         points.reshape(-1, 1, 3), np.zeros(3), np.zeros(3), camera_matrix, distortion_coefficients
     )
+    # At depth 1, d(pixel)/d(point x, y) is d(pixel)/d(normalized x, y); angle = atan(normalized) per axis.
     angle_from_pixel = np.linalg.inv(jacobian[:, 3:5].reshape(-1, 2, 2)) / (1.0 + normalized**2)[:, :, None]
     per_corner = angle_from_pixel @ angle_from_pixel.transpose(0, 2, 1)
     return corner_noise_px * corner_noise_px * per_corner.reshape(len(angles), 4, 2, 2).sum(axis=1) / 16.0

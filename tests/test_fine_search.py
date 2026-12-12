@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from napa_vision import NapaDetector, families
+from napa_vision.napa_detector import _min_tag_px_band
 from napa_vision.tags import family_layout, tag_image
 from tests._helpers import scene as _scene
 from tests.test_small_tag_regrowth import _blurred_small_tag
@@ -53,7 +54,7 @@ def _small_tag(family: str, side: int, angle: float) -> np.ndarray:
 
 def _base_two(family: str) -> int:
     """The smallest min_tag_px that samples every other pixel for this family."""
-    return (8 * family_layout(family).width + 2) // 3
+    return _min_tag_px_band(2, family_layout(family).width)[0]
 
 
 @pytest.mark.parametrize(

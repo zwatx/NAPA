@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from . import _import_cv2
+from .geometry import _canonical_pinhole
 from .provenance import ArtifactProvenance, ProvenanceError, ProvenanceKind
 
 
@@ -74,7 +75,7 @@ class CameraCalibration:
             raise CalibrationError("camera_matrix must be a finite 3x3 matrix")
         if matrix[0, 0] <= 0.0 or matrix[1, 1] <= 0.0 or abs(float(np.linalg.det(matrix))) < 1e-12:
             raise CalibrationError("camera_matrix must have positive focal lengths and be invertible")
-        if not np.allclose(matrix[2], [0.0, 0.0, 1.0], rtol=0.0, atol=1e-12) or abs(float(matrix[1, 0])) > 1e-12:
+        if not _canonical_pinhole(matrix):
             raise CalibrationError("camera_matrix must use the canonical pinhole form")
         if len(distortion) not in {4, 5, 8, 12, 14} or not np.all(np.isfinite(distortion)):
             raise CalibrationError("distortion_coefficients must contain 4, 5, 8, 12, or 14 finite values")

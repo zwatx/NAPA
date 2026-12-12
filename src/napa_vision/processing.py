@@ -34,7 +34,12 @@ def _unsheared(corners: np.ndarray, velocity: np.ndarray, axis: int, lines: int,
 
 
 class _ShutterCorrector:
-    """Shift each tag's corners to the frame's middle-line timestamp using inter-frame velocity."""
+    """Moves each tag's corners to where they were when the image's middle line was read.
+
+    Each corner's own motion between frames gives its velocity in the image, whatever the camera is doing. Away from
+    the image's centre a turn moves a tag's corners at different speeds, so one speed per tag would leave error.
+    Every tag is taken to one line, not its own, so that all the tags of a frame describe a single instant.
+    """
 
     def __init__(self, shutter: RollingShutter, per_corner: bool = True) -> None:
         self._shutter = shutter
@@ -64,10 +69,14 @@ class _ShutterCorrector:
         return velocity
 
     def velocities(self, observations: list[FiducialImageObservation], timestamp: float) -> list[np.ndarray | None]:
-        """Return per-tag velocities in px/s (or ``None`` without usable history) and record this frame."""
+        """Each tag's speed in pixels per second, or ``None`` without usable history, and remember this frame.
+
+        With ``per_corner`` (the default), each corner's own speed (4 x 2); otherwise the tag's mean, which fitting
+        several tags to one pose tolerates.
+        """
 
         if self._last_timestamp is not None and timestamp <= self._last_timestamp:
-            self._sightings.clear()
+            self._sightings.clear()  # the clock went backwards or repeated: nothing earlier can be trusted
         self._last_timestamp = timestamp
         keys = [(observation.family, observation.tag_id) for observation in observations]
         counts = Counter(keys)
@@ -136,19 +145,19 @@ class RollingShutterEstimate:
 
 _SHUTTER_LIMIT_S = 0.05
 _SHUTTER_GRID = np.linspace(-_SHUTTER_LIMIT_S, _SHUTTER_LIMIT_S, 41)
-_SHUTTER_MIN_RATE = 0.3
-_SHUTTER_REFERENCE_READOUT_S = 0.015
-_SHUTTER_MIN_SHEAR_PX = 0.3
-_SHUTTER_MIN_TAG_PX = 60.0
-_SHUTTER_GLOBAL_S = 0.0025
+_SHUTTER_MIN_RATE = 0.3  # radians per second across the read axis, below which a tag's shear says little
+_SHUTTER_REFERENCE_READOUT_S = 0.015  # the readout the shear floor is measured at
+_SHUTTER_MIN_SHEAR_PX = 0.3  # shear across a tag at a 15 ms readout: less is lost in the fit's residual on real footage
+_SHUTTER_MIN_TAG_PX = 60.0  # mean side: smaller tags read 10 to 20% off with a narrow range in simulation
+_SHUTTER_GLOBAL_S = 0.0025  # a shorter readout can't be told from a global shutter, and hardly matters
 _SHUTTER_MAX_USED = 400
-_SHUTTER_BLOCK_S = 0.5
-_SHUTTER_RESIDUAL_CAP = 2.0
+_SHUTTER_BLOCK_S = 0.5  # resampled together: frames this close share one motion, so they aren't independent
+_SHUTTER_RESIDUAL_CAP = 2.0  # pixels: one bad corner mustn't choose the answer
 _SHUTTER_DIRECTIONS_BY_AXIS = {1: ("top_to_bottom", "bottom_to_top"), 0: ("left_to_right", "right_to_left")}
 _LAYOUT_MIN_TAGS = 3
-_LAYOUT_MIN_SPREAD = 0.25
-_LAYOUT_RANGE_SHARE = 0.3
-_LAYOUT_CHANGE_CAP = 5.0
+_LAYOUT_MIN_SPREAD = 0.25  # of the image, both ways: tags close together are read at nearly the same moment
+_LAYOUT_RANGE_SHARE = 0.3  # of the answer: a wider range than this usually means a survey error, not scatter
+_LAYOUT_CHANGE_CAP = 5.0  # pixels of misfit change over the search: one bad frame mustn't choose the answer
 
 
 def _curve_minimum(curve: np.ndarray) -> tuple[float, float]:
@@ -218,6 +227,7 @@ def estimate_rolling_shutter(
             speeds = np.array([v for _, v in seen])
             world = np.concatenate([layout[o.tag_id] for o, _ in seen])
             stacked = np.concatenate(tags)
+            # Tags along one line only, either way, let the pose take up most of the shear by rolling.
             spread = np.ptp(stacked, axis=0) / np.array([width, height])
             if spread.min() < _LAYOUT_MIN_SPREAD:
                 continue
@@ -234,6 +244,7 @@ def estimate_rolling_shutter(
             if np.linalg.norm(corners - np.roll(corners, 1, axis=0), axis=1).mean() < _SHUTTER_MIN_TAG_PX:
                 continue
             speed = velocity.mean(axis=0)
+            # Motion along a read axis only stretches the tag, which a tilt can imitate; motion across it shears.
             for axis, across in ((1, 0), (0, 1)):
                 lines = height if axis == 1 else width
                 shear = abs(speed[across]) * float(np.ptp(corners[:, axis])) / lines * _SHUTTER_REFERENCE_READOUT_S
@@ -248,7 +259,10 @@ def estimate_rolling_shutter(
         return min(float(np.min(errors)), _SHUTTER_RESIDUAL_CAP) ** 2 if ok else _SHUTTER_RESIDUAL_CAP**2
 
     def layout_curve(tags: list[np.ndarray], speeds: np.ndarray, world: np.ndarray, axis: int, lines: int) -> list:
-        """Per-readout multi-tag RMS misfit relative to each frame's minimum."""
+        """One camera pose for all of a frame's tags at each readout: its RMS misfit, above the frame's least.
+
+        A layout's own error leaves every frame some misfit; only the change with the readout is about the shutter.
+        """
 
         worst = [0.0] * len(_SHUTTER_GRID)
         image = np.concatenate(tags)
@@ -311,12 +325,15 @@ def estimate_rolling_shutter(
     low, high = (float(v) for v in np.percentile([abs(v) for v in same], [10, 90])) if same else (None, None)
     readout = float(abs(signed))
     count = len(curves[axis])
-    if readout >= _SHUTTER_LIMIT_S - 1e-9:
+    if readout >= _SHUTTER_LIMIT_S - 1e-9:  # the search ran off its end: there's no minimum to report
         return RollingShutterEstimate(None, None, low, high, count, checked)
     if readout < _SHUTTER_GLOBAL_S:
+        # Only when the resamples agree: a wide range around zero is a recording that can't tell.
         if low is None or high > 2 * _SHUTTER_GLOBAL_S:
             return RollingShutterEstimate(None, None, low, high, count, checked)
         return RollingShutterEstimate(None, 0.0, low, high, count, checked)
+    # Disagreement between resamples, or a range wider than the answer's tolerance, means the recording can't say.
+    # A layout's own errors differ between the frames that see different tags, so there the range must be narrower.
     tolerance = _LAYOUT_RANGE_SHARE if layout is not None else 0.5
     if len(same) < 0.9 * len(draws) or low is None or high - low > tolerance * readout:
         return RollingShutterEstimate(None, None, low, high, count, checked)
@@ -464,7 +481,7 @@ class VisionProcessor:
                 index not in uncorrected and observation.tag_id in self.tag_layout
                 for index, observation in enumerate(solving)
             ):
-                # Don't mix corrected (middle-line) and uncorrected timestamps in one pose solve.
+                # An uncorrected tag describes a different instant from the corrected ones, so it would bend their pose.
                 kept = [index for index in range(len(solving)) if index not in uncorrected]
                 joining = [solving[index] for index in kept]
                 joined_singles = [singles[index] for index in kept if singles[index] is not None]

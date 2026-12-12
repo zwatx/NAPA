@@ -15,7 +15,7 @@ import numpy as np
 from .napa_detector import NapaDetector
 from .napa_detector import families as napa_families
 
-# Napa uses OpenCV corner order (upstream p[1], p[0], p[3], p[2]); reindex to upstream.
+# Napa's corner order is upstream's p[1], p[0], p[3], p[2]; this indexes Napa's corners in upstream order.
 _UPSTREAM_ORDER = [1, 0, 3, 2]
 _HALF_PIXEL = np.array([[1.0, 0.0, 0.5], [0.0, 1.0, 0.5], [0.0, 0.0, 1.0]])
 
@@ -151,6 +151,8 @@ def _estimate_pose(
     cv2 = _import_cv2()
     fx, fy, cx, cy = (float(value) for value in camera_params)
     half = 0.5 * float(tag_size)
+    # Upstream's tag frame: +x right and +y down on the official artwork, +z into the tag. p[0] is the
+    # artwork's bottom-left corner, and p[0..3] run counter-clockwise as seen in the image.
     points = np.array([[-half, half, 0.0], [half, half, 0.0], [half, -half, 0.0], [-half, -half, 0.0]])
     camera_matrix = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]])
     count, rvecs, tvecs, _ = cv2.solvePnPGeneric(
@@ -176,7 +178,7 @@ def _orthogonal_iteration(
     sum ||(I - F_i)(R p_i + t)||^2, where F_i projects onto pixel i's line of sight."""
 
     identity = np.eye(3)
-    residual_maps = identity - projectors
+    residual_maps = identity - projectors  # (4, 3, 3)
     solve_t = np.linalg.inv(identity - projectors.mean(axis=0))
     centred = points - points.mean(axis=0)
     error = np.inf

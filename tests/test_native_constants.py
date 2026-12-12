@@ -34,13 +34,21 @@ def c_constants() -> dict[str, int]:
         ("_BORDER_CELLS", "NAPA_BORDER_CELLS"),
         ("_OPTION_SOFT_DECODE", "NAPA_OPTION_SOFT_DECODE"),
         ("_OPTION_ALIGN_CORNERS", "NAPA_OPTION_ALIGN_CORNERS"),
+        ("_OPTION_RECOVER_SMALL_TAGS", "NAPA_OPTION_RECOVER_SMALL_TAGS"),
+        ("_MIN_WORK_BUDGET", "NAPA_MIN_WORK_BUDGET"),
+        ("_MAX_WORK_BUDGET", "NAPA_MAX_WORK_BUDGET"),
+        ("_GRAY_BGR_WEIGHTS", ("NAPA_GRAY_B", "NAPA_GRAY_G", "NAPA_GRAY_R")),
         ("_TAG_SHAPES", {"tall": "NAPA_TAG_SHAPE_TALL", "wide": "NAPA_TAG_SHAPE_WIDE"}),
         ("_LENS_MODELS", {"brown_conrady": "NAPA_LENS_BROWN_CONRADY", "fisheye": "NAPA_LENS_FISHEYE"}),
     ],
 )
-def test_python_copy_equals_the_c_definition(c_constants: dict[str, int], copy: str, macros: str | dict) -> None:
+def test_python_copy_equals_the_c_definition(
+    c_constants: dict[str, int], copy: str, macros: str | tuple | dict
+) -> None:
     if isinstance(macros, dict):
         expected = {name: c_constants[macro] for name, macro in macros.items()}
+    elif isinstance(macros, tuple):
+        expected = tuple(c_constants[macro] for macro in macros)
     else:
         expected = c_constants[macros]
     assert getattr(napa_detector, copy) == expected
