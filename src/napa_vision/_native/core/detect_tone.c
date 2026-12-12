@@ -328,13 +328,19 @@ static int tone_measure_tag(napa_detector *det, const image_view *view, const na
     return 1;
 }
 
+static int tone_anisotropic_gamma(const tone_measure *m, double most, double least) {
+    return m->curvature <= NAPA_TONE_ANISO_MAX_CURVATURE && most >= NAPA_TONE_ANISO_MIN_RATIO * least &&
+           most >= NAPA_TONE_ANISO_MIN_BLUR;
+}
+
 static int tone_corrected_quad(const napa_detection *d, const tone_measure *m, vec2 out[4]) {
-    if (!m->sides_visible || !(m->fit >= NAPA_TONE_MIN_FIT)) return 0;
+    const double most = m->blur_u > m->blur_v ? m->blur_u : m->blur_v, least = m->blur_u < m->blur_v ? m->blur_u : m->blur_v;
+    const double min_fit = tone_anisotropic_gamma(m, most, least) ? NAPA_TONE_ANISO_MIN_FIT : NAPA_TONE_MIN_FIT;
+    if (!m->sides_visible || !(m->fit >= min_fit)) return 0;
     const int straight = m->curvature > NAPA_TONE_STRAIGHT_MIN_CURVATURE;
     if (m->curvature > NAPA_TONE_MAX_CURVATURE && !straight) return 0;
     if (straight && !(m->curvature < NAPA_TONE_STRAIGHT_MAX_CURVATURE)) return 0;
     const double mean_cell = m->mean_side / 8;
-    const double most = m->blur_u > m->blur_v ? m->blur_u : m->blur_v, least = m->blur_u < m->blur_v ? m->blur_u : m->blur_v;
     const double unevenness = most / least, even = 1.3 / (unevenness * unevenness) < 1 ? 1.3 / (unevenness * unevenness) : 1;
     double lx[4], ly[4];
     int moved = 0;
@@ -359,7 +365,8 @@ static int tone_corrected_quad(const napa_detection *d, const tone_measure *m, v
 static int tone_aligned_quad(const image_view *view, const napa_detection *d, const tone_measure *m, vec2 out[4]) {
     const double most = m->blur_u > m->blur_v ? m->blur_u : m->blur_v, least = m->blur_u < m->blur_v ? m->blur_u : m->blur_v;
     if (m->straight_only) return 0;
-    if (!(m->ring_error <= NAPA_ALIGN_MAX_RING_ERROR) || !(m->fit >= NAPA_ALIGN_MIN_FIT) || !(m->curvature > -1 && m->curvature < 0.5) ||
+    const double align_min_fit = tone_anisotropic_gamma(m, most, least) ? NAPA_TONE_ANISO_MIN_FIT : NAPA_ALIGN_MIN_FIT;
+    if (!(m->ring_error <= NAPA_ALIGN_MAX_RING_ERROR) || !(m->fit >= align_min_fit) || !(m->curvature > -1 && m->curvature < 0.5) ||
         !(most >= NAPA_ALIGN_MIN_BLUR || most >= NAPA_ALIGN_MIN_ANISOTROPY * least)) return 0;
     float t[NAPA_SOFT_AREA], now[NAPA_SOFT_AREA], jacobian[8][NAPA_SOFT_AREA];
     double x[8], origin[8], kept[8];
@@ -439,7 +446,11 @@ static int tone_aligned_quad(const image_view *view, const napa_detection *d, co
         value /= NAPA_SOFT_AREA;
         if (value > best) best = value, memcpy(kept, x, sizeof kept);
     }
-    if (!(best - start >= NAPA_ALIGN_MIN_GAIN)) return 0;
+    /* Require 8% of remaining correlation headroom, clamped between the floor and fixed cap. */
+    double min_gain = NAPA_ALIGN_MIN_REL_GAIN * (1.0 - start);
+    if (min_gain > NAPA_ALIGN_MIN_GAIN) min_gain = NAPA_ALIGN_MIN_GAIN;
+    if (min_gain < NAPA_ALIGN_MIN_GAIN_FLOOR) min_gain = NAPA_ALIGN_MIN_GAIN_FLOOR;
+    if (!(best - start >= min_gain)) return 0;
     for (int k = 0; k < 4; k++) out[k].x = kept[2 * k], out[k].y = kept[2 * k + 1];
     return signed_area(out) > 0 && convex_area(out) > 0;
 }

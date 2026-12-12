@@ -64,6 +64,13 @@ static inline int compact_search(const napa_params *p) { return p->min_tag_px < 
 
 #define NAPA_TONE_MIN_SIDE 16.0
 #define NAPA_TONE_MIN_FIT 0.94719
+/* Motion blur under a gamma curve stretches one axis more than the other, lowering the separable Gaussian fit. */
+#define NAPA_TONE_ANISO_MIN_FIT 0.85
+#define NAPA_TONE_ANISO_MAX_CURVATURE (-0.25)
+#define NAPA_TONE_ANISO_MIN_RATIO 1.4
+#define NAPA_TONE_ANISO_MIN_BLUR 0.24
+/* Only promote the widest side past the edge-width gate when sides are genuinely anisotropic and multi-pixel wide. */
+#define NAPA_TONE_WIDE_MIN_PX 3.0
 #define NAPA_TONE_MAX_CURVATURE (-0.1)
 #define NAPA_TONE_SCREEN_CURVATURE 0.1
 #define NAPA_TONE_MIN_BLUR 0.2
@@ -80,6 +87,8 @@ static inline int compact_search(const napa_params *p) { return p->min_tag_px < 
 #define NAPA_ALIGN_MIN_BLUR 0.35
 #define NAPA_ALIGN_MIN_ANISOTROPY 1.5
 #define NAPA_ALIGN_MIN_GAIN 0.001
+#define NAPA_ALIGN_MIN_REL_GAIN 0.08
+#define NAPA_ALIGN_MIN_GAIN_FLOOR 0.00025
 #define NAPA_ALIGN_ITERATIONS 2
 
 #define NAPA_SOFT_MIN_SIDE 8.172

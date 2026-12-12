@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from napa_vision import NapaDetector, napa_detector
-from tests._helpers import scene, streaked_scene
+from tests._helpers import encode_gamma, scene, streaked_scene
 from tests.conftest import NATIVE_CFLAGS
 from tests.test_small_tag_regrowth import _blurred_small_tag
 
@@ -229,6 +229,30 @@ def test_set_threads_fails_whole_and_leaves_the_detector_as_it_was(fault_library
             assert library.napa_set_threads(detector._handle, 4) == 0
             for a, b in zip(detector.detect(image), expected, strict=True):
                 np.testing.assert_array_equal(a.corners, b.corners)
+        finally:
+            library.napa_test_fail_allocation(None, 0)
+            detector.close()
+    finally:
+        napa_detector._library.cache_clear()
+
+
+def test_sharp_small_tag_skips_tone_table(fault_library, monkeypatch):
+    # A sharp small tag with slight side-width unevenness must stay on the fast edge_w exit
+    # rather than promoting the widest side into tone_measure_tag / tone_prepare.
+    monkeypatch.setenv("NAPA_CORE_LIBRARY", str(fault_library))
+    napa_detector._library.cache_clear()
+    try:
+        library = napa_detector._library()
+        library.napa_test_fail_allocation.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        library.napa_test_fail_allocation.restype = None
+        library.napa_test_allocation_hits.restype = ctypes.c_int
+        image = encode_gamma(scene(42, 18, angle_deg=21, size=(160, 160))[0] / 255.0, 1.0)
+        detector = NapaDetector(min_tag_px=16)
+        try:
+            library.napa_test_fail_allocation(b"tone_prepare", 0)
+            found = detector.detect(image)
+            assert [o.tag_id for o in found] == [42]
+            assert library.napa_test_allocation_hits() == 0
         finally:
             library.napa_test_fail_allocation(None, 0)
             detector.close()
