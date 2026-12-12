@@ -26,6 +26,8 @@ from napa_vision.tags import family_layout, tag_image
 PACKS = Path("full-benchmark-2026-11-11/packs")
 ARUCO = Path("aruco3cuda-2026-11-27/corpora")
 HQ = Path("synth-hq-2026-11-20")
+# Linear-light renders under five camera tone curves (python -m benchmarks.photometric).
+PHOTOTONE = Path("synth-phototone-2026-12-09")
 X4 = Path("x4-field-2026-11-20/bench/frames/manifest.json")
 PACK_POLICIES = {
     "own": "render",
@@ -103,6 +105,7 @@ CATALOG = {
         f"hq-{name}": Source("photometric", "hq", HQ / name / "truth.jsonl", "hq", name.startswith("holdout"))
         for name in ("set", "set-equi", "test", "test-equi", "holdout-1124", "holdout-1124-equi")
     },
+    "phototone": Source("photometric", "pack", PHOTOTONE, "render"),
     "apriltag-bench": Source("public", "apriltag-bench", Path("external/apriltag-bench/manifest.json"), "corners"),
     "apriltag-swarmathon": Source("public", "public", Path("external/apriltag-swarmathon"), "reference"),
     "ftc-print": Source("public", "public", Path("external/ftc-print"), "ids"),

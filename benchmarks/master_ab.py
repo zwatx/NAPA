@@ -30,7 +30,14 @@ import numpy as np
 from benchmarks import cpu_backends as cb
 from benchmarks import performance_matrix as pm
 from benchmarks.master_inputs import Frame
-from benchmarks.master_scoring import evaluated_labels, truth_hits, unmatched_ids
+from benchmarks.master_scoring import (
+    TagGeometry,
+    evaluated_labels,
+    label_corners,
+    tag_geometry,
+    truth_pairs,
+    unmatched_ids,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE = "src/napa_vision/_native/napa_core.c"
@@ -51,6 +58,11 @@ WRONG = (
 )
 COMPLETE = {"vk", "hq", "bd", "aruco-corners", "ids"}
 UNJUDGED = {"observations", "reference"}
+# The similarity terms whose mean shift between builds is judged.
+SHIFTS = ("scale_px", "centre_x_px", "centre_y_px")
+# A shift is systematic when its mean over a dataset's shared tags is this many standard errors from zero. A run
+# judges about 60 datasets on three terms; at 4, pure noise trips one of those 180 tests once in about 100 runs.
+SHIFT_Z = 4.0
 _LOADS = itertools.count()
 
 
@@ -186,10 +198,34 @@ def _wrong(policy: str, score: dict, reads: int) -> dict[str, int]:
     return counts
 
 
+def geometry_summary(terms: np.ndarray) -> dict:
+    """Distribution of each ``TagGeometry`` term of one build over a dataset's shared tags (one row per tag)."""
+    summary = {}
+    for name, values in zip(TagGeometry._fields, terms.T, strict=True):
+        summary[name] = {
+            "mean": float(values.mean()),
+            "sd": float(values.std()),
+            **{f"p{q}": float(np.percentile(values, q)) for q in (5, 50, 95)},
+        }
+    return summary
+
+
+def geometry_shift(base: np.ndarray, candidate: np.ndarray) -> dict:
+    """Mean paired change of each judged term, with its standard error (None below two tags)."""
+    shift = {}
+    for name in SHIFTS:
+        k = TagGeometry._fields.index(name)
+        delta = candidate[:, k] - base[:, k]
+        error = float(delta.std(ddof=1) / math.sqrt(len(delta))) if len(delta) > 1 else None
+        shift[name] = {"mean": float(delta.mean()), "se": error}
+    return shift
+
+
 def compare_dataset(rows: Path, base: str, candidate: str, tolerance: float) -> tuple[dict, list[dict]]:
     """Pair the two builds frame by frame and label by label. Returns the dataset's tallies and its witnesses."""
     count = Counter()
-    wrong = {name: [0, 0, 0] for name in (*WRONG, "unmatched")}
+    geometry = ([], [])
+    wrong = {name: [0, 0, 0] for name in (*WRONG, "unmatched")}  # base total, candidate total, new in the candidate
     times = ([], [])
     errors = ([], [])
     witnesses = []
@@ -237,7 +273,8 @@ def compare_dataset(rows: Path, base: str, candidate: str, tolerance: float) -> 
             labels = evaluated_labels(frame)
             matched = [Counter(), Counter()]
             if labels is not None:
-                hits = [truth_hits(frame, side) for side in found]
+                pairs = [truth_pairs(frame, side) for side in found]
+                hits = [{k: error for k, (_, error) in pair.items()} for pair in pairs]
                 for side, hit in zip((a, b), hits, strict=True):
                     if len(hit) != side["score"]["boxes_matched" if policy == "boxes" else "matched"]:
                         raise ValueError(f"{rows.name}: {row['frame']} pairs differently from its recorded score")
@@ -260,6 +297,12 @@ def compare_dataset(rows: Path, base: str, candidate: str, tolerance: float) -> 
                     elif not math.isnan(before) and not math.isnan(after):
                         errors[0].append(before)
                         errors[1].append(after)
+                        if policy not in UNJUDGED:
+                            label = label_corners(frame.truth[k])
+                            for terms, side, pair in zip(geometry, found, pairs, strict=True):
+                                terms.append(
+                                    tag_geometry(np.asarray(side[pair[k][0]][1], np.float64).reshape(4, 2), label)
+                                )
                         if after - before > tolerance:
                             count[f"{key}_corners_worse"] += 1
                             witnesses.append(
@@ -299,6 +342,14 @@ def compare_dataset(rows: Path, base: str, candidate: str, tolerance: float) -> 
     if errors[0]:
         result["common_corner_p95_px"] = [float(np.percentile(side, 95)) for side in errors]
         result["common_corner_max_px"] = [float(max(side)) for side in errors]
+    if geometry[0]:
+        terms = [np.asarray(side, np.float64) for side in geometry]
+        result["geometry"] = {
+            "tags": len(terms[0]),
+            "base": geometry_summary(terms[0]),
+            "candidate": geometry_summary(terms[1]),
+            "shift": geometry_shift(*terms),
+        }
     return result, witnesses
 
 
@@ -306,10 +357,18 @@ def judge(datasets: dict, limits: argparse.Namespace) -> tuple[str, list[str]]:
     """FAIL on what the labels prove worse, REVIEW on changes they cannot judge, otherwise PASS or IDENTICAL."""
     total = Counter()
     slow = []
+    shifted = []
     for name, entry in datasets.items():
         if entry["status"] != "compared":
             total[entry["status"]] += 1
             continue
+        geometry = entry.get("geometry", {})
+        for term, shift in geometry.get("shift", {}).items():
+            mean, error = shift["mean"], shift["se"]
+            if error is not None and abs(mean) > limits.shift_tolerance and abs(mean) >= SHIFT_Z * error:
+                before = geometry["base"][term]["mean"]
+                direction = "toward" if abs(before + mean) < abs(before) else "away from"
+                shifted.append(f"{name} {term} {mean:+.3f} ({direction} the labels)")
         total.update({key: value for key, value in entry.items() if isinstance(value, int)})
         total["new_wrong"] += sum(new for _, _, new in entry["wrong"].values())
         ratio = entry["candidate_ms"]["mean"] / entry["base_ms"]["mean"]
@@ -340,6 +399,8 @@ def judge(datasets: dict, limits: argparse.Namespace) -> tuple[str, list[str]]:
         review.append(f"unlabelled reads removed: {total['reads_removed']}")
     if total["reference_lost"]:
         review.append(f"reference detections no longer matched: {total['reference_lost']}")
+    if shifted:
+        review.append(f"systematic corner shift beyond {limits.shift_tolerance} px: {', '.join(shifted)}")
     if fail:
         return "FAIL", fail + review + notes
     if review:
@@ -347,6 +408,10 @@ def judge(datasets: dict, limits: argparse.Namespace) -> tuple[str, list[str]]:
     if total["identical_frames"] == total["frames"]:
         return "IDENTICAL", [f"all {total['frames']} frames give the same detections", *notes]
     return "PASS", [f"{total['identical_frames']} of {total['frames']} frames give the same detections", *notes]
+
+
+def _shift(shift: dict) -> str:
+    return f"{shift['mean']:+.4f}" + (f" ± {shift['se']:.4f}" if shift["se"] is not None else "")
 
 
 def _change(entry: dict, key: str = "mean") -> str:
@@ -361,7 +426,7 @@ def markdown(report: dict) -> str:
         lines.append(f"- {role}: `{build['build']}` ({commit}, {build['version']})")
     lines += [
         f"- {report['threads']} thread(s), {report['repetitions']} timed calls per frame, "
-        f"corner tolerance {report['corner_tolerance_px']} px",
+        f"corner tolerance {report['corner_tolerance_px']} px, shift tolerance {report['shift_tolerance_px']} px",
         "",
     ]
     for setting, part in report["settings"].items():
@@ -388,6 +453,30 @@ def markdown(report: dict) -> str:
                     f"| {e['base_ms']['mean']:.3f} | {_change(e)} | {_change(e, 'p99')} |"
                 )
             lines.append("")
+        shaped = {name: entry["geometry"] for name, entry in labelled.items() if "geometry" in entry}
+        if shaped:
+            lines += [
+                "| Geometry | Shared tags | Scale px base → candidate | Base scale sd px | Shift scale px "
+                "| Relative scale % | Base centre x / y px | Shift centre x / y px | Base rotation ° |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+            for name, g in shaped.items():
+                a, b, d = g["base"], g["candidate"], g["shift"]
+                lines.append(
+                    f"| {name} | {g['tags']} | {a['scale_px']['mean']:+.4f} → {b['scale_px']['mean']:+.4f} "
+                    f"| {a['scale_px']['sd']:.4f} | {_shift(d['scale_px'])} "
+                    f"| {100 * a['scale_rel']['mean']:+.3f} → {100 * b['scale_rel']['mean']:+.3f} "
+                    f"| {a['centre_x_px']['mean']:+.4f} / {a['centre_y_px']['mean']:+.4f} "
+                    f"| {_shift(d['centre_x_px'])} / {_shift(d['centre_y_px'])} "
+                    f"| {a['rotation_deg']['mean']:+.4f} |"
+                )
+            lines += [
+                "",
+                "Geometry fits each shared tag's read to its label as one similarity, over the tags both builds found. "
+                "Scale px is the mean move of the corners away from the tag centre (+ larger than the label). "
+                "A shift is the candidate's mean change, with its standard error.",
+                "",
+            ]
         other = {name: entry for name, entry in compared.items() if name not in labelled}
         if other:
             lines += [
@@ -427,6 +516,7 @@ def scorecard(run: Path, settings: list[str], limits: argparse.Namespace) -> dic
         "threads": summary["threads_requested"],
         "repetitions": summary["repetitions"],
         "corner_tolerance_px": limits.corner_tolerance,
+        "shift_tolerance_px": limits.shift_tolerance,
         "builds": {},
         "settings": {},
     }
@@ -475,6 +565,13 @@ def options(parser: argparse.ArgumentParser) -> None:
         help=f"detector settings to compare, from {', '.join(SETTINGS)} (default: default)",
     )
     parser.add_argument("--corner-tolerance", type=_nonnegative_float, default=0.5, metavar="PX")
+    parser.add_argument(
+        "--shift-tolerance",
+        type=_nonnegative_float,
+        default=0.02,
+        metavar="PX",
+        help=f"review a dataset whose mean tag scale or centre moves by more, beyond {SHIFT_Z:g} standard errors",
+    )
     parser.add_argument(
         "--allow-lost", type=pm._nonnegative_int, default=0, metavar="N", help="labelled tags the candidate may lose"
     )

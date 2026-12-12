@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import NamedTuple
 
 import cv2
 import numpy as np
@@ -14,13 +15,14 @@ from benchmarks.cpu_backends import Detection
 from benchmarks.master_inputs import Frame
 
 
-def box_hits(detections: Sequence[Detection], boxes: Sequence) -> list[int]:
-    """Boxes a maximum one-to-one matching covers, with the historical 0.25 IoU gate.
+def box_hits(detections: Sequence[Detection], boxes: Sequence) -> dict[int, int]:
+    """Each box a maximum one-to-one matching covers, with the read covering it, under the historical 0.25 IoU gate.
 
     Detections are matched in a fixed order, so the same reads always cover the same boxes.
     """
+    order = sorted(range(len(detections)), key=lambda j: detections[j][1].ravel().tolist())
     edges = []
-    for _, quad in sorted(detections, key=lambda found: found[1].ravel().tolist()):
+    for quad in (detections[j][1] for j in order):
         lo, hi = quad.min(axis=0), quad.max(axis=0)
         candidates = []
         for j, (x, y, w, h) in enumerate(boxes):
@@ -42,12 +44,18 @@ def box_hits(detections: Sequence[Detection], boxes: Sequence) -> list[int]:
 
     for i in range(len(edges)):
         augment(i, set())
-    return sorted(matched)
+    return {box: order[i] for box, i in sorted(matched.items())}
 
 
 def gated_corners(frame: Frame, detections: Sequence[Detection]) -> dict:
     """The historical VK/BD/HQ gates and ArUco3-CUDA pixel-coordinate agreement."""
+    return _gated(frame, detections)[0]
+
+
+def _gated(frame: Frame, detections: Sequence[Detection]) -> tuple[dict, list[int]]:
+    """``gated_corners`` and, in label order, the read each matched label took."""
     used = set()
+    taken = []
     errors = []
     truth = frame.truth
     if frame.policy == "bd":
@@ -87,6 +95,7 @@ def gated_corners(frame: Frame, detections: Sequence[Detection]) -> dict:
         if candidates:
             error, j = candidates[0] if frame.policy == "hq" else min(candidates)
             used.add(j)
+            taken.append(j)
             if frame.policy != "bd":
                 errors.append(error)
     result = {"expected": len(truth), "matched": len(used), "by_side": side_results}
@@ -102,7 +111,7 @@ def gated_corners(frame: Frame, detections: Sequence[Detection]) -> dict:
             for j, (_, q) in enumerate(detections)
             if j not in used
         )
-    return result
+    return result, taken
 
 
 def score_frame(frame: Frame, detections: Sequence[Detection]) -> dict:
@@ -156,32 +165,71 @@ def score_frame(frame: Frame, detections: Sequence[Detection]) -> dict:
 UNPLACED = frozenset({"observations", "negative", "ids", "wall-ids"})
 
 
-def truth_hits(frame: Frame, detections: Sequence[Detection]) -> dict[int, float] | None:
-    """Which labels a detector found, by position in the frame's label list.
+def truth_pairs(frame: Frame, detections: Sequence[Detection]) -> dict[int, tuple[int, float]] | None:
+    """Each label a detector found, by position in the frame's label list: (the read paired with it, worst-corner px).
 
-    The value is the worst-corner error in pixels of the matched detection, or NaN where the scorer measures none
-    (boxes, and the centre-gated ``bd`` labels). Labels left unmatched are absent, and so are labels the scorer
-    does not count. Returns None where the labels are not places in the picture. The matching is the scorer's
-    own, so the number of hits always equals the matched count from ``score_frame``.
+    The error is NaN where the scorer measures none (boxes, and the centre-gated ``bd`` labels). Labels left
+    unmatched are absent, and so are labels the scorer does not count. Returns None where the labels are not places
+    in the picture. The pairing is the scorer's own, so the number of pairs always equals the matched count from
+    ``score_frame``.
     """
     policy, truth = frame.policy, frame.truth
     if policy in UNPLACED:
         return None
     if policy == "boxes":
-        return dict.fromkeys(box_hits(detections, truth), float("nan"))
+        return {k: (j, float("nan")) for k, j in box_hits(detections, truth).items()}
     if policy == "corners":
         score = ex.score(truth, detections)
         errors = score["corner_errors_px"]
-        return {k: max(errors[4 * n : 4 * n + 4]) for n, k in enumerate(score["matched_truth"])}
+        pairs = zip(score["matched_truth"], score["matched_detections"], strict=True)
+        return {k: (j, max(errors[4 * n : 4 * n + 4])) for n, (k, j) in enumerate(pairs)}
     if policy == "render":
         tags = [t if isinstance(t, pm.TagTruth) else pm.TagTruth(t["id"], np.asarray(t["corners"])) for t in truth]
         position = {tag.tag_id: k for k, tag in enumerate(tags)}
-        return {position[i]: hit["worst_px"] for i, hit in cc.score_detail(tags, detections)["matched"].items()}
-    result = gated_corners(frame, detections)
+        matched = cc.score_detail(tags, detections)["matched"]
+        return {position[i]: (hit["detection"], hit["worst_px"]) for i, hit in matched.items()}
+    result, taken = _gated(frame, detections)
     found = [k for k, (_, hit) in enumerate(result["by_side"]) if hit]
-    if policy == "bd":
-        return dict.fromkeys(found, float("nan"))
-    return dict(zip(found, result["worst_corner_px"], strict=True))
+    errors = [float("nan")] * len(found) if policy == "bd" else result["worst_corner_px"]
+    return dict(zip(found, zip(taken, errors, strict=True), strict=True))
+
+
+def label_corners(label) -> np.ndarray:
+    """A corner label's four corners as a 4x2 array, from a rendered ``TagTruth`` or a stored label."""
+    return np.asarray(label.corners if isinstance(label, pm.TagTruth) else label["corners"], np.float64).reshape(4, 2)
+
+
+class TagGeometry(NamedTuple):
+    """A read against its label as one similarity; see ``tag_geometry``."""
+
+    scale_px: float
+    scale_rel: float
+    centre_x_px: float
+    centre_y_px: float
+    rotation_deg: float
+
+
+def tag_geometry(found: np.ndarray, label: np.ndarray) -> TagGeometry:
+    """A read against its label as one similarity.
+
+    Corners pair in the cyclic or reflected order closest to the label. Scale is the mean change in the corners'
+    distance from their centre: positive means the read is larger than the label, and moving every side of a square
+    in by d px gives -d·√2. Relative scale is the read's mean corner radius over the label's, less one. The centre is
+    the read's mean corner less the label's. Rotation is the least-squares turn of the centred corners, positive from
+    +x toward +y.
+    """
+    found = min(
+        (np.roll(found[::-1] if flip else found, shift, axis=0) for flip in (False, True) for shift in range(4)),
+        key=lambda q: float(np.sum((q - label) ** 2)),
+    )
+    centre = label.mean(axis=0)
+    offset = found.mean(axis=0) - centre
+    before, after = label - centre, found - found.mean(axis=0)
+    radius, reach = np.linalg.norm(before, axis=1), np.linalg.norm(after, axis=1)
+    scale = float(np.mean(reach - radius))
+    relative = float(reach.mean() / radius.mean() - 1)
+    turn = np.arctan2(np.sum(before[:, 0] * after[:, 1] - before[:, 1] * after[:, 0]), np.sum(before * after))
+    return TagGeometry(scale, relative, float(offset[0]), float(offset[1]), float(np.degrees(turn)))
 
 
 def unmatched_ids(frame: Frame, detections: Sequence[Detection]) -> list[int]:
@@ -190,7 +238,7 @@ def unmatched_ids(frame: Frame, detections: Sequence[Detection]) -> list[int]:
 
 
 def evaluated_labels(frame: Frame) -> list[int] | None:
-    """Positions in the frame's label list that count toward recall, or None where ``truth_hits`` gives None."""
+    """Positions in the frame's label list that count toward recall, or None where ``truth_pairs`` gives None."""
     if frame.policy in UNPLACED:
         return None
     if frame.policy == "corners":

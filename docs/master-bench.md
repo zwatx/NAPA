@@ -52,7 +52,7 @@ A custom-only invocation runs only the custom sources.
 | Insta360 X4 | 384 frozen original-lens field frames from three clips, the recorded turn sequence, field photos, seam webcam MJPEG, and the complete JPEGs in the dual-head capture. The known dual-head recording ends in one partial JPEG. |
 | November image packs | All 26 original entries, including the Basler originals, FRC collections, Roboflow and Drive splits, PennCOSYVIO GoPro and three other viewpoints, ICRA forward/circle/random/rotation, Locus, VK, BD, Indoor67, fresh negatives, and the frozen synthetic/range/stress sets |
 | Generated | Current matrix, range, stress, occlusion, all nine NAPA families, and the archived tag-shaped grid/checker decoys |
-| Photometric | Pinhole, fisheye and equirectangular high-fidelity renders, plus their reserved holdouts. The catalog retains the historical pilot entry and reports missing frames if that archive is incomplete. |
+| Photometric | Pinhole, fisheye and equirectangular high-fidelity renders, plus their reserved holdouts. The catalog retains the historical pilot entry and reports missing frames if that archive is incomplete. `phototone` holds 960 frames blurred, moved and clipped in linear light, each scene under five tone curves (see below). |
 | ArUco3-CUDA | 640p/720p/1080p/4K generated and balanced packs, ICRA subsets, four FRC reference packs, and the original sequence runner |
 | Public | ViSP regression references, Locus and Vulkan tag16h5, NASA Swarmathon detector references, official FTC print samples, and the independent 25-scene AprilTag generator |
 
@@ -120,13 +120,19 @@ replay plus three files:
   ran from, not either build.
 - `witnesses.jsonl`: every frame behind a count that went the wrong way, with the tag ID where the labels name one.
 
+Each labelled dataset with corner labels also gets a geometry row. Every tag both builds found is fitted to its
+label as one similarity: scale (the mean change in the corners' distance from the tag centre, positive when the read
+is larger), relative scale, centre offset and rotation. The row gives the base's distribution and the candidate's
+mean change with its standard error. The worst-corner tolerance cannot see a change that moves every corner of every
+tag by 0.3 px; the mean change can.
+
 Labels are paired one by one with the scorer's own matching, so a tag one build finds and the other misses shows as
 lost or gained even when the totals agree. The verdict for each setting is the strongest of:
 
 | Verdict | Meaning |
 | --- | --- |
 | `FAIL` | A labelled tag was lost, or a shared tag's worst corner moved more than `--corner-tolerance` (0.5 px) further from its label. `--allow-lost` and `--allow-worse` set how many are accepted. Also: a tag-free frame gained a detection, a wrong ID, duplicate, decoy hit or turned corner order appeared, a fully labelled render or ID sheet gained a read that matches no label, a detector call failed, or a dataset failed. |
-| `REVIEW` | Something changed where nothing can judge it. A read disappeared from unlabelled footage, a tag another detector reported is no longer matched, or a new read matches no label in a dataset whose labels can leave a real tag out (a board tag cut by the image edge, for one). Look at the witnesses. |
+| `REVIEW` | Something changed where nothing can judge it. A read disappeared from unlabelled footage, a tag another detector reported is no longer matched, or a new read matches no label in a dataset whose labels can leave a real tag out (a board tag cut by the image edge, for one). Look at the witnesses. Also: a dataset's mean tag scale or centre moved by more than `--shift-tolerance` (0.02 px) and by at least four standard errors. |
 | `PASS` | None of the above, and some detections differ. |
 | `IDENTICAL` | Every frame gives the same IDs and corners, as a refactor should. |
 
@@ -135,6 +141,38 @@ cancelled by one that disappears on another. A dataset whose inputs are missing 
 scorecard, and `--strict` turns that into a failure. Time is the candidate's mean per frame against the base's,
 through the Python wrapper on this host. It is reported, not judged, unless `--max-slowdown PERCENT` is given: judge
 speed on the target hardware with a controlled run.
+
+## Measuring corner bias and false reads
+
+The matrix renderer blurs encoded 8-bit values, as only a linear camera would. `benchmarks.photometric` composes,
+blurs, moves and clips in linear light and then applies a tone curve (`linear`, `gamma1.8`, `gamma2.2`, `srgb`,
+`rec709`), adding noise after encoding. Each scene is rendered once per curve from the same seed, so a difference
+between curves is the curve's alone. The frozen `phototone` pack is its output. To check a regeneration, compare
+each row's `pixel_sha256` in `master-truth.jsonl`; `SHA256SUMS` hashes the PNG files, whose bytes can differ
+between OpenCV builds.
+
+```bash
+python -m benchmarks.photometric work/synth-phototone-2026-12-09 --cases 48
+python -m benchmarks.master ab master . phototone --settings default,min8 --output work/master-bench/tone
+```
+
+`benchmarks.false_reads` counts reads of tags that are not there: on tag-free frames (master-bench packs and the
+matrix's clutter and decoy scenes), and on generated grids of tag-shaped squares whose payloads are random words,
+valid codes with `k` bits flipped, or another family's tags. Reads are tallied by outcome and corrected bits. On the
+grids every square reaches the decoder, so the candidates are known, and reads per candidate bound the detector's
+false reads per code lookup from above, the rate the uniform model in the result predicts. Frames are regenerated
+from their seed and the result records a digest of their pixels.
+
+```bash
+python -m benchmarks.false_reads work/fp/random.json --kind random --frames 14000
+```
+
+`benchmarks.board_consistency` estimates corner scale without labels on planar multi-tag boards: it fits the board
+to the reads' centres and compares each read with the corners the fit predicts.
+
+```bash
+python -m benchmarks.board_consistency RUN/icra.jsonl.gz base icra-layout.json --layout-from frames/00000.png
+```
 
 ## Specialized protocols
 
