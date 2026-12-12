@@ -29,6 +29,19 @@ _OPTION_SOFT_DECODE = 1
 _OPTION_ALIGN_CORNERS = 2
 _OPTION_RECOVER_SMALL_TAGS = 4
 _LENS_MODELS = {"brown_conrady": 1, "fisheye": 2}
+_MIN_WORK_BUDGET = 16
+_MAX_WORK_BUDGET = 65535
+_GRAY_BGR_WEIGHTS = (3735, 19235, 9798)  # BT.601 luma in 1/32768ths: (B, G, R)
+
+
+def _search_stride(min_tag_px: int, width: int) -> int:
+    """The finest level's sampling step for a family ``width`` cells across: ``base`` in core/detect_pass.c."""
+    return max(1, min_tag_px * 3 // (4 * width))
+
+
+def _min_tag_px_band(stride: int, width: int) -> tuple[int, int]:
+    """The first and last ``min_tag_px`` whose ``_search_stride`` is ``stride``."""
+    return (4 * width * stride + 2) // 3, (4 * width * (stride + 1) - 1) // 3
 
 
 def _lens_arguments(camera: Any) -> tuple[int, Any, Any, int]:
@@ -437,8 +450,14 @@ class NapaDetector:
         if isinstance(threads, bool) or not isinstance(threads, int) or not 1 <= threads <= _MAX_THREADS:
             raise ValueError(f"threads must be an integer from 1 to {_MAX_THREADS}")
         if work_budget is not None:
-            if isinstance(work_budget, bool) or not isinstance(work_budget, int) or not 16 <= work_budget <= 65535:
-                raise ValueError("work_budget must be None or an integer from 16 to 65535")
+            if (
+                isinstance(work_budget, bool)
+                or not isinstance(work_budget, int)
+                or not _MIN_WORK_BUDGET <= work_budget <= _MAX_WORK_BUDGET
+            ):
+                raise ValueError(
+                    f"work_budget must be None or an integer from {_MIN_WORK_BUDGET} to {_MAX_WORK_BUDGET}"
+                )
             if family != "tag36h11":
                 raise ValueError("work_budget is calibrated for tag36h11 only")
         lens = None if camera is None else _lens_arguments(camera)
@@ -804,10 +823,10 @@ def _bgr_to_gray(image: np.ndarray) -> np.ndarray:
         for y in range(0, image.shape[0], rows):
             block = image[y : y + rows]
             acc, tmp = total[: len(block)], scratch[: len(block)]
-            np.multiply(block[..., 0], 3735, out=acc, dtype=np.uint32)
-            np.multiply(block[..., 1], 19235, out=tmp, dtype=np.uint32)
+            np.multiply(block[..., 0], _GRAY_BGR_WEIGHTS[0], out=acc, dtype=np.uint32)
+            np.multiply(block[..., 1], _GRAY_BGR_WEIGHTS[1], out=tmp, dtype=np.uint32)
             acc += tmp
-            np.multiply(block[..., 2], 9798, out=tmp, dtype=np.uint32)
+            np.multiply(block[..., 2], _GRAY_BGR_WEIGHTS[2], out=tmp, dtype=np.uint32)
             acc += tmp
             acc += 1 << 14
             acc >>= 15
