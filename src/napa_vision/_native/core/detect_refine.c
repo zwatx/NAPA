@@ -407,13 +407,27 @@ static int polish_decoded_corners(napa_detector *det, const image_view *rview, c
     }
     if (moved && q->edge_w <= NAPA_POLISH_MAX_EDGE_CELLS * one_cell) redecode_no_worse(det, rview, policy, local, 0, &q->d);
     tone_measure tone;
-    int measured = tone_measure_tag(det, rview, &q->d, det->align_corners ? q->side_widths_seen[1] : q->edge_w, det->align_corners, &tone);
+    /* Promote the widest side when sides are anisotropic and multi-pixel blurred so motion blur isn't hidden by sharp
+     * perpendicular sides, while keeping sharp small tags on the fast edge_w exit. */
+    const int use_wide = det->align_corners ||
+                         (q->side_widths_seen[0] >= NAPA_TONE_ANISO_MIN_RATIO &&
+                          q->side_widths_seen[1] >= NAPA_TONE_WIDE_MIN_PX);
+    const double tone_w = use_wide && q->side_widths_seen[1] > q->edge_w ? q->side_widths_seen[1] : q->edge_w;
+    int measured = tone_measure_tag(det, rview, &q->d, tone_w, det->align_corners, &tone);
     if (measured < 0) return -2;
     if (measured) {
         vec2 sized[4], aligned[4];
-        if (tone_corrected_quad(&q->d, &tone, sized)) redecode_no_worse(det, rview, policy, sized, 0, &q->d);
-        if (det->align_corners && tone_aligned_quad(rview, &q->d, &tone, aligned))
-            redecode_no_worse(det, rview, policy, aligned, 0, &q->d);
+        const int shifted =
+            tone_corrected_quad(&q->d, &tone, sized) && redecode_no_worse(det, rview, policy, sized, 0, &q->d);
+        if (det->align_corners) {
+            if (shifted) {
+                int m2 = tone_measure_tag(det, rview, &q->d, tone_w, 1, &tone);
+                if (m2 < 0) return -2;
+                if (!m2) return 0;
+            }
+            if (tone_aligned_quad(rview, &q->d, &tone, aligned))
+                redecode_no_worse(det, rview, policy, aligned, 0, &q->d);
+        }
     }
     return 0;
 }

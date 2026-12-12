@@ -116,7 +116,11 @@ def test_align_corners_follows_motion_blur(side: int, direction: float, streak: 
     plain = NapaDetector(min_tag_px=16, recover_shadows=False).detect(image)
     aligned = NapaDetector(min_tag_px=16, recover_shadows=False, align_corners=True).detect(image)
     assert [o.tag_id for o in aligned] == [42]
-    assert worst_corner_error(aligned[0].corners, expected) < worst_corner_error(plain[0].corners, expected)
+    plain_err = worst_corner_error(plain[0].corners, expected)
+    aligned_err = worst_corner_error(aligned[0].corners, expected)
+    assert plain_err < 0.85  # measured 0.751 px (80) and 0.452 px (64)
+    assert aligned_err < 0.20  # measured 0.126 px (80) and 0.080 px (64)
+    assert aligned_err < plain_err
 
 
 @pytest.mark.parametrize("family", ["tag16h5", "tag25h9", "tag36h10", "tagStandard41h12"])
