@@ -387,10 +387,6 @@ static NAPA_FORCE_INLINE void level_pair_bits_half(const label_context *ctx, con
     memset(trow + lw, 0, (size_t)(4 * tw + 64 - lw));
     level_row_bits(ctx, L, lw, lh, y, trow, top);
     top[words] = 0;
-    if (has_bottom) {
-        level_row_bits(ctx, L, lw, lh, y + 1, trow, top + stride);
-        top[stride + words] = 0;
-    }
 }
 
 #ifdef NAPA_SSE2

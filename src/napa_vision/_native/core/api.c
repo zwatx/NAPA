@@ -87,11 +87,15 @@ int napa_set_threads(napa_detector *det, int threads) {
     if (det == NULL || threads < 1 || threads > NAPA_MAX_THREADS) return -1;
     if (threads == det->threads) return 0;
     napa_pool *pool = NULL;
-    if (threads > 1 && (pool = pool_create(threads - 1)) == NULL) return -2;
+    napa_detector *workers = NULL;
+    if (threads > 1 && ((pool = pool_create(threads - 1)) == NULL || (workers = new_workers(det, threads - 1)) == NULL)) {
+        pool_destroy(pool);
+        return -2;
+    }
     pool_destroy(det->pool);
-    det->pool = pool, det->threads = threads;
     free_workers(det);
-    if (threads > 1) make_workers(det, threads - 1);
+    det->pool = pool, det->threads = threads;
+    det->workers = workers, det->worker_count = threads - 1;
     return 0;
 }
 

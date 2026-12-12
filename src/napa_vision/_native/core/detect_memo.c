@@ -651,13 +651,13 @@ static void memo_candidates(void *ctx, int index, int worker) {
         m->budget = 0;
         m->frame_sides = 0;
         const int bw = comp->maxx - comp->minx + 1, bh = comp->maxy - comp->miny + 1;
-        const int undersized_whole = j->base > 1 && (bw < j->lo || bh < j->lo);
+        /* Wholes under the size band are set aside here, so none past this point is undersized. */
         if (whole_set_aside(j->base, j->lo, j->s, j->last, bw, bh)) {
             if (j->wholes_now)
                 decode_shape_ahead(j, thread_detector(det, worker), comp, j->s, j->last, &det->dmemo[det->whole_index[ci]]);
             continue;
         }
-        rough_pick(comp, undersized_whole, det->ssse3, m->pick);
+        rough_pick(comp, 0, det->ssse3, m->pick);
         if (memo_covered(j, comp, j->s, j->coverage_start)) continue;
         double best_area, perim_q;
         m->outline = rough_quad_too_full(&det->fam, comp, m->pick, &best_area, &perim_q) ? -1 : 1;
@@ -668,9 +668,9 @@ static void memo_candidates(void *ctx, int index, int worker) {
         vec2 rough[4];
         rough_corners(m->pick, j->s, j->sx, j->sy, j->offx, j->offy, rough);
         if (j->scored) {
-            if (!memo_scored_screen(j, m, comp, rough, undersized_whole) || j->walk != NULL) continue;
+            if (!memo_scored_screen(j, m, comp, rough, 0) || j->walk != NULL) continue;
             memo_fit(j, m, rough, 0);
-        } else memo_first_fit(j, m, rough, 0, undersized_whole);
+        } else memo_first_fit(j, m, rough, 0, 0);
         if (j->ahead && m->fit > 0)
             decode_ahead(j, thread_detector(det, worker), m, comp, bw, bh, best_area, perim_q, rough);
     }

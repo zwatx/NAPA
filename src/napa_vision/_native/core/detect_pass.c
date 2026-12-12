@@ -1467,11 +1467,15 @@ static void level_at(candidate_level *level, int s, int pw, int ph, int W, int r
     level->redo = s <= redone;
 }
 
+/* The public detect calls' argument contract (napa_core.h); the passes behind them take it as given. */
+static int detect_args_valid(const napa_detector *det, const uint8_t *img, int width, int height, int stride,
+                             const napa_params *params, const napa_detection *out, int max_out) {
+    return det != NULL && img != NULL && max_out >= 0 && (max_out == 0 || out != NULL) && width >= 1 && height >= 1 &&
+        width <= NAPA_MAX_SIDE && height <= NAPA_MAX_SIDE && stride >= width && params_valid(params);
+}
+
 static int detect_pass(napa_detector *det, const uint8_t *img, int width, int height, int stride, const napa_params *params,
                 napa_detection *out, int max_out, int found, int shadow) {
-    if (det == NULL || img == NULL || max_out < 0 || (max_out > 0 && out == NULL)) return -1;
-    if (width < 1 || height < 1 || width > NAPA_MAX_SIDE || height > NAPA_MAX_SIDE || stride < width) return -1;
-    if (!params_valid(params)) return -1;
     det->touching_seen = 0;
     if (width < 16 || height < 16) return found;
     const int split = params->split_touching == 1 && det->fam.piece_hamming >= 0;
@@ -1497,7 +1501,7 @@ static int detect_pass(napa_detector *det, const uint8_t *img, int width, int he
         /* Cropped tile extrema do not match full-frame shadow recovery coordinates. */
         det->extrema_wanted = 0;
         int x0, y0, x1, y1;
-        if (!lens_guide_bounds(img, pw, ph, stride, params->min_contrast, &x0, &y0, &x1, &y1)) return 0;
+        if (!lens_guide_bounds(img, pw, ph, stride, params->min_contrast, &x0, &y0, &x1, &y1)) return found;
         pimg += (size_t)y0 * stride + x0;
         pw = x1 - x0, ph = y1 - y0;
         offx = x0, offy = y0;
@@ -1602,6 +1606,7 @@ static int fine_search_pass(napa_detector *det, const uint8_t *img, int width, i
 
 int napa_detect(napa_detector *det, const uint8_t *img, int width, int height, int stride,
                 const napa_params *params, napa_detection *out, int max_out) {
+    if (!detect_args_valid(det, img, width, height, stride, params, out, max_out)) return -1;
     det->fine.notes = 0;
     first_fit_memo *fits = &det->first_fits;
     fits->mode = fits->split_before && params->split_touching == 2 && det->fam.piece_hamming >= 0 ?
@@ -1645,7 +1650,7 @@ int napa_detect(napa_detector *det, const uint8_t *img, int width, int height, i
 
 int napa_detect_shadows_configured(napa_detector *det, const uint8_t *img, int width, int height, int stride,
                         const napa_params *params, napa_detection *out, int max_out, int shadow_min_tag_px) {
-    if (det == NULL || params == NULL || (max_out > 0 && out == NULL) ||
+    if (!detect_args_valid(det, img, width, height, stride, params, out, max_out) ||
         (shadow_min_tag_px != 0 && (shadow_min_tag_px < params->min_tag_px ||
                                     shadow_min_tag_px < 8 || shadow_min_tag_px > NAPA_MAX_SIDE)))
         return -1;

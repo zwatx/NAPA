@@ -60,30 +60,34 @@ napa_detector *napa_create_family(const char *family) {
 static void band_free(napa_detector *det);
 static void scratch_free(label_scratch *s);
 
-static void free_workers(napa_detector *det) {
-    for (int w = 0; w < det->worker_count; w++) {
-        free(det->workers[w].fam.stamp);
-        free(det->workers[w].lens_candidates.entries);
-        free(det->workers[w].lens_wholes.entries);
+static void free_worker_array(napa_detector *workers, int n) {
+    for (int w = 0; w < n; w++) {
+        free(workers[w].fam.stamp);
+        free(workers[w].lens_candidates.entries);
+        free(workers[w].lens_wholes.entries);
     }
-    free(det->workers);
+    free(workers);
+}
+
+static void free_workers(napa_detector *det) {
+    free_worker_array(det->workers, det->worker_count);
     det->workers = NULL, det->worker_count = 0;
 }
 
-static void make_workers(napa_detector *det, int n) {
+/* n worker detectors sharing det's family, or NULL when any allocation fails. */
+static napa_detector *new_workers(const napa_detector *det, int n) {
     napa_detector *w = (napa_detector *)calloc((size_t)n, sizeof(napa_detector));
-    if (w == NULL) return;
-    det->workers = w;
+    if (w == NULL) return NULL;
     for (int i = 0; i < n; i++) {
         w[i].fam = det->fam;
         w[i].fam.stamp_now = 0;
         w[i].fam.stamp = (uint32_t *)calloc((size_t)det->fam.nrot, sizeof(uint32_t));
         if (w[i].fam.stamp == NULL) {
-            free_workers(det);
-            return;
+            free_worker_array(w, i);
+            return NULL;
         }
-        det->worker_count = i + 1;
     }
+    return w;
 }
 
 static napa_detector *thread_detector(napa_detector *det, int worker) {
