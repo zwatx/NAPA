@@ -1,6 +1,8 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
+/* Exact independent oracles for the band and threshold kernels, in this build's baseline SIMD path (SSE2, NEON or
+ * scalar) and, where the CPU has it, AVX2. */
 #ifdef NDEBUG
 #error "The band kernel oracle requires assertions"
 #endif
@@ -74,6 +76,7 @@ static unsigned long check_gather(int ssse3, int avx2) {
     return cases;
 }
 
+/* Tile extrema over rows [4ty, min(4ty+4, lh)) and columns [4tx, min(4tx+4, lw)). */
 static unsigned long check_tile_extrema(int avx2) {
     enum { MAXW = 300, MAXH = 11, PAD = 64 };
     static uint8_t image[MAXH * (MAXW + PAD)];
@@ -110,6 +113,8 @@ static unsigned long check_tile_extrema(int avx2) {
     return cases;
 }
 
+/* Half-tile extrema (pair_extrema over two level rows) against the samples, and the tile rows paired from them
+ * against tile_row_minmax. */
 static unsigned long check_half_extrema(int avx2) {
     enum { MAXW = 200, MAXH = 9, PAD = 64 };
     static uint8_t image[MAXH * MAXW];
@@ -155,6 +160,8 @@ static unsigned long check_half_extrema(int avx2) {
     return cases;
 }
 
+/* A level of half tiles (level_half) against the definition, sample by sample: dark where the sample is under its
+ * tile's threshold and, when its half tile's 3x3 neighbourhood has that contrast too, under that neighbourhood's cap. */
 static unsigned long check_half_level(int avx2) {
     static const int sizes[][2] = {{16, 16}, {33, 18}, {70, 21}, {131, 40}, {256, 19}, {67, 130}, {300, 77}};
     unsigned long cases = 0, capped = 0, preserved = 0;
@@ -255,6 +262,8 @@ static unsigned long check_hinted_gather(int avx2) {
     }
     return cases;
 }
+/* An odd-width row has an unpaired byte. Straddle the lower median rank with both even and odd numbers of pairs,
+ * including a partial SIMD lane. */
 static void check_minimum_frame_floor(void) {
     /* At 6 sigma, pair diff 3 rounds to 19 (clamped to 20) and diff 4 rounds to 25. */
     enum { w = 67, h = 17 };

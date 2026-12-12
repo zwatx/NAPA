@@ -29,6 +29,8 @@ def fuzz_toolchain(tmp_path_factory: pytest.TempPathFactory) -> tuple[str, list[
     if not core_source.is_file():
         pytest.skip("the fuzz driver requires a source checkout")
     work = tmp_path_factory.mktemp("fuzz-core")
+    # Sanitizers where the toolchain has them (CI's native-sanitizers job always does); a plain build still checks
+    # the API contract. A toolchain without them fails on a trivial program too, so the probe tells the two apart.
     probe = work / "probe.c"
     probe.write_text("int main(void) { return 0; }\n")
     sanitizers = subprocess.run([compiler, *SANITIZE, str(probe), "-o", str(work / "probe")], capture_output=True)
@@ -73,7 +75,7 @@ def test_fuzz_driver_parity(tmp_path: Path, fuzz_toolchain: tuple[str, list[str]
     for mode in ("native", "scalar"):
         stdout = _run_driver(tmp_path, fuzz_toolchain, mode, "fuzz/napa_fuzz.c", ["150"])
         assert "150 random fuzz inputs passed" in stdout
-        assert ", 0 detections" not in stdout
+        assert ", 0 detections" not in stdout  # drawn tags must reach decoding, not just the search
         match = re.search(r"\bhash ([0-9a-f]{16})\b", stdout)
         assert match is not None, stdout
         hashes[mode] = match.group(1)

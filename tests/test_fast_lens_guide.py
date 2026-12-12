@@ -22,10 +22,11 @@ def test_guide_returns_bowed_tag_in_frame_coordinates(threads: int) -> None:
     error = min(
         np.linalg.norm(tag.corners - np.roll(expected + [x, y], shift, axis=0), axis=1).max() for shift in range(4)
     )
-    assert error < 0.3  # measured 0.254 px
+    assert error < 0.3  # measured 0.254 px (identical without the guide)
 
 
 def test_guide_blind_spot_requires_opt_in() -> None:
+    # A 14 px tag remains readable when glare washes out just the rows used by the guide.
     frame = np.full((1080, 1920), 255, np.uint8)
     art = cv2.resize(tag_image(0, quiet_zone_cells=0, cell_px=12), (14, 14), interpolation=cv2.INTER_AREA)
     frame[160:174, 128:142] = art
@@ -58,6 +59,8 @@ def test_shadow_recovery_preserves_capped_guide_prefix() -> None:
         prefix.append((hit.decision_margin, hit.corners.tobytes()))
     assert prefix[0] == prefix[1]
 
+    # Restore the damaged bit. With a free slot, the full-frame shadow search
+    # can append the exact tag outside the guide crop.
     frame[160:192, 128:160] = cv2.resize(
         tag_image(0, quiet_zone_cells=0, cell_px=12), (32, 32), interpolation=cv2.INTER_AREA
     )

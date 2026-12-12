@@ -22,6 +22,7 @@ def test_shadow_recovers_exact_codes(tag_id, angle):
     image, corners = _shadow(tag_id, 96, angle)
     assert NapaDetector(min_tag_px=16, recover_shadows=False).detect(image) == []
     observations = NapaDetector(min_tag_px=16, recover_shadows=True).detect(image)
+    # Some shadows still need corrected payload bits: recovery deliberately rejects those.
     expected = tag_id == 137 or (tag_id == 0 and angle != 45)
     assert all(o.tag_id == tag_id for o in observations)
     if expected:

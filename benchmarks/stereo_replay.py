@@ -243,6 +243,8 @@ def _fused(left: StereoPoseResult, right: StereoPoseResult, stereo: StereoPoseRe
     elif left.pose is None or right.pose is None:
         diagnostics.rejection_reason = "fusion requires two accepted monocular poses"
     else:
+        # Both covariances already use field-frame translation and left-applied rotation errors. This baseline
+        # linearizes around the first modes; it does not search alternate mode pairings or compensate motion.
         try:
             left_information = np.linalg.inv(left.pose.covariance)
             right_information = np.linalg.inv(right.pose.covariance)
@@ -292,7 +294,7 @@ def _result(result: StereoPoseResult, truths: tuple[ReplayTruth, ...]) -> dict[s
         try:
             row["conditional_nees"] = float(delta @ np.linalg.solve(result.pose.covariance, delta))
         except np.linalg.LinAlgError:
-            pass
+            pass  # A singular reported covariance cannot be scored.
     return row
 
 

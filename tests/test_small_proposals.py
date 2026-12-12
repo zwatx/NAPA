@@ -49,6 +49,7 @@ def test_small_outline_with_three_sampled_corners(tag_id: int, turns: int) -> No
     finally:
         detector.close()
     assert (observation.tag_id, observation.hamming) == (tag_id, 0)
+    # Ordered corners check orientation as well as spatial localization.
     np.testing.assert_allclose(observation.corners, expected, atol=0.05)
     np.testing.assert_array_equal(repeated.corners, observation.corners)
     np.testing.assert_array_equal(image, before)
@@ -62,6 +63,7 @@ def test_default_reads_small_whole_outline(shape: tuple[int, int], phase: tuple[
     detector = NapaDetector()
     try:
         observations = detector.detect(image)
+        # A reused detector must clear saved proposals when the next image has none.
         assert detector.detect(np.full(shape, 255, np.uint8)) == []
         repeated = detector.detect(image)
     finally:
@@ -80,7 +82,9 @@ def test_small_additions_follow_larger_whole_outputs(split: bool, shadows: bool,
     cv2 = pytest.importorskip("cv2")
     image, _ = _small_scene((480, 640)) if tag_id == 424 else _partial_small_outline(tag_id)
     dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
+    # The small component comes first in raster order; the larger 72 px reading keeps priority.
     image[240:312, 300:372] = cv2.aruco.generateImageMarker(dictionary, 5, 72)
+    # Small additions are what min_tag_px=32 adds below its grid; at the default 22 these tags are ordinary detections.
     detector = NapaDetector(min_tag_px=32, split_touching=split, recover_shadows=shadows)
     capped = NapaDetector(min_tag_px=32, split_touching=split, recover_shadows=shadows, max_detections=1)
     try:
@@ -98,11 +102,12 @@ def test_small_additions_follow_larger_whole_outputs(split: bool, shadows: bool,
 def test_small_additions_correct_at_most_one_payload_bit() -> None:
     """A small addition may correct one bit its first fit also read, never two."""
     image, _ = _small_scene((480, 640))
+    # Invert one complete payload cell (row3,col1) in the uneven 18px rendering, then a second (row5,col4).
     image[97:99, 123:125] = 255 - image[97:99, 123:125]
     two_cells = image.copy()
     two_cells[101:104, 129:131] = 255 - two_cells[101:104, 129:131]
     fine = NapaDetector(min_tag_px=16)
-    ordinary = NapaDetector(min_tag_px=32)
+    ordinary = NapaDetector(min_tag_px=32)  # a small addition there; at 22 it is ordinary and may correct more
     try:
         reference = fine.detect(image)
         observations = ordinary.detect(image)
@@ -120,7 +125,7 @@ def test_small_additions_correct_at_most_one_payload_bit() -> None:
 def test_small_additions_keep_the_callers_exact_limit() -> None:
     """max_hamming=0 admits no corrected bits, even the one a small addition may otherwise correct."""
     image, _ = _small_scene((480, 640))
-    image[97:99, 123:125] = 255 - image[97:99, 123:125]
+    image[97:99, 123:125] = 255 - image[97:99, 123:125]  # one payload cell inverted, as above
     results = []
     for threads in (1, 4):
         exact = NapaDetector(min_tag_px=32, max_hamming=0, threads=threads)

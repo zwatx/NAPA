@@ -57,6 +57,7 @@ def _shape_growth_input(tmp_path: Path, small: bool = False) -> Path:
     np = pytest.importorskip("numpy")
     dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
     if small:
+        # The first stride-three level is terminal; 65 tiny outlines grow its queue during replay setup.
         image = np.full((288, 324), 255, np.uint8)
         marker = cv2.aruco.generateImageMarker(dictionary, 424, 18)
         for i in range(65):

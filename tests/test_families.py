@@ -8,6 +8,8 @@ from napa_vision import NapaDetector, families
 from napa_vision.tags import family_layout, tag_cells, tag_image
 from tests._helpers import rot90_corners
 
+# AprilRobotics' official images for ID 0 ("#" black; blank cells of the circle tag are white paper).
+# The three large families use code 0 and bit coordinates from AprilTag b7c0ebe9, independently of Napa's tables.
 OFFICIAL_ID_0 = {
     "tag16h5": ["........", ".######.", ".###.##.", ".###..#.", ".####.#.", ".#.#..#.", ".######.", "........"],
     "tagStandard41h12": [
@@ -118,15 +120,17 @@ def test_detects_every_family_with_napa_corner_order(family: str) -> None:
         art = tag_image(tag_id, family=family, cell_px=cell, quiet_zone_cells=2)
         image = np.full((art.shape[0] + 40, art.shape[1] + 40), 255, np.uint8)
         image[20 : 20 + art.shape[0], 20 : 20 + art.shape[1]] = art
+        # The tag-size square's first and last pixel, in image coordinates.
         margin = (art.shape[0] // cell - layout.width) // 2
         first = 20 + margin * cell
         last = first + layout.width * cell - 1
         expected = np.array([[last, last], [first, last], [first, first], [last, first]], float)
-        expected += [[0.5, 0.5], [-0.5, 0.5], [-0.5, -0.5], [0.5, -0.5]]
+        expected += [[0.5, 0.5], [-0.5, 0.5], [-0.5, -0.5], [0.5, -0.5]]  # out to the pixels' outer edges
         for turns in range(4):
             rotated = np.ascontiguousarray(np.rot90(image, turns))
             [observation] = detector.detect(rotated)
             assert (observation.tag_id, observation.family) == (tag_id, family)
+            # np.rot90 turns the image counter-clockwise: (x, y) -> (y, width - 1 - x).
             width = image.shape[1]
             turned = expected.copy()
             for _ in range(turns):
@@ -164,7 +168,7 @@ def _tag_with_wrong_cells(family: str, wrong: int, level: int) -> np.ndarray:
 
     layout = family_layout(family)
     cells = tag_cells(3, family=family, quiet_zone_cells=1)
-    # tag_cells is rotated 180 deg; reversed families keep the outer ring
+    # tag_cells turns the core's grid 180 degrees; reversed families keep the ring that classic ones trim.
     last, offset = cells.shape[0] - 1, (layout.total_width - layout.width) // 2 + layout.reversed
     payload = [(last - y - offset, last - x - offset) for x, y in layout.cells]
     chosen = payload[:1]
@@ -172,7 +176,7 @@ def _tag_with_wrong_cells(family: str, wrong: int, level: int) -> np.ndarray:
     def touches(cell: tuple[int, int]) -> bool:
         return cell not in chosen and any(max(abs(cell[0] - y), abs(cell[1] - x)) == 1 for y, x in chosen)
 
-    while len(chosen) < wrong:
+    while len(chosen) < wrong:  # three corrected bits must touch
         chosen.append(next(cell for cell in payload if touches(cell)))
     image = np.where(cells, 235, 20).astype(np.uint8)
     for spot in chosen:
@@ -193,9 +197,11 @@ def test_max_hamming_caps_corrections_of_uncertain_bits(family: str, default: in
     """Close-code families correct up to their default number of bits that read nearest the threshold, and
     max_hamming caps that count like any other: 0 accepts exact codes only."""
 
+    # With the default sharpening, a cell about 57 levels from the threshold still reads wrong among black cells.
     image = _tag_with_wrong_cells(family, 1, 70)
     assert _read(image, family) == [(3, 1)]
     assert _read(image, family, max_hamming=0) == []
+    # Without sharpening, cells about 27 levels from the threshold are plainly the least certain readings.
     for wrong in range(1, default + 1):
         image = _tag_with_wrong_cells(family, wrong, 100)
         assert _read(image, family, sharpening=0) == [(3, wrong)]
@@ -208,6 +214,7 @@ def test_max_hamming_caps_corrections_of_uncertain_bits(family: str, default: in
 def test_close_code_families_correct_confident_errors_only_up_to_the_outright_limit(family: str, outright: int) -> None:
     """A cell read confidently wrong is corrected only within the outright limit, whatever max_hamming says."""
 
+    # Without sharpening every wrong cell reads as certain as the right ones, so none is the least certain reading.
     if outright:
         image = _tag_with_wrong_cells(family, outright, 20)
         assert _read(image, family, max_hamming=3, sharpening=0) == [(3, outright)]

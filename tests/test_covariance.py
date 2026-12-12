@@ -170,6 +170,7 @@ def test_pose2d_projection_differentiates_yaw() -> None:
 
 
 def test_pose2d_spread_wraps_yaw_across_the_branch_cut() -> None:
+    # Two solutions 0.1 rad apart in heading, on either side of +-pi.
     own = np.eye(6) * 1e-4
     pose = mixture_pose(
         [
@@ -179,6 +180,8 @@ def test_pose2d_spread_wraps_yaw_across_the_branch_cut() -> None:
     )
     planar = pose.to_pose2d()
     assert planar.yaw == pytest.approx(math.pi - 0.05)
+    # Only the heading spreads: its variance is the components' own plus half of 0.1 rad squared, widened by the
+    # reported correlation slack.
     assert planar.covariance[2, 2] == pytest.approx((1.0 + CORRELATION_SLACK) * (1e-4 + 0.5 * 0.1**2))
 
 
@@ -220,6 +223,7 @@ def test_public_camera_pose_covariance_matches_the_solver() -> None:
     )
     assert helper is not None
     assert helper.covariance == pytest.approx(pose.covariance_0, rel=1e-9)
+    # Covariance scales with the corner noise variance.
     doubled = camera_pose_covariance(
         pose.field_to_camera_0, field_points, CAMERA.calibration_matrix, CAMERA.distortion_coefficients, 1.4
     )
@@ -230,7 +234,7 @@ def test_single_tag_covariance_and_angles_match_monte_carlo() -> None:
     rng = np.random.default_rng(11)
     sigma = 0.5
     solver, angle_solver = SingleTagPoseSolver(corner_noise_px=sigma), TagAngleSolver(corner_noise_px=sigma)
-    camera_to_tag = transform_matrix([0.3, -0.2, 1.5], [0.4, 0.5, 0.1])
+    camera_to_tag = transform_matrix([0.3, -0.2, 1.5], [0.4, 0.5, 0.1])  # OpenCV axes
     rvec = cv2.Rodrigues(camera_to_tag[:3, :3])[0]
     corners, _ = cv2.projectPoints(
         tag_object_points(TAG_SIZE_M),
@@ -260,6 +264,7 @@ def test_single_tag_covariance_and_angles_match_monte_carlo() -> None:
 
 
 def test_ambiguous_single_tag_covariance_covers_both_solutions() -> None:
+    # A lone tag 3 m away, seen nearly head-on: its yaw is barely observable and the IPPE solutions trade places.
     rng = np.random.default_rng(5)
     sigma = 0.5
     field_to_tag = {1: transform_matrix([5.0, 2.0, 0.8], [0.0, 0.0, math.pi])}
@@ -277,12 +282,14 @@ def test_ambiguous_single_tag_covariance_covers_both_solutions() -> None:
         if pose is not None:
             samples.append((pose_difference(pose.field_to_camera_0, field_to_camera), pose.covariance_0))
             assert pose.ambiguity == pytest.approx(pose.error_0 / pose.error_1)
+            # The solutions survive into the pose, so moving it keeps covering both.
             inverse = pose.field_to_camera().inverse()
             assert len(inverse._components.weights) == 2
             inverse_samples.append(
                 (pose_difference(inverse.transform, invert_transform(field_to_camera)), inverse.covariance)
             )
     assert len(samples) > 200
+    # Without the ambiguity term the mean NEES is about 130.
     _assert_consistent(samples)
     _assert_consistent(inverse_samples)
 
@@ -300,15 +307,20 @@ def _wall(*positions: list[float]) -> dict[int, np.ndarray]:
 @pytest.mark.parametrize(
     ("wall", "field_to_camera", "sigma", "camera"),
     [
+        # One plane: a single tag's two-fold ambiguity. A plain linearization gives mean NEES ~120.
         (_wall([5.0, 0.2, 0.8], [5.0, -0.2, 0.8]), HEAD_ON, 0.5, CAMERA),
+        # Farther and wider: ~50.
         (_wall([8.0, 0.75, 0.8], [8.0, -0.75, 0.8]), HEAD_ON, 0.5, CAMERA),
+        # Nearly coplanar, a curved error valley: ~50.
         (_wall([8.1, 0.2, 0.8], [8.0, -0.2, 0.8]), HEAD_ON, 0.5, CAMERA),
+        # A wide row of three tags through strong distortion: 11, with 22% outside the 95% ellipse.
         (
             _wall([8.0, -1.5, 0.8], [8.0, 0.0, 0.8], [8.0, 1.5, 0.8]),
             transform_matrix([0.0, 0.0, 0.8], [0.0, 0.0, 0.0]),
             1.0,
             STRONG_DISTORTION,
         ),
+        # Four tags 6.6 m apart, seen 8 m away at 17 degrees: a 2% correlation cap left 21% outside.
         (
             _wall([10.0, -3.3155, 0.8], [10.0, -1.1052, 0.8], [10.0, 1.1052, 0.8], [10.0, 3.3155, 0.8]),
             transform_matrix([2.4815, -2.2692, 0.6], [0.0, 0.0, 0.2097]),
@@ -340,6 +352,7 @@ def test_planar_covariance_matches_full_svd_for_large_layouts(monkeypatch, tag_c
     current_covariance = current.covariance_0
     assert current_covariance is not None
 
+    # Compare thin SVD against full-matrix SVD, including mirror selection and the deferred mirror path.
     svd = np.linalg.svd
     with monkeypatch.context() as patch:
         patch.setattr(np.linalg, "svd", lambda matrix, **kwargs: svd(matrix, full_matrices=True))
@@ -349,15 +362,19 @@ def test_planar_covariance_matches_full_svd_for_large_layouts(monkeypatch, tag_c
 
 
 def test_far_oblique_pair_covers_its_mirror_solution() -> None:
+    # Two tags 10 m away at 54 degrees: on some frames the solved pose is the mirror, 16 m and 108 degrees off.
     wall = _wall([10.0, -0.4, 0.8], [10.0, 0.4, 0.8])
     position = [10.0 - 9.8 * math.cos(math.radians(-53.9)), 9.8 * math.sin(math.radians(-53.9)), 0.6]
     field_to_camera = transform_matrix(position, [0.0, 0.0, math.atan2(-position[1], 10.0 - position[0])])
     camera = SimpleNamespace(calibration_matrix=CAMERA.calibration_matrix, distortion_coefficients=np.zeros(5))
+    # The hardest geometry found: its tags are ~15 px across, below what the default detector reliably finds. A plain
+    # linearization put 15% of errors outside the 95% ellipse, thousands of times too confident on those frames.
     samples = _wall_samples(wall, field_to_camera, seed=5, count=300, sigma=0.97, camera=camera)
     _assert_consistent(samples, max_outside=0.15)
 
 
 def test_inverting_a_single_tag_pose_keeps_its_ambiguity_coverage() -> None:
+    # A lone tag 3 m away, nearly head-on. Linearizing the inverse of the widened covariance gave mean NEES ~58.
     rng = np.random.default_rng(3)
     field_to_tag = transform_matrix([5.0, 2.0, 0.8], [0.0, 0.0, math.pi])
     position = np.array([5.0 - 3.0 * math.cos(0.09), 2.0 + 3.0 * math.sin(0.09), 0.6])
@@ -383,7 +400,10 @@ def test_local_std_devs_follow_the_heading() -> None:
     covariance = np.diag([0.04, 0.01, 0.0025])
     facing_left = Pose2dWithCovariance(1.0, 2.0, math.pi / 2, covariance)
     assert facing_left.std_devs() == pytest.approx([0.2, 0.1, 0.05])
+    # Facing +Y, the robot's forward axis is the field's Y and its left axis the field's -X.
     assert facing_left.local_std_devs() == pytest.approx([0.1, 0.2, 0.05])
+    # At 45 degrees the X/Y correlation separates the axes: forward variance is (0.04 + 0.01) / 2 + 0.015 and left
+    # variance (0.04 + 0.01) / 2 - 0.015.
     correlated = np.array([[0.04, 0.015, 0.0], [0.015, 0.01, 0.0], [0.0, 0.0, 0.0025]])
     diagonal = Pose2dWithCovariance(1.0, 2.0, math.pi / 4, correlated)
     assert diagonal.local_std_devs() == pytest.approx([0.2, 0.1, 0.05])
@@ -451,9 +471,10 @@ def test_processor_attaches_covariances_and_validates_noise() -> None:
 
 
 def test_mirror_path_survives_steps_behind_the_camera(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A mirror candidate rotated far enough that the path's steps swing the tags behind the camera. The skip gate
+    # would bypass the path for so poor a mirror, so it is disabled to exercise the guards.
     import napa_vision.covariance as covariance
 
-    # bypass skip gate so behind-camera mirror guards run
     monkeypatch.setattr(covariance, "MIRROR_SKIP_SIGMAS", math.inf)
     field_points = np.concatenate([tag_field_corners(LAYOUT[tag_id], TAG_SIZE_M) for tag_id in (1, 2)])
     camera_to_field = invert_transform(FIELD_TO_CAMERA)
@@ -471,6 +492,7 @@ def test_mirror_path_survives_steps_behind_the_camera(monkeypatch: pytest.Monkey
         opencv_from_camera=WPILIB_TO_OPENCV_ROTATION,
     )
     assert pose is not None
+    # The path ran, and the steps behind the camera were dropped.
     assert 1 < len(pose._components.weights) < len(covariance.MIRROR_PATH_STEPS)
     assert np.all(np.isfinite(pose.covariance)) and np.all(np.linalg.eigvalsh(pose.covariance) > 0.0)
     assert pose.transform == pytest.approx(camera_to_field)
@@ -485,6 +507,7 @@ def test_editing_a_result_drops_the_stored_solutions() -> None:
         single.covariance_0 *= 4.0
     original = single.camera_to_tag().covariance
     single.covariance_0 = single.covariance_0 * 4.0
+    # A plain pose built from the edited values, not the solver's stored solutions.
     edited = single.camera_to_tag()
     assert edited.covariance == pytest.approx(4.0 * original)
     assert edited.inverse().inverse().covariance == pytest.approx(edited.covariance)
@@ -540,9 +563,11 @@ def test_covariances_are_computed_only_when_read(monkeypatch: pytest.MonkeyPatch
     pose = CameraPoseSolver().solve(observations, singles, CAMERA, TAG_SIZE_M, LAYOUT)
     assert pose is not None and calls == {"poses": 0, "angles": 0}
 
+    # Deferred work survives pickling, as for results sent to another process.
     restored = pickle.loads(pickle.dumps((singles, tag_angles, pose)))
     assert restored[2].field_to_camera().covariance == pytest.approx(pose.field_to_camera().covariance)
 
+    # The first tag read computes every tag's covariance in one batch.
     calls["poses"] = 0
     assert singles[0].covariance_0 is not None
     assert calls["poses"] == 1
@@ -550,6 +575,7 @@ def test_covariances_are_computed_only_when_read(monkeypatch: pytest.MonkeyPatch
     assert tag_angles[0].center_covariance is not None and calls["angles"] == 1
     assert all(angle.center_covariance is not None for angle in tag_angles) and calls["angles"] == 1
 
+    # An assigned covariance replaces the solver's.
     tag_angles[0].center_covariance = np.eye(2)
     assert tag_angles[0].center_covariance == pytest.approx(np.eye(2))
     pose.covariance_0 = np.eye(6)
@@ -591,6 +617,7 @@ def test_copies_and_replacements_keep_uncertainty_consistent() -> None:
     pose = CameraPoseSolver().solve(observations, singles, CAMERA, TAG_SIZE_M, LAYOUT)
     assert pose is not None
 
+    # Replacing an unrelated field keeps the uncertainty; replacing the pose drops the stored solutions.
     for observation in (singles[0], pose):
         assert dataclasses.replace(observation).covariance_0 == pytest.approx(observation.covariance_0)
     assert dataclasses.replace(tag_angles[0]).center_covariance == pytest.approx(tag_angles[0].center_covariance)
@@ -598,10 +625,12 @@ def test_copies_and_replacements_keep_uncertainty_consistent() -> None:
     moved.field_to_camera_0[0, 3] += 1.0
     assert moved.field_to_camera().transform == pytest.approx(moved.field_to_camera_0)
 
+    # A copy's assignment doesn't reach the original.
     duplicate = copy.copy(pose)
     duplicate.covariance_0 = np.eye(6)
     assert not np.allclose(pose.covariance_0, np.eye(6))
 
+    # Copied and unpickled poses stay read-only, and a replaced covariance is never overridden by old solutions.
     field_pose = pose.field_to_camera()
     for clone in (copy.deepcopy(field_pose), pickle.loads(pickle.dumps(field_pose))):
         assert not clone.covariance.flags.writeable

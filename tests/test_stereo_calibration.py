@@ -193,6 +193,7 @@ def test_fixed_intrinsic_stereo_fit_recovers_rotated_right_camera_with_distortio
     assert fitted.rig_to_right == pytest.approx(expected_right_pose, abs=3e-4)
     assert fitted.rms_reprojection_error_px == pytest.approx(0.0, abs=2e-4)
     assert fitted.views_used == 6
+    # Independent of the axis conversion above: the fitted rig maps each left corner onto its right epipolar line.
     assert fitted.epipolar_errors(left_views[0], right_views[0]).max() < 1e-5  # measured 2e-6 px
 
 

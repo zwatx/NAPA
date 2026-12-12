@@ -1,6 +1,7 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
+/* Recovery must agree with a fresh detector after frame dimensions or sampling steps change. */
 #ifdef NDEBUG
 #error "Assertions required"
 #endif
@@ -26,6 +27,7 @@ static void compare(napa_detector *reused, uint8_t *image, int side, int minimum
     napa_destroy(fresh);
 }
 
+/* Fixed-width arithmetic keeps these two textured frames identical on every platform. */
 static uint32_t next_value(uint32_t *state) {
     *state = *state * 1664525u + 1013904223u;
     return *state >> 1;
@@ -64,8 +66,10 @@ int main(void) {
     napa_detector *reused = napa_create();
     uint8_t *image = calloc(320 * 320, 1);
     assert(reused && image);
+    /* Step three was cached in a smaller allocation, but the next ordinary pass skips it. */
     compare(reused, image, 64, 32, 0);
     compare(reused, image, 256, 22, 32);
+    /* A shaded frame with different pixels must not reuse the previous frame's extrema. */
     shadow_frame(image, 1);
     compare(reused, image, 320, 32, 0);
     shadow_frame(image, 2);

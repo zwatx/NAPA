@@ -48,6 +48,7 @@ SETTINGS = {
     "min16": {"min_tag_px": 16},
     "min32": {"min_tag_px": 32},
 }
+# Per-frame counts the scorers name as wrong output.
 WRONG = (
     "false_detections",
     "wrong_ids",
@@ -56,7 +57,11 @@ WRONG = (
     "decoy_hits",
     "off_wall_id_sightings",
 )
+# Renders and ID sheets whose labels hold every tag in the picture: a read that matches no label is wrong too.
+# The `corners` labels can leave a real tag out, such as a board tag cut by the image edge, so there a new
+# unmatched read is reported, not judged.
 COMPLETE = {"vk", "hq", "bd", "aruco-corners", "ids"}
+# Another detector's output or no labels at all: a changed read is reported, not judged.
 UNJUDGED = {"observations", "reference"}
 # The similarity terms whose mean shift between builds is judged.
 SHIFTS = ("scale_px", "centre_x_px", "centre_y_px")
@@ -123,12 +128,14 @@ def prepare(role: str, spec: str, directory: Path) -> Build:
     compiler = os.environ.get("CC", "cc")
     _output([compiler, *CFLAGS, "-shared", "-fPIC", str(checkout / CORE), "-lm", "-o", str(library)])
 
+    # A name of its own per call: a later build in this process must not meet an earlier one's modules or library.
     alias = f"_napa_ab_{next(_LOADS)}_{role}"
     module_spec = importlib.util.spec_from_file_location(
         alias, package / "__init__.py", submodule_search_locations=[str(package)]
     )
     module = importlib.util.module_from_spec(module_spec)
     sys.modules[alias] = module
+    # The wrapper reads the override once, when it first loads its library.
     previous = os.environ.get("NAPA_CORE_LIBRARY")
     os.environ["NAPA_CORE_LIBRARY"] = str(library)
     try:
@@ -159,6 +166,7 @@ def backend(build: Build, name: str, options: dict):
     """A master-bench backend factory for one build at one setting, made per tag family."""
 
     def make(family: str, threads: int) -> cb.Backend:
+        # The same options and record as master.make_napa, for a detector class that is not the checkout's own.
         kwargs = {"family": family, "max_detections": 1024, **options}
         if "threads" in inspect.signature(build.detector).parameters:
             kwargs["threads"] = threads
@@ -194,6 +202,7 @@ def _label_id(policy: str, label) -> int | None:
 def _wrong(policy: str, score: dict, reads: int) -> dict[str, int]:
     counts = {name: score[name] for name in WRONG if name in score}
     if policy in COMPLETE:
+        # Less the reads these scorers already name: a wrong ID on `bd`, a decoy hit on `hq`.
         counts["unmatched"] = reads - score["matched"] - score.get("wrong_ids", 0) - score.get("decoy_hits", 0)
     return counts
 
@@ -311,6 +320,8 @@ def compare_dataset(rows: Path, base: str, candidate: str, tolerance: float) -> 
                         elif before - after > tolerance:
                             count[f"{key}_corners_better"] += 1
             elif policy in {"ids", "wall-ids"}:
+                # A printed sheet lists each tag it holds. A wall's surveyed IDs are not all in view, and a second
+                # sighting of one is not a second tag.
                 expected = Counter(row["truth"]) if policy == "ids" else Counter(set(row["truth"]))
                 hits = [expected & side for side in ids]
                 if policy == "ids":
@@ -325,6 +336,7 @@ def compare_dataset(rows: Path, base: str, candidate: str, tolerance: float) -> 
                 if lost:
                     witnesses.append({"frame": row["frame"], "kind": "labelled-lost", "ids": sorted(lost.elements())})
             if policy in UNJUDGED:
+                # A read matched to a reference label is reported through that label, not again here.
                 loose = [side - hit for side, hit in zip(ids, matched, strict=True)]
                 removed, added = loose[0] - loose[1], loose[1] - loose[0]
                 count.update(reads_removed=removed.total(), reads_added=added.total())
@@ -525,6 +537,7 @@ def scorecard(run: Path, settings: list[str], limits: argparse.Namespace) -> dic
             suffix = "" if setting == "default" else f"-{setting}"
             datasets = {}
             for name, entry in summary["datasets"].items():
+                # A dataset with a frame error is marked failed, and still has every row to pair.
                 if "rows" not in entry:
                     datasets[name] = {"status": entry["status"], "reason": entry.get("reason")}
                     continue

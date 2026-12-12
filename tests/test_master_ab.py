@@ -94,6 +94,7 @@ def test_truth_pairs_follow_the_scorer_on_boxes_and_repeated_ids() -> None:
     found = [(5, square(110, 10))]
     assert truth_pairs(boxes, found).keys() == {1} and truth_pairs(boxes, found)[1][0] == 0
     assert evaluated_labels(boxes) == [0, 1]
+    # Two reads that share box 0 and reach one more box each cover the same boxes in either order.
     crowded = Frame("key", "panel", "tag36h11", None, "boxes", [[0, 0, 40, 40], [20, 0, 40, 40], [0, 20, 40, 40]])
     reads = [(1, square(10, 0)), (2, square(0, 10))]
     assert list(truth_pairs(crowded, reads)) == list(truth_pairs(crowded, reads[::-1]))
@@ -166,6 +167,8 @@ def test_scorecard_pairs_the_builds_label_by_label(tmp_path: Path) -> None:
     write_run(
         run,
         {
+            # The candidate loses tag 0, gains tag 2, moves tag 1 by 0.8 px, and reads an ID the frame lacks.
+            # On the second frame it is the base whose tag 0 is 0.8 px off; tag 1 is the same in both.
             "renders": (
                 "render",
                 [
@@ -176,6 +179,7 @@ def test_scorecard_pairs_the_builds_label_by_label(tmp_path: Path) -> None:
             "negatives": ("negative", [(None, [], [(3, a)]), (None, [(4, a)], [])]),
             "camera": ("observations", [(None, [(5, a), (6, b)], [(6, b), (8, c)])]),
             "peer": ("reference", [(labels("reference"), [(0, a), (1, b)], [(1, b)])]),
+            # One sheet tag is lost; on the second frame the builds read one tag each, and not the same one.
             "printed": ("ids", [([0, 1], [(0, a), (1, b)], [(0, a)]), ([0, 1], [(0, a)], [(1, b)])]),
         },
     )
@@ -186,6 +190,7 @@ def test_scorecard_pairs_the_builds_label_by_label(tmp_path: Path) -> None:
     assert (renders["labelled_corners_worse"], renders["labelled_corners_better"]) == (1, 1)
     assert renders["wrong"]["wrong_ids"] == [0, 1, 1]
     assert renders["candidate_ms"]["mean"] / renders["base_ms"]["mean"] == pytest.approx(2.0)
+    # One false detection went away on another frame: the new one still counts.
     assert report["datasets"]["negatives"]["wrong"]["false_detections"] == [1, 1, 1]
     camera = report["datasets"]["camera"]
     assert (camera["reads_removed"], camera["reads_added"]) == (1, 1)
@@ -222,6 +227,7 @@ def test_scorecard_counts_a_read_that_matches_no_label(tmp_path: Path) -> None:
     for policy in ("vk", "hq", "bd", "aruco-corners", "ids", "corners", "boxes", "reference"):
         truth = {"ids": [0, 1, 2], "boxes": [[10, 10, 40, 40]]}.get(policy) or labels(policy)
         run = tmp_path / policy
+        # The `bd` scorer names an ID the frame lacks by itself, so there the stray read repeats a labelled ID.
         stray = (0 if policy == "bd" else 9, square(10, 200))
         write_run(run, {"set": (policy, [(truth, [(0, a)], [(0, a), stray])])})
         report = default(run)
@@ -230,15 +236,19 @@ def test_scorecard_counts_a_read_that_matches_no_label(tmp_path: Path) -> None:
     outside = ("REVIEW", "new reads the labels do not cover: 1")
     unjudged = ("PASS", "0 of 1 frames give the same detections")
     assert verdicts == {
+        # Every tag in these renders is labelled.
         "vk": wrong,
         "hq": wrong,
         "bd": wrong,
         "aruco-corners": wrong,
         "ids": wrong,
+        # These labels can leave a real tag out.
         "corners": outside,
+        # Partly annotated photographs and another detector's output say nothing about an extra read.
         "boxes": unjudged,
         "reference": unjudged,
     }
+    # A stray read that goes while another comes is still a new one, and a newly matched tag is not.
     swapped = tmp_path / "swapped"
     b = square(110, 10)
     frame = (labels("corners"), [(0, a), (10, stray[1])], [(0, a), (1, b), (500, stray[1])])
@@ -246,6 +256,7 @@ def test_scorecard_counts_a_read_that_matches_no_label(tmp_path: Path) -> None:
     write_run(swapped, {"set": ("corners", [frame, kept])})
     assert default(swapped)["reasons"] == ["new reads the labels do not cover: 1"]
     assert json.loads((swapped / "witnesses.jsonl").read_text())["ids"] == [500]
+    # An ID the `bd` frame lacks is one wrong read, not two.
     named = tmp_path / "named"
     write_run(named, {"set": ("bd", [(labels("bd"), [(0, a)], [(0, a), (9, stray[1])])])})
     assert default(named)["reasons"] == ["new wrong or false detections: 1"]
@@ -254,6 +265,7 @@ def test_scorecard_counts_a_read_that_matches_no_label(tmp_path: Path) -> None:
     report = default(turned)
     assert report["datasets"]["renders"]["wrong"]["noncanonical_corner_order"] == [0, 1, 1]
     assert report["verdict"] == "FAIL"
+    # A read inside a decoy is one wrong read, not two.
     decoy = tmp_path / "decoy"
     write_run(decoy, {"hq": ("hq", [(labels("hq"), [(0, a)], [(0, a), stray])])})
     rows = decoy / "hq.jsonl.gz"
@@ -262,6 +274,7 @@ def test_scorecard_counts_a_read_that_matches_no_label(tmp_path: Path) -> None:
     with gzip.open(rows, "wt") as out:
         out.write(json.dumps(record) + "\n")
     assert default(decoy)["reasons"] == ["new wrong or false detections: 1"]
+    # Rows scored under other matching rules are refused, not paired under these.
     record["backends"]["candidate"]["score"].update(matched=0)
     with gzip.open(rows, "wt") as out:
         out.write(json.dumps(record) + "\n")
@@ -276,7 +289,9 @@ def test_scorecard_pairs_walls_and_boxes_by_label(tmp_path: Path) -> None:
     write_run(
         run,
         {
+            # The base sights wall tag 0 twice, and the candidate once: nothing is lost.
             "wall": ("wall-ids", [([0, 1, 2], [(0, a), (0, a)], [(0, a)])]),
+            # A second sighting of tag 0 does not make up for losing tag 1.
             "swapped-wall": ("wall-ids", [([0, 1, 2], [(0, a), (1, b)], [(0, a), (0, a)])]),
             "swapped-boxes": ("boxes", [(boxes, [(5, a)], [(6, b)])]),
         },
@@ -297,6 +312,7 @@ def test_scorecard_reports_reads_a_reference_detector_did_not_make(tmp_path: Pat
     a, b, c = (square(10 + 100 * k, 10) for k in range(3))
     truth = labels("reference")[:2]
     run = tmp_path / "run"
+    # The candidate loses reference tag 1 and a read of ID 7 the reference never made.
     write_run(run, {"peer": ("reference", [(truth, [(0, a), (1, b), (7, c)], [(0, a)])])})
     report = default(run)
     peer = report["datasets"]["peer"]
@@ -305,6 +321,7 @@ def test_scorecard_reports_reads_a_reference_detector_did_not_make(tmp_path: Pat
     assert report["reasons"] == ["unlabelled reads removed: 1", "reference detections no longer matched: 1"]
     removed = [json.loads(line) for line in (run / "witnesses.jsonl").read_text().splitlines()]
     assert [w["ids"] for w in removed if w["kind"] == "read-removed"] == [[7]]
+    # Two reference tags share an ID: the candidate swaps which one it matches and drops a third read of that ID.
     twins = [{**truth[0], "id": 0}, {**truth[1], "id": 0}]
     shared = tmp_path / "shared"
     write_run(shared, {"peer": ("reference", [(twins, [(0, a), (0, c)], [(0, b)])])})
@@ -374,7 +391,7 @@ def test_scorecard_verdicts_follow_what_the_labels_can_judge(tmp_path: Path) -> 
 
 def test_scorecard_statistics_and_limits_sit_where_the_report_says(tmp_path: Path) -> None:
     a = square(10, 10)
-    shifted = [square(10.5, 10), square(10.75, 10), a]
+    shifted = [square(10.5, 10), square(10.75, 10), a]  # worst corners 0.5, 0.75 and 0 px, exact in binary
     run = tmp_path / "run"
     write_run(
         run,
@@ -383,6 +400,7 @@ def test_scorecard_statistics_and_limits_sit_where_the_report_says(tmp_path: Pat
             "faster": ("render", [(labels("render"), [(0, a)], [(0, a)])]),
         },
         wall_ms={
+            # A frame's time is the median of its calls: 2, 2, 4 ms against 4, 4, 8 ms.
             "renders": {"base": [[1, 2, 9], [2, 2, 2], [3, 4, 5]], "candidate": [[4, 4, 4], [4, 4, 4], [8, 8, 8]]},
             "faster": {"base": [[8]], "candidate": [[4]]},
         },
@@ -393,10 +411,12 @@ def test_scorecard_statistics_and_limits_sit_where_the_report_says(tmp_path: Pat
     assert renders["base_ms"] == {"mean": pytest.approx(8 / 3), "p99": pytest.approx(3.96)}
     assert renders["candidate_ms"] == {"mean": pytest.approx(16 / 3), "p99": pytest.approx(7.92)}
     assert renders["common_corner_p95_px"] == pytest.approx([0.0, 0.725])
+    # 0.5 px is the tolerance, not more than it; twice the time is the allowed slowdown, not more than it.
     assert renders["labelled_corners_worse"] == 1
     assert report["reasons"] == ["labelled tags with corners worse by more than the tolerance: 1"]
     under_the_limit = argparse.Namespace(**{**vars(LIMITS), "max_slowdown": 99.0, "allow_worse": 1})
     assert default(run, under_the_limit)["reasons"] == ["slower than allowed: renders +100.0%"]
+    # Twice as slow on one dataset and twice as fast on the other: no change in the geometric mean.
     assert "The geometric mean of Time over 2 datasets is +0.0%." in (run / "scorecard.md").read_text()
 
 
@@ -475,6 +495,7 @@ def tag_corpus(directory: Path) -> Path:
     return corpus
 
 
+# An unoptimised core compiles in seconds and detects the same tag.
 QUICK = ("-O0", "-std=c99", "-ffp-contract=off", "-pthread")
 needs_compiler = pytest.mark.skipif(
     os.name != "posix" or shutil.which(os.environ.get("CC", "cc")) is None, reason="needs a POSIX C compiler"
@@ -505,6 +526,7 @@ def test_ab_runs_each_build_on_its_own_wrapper_and_core(tmp_path: Path, monkeypa
     shutil.copytree(ROOT / "src/napa_vision", package, ignore=shutil.ignore_patterns("__pycache__", "*.so"))
     with (package / "_native/napa_core.c").open("a") as core:
         core.write("\nint napa_ab_marker(void) { return 1; }\n")
+    # This wrapper reads nothing, and fails at one setting, but only on the core built from the source beside it.
     with (package / "napa_detector.py").open("a") as wrapper:
         wrapper.write(
             "\n_plain = NapaDetector.detect\n\n"
@@ -524,6 +546,7 @@ def test_ab_runs_each_build_on_its_own_wrapper_and_core(tmp_path: Path, monkeypa
     camera = report["default"]["datasets"]["camera"]
     assert (camera["base_labelled_found"], camera["candidate_labelled_found"]) == (1, 0)
     assert report["default"]["reasons"] == ["labelled tags lost: 1"]
+    # The replay marks the dataset failed for the error at the other setting. This setting is still judged.
     assert json.loads((out / "summary.json").read_text())["datasets"]["camera"]["status"] == "failed"
     assert report["min16"]["reasons"] == ["datasets that failed: 1", "no frame was compared"]
     errors = [json.loads(line) for line in (out / "witnesses.jsonl").read_text().splitlines()]

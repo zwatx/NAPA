@@ -34,6 +34,7 @@ def test_sub_pixel_corners_across_sizes_and_angles(side: int, angle: float) -> N
 
 @pytest.mark.parametrize(("tag_id", "angle", "tolerance"), [(42, 32, 0.5), (83, 0, 0.6)])
 def test_reads_a_tiny_tag_after_pixel_averaging(tag_id: int, angle: int, tolerance: float) -> None:
+    # A nine-pixel print, with optical coverage integrated over each output pixel.
     image, corners = _scene(tag_id, 9 * 8, angle_deg=angle, size=(512, 512))
     frame = cv2.resize(image, (64, 64), interpolation=cv2.INTER_AREA)
     (observation,) = NapaDetector(min_tag_px=8).detect(frame)
@@ -46,6 +47,7 @@ def test_reads_a_sheared_tag_with_a_narrow_border(rotate: bool) -> None:
     marker = cv2.aruco.generateImageMarker(DICTIONARY, 37, 128)
     source = np.float32([[0, 0], [128, 0], [128, 128], [0, 128]]) - 0.5
     corners = np.float32([[60, 30], [72, 70], [72, 170], [60, 130]])
+    # Render at four samples per axis so each native pixel integrates the sheared cells.
     transform = cv2.getPerspectiveTransform(source, (corners + 0.5) * 4 - 0.5)
     fine = cv2.warpPerspective(marker, transform, (640, 800), flags=cv2.INTER_NEAREST, borderValue=255)
     frame = cv2.resize(fine, (160, 200), interpolation=cv2.INTER_AREA)
@@ -134,7 +136,9 @@ def test_corrects_three_touching_bits_like_an_obstruction() -> None:
 
 
 def test_rejects_three_scattered_bits_but_corrects_two() -> None:
+    # Three wrong cells far apart look like a chance match, not damage: rejected.
     assert NapaDetector().detect(_corrupt(_scene(100, 200)[0], ((2, 2), (4, 5), (6, 3)))) == []
+    # Two scattered wrong cells are corrected, as upstream AprilTag does.
     found = NapaDetector().detect(_corrupt(_scene(100, 200)[0], ((2, 2), (6, 5))))
     assert [(observation.tag_id, observation.hamming) for observation in found] == [(100, 2)]
 
@@ -193,7 +197,7 @@ def test_reports_hamming_and_decision_margin() -> None:
     image, _corners = _scene(7, 120)
     (observation,) = NapaDetector().detect(image)
     assert observation.hamming == 0
-    assert observation.decision_margin > 60
+    assert observation.decision_margin > 60  # a clean tag: every bit far from the threshold
 
 
 def test_multiple_tags_and_processor_default() -> None:
@@ -227,7 +231,7 @@ def test_missing_native_library_is_a_clear_error(monkeypatch, tmp_path) -> None:
 def test_border_bias_binding_does_not_require_regrowth_symbol(monkeypatch) -> None:
     import ctypes
 
-    # fresh CDLL avoids cached argtypes hiding missing bindings
+    # Load a fresh CDLL so a previously cached binding cannot hide missing pointer types.
     library = ctypes.CDLL(napa_detector._library()._name)
 
     class WithoutRegrowth:
@@ -268,7 +272,7 @@ def test_a_setting_the_native_library_rejects_is_an_error(monkeypatch, call: str
     setting = next(iter(options), "family")
     with pytest.raises(napa_detector.NativeLibraryError, match=rf"rejected {setting} \(status -1\)"):
         NapaDetector(**options)
-    assert len(destroyed) == handles
+    assert len(destroyed) == handles  # a handle made before the rejection is not leaked
 
 
 def test_native_rejection_reports_invalid_frame_or_settings(monkeypatch) -> None:
@@ -303,6 +307,7 @@ def test_minimum_size_guarantee_holds_at_every_sampling_phase() -> None:
                 rotation = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
                 unit = np.array([[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]])
                 corners = unit @ rotation.T * side + [width / 2 + offset, height / 2 + offset / 2]
+                # Render at 4x and area-average down, as a camera integrates light over each pixel.
                 homography = cv2.getPerspectiveTransform(source, (corners * 4 + 1.5).astype(np.float32))
                 large = cv2.warpPerspective(padded, homography, (width * 4, height * 4), borderValue=255)
                 image = cv2.GaussianBlur(cv2.resize(large, (width, height), interpolation=cv2.INTER_AREA), (0, 0), 0.8)
@@ -319,7 +324,7 @@ def _tilted_scene(tag_id: int, side: float, tilt_deg: float, spin_deg: float, si
     spin, tilt = np.deg2rad(spin_deg), np.deg2rad(tilt_deg)
     unit = np.array([[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]]) * side
     planar = unit @ np.array([[np.cos(spin), -np.sin(spin)], [np.sin(spin), np.cos(spin)]]).T
-    focal = 2.0 * side
+    focal = 2.0 * side  # the tag's centre sits one focal length away, so the perspective is strong
     depth = focal + planar[:, 1] * np.sin(tilt)
     corners = np.stack([planar[:, 0], planar[:, 1] * np.cos(tilt)], 1) * (focal / depth)[:, None]
     corners += [width / 2, height / 2]
@@ -410,8 +415,8 @@ def test_noise_floor_is_local_to_each_region() -> None:
         image, _corners = _scene(200 + k, 100, angle_deg=9.0 * k)
         low = 130.0 + image.astype(np.float64) * (45.0 / 255.0)
         frame = np.full((480, 640), 175.0)
-        frame[:, 400:] = low[:, 160:400]
-        frame[:, :384] = rng.uniform(0, 255, (480, 384))
+        frame[:, 400:] = low[:, 160:400]  # the tag, re-centred at x = 520
+        frame[:, :384] = rng.uniform(0, 255, (480, 384))  # 60% of the frame is random texture
         frame = np.clip(np.rint(frame + rng.normal(0.0, 1.5, frame.shape)), 0, 255).astype(np.uint8)
         found += [o.tag_id for o in detector.detect(frame)] == [200 + k]
     assert found == 10
@@ -426,8 +431,8 @@ def test_a_textured_patch_does_not_hide_a_clean_tag_beside_it() -> None:
         image, _corners = _scene(300 + k, side)
         low = 130.0 + image.astype(np.float64) * (45.0 / 255.0)
         frame = np.full((480, 640), 175.0)
-        frame[56:136, 112:192] = low[200:280, 280:360]
-        frame[0:192, 0:112] = rng.uniform(0, 255, (192, 112))
+        frame[56:136, 112:192] = low[200:280, 280:360]  # the tag, centred at (152, 96)
+        frame[0:192, 0:112] = rng.uniform(0, 255, (192, 112))  # texture about 10 px from its quiet zone
         frame = np.clip(np.rint(frame + rng.normal(0.0, 1.5, frame.shape)), 0, 255).astype(np.uint8)
         assert [o.tag_id for o in detector.detect(frame)] == [300 + k], side
 
@@ -466,6 +471,7 @@ def test_local_quiet_zone_damage_does_not_reject_intact_border(side, size) -> No
     image, corners = _scene(42, side, size=size)
     left, top = size[0] / 2 - side / 2, size[1] / 2 - side / 2
     cell = side / 8
+    # Damage the two sparse probe sites on two sides; all black border cells remain intact.
     for along in (0.25, 0.75):
         for x, y in ((left + side * along, top - cell / 2), (left - cell / 2, top + side * along)):
             radius = max(1, int(cell / 4))
@@ -481,9 +487,9 @@ def _aprilgrid(ids, *, columns: int, tag_px: int, angle_deg: float, size=(1280, 
     crossing that touches the four tags around it at their corners. Returns the frame and each tag's
     OpenCV-order corners."""
 
-    cell = 10
+    cell = 10  # board pixels per tag cell before warping
     rows = len(ids) // columns
-    pitch = 10 * cell
+    pitch = 10 * cell  # an 8-cell tag and a 2-cell gap
     board = np.full((rows * pitch + 2 * cell, columns * pitch + 2 * cell), 255, np.uint8)
     for row in range(rows + 1):
         for column in range(columns + 1):
@@ -528,6 +534,8 @@ def test_split_touching_finds_aprilgrid_tags(tag_px: int, angle: float, min_tag_
     found = NapaDetector(min_tag_px=min_tag_px, max_detections=128, split_touching=True, recover_shadows=False).detect(
         image
     )
+    # Filled corner contacts are separated in the ordinary pass. Rotated/antialiased
+    # necks may still need the optional recovery, which must preserve its prefix.
     if angle == 0.0:
         assert {o.tag_id for o in ordinary} == set(ids)
     assert len(found) >= at_least
@@ -535,6 +543,7 @@ def test_split_touching_finds_aprilgrid_tags(tag_px: int, angle: float, min_tag_
     for observation in found:
         assert observation.tag_id in corners
         assert np.abs(observation.corners - corners[observation.tag_id]).max() < 1.5
+    # Pieces are only appended: the other detections are exactly the ordinary ones.
     assert [(o.tag_id, o.corners.tolist()) for o in found[: len(ordinary)]] == [
         (o.tag_id, o.corners.tolist()) for o in ordinary
     ]
@@ -565,9 +574,9 @@ def test_split_touching_finds_a_tag_touching_one_shape(shape: str, tag_px: int) 
     image[y0 : y0 + tag_px, x0 : x0 + tag_px] = cv2.aruco.generateImageMarker(DICTIONARY, 7, tag_px, borderBits=1)
     if shape == "square":
         image[y0 - 40 : y0, x0 - 40 : x0] = 0
-    elif shape == "bar":
+    elif shape == "bar":  # a long bar, not tag-shaped itself
         image[y0 - 12 : y0, 20:x0] = 0
-    else:
+    else:  # the bar touches through a one-pixel neck
         image[y0 - 12 : y0 - 1, 20 : x0 - 1] = 0
         image[y0 - 1, x0 - 1] = 0
     for frame in (image, cv2.GaussianBlur(image, (0, 0), 1.0)):
@@ -592,7 +601,7 @@ def test_split_touching_has_no_false_positives_on_noise_text_and_checkers() -> N
     rng = np.random.default_rng(11)
     frames = [rng.integers(0, 256, (480, 640), dtype=np.uint8)]
     frames.append(cv2.GaussianBlur(rng.integers(0, 256, (480, 640), dtype=np.uint8), (5, 5), 0))
-    for square in (6, 13, 40):
+    for square in (6, 13, 40):  # checkerboards: every square touches four others at its corners
         frames.append(
             np.kron((np.indices((480 // square + 1, 640 // square + 1)).sum(0) % 2) * 255, np.ones((square, square)))[
                 :480, :640
@@ -619,6 +628,8 @@ def test_split_touching_auto_splits_boards_as_split_touching_does(
 
 
 def test_split_touching_auto_needs_one_tag_found_to_split() -> None:
+    # Turned 12 degrees at 48 px, every tag of this board merges with its corner squares: the ordinary pass finds
+    # none, so there's no tag to show the board's squares and auto gives the ordinary result.
     image, _ = _aprilgrid(list(range(100, 136)), columns=6, tag_px=48, angle_deg=12.0)
     kwargs = dict(min_tag_px=16, max_detections=128, recover_shadows=False)
     assert NapaDetector(split_touching=False, **kwargs).detect(image) == []
@@ -673,7 +684,7 @@ def test_split_touching_must_be_a_bool_or_auto() -> None:
     assert NapaDetector().split_touching == "auto"
     assert NapaDetector(split_touching=False).split_touching is False
     detector = NapaDetector()
-    detector._params.split_touching = 3
+    detector._params.split_touching = 3  # the C core validates the field too
     with pytest.raises(RuntimeError, match="status -1"):
         detector.detect(_scene(1, 100)[0])
 
@@ -695,7 +706,7 @@ def test_measures_tags_whose_border_runs_off_the_frame(edges: str, cut: int) -> 
     The corners outside the frame are measured from the border's inner edge, as accurately as any others.
     """
 
-    image, corners = _scene(42, 161)
+    image, corners = _scene(42, 161)  # the black square spans x = 239.5..400.5 and y = 159.5..320.5
     x0, y0 = (240 + cut if "left" in edges else 0), (160 + cut if "top" in edges else 0)
     x1, y1 = (401 - cut if "right" in edges else 640), (321 - cut if "bottom" in edges else 480)
     frame = np.ascontiguousarray(image[y0:y1, x0:x1])
@@ -738,7 +749,7 @@ def test_a_cut_border_is_not_confused_with_a_dark_row_inside_it() -> None:
     image = tag_image(12, family="tag16h5", cell_px=10, quiet_zone_cells=1)
     canvas = np.full((image.shape[0] + 160, image.shape[1] + 160), 255, np.uint8)
     canvas[80 : 80 + image.shape[0], 80 : 80 + image.shape[1]] = image
-    for cut in (11, 12, 13):
+    for cut in (11, 12, 13):  # the black square starts at row 90
         frame = np.ascontiguousarray(cv2.GaussianBlur(canvas[90 + cut :], (3, 3), 0.8))
         for detector in (NapaDetector(family="tag16h5"), NapaDetector(family="tag16h5", min_tag_px=16)):
             assert all(o.tag_id == 12 for o in detector.detect(frame)), cut

@@ -24,7 +24,7 @@ def main() -> None:
 
     detector = NapaDetector(family=args.family, min_tag_px=args.min_tag_px)
     try:
-        detections = detector.detect(image)
+        detections = detector.detect(image)  # detect() accepts BGR directly.
     finally:
         detector.close()
 

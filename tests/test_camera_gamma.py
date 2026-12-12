@@ -44,6 +44,7 @@ def test_unset_or_linear_leaves_results_unchanged(gamma) -> None:
 
 @pytest.mark.parametrize("side,direction,streak,angle", [(64, 20, 0.9, 25), (80, 20, 0.9, 25), (80, 60, 0.7, 10)])
 def test_matching_gamma_removes_motion_blur_error(side: int, direction: float, streak: float, angle: float) -> None:
+    # Motion blur on a gamma-encoded camera shifts corners along the streak; in linear light the fit lands on the edge.
     image, expected = streaked_scene(side, direction, streak, angle, 2.2)
     plain, linear = _detect(image), _detect(image, camera_gamma=2.2)
     assert [o.tag_id for o in linear] == [42]
@@ -52,6 +53,7 @@ def test_matching_gamma_removes_motion_blur_error(side: int, direction: float, s
 
 
 def test_dark_tags_keep_raw_refinement() -> None:
+    # Grey levels 20 to 67 hold 1 to 18 once the curve is undone, too little to fit, so it's refined as if unset.
     image, _ = streaked_scene(80, 20, 0.6, 25, 2.2, black=0.0037, span=0.05)
     plain, linear = _detect(image), _detect(image, camera_gamma=2.2)
     assert [o.tag_id for o in plain] == [42]
@@ -86,6 +88,7 @@ def test_undersized_tag_reads_exactly_with_gamma_and_at_a_cut_edge() -> None:
     assert not np.array_equal(gamma[0].corners, plain[0].corners)
     assert worst_corner_error(gamma[0].corners, expected) < 0.2  # measured 0.145 px
 
+    # Crop flush along one edge so cut-side extension runs under camera_gamma too.
     x0 = int(np.floor(expected[:, 0].min())) + 1
     cropped = image[:, x0:].copy()
     cut_plain = NapaDetector(min_tag_px=22).detect(cropped)
@@ -97,6 +100,7 @@ def test_undersized_tag_reads_exactly_with_gamma_and_at_a_cut_edge() -> None:
 
 @pytest.mark.parametrize("tag_id", [374, 416])
 def test_gamma_encoded_compact_tags(tag_id: int) -> None:
+    # Nine-pixel tags from a dense board encoded with gamma 2.2: integrated cell reading runs in linear light.
     frame = cv2.imread(str(Path(__file__).with_name("fixtures") / f"gamma-compact-{tag_id}.png"), cv2.IMREAD_GRAYSCALE)
     plain = NapaDetector(min_tag_px=8, max_hamming=3).detect(frame)
     hits = NapaDetector(min_tag_px=8, max_hamming=3, camera_gamma=2.2).detect(frame)
@@ -107,6 +111,7 @@ def test_gamma_encoded_compact_tags(tag_id: int) -> None:
 
 
 def test_gamma_encoded_compact_corners() -> None:
+    # A nine-pixel tag with one-pixel cells, gamma 2.2: rim measurement runs on the linearized copy.
     frame = cv2.imread(str(Path(__file__).with_name("fixtures") / "gamma-compact-283.png"), cv2.IMREAD_GRAYSCALE)
     expected = np.array([[6.1667, 3.5], [15.1667, 3.5], [15.1667, 12.5], [6.1667, 12.5]])
     plain = NapaDetector(min_tag_px=8, max_hamming=3).detect(frame)
@@ -114,11 +119,12 @@ def test_gamma_encoded_compact_corners() -> None:
     assert [hit.tag_id for hit in hits] == [283]
     gamma_err = worst_corner_error(hits[0].corners, expected)
     plain_err = worst_corner_error(plain[0].corners, expected)
-    assert gamma_err < 0.12  # measured 0.058 px (gamma) vs 0.202 px (plain)
+    assert gamma_err < 0.12  # measured 0.058 px with gamma 2.2, 0.202 px plain
     assert gamma_err < plain_err / 2
 
 
 def test_gamma_encoded_preliminary_keeps_linear_light_only() -> None:
+    # A ten-pixel gamma-2.2-encoded tag: compact unmixing applies only in linear light, not on the encoded view.
     frame = cv2.imread(str(Path(__file__).with_name("fixtures") / "gamma-encoded-276.png"), cv2.IMREAD_GRAYSCALE)
     plain = [hit for hit in NapaDetector(min_tag_px=8, max_hamming=3).detect(frame) if hit.tag_id == 276]
     hits = [
@@ -130,6 +136,7 @@ def test_gamma_encoded_preliminary_keeps_linear_light_only() -> None:
 
 
 def test_gamma_warped_compact_calibration_rejects_poor_fit() -> None:
+    # A nine-pixel gamma-2.2-encoded tag: rejecting an unphysical linearized calibration fit keeps corners < 0.5 px.
     frame = cv2.imread(str(Path(__file__).with_name("fixtures") / "gamma-warped-191.png"), cv2.IMREAD_GRAYSCALE)
     expected = np.array([[16.5, 16.1667], [25.5, 16.1667], [25.5, 25.1667], [16.5, 25.1667]])
     hits = [
@@ -140,6 +147,8 @@ def test_gamma_warped_compact_calibration_rejects_poor_fit() -> None:
 
 
 def test_gamma_undersized_tries_independent_alternate() -> None:
+    # An undersized ten-pixel gamma-2.2-encoded tag at min_tag_px=22: the independent-light alternate decodes
+    # exactly in linear light.
     frame = cv2.imread(str(Path(__file__).with_name("fixtures") / "gamma-undersized-453.png"), cv2.IMREAD_GRAYSCALE)
     expected = np.array([[16.5, 16.8333], [26.5, 16.8333], [26.5, 26.8333], [16.5, 26.8333]])
     hits = [

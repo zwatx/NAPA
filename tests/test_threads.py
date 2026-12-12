@@ -11,6 +11,7 @@ import pytest
 from napa_vision import NapaDetector
 from napa_vision.tags import tag_image
 
+# Small crops of the busy frames can fill a default max_detections; the tests compare results, not counts.
 pytestmark = pytest.mark.filterwarnings("ignore:a frame filled all:RuntimeWarning")
 
 
@@ -64,13 +65,13 @@ def test_threads_give_identical_results(options: dict) -> None:
     for threads in (2, 3, 4, 8):
         detector = NapaDetector(max_detections=256, threads=threads, **options)
         try:
-            for _ in range(2):
+            for _ in range(2):  # the second call reuses the detector's band buffers
                 assert _results(detector, image) == expected
             assert _results(detector, image[:300, :500]) == _results(
                 NapaDetector(max_detections=256, **options), image[:300, :500]
             )
         finally:
-            detector.close()
+            detector.close()  # joins its worker threads now rather than at garbage collection
 
 
 def test_calibrated_replay_survives_worker_pool_resize() -> None:
@@ -127,6 +128,8 @@ def test_threads_attribute() -> None:
 
 
 def test_narrow_tall_frame_threaded() -> None:
+    # Narrow tall frames (width < 64 after downsampling) exercise the deferred-rake row bound under the 48k ARM64
+    # Linux threaded threshold (covered under TSan in CI via -DNAPA_LINUX_AARCH64=1).
     image = np.zeros((30000, 16), dtype=np.uint8)
     image[::2, :] = 255
     for threads in (1, 2, 4):

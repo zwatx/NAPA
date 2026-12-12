@@ -1,6 +1,11 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
+/* nearest_code against a brute-force search of every rotated code: the nearest code within max_bits, the first in
+ * table order on a tie, at every max_bits decode_quad asks for (0-5). Short families are read with every pattern of
+ * up to three wrong bits, the rest with up to one or two and some random reads of three to five. nearest_code stops
+ * at a code within max_hamming, which is right only if codes are min_distance apart: that is checked where quick.
+ * Run through test_native_speed_kernels.py. */
 #ifdef NDEBUG
 #error "Assertions required"
 #endif
@@ -31,6 +36,7 @@ static void check_read(checker *c, uint64_t code) {
     c->ties += at_best > 1 && want_d <= 5;
 }
 
+/* Every read of `code` with up to `left` more wrong bits, each set of bits once. */
 static void check_flips(checker *c, uint64_t code, int from, int left) {
     check_read(c, code);
     if (left > 0)
@@ -76,6 +82,7 @@ int main(void) {
         reads += c.reads, beyond += c.beyond, ties += c.ties;
         napa_destroy(det);
     }
+    /* Confirm the sweep exercises both reads beyond max_hamming and distance ties. */
     assert(beyond > 0 && ties > 0);
     printf("%ld reads match the nearest rotated code at max_bits 0-5 (%ld past max_hamming, %ld ties)\n", reads, beyond, ties);
     return 0;

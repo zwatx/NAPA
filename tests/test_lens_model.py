@@ -36,6 +36,8 @@ def _lens_render(
     marker = cv2.aruco.generateImageMarker(DICTIONARY, tag_id, 8 * scale, borderBits=1)
     art = np.full((cells * scale, cells * scale), 255, np.uint8)
     art[scale : 9 * scale, scale : 9 * scale] = marker
+    # The tag faces the camera at 0.6 m, turned by `turn` (yaw, pitch, roll), its middle seen at `center` (normalized
+    # coordinates).
     rotation = _rotation(*turn)
     direction = np.array([center[0], center[1], 1.0])
     translation = 0.6 * direction / np.linalg.norm(direction)
@@ -58,14 +60,17 @@ def _lens_render(
     if fisheye:
         normal = cv2.fisheye.undistortPoints(grid, K, distortion, criteria=exact).reshape(-1, 2)
     else:
+        # OpenCV 4 takes stopping criteria only in undistortPointsIter; OpenCV 5 folded them into undistortPoints.
         if hasattr(cv2, "undistortPointsIter"):
             normal = cv2.undistortPointsIter(grid, K, distortion, None, None, exact)
         else:
             normal = cv2.undistortPoints(grid, K, distortion, criteria=exact)
         normal = normal.reshape(-1, 2)
+    # Normalized point to the tag's plane coordinates: the inverse of [r1 r2 t].
     plane = np.linalg.inv(np.column_stack([rotation[:, 0], rotation[:, 1], translation]))
     tag = np.column_stack([normal, np.ones(len(normal))]) @ plane.T
     tag = tag[:, :2] / tag[:, 2:]
+    # Plane metres to artwork pixels: the black square spans 8 of the artwork's 10 cells.
     pixels = (tag / side_m * 8 + 5) * scale - 0.5
     shape = (len(ys), len(xs))
     sampled = cv2.remap(
@@ -123,7 +128,7 @@ def test_native_setter_validates_and_clears() -> None:
         intrinsics = (ctypes.c_double * 5)(420, 420, 319.5, 239.5, 0)
         coefficients = (ctypes.c_double * 5)(*BROWN_CONRADY)
         assert library.napa_set_lens(handle, 1, intrinsics, coefficients, 5) == 0
-        assert library.napa_set_lens(handle, 2, intrinsics, coefficients, 5) == -1
+        assert library.napa_set_lens(handle, 2, intrinsics, coefficients, 5) == -1  # fisheye takes 4
         assert library.napa_set_lens(handle, 1, intrinsics, coefficients, 6) == -1
         assert library.napa_set_lens(handle, 3, intrinsics, coefficients, 4) == -1
         assert library.napa_set_lens(handle, 1, None, coefficients, 4) == -1
@@ -135,6 +140,7 @@ def test_native_setter_validates_and_clears() -> None:
 
 
 def test_a_lens_that_bends_nothing_leaves_results_unchanged() -> None:
+    # Zero distortion keeps every side straight, so each tag is fitted in pixels exactly as without a camera.
     image, _ = scene(42, 120, angle_deg=23.0)
     plain = _detect(image)
     for camera in ((K, np.zeros(5)), _calibration(np.zeros(5)), (K, np.zeros(4))):
@@ -144,6 +150,7 @@ def test_a_lens_that_bends_nothing_leaves_results_unchanged() -> None:
 
 
 def test_a_lens_that_bends_nothing_leaves_compact_tags_unchanged() -> None:
+    # Nine-pixel tags from a generated dense board: a zero-distortion camera keeps compact reads and corners identical.
     image = cv2.imread(str(Path(__file__).with_name("fixtures") / "lens-compact-board.png"), cv2.IMREAD_GRAYSCALE)
     height, width = image.shape
     camera = (np.array([[600.0, 0.0, width / 2], [0.0, 600.0, height / 2], [0.0, 0.0, 1.0]]), np.zeros(5))
@@ -170,6 +177,8 @@ def test_a_lens_that_bends_nothing_leaves_compact_tags_unchanged() -> None:
     ids=["brown-conrady-a", "brown-conrady-b", "fisheye-a", "fisheye-b"],
 )
 def test_lens_aware_fit_finds_distorted_corners(distortion, fisheye, center, side) -> None:
+    # For these off-axis tags the known calibration improves on the uncalibrated measurement,
+    # including when the native border fit already resolves the bow to a few hundredths of a pixel.
     image, truth = _lens_render(distortion, fisheye, center, side)
     camera = (K, distortion, "fisheye") if fisheye else (K, distortion)
     plain, lens = _detect(image), _detect(image, camera=camera)
@@ -194,6 +203,8 @@ def _beside_left_edge(gap: float) -> tuple[np.ndarray, np.ndarray, tuple[np.ndar
 
 @pytest.mark.parametrize("gap", [1, 3, 8])
 def test_lens_fit_holds_for_a_whole_tag_beside_the_frame_edge(gap) -> None:
+    # Its left side runs along the frame edge with a few pixels of white margin in view: at gaps 1 and 3, fitting in
+    # pixels would leave it off by 0.21 px; through the lens it stays within about 0.01 px. Gap 8 is a control.
     frame, truth, camera = _beside_left_edge(gap)
     [observation] = _detect(frame, camera=camera)
     assert observation.tag_id == 42
@@ -201,6 +212,8 @@ def test_lens_fit_holds_for_a_whole_tag_beside_the_frame_edge(gap) -> None:
 
 
 def test_lens_set_keeps_a_tag_the_frame_cuts() -> None:
+    # The frame cuts about 4 px into the black border, leaving both left corners outside it. The frame edge isn't
+    # straight through the lens, so the tag is fitted in pixels, as with no lens set (off by about 0.65 px here).
     frame, truth, camera = _beside_left_edge(-5)
     plain, lens = _detect(frame), _detect(frame, camera=camera)
     assert [o.tag_id for o in plain] == [o.tag_id for o in lens] == [42]
@@ -209,6 +222,7 @@ def test_lens_set_keeps_a_tag_the_frame_cuts() -> None:
 
 def test_a_mildly_wrong_calibration_keeps_subpixel_corners() -> None:
     image, truth = _lens_render(BROWN_CONRADY, False, (-0.5, -0.25), 0.3)
+    # A 20% error in k1 leaves a measurable residual even on a sharply observed border.
     for scale in (0.8, 1.2):
         distortion = BROWN_CONRADY.copy()
         distortion[0] *= scale
@@ -233,16 +247,17 @@ def test_vision_processor_gives_its_calibration_to_its_own_detector() -> None:
 
 
 def test_a_calibration_holds_only_at_its_resolution() -> None:
-    calibration = _calibration(BROWN_CONRADY)
+    calibration = _calibration(BROWN_CONRADY)  # measured at 640x480
     detector = NapaDetector(camera=calibration)
     try:
         assert detector.detect(np.full((480, 640), 255, np.uint8)) == []
         with pytest.raises(ValueError, match="640x480, not 1280x720"):
             detector.detect(np.full((720, 1280), 255, np.uint8))
         with pytest.raises(ValueError, match="not 480x640"):
-            detector.detect(np.full((640, 480, 3), 255, np.uint8))
+            detector.detect(np.full((640, 480, 3), 255, np.uint8))  # transposed colour frame
     finally:
         detector.close()
+    # The bare (K, D) form records no resolution, so nothing is checked.
     tuple_detector = NapaDetector(camera=(K, BROWN_CONRADY))
     try:
         assert tuple_detector.detect(np.full((720, 1280), 255, np.uint8)) == []

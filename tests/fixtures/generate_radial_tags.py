@@ -14,6 +14,7 @@ def render(radial: float) -> dict[str, np.ndarray]:
     lo, hi = np.array([300.0, 130.0]), np.array([510.0, 360.0])
     yy, xx = np.mgrid[:640, :640]
     image = np.zeros((640, 640), dtype=float)
+    # Pixel centers have integer coordinates. Invert the monotone radial map at 16 area samples.
     for oy in [-0.375, -0.125, 0.125, 0.375]:
         for ox in [-0.375, -0.125, 0.125, 0.375]:
             xd, yd = (xx + ox - center[0]) / scale, (yy + oy - center[1]) / scale

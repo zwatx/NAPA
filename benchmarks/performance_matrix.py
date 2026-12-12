@@ -46,9 +46,12 @@ OCCLUSION_VALUES = (255, 127)
 DEFAULT_RANGE_CASES = 50
 RANGE_SIDES_PX = (12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 48, 56, 64, 72, 80, 88, 96)
 
-Corners = np.ndarray
+Corners = np.ndarray  # (4, 2) float64, black-square corners in OpenCV order, pixel-centre coordinates
 Detection = tuple[int, Corners]
 DetectFn = Callable[[np.ndarray], list[Detection]]
+
+
+# ------------------------------------------------------------------------------------------- data
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +100,9 @@ class FrameScore:
     false_positive: int
     false_negative: int
     corner_errors: tuple[float, ...]
+
+
+# -------------------------------------------------------------------------------------- rendering
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,7 +223,7 @@ def tag_pose(
     kx = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
     tilt_matrix = np.eye(3) + math.sin(tilt) * kx + (1 - math.cos(tilt)) * kx @ kx
     points = square @ roll_matrix.T @ tilt_matrix.T
-    distance = 2.5
+    distance = 2.5  # tag widths from the camera: close enough for visible perspective
     projected = points[:, :2] / (distance + points[:, 2:3]) * distance
     corners = projected * side + np.asarray(center)
     return corners.astype(np.float64)
@@ -267,6 +273,9 @@ def place_tags(
     return tags
 
 
+# ------------------------------------------------------------------------------------ backgrounds
+
+
 def _uniform(rng: np.random.Generator, width: int, height: int) -> np.ndarray:
     return np.full((height, width), rng.uniform(150, 245), np.float32)
 
@@ -282,6 +291,7 @@ def _smooth_texture(rng: np.random.Generator, width: int, height: int) -> np.nda
 
 
 def _shapes(rng: np.random.Generator, width: int, height: int) -> np.ndarray:
+    # OpenCV draws text and shapes only on 8-bit images.
     image = np.full((height, width), int(rng.uniform(180, 240)), np.uint8)
     for _ in range(int(rng.integers(20, 60))):
         x0, x1 = sorted(rng.integers(0, width, size=2).tolist())
@@ -358,6 +368,9 @@ def _random_background(rng: np.random.Generator, width: int, height: int) -> tup
     return BACKGROUNDS[name](rng, width, height), name
 
 
+# ----------------------------------------------------------------------------------- degradations
+
+
 def gaussian_blur(image: np.ndarray, sigma: float) -> np.ndarray:
     return cv2.GaussianBlur(image, (0, 0), sigma)
 
@@ -398,6 +411,9 @@ def add_noise(rng: np.random.Generator, image: np.ndarray, sigma: float) -> np.n
 
 def _to_uint8(image: np.ndarray) -> np.ndarray:
     return np.clip(np.rint(image), 0, 255).astype(np.uint8)
+
+
+# -------------------------------------------------------------------------------------- scenarios
 
 
 def _scale(width: int, height: int) -> float:
@@ -565,7 +581,7 @@ SCENARIOS: tuple[Scenario, ...] = (
         _degraded(
             _with(
                 "motion_px",
-                lambda rng: int(rng.integers(1, 6)) * 2 + 1,
+                lambda rng: int(rng.integers(1, 6)) * 2 + 1,  # odd: centred kernel, no shift
                 lambda rng, img, n: add_noise(rng, motion_blur(img, n, float(rng.uniform(0, 180))), 1.5),
             )
         ),
@@ -632,6 +648,7 @@ SCENARIOS: tuple[Scenario, ...] = (
     ),
     Scenario("busy-background", "1-3 tags on text, shapes, or checkerboards", _busy),
     Scenario("frame-edge", "1-3 tags whose quiet zone touches the frame edge", _edge_scene),
+    # Every other scene adds at least light sensor noise; this one shows the noise-free baseline.
     Scenario(
         "noise-free",
         "1-3 tags on a plain background with no sensor noise at all",
@@ -669,6 +686,9 @@ def render_frame(name: str, index: int, resolution: tuple[int, int], seed: int =
     rng = np.random.default_rng((seed, SCENARIO_NAMES.index(name), width, height, index))
     image, tags, details = _SCENARIO_BY_NAME[name].render(rng, width, height)
     return Frame(name, index, resolution, _to_uint8(image), tags, details)
+
+
+# -------------------------------------------------------------------------------------- occlusion
 
 
 def occlusion_box(fraction: float, region: str) -> tuple[float, float, float, float]:
@@ -719,6 +739,9 @@ def render_occlusion_frame(
     return Frame("occlusion", index, resolution, _to_uint8(add_noise(rng, image, 1.5)), [tag], details)
 
 
+# ------------------------------------------------------------------------------------------ range
+
+
 def iter_range_frames(
     *, resolution: tuple[int, int] = (640, 480), cases: int = DEFAULT_RANGE_CASES, seed: int = 2468
 ) -> Iterator[Frame]:
@@ -742,6 +765,9 @@ def render_range_frame(
     (tag,) = place_tags(rng, width, height, 1, (side, side), max_tilt_deg=15)
     render_tag(image, tag.tag_id, tag.corners, black=rng.uniform(15, 60), white=rng.uniform(200, 250))
     return Frame("range", index, resolution, _to_uint8(add_noise(rng, image, 1.5)), [tag], {"side_px": side})
+
+
+# ---------------------------------------------------------------------------------------- scoring
 
 
 def score_frame(truth: Sequence[TagTruth], detections: Sequence[Detection], *, align_corners: bool) -> FrameScore:
@@ -799,6 +825,9 @@ def _error_summary(errors: Sequence[float]) -> dict[str, float | None]:
     }
 
 
+# --------------------------------------------------------------------------------------- backends
+
+
 def build_backends(names: Sequence[str], *, threads: int = 1) -> tuple[list[Backend], dict[str, str]]:
     """Create backend factories. Construction is measured later, separately from detection."""
 
@@ -850,7 +879,7 @@ def _apriltag_backend(decimate: float, threads: int) -> Backend:
             raise RuntimeError("AprilTag did not apply the requested configuration")
 
         def detect(image: np.ndarray) -> list[Detection]:
-            # AprilTag pixel origin is pixel corner, not center.
+            # AprilTag's pixel origin is a pixel's corner, not its centre: shift by -0.5 px.
             return [
                 (int(d.getId()), np.array([[d.getCorner(i).x, d.getCorner(i).y] for i in range(4)]) - 0.5)
                 for d in detector.detect(image)
@@ -888,6 +917,9 @@ def _opencv_backend() -> Backend:
 
     config = {"library": "OpenCV ArUco", "version": cv2.__version__, "corner_refinement": "subpix"}
     return Backend("opencv-aruco", factory, config)
+
+
+# ---------------------------------------------------------------------------------------- running
 
 
 def run_matrix(
@@ -1080,6 +1112,9 @@ def range_summary(entries: Sequence[dict[str, object]]) -> str:
     return "\n".join(lines) + "\n"
 
 
+# ----------------------------------------------------------------------------------------- report
+
+
 def markdown_summary(report: dict[str, object], *, baseline: str = "napa", versus: str = "apriltag") -> str:
     """Tables in the README's format: one row per scenario at each resolution."""
 
@@ -1168,6 +1203,9 @@ def _package_version(name: str) -> str | None:
         return version(name)
     except PackageNotFoundError:
         return None
+
+
+# -------------------------------------------------------------------------------------------- CLI
 
 
 def build_parser() -> argparse.ArgumentParser:

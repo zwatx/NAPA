@@ -64,6 +64,7 @@ def test_gray_card_outline_survives_coarse_merging(gray: int, split: bool) -> No
 @pytest.mark.parametrize("minimum", [8, 16])
 @pytest.mark.parametrize("shadows", [False, True])
 def test_dense_parent_keeps_attached_small_tag(minimum: int, shadows: bool) -> None:
+    # A 93x93 dense parent body's rejection must not suppress an attached 12 px tag.
     with np.load(Path(__file__).parent / "fixtures" / "dense-parent-small-tag.npz") as data:
         image, expected = data["image"], data["corners"]
     before = image.copy()
@@ -102,6 +103,7 @@ def test_finer_additions_follow_existing_whole_outputs(split: bool) -> None:
 @pytest.mark.parametrize("split", [False, True])
 @pytest.mark.parametrize("shadows", [False, True])
 def test_deferred_fitter_retains_stride_two_grid(split: bool, shadows: bool) -> None:
+    # Raw noise hides the finest outline; only the averaged stride-two outline survives.
     with np.load(Path(__file__).parent / "fixtures" / "dense-stride-two.npz") as data:
         image, expected = data["image"], data["corners"]
     before = image.copy()
@@ -119,6 +121,7 @@ def test_deferred_fitter_retains_stride_two_grid(split: bool, shadows: bool) -> 
 @pytest.mark.parametrize("side,gray,noise", [(72, 70, 0), (73, 70, 0), (144, 48, 8), (146, 48, 8)])
 @pytest.mark.parametrize("split", [False, True])
 def test_sampling_band_boundary_readings(side: int, gray: int, noise: float, split: bool) -> None:
+    # These outlines span 72/73 samples on the raw or averaged grid respectively.
     image, expected = _gray_card(gray, side, noise=noise)
     before = image.copy()
     detector = NapaDetector(min_tag_px=16, split_touching=split)
