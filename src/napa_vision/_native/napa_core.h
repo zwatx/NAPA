@@ -90,7 +90,12 @@ NAPA_API void napa_destroy(napa_detector *det);
  * mean that more tags were found and dropped, so pass a larger buffer. Returns -1 on invalid input or parameters
  * (see napa_params for ranges), or -2 if allocation fails, which leaves the contents of out unspecified. max_out
  * must be nonnegative; out may be NULL only when max_out is zero. A detector handle is not thread-safe; use one
- * per thread or camera stream. */
+ * per thread or camera stream.
+ * Unless napa_set_camera_gamma gives a curve, blurred tag36h11 tags are fitted again in linear light under a gamma
+ * estimated from each tag, and a tag36h11, tag36h10 or tag25h9 tag that decodes but cannot be refined is tried once
+ * more at gamma 2.2; the corners of a tag read that way can be several pixels off. With or without it, a tag36h11 tag
+ * under a long streak is fitted again with a wider window. Both re-fits are kept only where the tag matches the view
+ * better; the wider one is compared before any gamma correction. */
 NAPA_API int napa_detect(napa_detector *det, const uint8_t *img, int width, int height, int stride,
                          const napa_params *params, napa_detection *out, int max_out);
 /* Experimental shadow recovery: ordinary napa_detect results first, then exact-code detections
@@ -125,7 +130,7 @@ NAPA_API int napa_detect_soft(napa_detector *det, const uint8_t *img, int width,
 NAPA_API int napa_detect_options(napa_detector *det, const uint8_t *img, int width, int height, int stride,
                                  const napa_params *params, napa_detection *out, int max_out, int recover_shadows,
                                  int shadow_min_tag_px, unsigned options);
-/* The camera's tone curve, as a gamma from 1 (linear, the default: no change) to 4. Experimental, tag36h11 only
+/* The camera's tone curve, as a gamma from 1 (the default: estimated per blurred tag) to 4. Experimental, tag36h11 only
  * (-1 otherwise). Corners are then refined on a linearized copy of each tag. Applies to every later call on this
  * detector. A wrong value is worse than none on a linear camera. */
 NAPA_API int napa_set_camera_gamma(napa_detector *det, double gamma);

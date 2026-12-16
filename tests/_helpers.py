@@ -35,17 +35,52 @@ def encode_gamma(light: np.ndarray, gamma: float, black: float = 0.08, span: flo
 def streaked_scene(
     side: int, direction: float, streak: float, angle: float, gamma: float = 2.2, **tone: float
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Render tag 42 with a linear-light motion streak (`streak` cells half-length) and gamma encoding."""
+    """Render tag 42 under a linear-light motion streak `streak` cells long, then gamma-encode it."""
 
     image, expected = scene(42, side, angle_deg=angle)
-    half = streak * side / 8
-    kernel = np.zeros((328, 328), np.float32)
-    dx, dy = np.cos(np.deg2rad(direction)) * half * 4, np.sin(np.deg2rad(direction)) * half * 4
+    length = streak * side / 8
+    kernel = np.zeros((328, 328), np.float32)  # drawn at 8 times the scale it is used at
+    dx, dy = np.cos(np.deg2rad(direction)) * length * 4, np.sin(np.deg2rad(direction)) * length * 4
     cv2.line(kernel, (int(164 - dx), int(164 - dy)), (int(164 + dx), int(164 + dy)), 1.0, 1, cv2.LINE_AA)
     kernel = cv2.resize(kernel, (41, 41), interpolation=cv2.INTER_AREA)
     sharp = cv2.GaussianBlur(image.astype(np.float32) / 255, (0, 0), 0.5)
     light = cv2.filter2D(sharp, -1, kernel / kernel.sum(), borderType=cv2.BORDER_REPLICATE)
     return encode_gamma(light, gamma, **tone), expected
+
+
+def long_streak_tag(
+    family: str,
+    tag_id: int,
+    side: int,
+    angle: float,
+    direction: float,
+    streak: float,
+    flipped: tuple[tuple[int, int], ...] = (),
+) -> tuple[np.ndarray, np.ndarray]:
+    """A tag under a linear-light streak `streak` cells long, gamma 2.2; `flipped` (row, column) cells are inverted."""
+
+    dictionary = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, f"DICT_APRILTAG_{family.removeprefix('tag')}"))
+    width = dictionary.markerSize + 2
+    cells = np.full((width + 2, width + 2), 255, np.uint8)
+    cells[1:-1, 1:-1] = cv2.aruco.generateImageMarker(dictionary, tag_id, width, borderBits=1)
+    for row, column in flipped:
+        cells[row, column] ^= 255
+    size = 2 * side + 60
+    turn = np.deg2rad(angle)
+    rotation = np.array([[np.cos(turn), -np.sin(turn)], [np.sin(turn), np.cos(turn)]])
+    unit = np.array([[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]])
+    corners = unit @ rotation.T * side + size / 2
+    source = np.array([[1, 1], [width + 1, 1], [width + 1, width + 1], [1, width + 1]], np.float32) * 20 - 0.5
+    homography = cv2.getPerspectiveTransform(source, ((corners + 0.5) * 4 - 0.5).astype(np.float32))
+    artwork = cv2.resize(cells, None, fx=20, fy=20, interpolation=cv2.INTER_NEAREST)
+    sharp = cv2.warpPerspective(artwork, homography, (4 * size, 4 * size), flags=cv2.INTER_AREA, borderValue=255)
+    half = 2 * streak * side / width
+    dx, dy = np.cos(np.deg2rad(direction)) * half, np.sin(np.deg2rad(direction)) * half
+    kernel = np.zeros((257, 257), np.float32)
+    cv2.line(kernel, (round(128 - dx), round(128 - dy)), (round(128 + dx), round(128 + dy)), 1.0, 1, cv2.LINE_AA)
+    light = cv2.filter2D(sharp.astype(np.float32) / 255, -1, kernel / kernel.sum(), borderType=cv2.BORDER_REPLICATE)
+    light = cv2.resize(light, (size, size), interpolation=cv2.INTER_AREA)
+    return encode_gamma(light, 2.2, black=0.04, span=0.8), corners
 
 
 def worst_corner_error(actual: np.ndarray, expected: np.ndarray) -> float:

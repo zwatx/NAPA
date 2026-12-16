@@ -9,7 +9,7 @@ import pytest
 import napa_vision.napa_detector as napa_detector
 from napa_vision import NapaDetector, VisionProcessor, native_available
 from napa_vision.tags import tag_image
-from tests._helpers import DICTIONARY, rot90_corners
+from tests._helpers import DICTIONARY, rot90_corners, streaked_scene, worst_corner_error
 from tests._helpers import scene as _scene
 
 
@@ -482,7 +482,7 @@ def test_local_quiet_zone_damage_does_not_reject_intact_border(side, size) -> No
     assert np.abs(observation.corners - corners).max() < 0.5
 
 
-def _aprilgrid(ids, *, columns: int, tag_px: int, angle_deg: float, size=(1280, 960)):
+def _aprilgrid(ids, *, columns: int, tag_px: int, angle_deg: float, size=(1280, 960), dictionary=DICTIONARY):
     """An AprilGrid-style board: tags separated by quarter-tag gaps, with a black square at every gap
     crossing that touches the four tags around it at their corners. Returns the frame and each tag's
     OpenCV-order corners."""
@@ -498,7 +498,7 @@ def _aprilgrid(ids, *, columns: int, tag_px: int, angle_deg: float, size=(1280, 
     for index, tag_id in enumerate(ids):
         y, x = 2 * cell + (index // columns) * pitch, 2 * cell + (index % columns) * pitch
         board[y : y + 8 * cell, x : x + 8 * cell] = cv2.aruco.generateImageMarker(
-            DICTIONARY, tag_id, 8 * cell, borderBits=1
+            dictionary, tag_id, 8 * cell, borderBits=1
         )
         truth[tag_id] = (
             np.array([[x, y], [x + 8 * cell, y], [x + 8 * cell, y + 8 * cell], [x, y + 8 * cell]], float) - 0.5
@@ -753,3 +753,20 @@ def test_a_cut_border_is_not_confused_with_a_dark_row_inside_it() -> None:
         frame = np.ascontiguousarray(cv2.GaussianBlur(canvas[90 + cut :], (3, 3), 0.8))
         for detector in (NapaDetector(family="tag16h5"), NapaDetector(family="tag16h5", min_tag_px=16)):
             assert all(o.tag_id == 12 for o in detector.detect(frame)), cut
+
+
+# Runs on every platform the wheels are built for; test_camera_gamma.py has the rest.
+
+
+@pytest.mark.parametrize(
+    ("side", "direction", "streak", "angle", "gamma"),
+    [(100, 20, 0.9, 25, 2.2), (168, 0, 0.8, 45, 1.0)],
+    ids=["linear-light", "wider-window"],
+)
+def test_streaked_tags_are_refitted_by_default(
+    side: int, direction: int, streak: float, angle: int, gamma: float
+) -> None:
+    image, corners = streaked_scene(side, direction, streak, angle, gamma)
+    [tag] = NapaDetector().detect(image)
+    assert tag.tag_id == 42
+    assert worst_corner_error(tag.corners, corners) < 0.3  # the ordinary fit is 1.0 to 1.1 px off

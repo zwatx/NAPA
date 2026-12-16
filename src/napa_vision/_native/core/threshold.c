@@ -81,6 +81,16 @@ static inline int compact_search(const napa_params *p) { return p->min_tag_px < 
 #define NAPA_TONE_STRAIGHT_EDGE_CELLS 0.8
 #define NAPA_TONE_STRAIGHT_MIN_CURVATURE 0.0
 #define NAPA_TONE_STRAIGHT_MAX_CURVATURE 0.5
+/* Self-calibrated per-tag gamma linearization (default mode, tag36h11). */
+#define NAPA_TONE_GAMMA_MIN 1.30               /* reject near-linear curves (avoid moving linear images) */
+#define NAPA_TONE_GAMMA_MAX 2.8                /* reject extreme non-physical power curves instead of clamping */
+#define NAPA_TONE_GAMMA_SOLVER_MAX 3.0         /* upper bisection bracket; must satisfy val(hi) > 0 */
+#define NAPA_TONE_GAMMA_ANISO_EDGE_CELLS 0.35  /* relaxed cell-width floor for anisotropic motion blur */
+#define NAPA_TONE_GAMMA_MAX_REACH_CELLS 0.60   /* maximum linearized refit search reach in cells */
+#define NAPA_TONE_GAMMA_RETRY_MOVE_PX 0.5      /* re-measure and refine a second time after large shift */
+/* Fixed gamma=2.2 crop retry when raw refinement fails on an already-decoded strong-code candidate. */
+#define NAPA_GAMMA_FALLBACK_MIN_NBITS 25       /* exclude low-distance families (e.g. tag16h5) */
+#define NAPA_GAMMA_FALLBACK_MIN_CELL_PX 2.5    /* exclude tiny unresolved tags */
 
 #define NAPA_ALIGN_MAX_RING_ERROR 0.35
 #define NAPA_ALIGN_MIN_FIT 0.93

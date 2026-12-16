@@ -68,6 +68,27 @@ static vec2 center(const napa_detection *d) {
     return p;
 }
 
+/* substitute_placed gives an output the replacement noted for its own ID, hamming and bitwise corners, or none. The
+ * one with three more wrong bits stands for a rejected read, noted before the output's own. */
+static int replacements_match_their_read(void) {
+    enum { OTHER_ID, MORE_WRONG_BITS, NEARBY, OWN, NOTED };
+    static napa_detector det;
+    placed_read noted[NOTED];
+    const napa_detection read = quad();
+    for (int i = 0; i < NOTED; i++) noted[i].from = read, noted[i].to = quad();
+    noted[OTHER_ID].from.id++;
+    noted[MORE_WRONG_BITS].from.hamming += 3;
+    noted[NEARBY].from.corners[7] = nextafter(read.corners[7],HUGE_VAL);
+    det.placed = noted;
+    napa_detection out = read;
+    det.placed_n = OWN;
+    substitute_placed(&det,&out,1);
+    if (memcmp(out.corners,read.corners,sizeof out.corners)) return 0;
+    det.placed_n = NOTED;
+    substitute_placed(&det,&out,1);
+    return !memcmp(out.corners,noted[OWN].to.corners,sizeof out.corners);
+}
+
 #define CHECK(condition) do { if (!(condition)) { \
     fprintf(stderr,"footprint failure line%d case%d\n",__LINE__,t); return 1; } } while (0)
 
@@ -123,6 +144,7 @@ int main(void) {
     CHECK(!detection_contains(&query,0,0));
     query = quad(); CHECK(!detection_contains(&query,INFINITY,0));
     memset(&query,0,sizeof(query)); CHECK(!detection_contains(&query,0,0));
+    CHECK(replacements_match_their_read());
     CHECK(winding[0] > 10000 && winding[1] > 10000 && general > 10000);
     puts("30000 independent convex footprint/query oracle cases passed");
     return 0;

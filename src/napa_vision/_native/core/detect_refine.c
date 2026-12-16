@@ -7,13 +7,14 @@ typedef struct {
     double edge_w, cell, side_widths_seen[2], side_level[4];
     edge_levels lv, final_lv;
     int lens_ok, cut, accepted_blur;
-    int weighed; /* read by the weighed ladder, after every plain read failed */
+    int weighed; /* read by the weighed ladder, after every plain read failed: never with 0 wrong bits */
     napa_detection d;
 } refined_quad;
 
 typedef struct {
     int corrected_border, accepted_clip, near_frame, corner_out[4];
-    double edge_shift, measured_bias, whole_share, bias_estimate, payload_agreement, accepted_border_level, curve_span;
+    double edge_shift, measured_bias, whole_share, bias_estimate, payload_agreement, accepted_border_level, curve_span,
+        raw_curve_span;
 } border_correction;
 
 #define NAPA_END_WHITE 0.6
@@ -198,6 +199,15 @@ static NAPA_FORCE_INLINE void repair_white_corners(napa_detector *det, const ima
     if (q->d.hamming > before_ends.d.hamming) *q = before_ends, *c = before_c;
 }
 
+static int straight_fit(const refined_quad *q) {
+    vec2 bowed[4];
+    memcpy(bowed, q->curved, sizeof bowed);
+    wind_positive(bowed);
+    for (int k = 0; k < 4; k++)
+        if (vec_length(bowed[k].x - q->finer[k].x, bowed[k].y - q->finer[k].y) >= NAPA_CURVED_TAG_MIN) return 0;
+    return 1;
+}
+
 static NAPA_FORCE_INLINE void undo_border_bias(napa_detector *det, const image_view *rview, const decode_policy *policy,
                                               refined_quad *q, border_correction *c) {
     c->bias_estimate = 0;
@@ -215,15 +225,7 @@ static NAPA_FORCE_INLINE void undo_border_bias(napa_detector *det, const image_v
         double share = enough_bias * (1 - fade(disagreement, 1 - NAPA_FADE_AGREEMENT, 1 + NAPA_FADE_AGREEMENT));
         const int check_clipped_payload = q->final_lv.white >= NAPA_CLIP_WHITE && q->final_lv.black > NAPA_CLIP_BLACK && delta > 0 && enough_bias > 0;
         double payload_delta = 0;
-        vec2 bowed[4];
-        double bow = 0;
-        memcpy(bowed, q->curved, sizeof bowed);
-        wind_positive(bowed);
-        for (int k = 0; k < 4; k++) {
-            const double span = vec_length(bowed[k].x - q->finer[k].x, bowed[k].y - q->finer[k].y);
-            if (span > bow) bow = span;
-        }
-        if ((share > 0 || check_clipped_payload) && bow < NAPA_CURVED_TAG_MIN &&
+        if ((share > 0 || check_clipped_payload) && straight_fit(q) &&
             payload_bias(&det->fam, rview, q->finer, q->final_lv.black, q->final_lv.white, &payload_delta)) {
             const double agreement = fade(payload_delta / delta, 0.25, 0.75);
             double s_agree = share * agreement;
@@ -309,6 +311,7 @@ static void select_curve_geometry(napa_detector *det, const image_view *rview, c
         if (span[k] > c->curve_span) c->curve_span = span[k];
         if (span[k] > clear_span && !c->corner_out[k] && !c->corner_out[(k + 1) & 3] && !c->corner_out[(k + 3) & 3]) clear_span = span[k];
     }
+    c->raw_curve_span = c->curve_span;
     if (clear_span >= NAPA_CURVED_TAG_MIN) c->near_frame = 0;
     if (c->curve_span >= NAPA_CURVED_TAG_MIN) {
         int moved_corners = 0;
@@ -346,8 +349,253 @@ static int nearest_corner(const vec2 quad[4], vec2 p) {
     return best;
 }
 
+static int clamp_pixel(double v, int last) { return !(v > 0) ? 0 : v >= last ? last : (int)v; }
+
+/* The pixels within margin of quad, x0 y0 x1 y1 inclusive, clipped to the view. */
+static void margin_box(const image_view *view, const vec2 quad[4], double margin, int box[4]) {
+    double x0 = quad[0].x, x1 = quad[0].x, y0 = quad[0].y, y1 = quad[0].y;
+    for (int k = 1; k < 4; k++) {
+        if (quad[k].x < x0) x0 = quad[k].x;
+        if (quad[k].x > x1) x1 = quad[k].x;
+        if (quad[k].y < y0) y0 = quad[k].y;
+        if (quad[k].y > y1) y1 = quad[k].y;
+    }
+    box[0] = clamp_pixel(x0 - margin, view->w - 1), box[2] = clamp_pixel(x1 + margin + 1, view->w - 1);
+    box[1] = clamp_pixel(y0 - margin, view->h - 1), box[3] = clamp_pixel(y1 + margin + 1, view->h - 1);
+}
+
+/* Writes the view's box through lut to dst. */
+static void map_box(const image_view *view, const int box[4], const uint8_t lut[256], uint8_t *dst, int stride) {
+    for (int y = box[1]; y <= box[3]; y++) {
+        const uint8_t *src = view->p + (size_t)y * view->stride + box[0];
+        uint8_t *row = dst + (size_t)(y - box[1]) * stride;
+        for (int x = 0; x <= box[2] - box[0]; x++) row[x] = lut[src[x]];
+    }
+}
+
+/* Build a gamma-linearized local crop around quad with margin in *out_buf, which the caller frees; returns 1 on success,
+ * 0 if empty, -2 on OOM. */
+static int make_gamma_crop(const image_view *view, const vec2 quad[4], double margin, const uint8_t lut[256],
+                           image_view *out_view, napa_lens *lens_copy, uint8_t **out_buf, int *out_ix0,
+                           int *out_iy0) {
+    int box[4];
+    margin_box(view, quad, margin, box);
+    const int ix0 = box[0], iy0 = box[1], cw = box[2] - ix0 + 1, ch = box[3] - iy0 + 1;
+    if (cw < 8 || ch < 8) return 0;
+    uint8_t *buf = (uint8_t *)malloc((size_t)cw * (size_t)ch);
+    if (buf == NULL) return -2;
+    map_box(view, box, lut, buf, cw);
+    *out_view = *view;
+    out_view->p = buf, out_view->w = cw, out_view->h = ch, out_view->stride = cw;
+    if (view->lens != NULL) {
+        *lens_copy = *view->lens;
+        lens_copy->cx -= ix0, lens_copy->cy -= iy0;
+        lens_copy->memo = NULL, lens_copy->replay = NULL;
+        out_view->lens = lens_copy;
+    }
+    *out_buf = buf, *out_ix0 = ix0, *out_iy0 = iy0;
+    return 1;
+}
+
+/* portable_log(v / 255.0) for v in 1..255, so a tag's gamma table needs no log() calls. */
+static const double tone_log_lut[256] = {
+    0, -5.5412635451584258, -4.8481163645984813, -4.4426512564903167,
+    -4.1549691840385359, -3.9318256327243257, -3.7495040759303713, -3.5953533961031128,
+    -3.46182200347859, -3.3440389678222067, -3.2386784521643803, -3.1433682723600556,
+    -3.0563568953704259, -2.9763141876968895, -2.9022062155431674, -2.8332133440562162,
+    -2.7686748229186451, -2.7080502011022101, -2.6508917872622613, -2.5968245659919855,
+    -2.5455312716044354, -2.4967411074350032, -2.4502210918001102, -2.4057693292292766,
+    -2.3632097148104805, -2.3223877202902252, -2.2831670071369441, -2.2454266791540971,
+    -2.2090590349832224, -2.1739677151719521, -2.1400661634962708, -2.10727634067328,
+    -2.0755276423586997, -2.044755983691946, -2.0149030205422647, -1.9859154836690123,
+    -1.9577446067023161, -1.9303456325142017, -1.9036773854320403, -1.8777018990287797,
+    -1.85238409104449, -1.8276914784541183, -1.8035939268750578, -1.7800634294648636,
+    -1.757073911240165, -1.7346010553881064, -1.7126221486693312, -1.6911159434483676,
+    -1.6700625342505353, -1.6494432470477995, -1.62924053973028, -1.6094379124341003,
+    -1.5900198265769987, -1.5709716316063043, -1.5522794985941517, -1.5339303599259551,
+    -1.515911854423277, -1.498212277323876, -1.4808205346120069, -1.4637261012527067,
+    -1.4469189829363254, -1.4303896809851149, -1.4141291601133346, -1.3981288187668934,
+    -1.3823804617987543, -1.3668762752627892, -1.3516088031320006, -1.3365709257674601,
+    -1.3217558399823195, -1.3071570405611668, -1.2927683031090671, -1.2785836681171108,
+    -1.2645974261423709, -1.2508041040100351, -1.2371984519542563, -1.2237754316221157,
+    -1.2105302048720952, -1.1974581233047423, -1.1845547184688343, -1.1718156926914047,
+    -1.1592369104845446, -1.1468143904859875, -1.1345442978941729, -1.1224229373618282,
+    -1.1104467463151124, -1.0986122886681098, -1.0869162489049184, -1.0753554265038425,
+    -1.0639267306802198, -1.0526271754262864, -1.041453874828161, -1.030404038641576,
+    -1.0194749681093858, -1.0086640520051704, -0.99796876288842218, -0.98738665355788524,
+    -0.9769153536905899, -0.96655256665504341, -0.95629606648785415, -0.94614369502383622,
+    -0.93609335917033476, -0.92614302831716677, -0.916290731874155, -0.90653455692879037,
+    -0.89687264601705352, -0.88730319500090282, -0.87782445104635898, -0.86843471069652001,
+    -0.85913231803420653, -0.84991566292928256, -0.84078317936600988, -0.83173334384609199,
+    -0.82276467386333163, -0.81387572644608563, -0.80506509676393068, -0.79633141679517605,
+    -0.78767335405206151, -0.77908961036067004, -0.77057892069276135, -0.76214005204689672,
+    -0.7537718023763802, -0.74547299956168511, -0.73724250042516959, -0.72907918978600861,
+    -0.72098197955338927, -0.71294980785612505, -0.70498163820694815, -0.69707645869983481,
+    -0.689233281238809, -0.68145114079675406, -0.67372909470284381, -0.66606622195727472,
+    -0.65846162257205521, -0.65091441693667229, -0.64342374520751477, -0.63598876671999671,
+    -0.62860865942237409, -0.62128261933030127, -0.61400986000122149, -0.60678961202773452,
+    -0.5996211225491217, -0.59250365478025779, -0.58543648755716537, -0.57841891489851882,
+    -0.57145024558242552, -0.5645298027378518, -0.55765692345008977, -0.55083095837968998,
+    -0.54405127139431098, -0.53731723921296692, -0.53062825106217038, -0.52398370834350183,
+    -0.51738302431214978, -0.51082562376599072, -0.50431094274479704, -0.49783842823917962,
+    -0.49140753790888902, -0.48501773981011803, -0.47866851213145933, -0.47235934293819459,
+    -0.46608972992459924, -0.45985918017396321, -0.45366720992604215, -0.4475133443516639,
+    -0.44139711733422765, -0.4353180712578455, -0.4292757568018829, -0.42326973274167101,
+    -0.41729956575516725, -0.4113648302353527, -0.40546510810816444, -0.3995999886557664,
+    -0.39376906834497305, -0.38797195066064716, -0.38220824594389707, -0.3764775712349121,
+    -0.37077955012027436, -0.36511381258459702, -0.35947999486634108, -0.35387773931767125,
+    -0.3483066942682157, -0.34276651389260038, -0.33725685808163075, -0.3317773923170052,
+    -0.32632778754944053, -0.32090772008010138, -0.31551687144522494, -0.31015492830383962,
+    -0.30482158232847689, -0.29951653009878371, -0.29423947299793995, -0.28899011711179629,
+    -0.28376817313064462, -0.27857335625354063, -0.27340538609509807, -0.26826398659467943,
+    -0.26314888592790886, -0.25805981642043763, -0.25299651446389088, -0.24795872043393374,
+    -0.24294617861038947, -0.23795863709935042, -0.23299584775722143, -0.22805756611663888,
+    -0.22314355131420971, -0.21825356602001794, -0.21338737636884506, -0.20854475189305707,
+    -0.20372546545710818, -0.19892929319361519, -0.19415601444095751, -0.18940541168235972,
+    -0.18467727048641364, -0.17997137944900099, -0.17528753013657464, -0.17062551703076334,
+    -0.16598513747426116, -0.16136619161796661, -0.15676848236933719, -0.15219181534192538,
+    -0.14763599880606457, -0.1431008436406733, -0.13858616328614667, -0.13409177369830738,
+    -0.12961749330338632, -0.12516314295400605, -0.12072854588614032, -0.11631352767702353,
+    -0.11191791620398533, -0.10754154160418647, -0.10318423623523075, -0.098845834636632601,
+    -0.0945261734921162, -0.090225091592725612, -0.085942429800724765, -0.081678031014267238,
+    -0.077431740132816035, -0.073203404023294935, -0.068992871486951435, -0.064799993226915473,
+    -0.060624621816434854, -0.056466611667771179, -0.052325819001739791, -0.048202101817877749,
+    -0.044095319865224233, -0.04000533461369913, -0.035932009226063329, -0.031875208530448951,
+    -0.027834798993443988, -0.023810648693718559, -0.019802627296179754, -0.015810606026642315,
+    -0.011834457647002796, -0.007874056430905883, -0.0039292781398895501, 0
+};
+
+/* Trial reads must leave no trace for later candidates: no soft-pass candidate, no lens memo. */
+typedef struct {
+    int soft;
+    soft_candidate *probe;
+    image_view view;
+    napa_lens lens;
+} trial_scope;
+
+static void begin_trial(napa_detector *det, const image_view *view, trial_scope *t) {
+    t->soft = det->soft_capturing, t->probe = det->grid_probe, t->view = *view;
+    det->soft_capturing = 0, det->grid_probe = NULL;
+    if (view->lens != NULL) t->lens = *view->lens, t->lens.memo = NULL, t->lens.replay = NULL, t->view.lens = &t->lens;
+}
+
+static void end_trial(napa_detector *det, const trial_scope *t) {
+    det->soft_capturing = t->soft, det->grid_probe = t->probe;
+}
+
+static NAPA_NOINLINE int tone_linearized_quad(napa_detector *det, const image_view *rview, const decode_policy *policy,
+                                              const napa_detection *d, const tone_measure *m, double tone_w,
+                                              vec2 out[4], double *max_move_out) {
+    const double gamma = tone_estimate_gamma(m);
+    if (!(gamma > 0)) return 0;
+    const napa_params *params = policy->params;
+    const double cells = det->fam.cells;
+    uint8_t lut[256];
+    lut[0] = 0;
+    for (int v = 1; v < 256; v++) lut[v] = (uint8_t)(255.0 * portable_exp(gamma * tone_log_lut[v]) + 0.5);
+    const double black = m->raw_mean + m->raw_sigma * m->tone[0];
+    const double white = m->raw_mean + m->raw_sigma * (m->tone[0] + m->tone[1] + m->tone[2]);
+    if (!linear_contrast_enough(lut, black, white, params)) return 0;
+    vec2 seed[4];
+    for (int k = 0; k < 4; k++) seed[k] = (vec2){d->corners[2 * k], d->corners[2 * k + 1]};
+    const double cell = m->mean_side / cells;
+    double reach = refit_reach(tone_w);
+    if (reach > NAPA_TONE_GAMMA_MAX_REACH_CELLS * cell && NAPA_TONE_GAMMA_MAX_REACH_CELLS * cell >= 1.5)
+        reach = NAPA_TONE_GAMMA_MAX_REACH_CELLS * cell;
+    /* Room for the fit's reach and the white samples half a cell outside the sides. Perspective can throw a corner's
+     * sample farther out; it then reads the crop's edge. */
+    const double margin = 1.5 * cell + 4.0 + reach;
+    image_view lin_view;
+    napa_lens lens_copy;
+    uint8_t *buf = NULL;
+    int ix0 = 0, iy0 = 0;
+    const int cropped = make_gamma_crop(rview, seed, margin, lut, &lin_view, &lens_copy, &buf, &ix0, &iy0);
+    if (cropped <= 0) return cropped;
+    for (int k = 0; k < 4; k++) seed[k].x -= ix0, seed[k].y -= iy0;
+    wind_positive(seed);
+    edge_levels lv = {0};
+    lv.black = 255, lv.white = 0;
+    napa_detection d_lin;
+    int ok = decode_quad(det, &lin_view, seed, policy->decode_params, 2, &d_lin, NULL, &lv, NULL) && d_lin.id == d->id;
+    vec2 second[4], alt[4];
+    double edge_w = tone_w;
+    if (ok)
+        ok = fit_sides_alternate(&lin_view, seed, second, reach, reach, params->min_contrast, NAPA_FINAL_POINTS,
+                                 &edge_w, &lv, cells, alt, NULL, NULL, NULL, NULL, NULL);
+    vec2 chosen[4];
+    if (ok) {
+        wind_positive(alt);
+        wind_positive(second);
+        double alt_move = 0;
+        for (int k = 0; k < 4; k++) alt_move += fabs(alt[k].x - second[k].x) + fabs(alt[k].y - second[k].y);
+        if (lv.has_model && alt_move > NAPA_MOVED_PX &&
+            decode_quad(det, &lin_view, alt, policy->decode_params, 0, &d_lin, NULL, NULL, NULL) &&
+            same_tag_no_worse(d, &d_lin) && redecode_within_limits(det, policy, d_lin.hamming))
+            memcpy(chosen, alt, sizeof chosen);
+        else if (lv.has_model &&
+                 decode_quad(det, &lin_view, second, policy->decode_params, 0, &d_lin, NULL, NULL, NULL) &&
+                 same_tag_no_worse(d, &d_lin) && redecode_within_limits(det, policy, d_lin.hamming))
+            memcpy(chosen, second, sizeof chosen);
+        else
+            ok = 0;
+    }
+    free(buf);
+    if (!ok) return 0;
+    double moved = 0;
+    for (int k = 0; k < 4; k++) {
+        out[k].x = chosen[k].x + ix0, out[k].y = chosen[k].y + iy0;
+        const double d_k = vec_length(chosen[k].x - seed[k].x, chosen[k].y - seed[k].y);
+        if (d_k > moved) moved = d_k;
+    }
+    if (max_move_out != NULL) *max_move_out = moved;
+    return 1;
+}
+
+/* With align_corners, moves d to where m's picture of the tag lines up with the view. moved: d has left the corners m
+ * was measured at. -2: out of memory. */
+static NAPA_NOINLINE int align_read(napa_detector *det, const image_view *rview, const decode_policy *policy,
+                                    double tone_w, int moved, const tone_measure *m, napa_detection *d) {
+    if (!det->align_corners) return 0;
+    tone_measure at = *m;
+    if (moved) {
+        const int measured = tone_measure_tag(det, rview, d, tone_w, NAPA_TONE_MIN_EDGE_CELLS,
+                                              NAPA_TONE_STRAIGHT_EDGE_CELLS, 1, &at);
+        if (measured <= 0) return measured;
+    }
+    vec2 aligned[4];
+    if (tone_aligned_quad(rview, d, &at, aligned)) redecode_no_worse(det, rview, policy, aligned, 0, d);
+    return 0;
+}
+
+/* The read at raw's corners re-fitted in linear light, under the curve m implies. The estimate runs low at some blurs,
+ * and a covered side can pull the re-fit: 1 and *placed only where the tag fits the view better than at the ordinary
+ * read, which shifted says the size correction moved. -2: out of memory. */
+static NAPA_NOINLINE int linear_light_read(napa_detector *det, const image_view *rview, const decode_policy *policy,
+                                           const napa_detection *raw, const napa_detection *ordinary, int shifted,
+                                           const tone_measure *m, double tone_w, napa_detection *placed) {
+    napa_detection d = *raw;
+    vec2 quad[4];
+    double move = 0;
+    int ok = tone_linearized_quad(det, rview, policy, &d, m, tone_w, quad, &move);
+    if (ok <= 0) return ok;
+    if (!redecode_no_worse(det, rview, policy, quad, 0, &d)) return 0;
+    if (move > NAPA_TONE_GAMMA_RETRY_MOVE_PX) {
+        tone_measure again = *m;
+        tone_remeasure(det, rview, &d, &again);
+        ok = tone_linearized_quad(det, rview, policy, &d, &again, tone_w, quad, NULL);
+        if (ok < 0) return ok;
+        if (ok) redecode_no_worse(det, rview, policy, quad, 0, &d);
+    }
+    /* Going back to the first re-fit where only the second fails here helps whole tags a little but puts covered ones
+     * several pixels off. */
+    if (!(tone_fit_at(det, rview, &d, m) > (shifted ? tone_fit_at(det, rview, ordinary, m) : m->fit))) return 0;
+    *placed = d;
+    return 1;
+}
+
+/* placed receives the read at better corners than the ordinary ones q->d ends with (left alone when there are none). */
 static int polish_decoded_corners(napa_detector *det, const image_view *rview, const decode_policy *policy,
-                                    refined_quad *q, border_correction *c) {
+                                    refined_quad *q, border_correction *c, int linearize, napa_detection *placed) {
     if (q->cut) return 0;
     const int W = det->fam.width;
     vec2 local[4];
@@ -407,27 +655,36 @@ static int polish_decoded_corners(napa_detector *det, const image_view *rview, c
     }
     if (moved && q->edge_w <= NAPA_POLISH_MAX_EDGE_CELLS * one_cell) redecode_no_worse(det, rview, policy, local, 0, &q->d);
     tone_measure tone;
+    const int can_linearize = linearize && !det->has_camera_gamma && !det->recovery_support && !rview->invert &&
+                              !q->lens_ok && c->raw_curve_span < NAPA_CURVED_TAG_MIN;
     /* Promote the widest side when sides are anisotropic and multi-pixel blurred so motion blur isn't hidden by sharp
      * perpendicular sides, while keeping sharp small tags on the fast edge_w exit. */
-    const int use_wide = det->align_corners ||
-                         (q->side_widths_seen[0] >= NAPA_TONE_ANISO_MIN_RATIO &&
-                          q->side_widths_seen[1] >= NAPA_TONE_WIDE_MIN_PX);
+    const int aniso_blur = q->side_widths_seen[0] >= NAPA_TONE_ANISO_MIN_RATIO &&
+                           q->side_widths_seen[1] >= NAPA_TONE_WIDE_MIN_PX;
+    const int use_wide = det->align_corners || aniso_blur;
     const double tone_w = use_wide && q->side_widths_seen[1] > q->edge_w ? q->side_widths_seen[1] : q->edge_w;
-    int measured = tone_measure_tag(det, rview, &q->d, tone_w, det->align_corners, &tone);
+    const int streaked = can_linearize && aniso_blur;
+    int measured = tone_measure_tag(det, rview, &q->d, tone_w,
+                                    streaked ? NAPA_TONE_GAMMA_ANISO_EDGE_CELLS : NAPA_TONE_MIN_EDGE_CELLS,
+                                    streaked ? NAPA_TONE_GAMMA_ANISO_EDGE_CELLS : NAPA_TONE_STRAIGHT_EDGE_CELLS,
+                                    det->align_corners, &tone);
     if (measured < 0) return -2;
     if (measured) {
-        vec2 sized[4], aligned[4];
-        const int shifted =
-            tone_corrected_quad(&q->d, &tone, sized) && redecode_no_worse(det, rview, policy, sized, 0, &q->d);
-        if (det->align_corners) {
-            if (shifted) {
-                int m2 = tone_measure_tag(det, rview, &q->d, tone_w, 1, &tone);
-                if (m2 < 0) return -2;
-                if (!m2) return 0;
-            }
-            if (tone_aligned_quad(rview, &q->d, &tone, aligned))
-                redecode_no_worse(det, rview, policy, aligned, 0, &q->d);
+        const napa_detection uncorrected = q->d;
+        const int sizable = tone_w >= (tone.straight_only ? NAPA_TONE_STRAIGHT_EDGE_CELLS : NAPA_TONE_MIN_EDGE_CELLS) *
+                                          tone.mean_side / 8;
+        vec2 sized[4];
+        const int shifted = sizable && tone_corrected_quad(&q->d, &tone, sized) &&
+                            redecode_no_worse(det, rview, policy, sized, 0, &q->d);
+        if (can_linearize) {
+            trial_scope trial;
+            begin_trial(det, rview, &trial);
+            int better = linear_light_read(det, &trial.view, policy, &uncorrected, &q->d, shifted, &tone, tone_w, placed);
+            if (better > 0) better = align_read(det, &trial.view, policy, tone_w, 1, &tone, placed);
+            end_trial(det, &trial);
+            if (better < 0) return -2;
         }
+        if (sizable && align_read(det, rview, policy, tone_w, shifted, &tone, &q->d) < 0) return -2;
     }
     return 0;
 }
@@ -635,6 +892,57 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
     att->provisional = pending && !decoded;
     if (pending) decoded = 1;
     att->status = decoded ? REFINE_ACCEPTED : REFINE_DECODE_FAILED;
+}
+
+/* Whether the tag fits the view better at d's corners than at base's, where edge_w was measured. -2: out of memory. */
+static NAPA_NOINLINE int tag_fits_better(napa_detector *det, const image_view *view, const napa_detection *d,
+                                         const napa_detection *base, double edge_w) {
+    tone_measure m;
+    const int measured = tone_measure_tag(det, view, base, edge_w, 0, 0, 0, &m);
+    return measured > 0 ? tone_fit_at(det, view, d, &m) > m.fit : measured;
+}
+
+/* The initial search can clip a long streak. The shrinking loop then stops at the width of
+ * the window itself: at most 13 of the 15 profile samples carry a gradient. If a whole side
+ * is near that limit, seed one more fit from the measured width, still capped at 0.45 cell,
+ * so from 0.4 there is too little to gain. Bowed sides and reads with wrong bits (often a
+ * covered tag) are left alone. A covered side or a tone curve can spoil the wider fit, so keep
+ * it only where the tag fits the view better (measured for tag36h11 only). The fits are compared
+ * before either is corrected: comparing them corrected placed 1 streaked tag in 100 better, at the
+ * cost of a second linear-light fit. Returns 1 and the read in *placed when kept, -2 when out of
+ * memory. */
+static NAPA_NOINLINE int wider_profile_read(napa_detector *det, const image_view *view, const decode_policy *policy,
+                                            const candidate_fit *seed, const refine_attempt *chosen, int linearize,
+                                            napa_detection *placed) {
+    const double reach = chosen->fit.reach;
+    const refined_quad *q = &chosen->q;
+    if (!det->fam.is_tag36h11 || reach < 5 || reach >= 0.4 * q->cell || q->side_widths_seen[1] < 1.8 * reach ||
+        refit_reach(q->edge_w) <= reach || chosen->fit.frame_sides || q->d.hamming ||
+        q->lens_ok) return 0;
+
+    candidate_fit wide = *seed;
+    wide.edge_w = q->edge_w;
+    refine_attempt retry;
+    refined_quad *r = &retry.q;
+    trial_scope trial;
+    begin_trial(det, view, &trial);
+    int kept = 0;
+    refine_view_attempt(det, &trial.view, policy, &wide, &retry);
+    if (retry.status == REFINE_ACCEPTED && !retry.fit.frame_sides && !r->lens_ok &&
+        same_tag_no_worse(&q->d, &r->d) && straight_fit(r))
+        kept = tag_fits_better(det, &trial.view, &r->d, &q->d, q->edge_w);
+    if (kept > 0) {
+        napa_detection better;
+        better.id = -1;
+        r->cut = 0;
+        border_correction correction;
+        correct_border_geometry(det, &trial.view, policy, r, &correction);
+        select_curve_geometry(det, &trial.view, policy, r, &correction);
+        if (polish_decoded_corners(det, &trial.view, policy, r, &correction, linearize, &better) < 0) kept = -2;
+        else *placed = better.id >= 0 ? better : r->d;
+    }
+    end_trial(det, &trial);
+    return kept;
 }
 
 enum { RASTER_SIDE_SAMPLES = 1024 };
@@ -1156,11 +1464,90 @@ static void set_corners(napa_detection *d, const vec2 q[4]) {
     for (int k = 0; k < 4; k++) d->corners[2 * k] = q[k].x, d->corners[2 * k + 1] = q[k].y;
 }
 
+/* round(255 * (v / 255)^2.2). */
+static const uint8_t gamma22_lut[256] = {
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   1,
+      1,   1,   1,   1,   1,   1,   1,   1,   1,   2,   2,   2,   2,   2,   2,   2,
+      3,   3,   3,   3,   3,   4,   4,   4,   4,   5,   5,   5,   5,   6,   6,   6,
+      6,   7,   7,   7,   8,   8,   8,   9,   9,   9,  10,  10,  11,  11,  11,  12,
+     12,  13,  13,  13,  14,  14,  15,  15,  16,  16,  17,  17,  18,  18,  19,  19,
+     20,  20,  21,  22,  22,  23,  23,  24,  25,  25,  26,  26,  27,  28,  28,  29,
+     30,  30,  31,  32,  33,  33,  34,  35,  35,  36,  37,  38,  39,  39,  40,  41,
+     42,  43,  43,  44,  45,  46,  47,  48,  49,  49,  50,  51,  52,  53,  54,  55,
+     56,  57,  58,  59,  60,  61,  62,  63,  64,  65,  66,  67,  68,  69,  70,  71,
+     73,  74,  75,  76,  77,  78,  79,  81,  82,  83,  84,  85,  87,  88,  89,  90,
+     91,  93,  94,  95,  97,  98,  99, 100, 102, 103, 105, 106, 107, 109, 110, 111,
+    113, 114, 116, 117, 119, 120, 121, 123, 124, 126, 127, 129, 130, 132, 133, 135,
+    137, 138, 140, 141, 143, 145, 146, 148, 149, 151, 153, 154, 156, 158, 159, 161,
+    163, 165, 166, 168, 170, 172, 173, 175, 177, 179, 181, 182, 184, 186, 188, 190,
+    192, 194, 196, 197, 199, 201, 203, 205, 207, 209, 211, 213, 215, 217, 219, 221,
+    223, 225, 227, 229, 231, 234, 236, 238, 240, 242, 244, 246, 248, 251, 253, 255
+};
+
+/* One retry in a crop linearized at gamma 2.2, when raw refinement fails on a blurred, already-decoded candidate: no
+ * refined corners exist to estimate the tag's own curve from. Skips the tiny-tag compact/clipped-rim tail of the
+ * ordinary path, since it needs cell >= 2.5 and no side on the frame. */
+static NAPA_NOINLINE refinement_result refine_gamma_fallback(napa_detector *det, const image_view *view,
+                                                             const decode_policy *policy, const candidate_fit *fit,
+                                                             napa_detection *result) {
+    const double cell = mean_cell_px(fit->fine, det->fam.width);
+    if (!(cell >= NAPA_GAMMA_FALLBACK_MIN_CELL_PX && cell <= NAPA_TONE_MAX_CELL)) return REFINE_DECODE_FAILED;
+    int blk = (int)(fit->lv.black + 0.5), wht = (int)(fit->lv.white + 0.5);
+    blk = blk < 0 ? 0 : blk > 255 ? 255 : blk;
+    wht = wht < 0 ? 0 : wht > 255 ? 255 : wht;
+    if (!linear_contrast_enough(gamma22_lut, fit->lv.black, fit->lv.white, policy->params)) return REFINE_DECODE_FAILED;
+    const double margin = NAPA_LINEAR_MARGIN_CELLS * cell + NAPA_LINEAR_MARGIN_PIXELS;
+    image_view lin_view;
+    napa_lens lens_copy;
+    uint8_t *buf = NULL;
+    int ix0 = 0, iy0 = 0;
+    const int cropped = make_gamma_crop(view, fit->fine, margin, gamma22_lut, &lin_view, &lens_copy, &buf, &ix0, &iy0);
+    if (cropped < 0) return REFINE_NO_MEMORY;
+    if (cropped == 0) return REFINE_DECODE_FAILED;
+    candidate_fit fit_lin = *fit;
+    for (int k = 0; k < 4; k++) {
+        fit_lin.fine[k].x -= ix0, fit_lin.fine[k].y -= iy0;
+        fit_lin.early.corners[2 * k] -= ix0, fit_lin.early.corners[2 * k + 1] -= iy0;
+    }
+    /* Rebase intensity levels into the linearized crop and rebuild any edge light model cleanly on lin_view. */
+    fit_lin.lv.black = gamma22_lut[blk];
+    fit_lin.lv.white = gamma22_lut[wht];
+    fit_lin.lv.has_model = 0;
+    fit_lin.lv.model_pending = 1;
+    fit_lin.lv.cx = fit_lin.lv.cy = 0;
+    fit_lin.lv.compact.rim = 0;
+    fit_lin.lv.compact_grid = 0;
+    trial_scope trial;
+    begin_trial(det, &lin_view, &trial);
+    refine_attempt att;
+    refine_view_attempt(det, &trial.view, policy, &fit_lin, &att);
+    if (att.status != REFINE_ACCEPTED || att.q.d.id != fit->early.id || att.fit.frame_sides) {
+        end_trial(det, &trial);
+        free(buf);
+        return REFINE_DECODE_FAILED;
+    }
+    /* The corrections below keep the ID. */
+    refined_quad q = att.q;
+    q.cut = 0;
+    border_correction correction;
+    correct_border_geometry(det, &trial.view, policy, &q, &correction);
+    select_curve_geometry(det, &trial.view, policy, &q, &correction);
+    const int polished = polish_decoded_corners(det, &trial.view, policy, &q, &correction, 0, NULL);
+    end_trial(det, &trial);
+    free(buf);
+    if (polished < 0) return REFINE_NO_MEMORY;
+    if (att.provisional && q.d.hamming > policy->decode_params->max_hamming) return REFINE_DECODE_FAILED;
+    for (int k = 0; k < 4; k++) q.d.corners[2 * k] += ix0, q.d.corners[2 * k + 1] += iy0;
+    *result = q.d;
+    return REFINE_ACCEPTED;
+}
+
+/* result is the read every later decision uses; placed receives it at better corners, if the linear-light or
+ * wider re-fit finds any (left alone otherwise). */
 static refinement_result refine_decoded_candidate(napa_detector *det, const image_view *view, const decode_policy *policy,
                                     candidate_fit *fit, napa_detection *result, image_view *result_view,
-                                    int *weighed) {
-    const int width = view->w, height = view->h, stride = view->stride;
-    const uint8_t *img = view->p;
+                                    int *weighed, napa_detection *placed) {
+    const int width = view->w, height = view->h;
     vec2 measured_rim[4];
     const rim_use rim = eight_cell(&det->fam) && compact_search(policy->params) &&
         !det->has_camera_gamma && policy->bit_limit < 0 && !lens_bends(view, fit->fine) &&
@@ -1205,33 +1592,18 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     const image_view *rview = view;
     refine_attempt chosen;
     int try_linear = 0;
-    if (det->has_camera_gamma && linear_contrast_enough(det, &fit->lv, policy->params)) {
+    if (det->has_camera_gamma && linear_contrast_enough(det->linearize, fit->lv.black, fit->lv.white, policy->params)) {
         const double cell = mean_cell_px(fit->fine, det->fam.width);
-        double x0 = fit->fine[0].x, x1 = fit->fine[0].x, y0 = fit->fine[0].y, y1 = fit->fine[0].y;
-        for (int k = 1; k < 4; k++) {
-            if (fit->fine[k].x < x0) x0 = fit->fine[k].x;
-            if (fit->fine[k].x > x1) x1 = fit->fine[k].x;
-            if (fit->fine[k].y < y0) y0 = fit->fine[k].y;
-            if (fit->fine[k].y > y1) y1 = fit->fine[k].y;
-        }
-        const double margin = NAPA_LINEAR_MARGIN_CELLS * cell + NAPA_LINEAR_MARGIN_PIXELS;
-        int ix0 = (int)(x0 - margin), ix1 = (int)(x1 + margin) + 1, iy0 = (int)(y0 - margin), iy1 = (int)(y1 + margin) + 1;
-        if (ix0 < 0) ix0 = 0;
-        if (iy0 < 0) iy0 = 0;
-        if (ix1 > width - 1) ix1 = width - 1;
-        if (iy1 > height - 1) iy1 = height - 1;
+        int box[4];
+        margin_box(view, fit->fine, NAPA_LINEAR_MARGIN_CELLS * cell + NAPA_LINEAR_MARGIN_PIXELS, box);
         if (det->linear_capacity < (size_t)width * height) {
             free(det->linear_frame);
             det->linear_frame = (uint8_t *)calloc((size_t)width * height, 1);
             det->linear_capacity = det->linear_frame != NULL ? (size_t)width * height : 0;
             if (det->linear_frame == NULL) return REFINE_NO_MEMORY;
         }
-        if (ix1 > ix0 && iy1 > iy0) {
-            for (int y = iy0; y <= iy1; y++) {
-                const uint8_t *src = img + (size_t)y * stride;
-                uint8_t *dst = det->linear_frame + (size_t)y * width;
-                for (int x = ix0; x <= ix1; x++) dst[x] = det->linearize[src[x]];
-            }
+        if (box[2] > box[0] && box[3] > box[1]) {
+            map_box(view, box, det->linearize, det->linear_frame + (size_t)box[1] * width + box[0], width);
             lin_view.p = det->linear_frame, lin_view.stride = width;
             try_linear = 1;
         }
@@ -1253,6 +1625,8 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
         refine_view_attempt(det, view, policy, fit, &chosen);
         if (chosen.status != REFINE_ACCEPTED) return chosen.status;
     }
+    const int widened = wider_profile_read(det, rview, policy, fit, &chosen, rview != &lin_view, placed);
+    if (widened < 0) return REFINE_NO_MEMORY;
     refined_quad q = chosen.q;
     *fit = chosen.fit;
     if (policy->bit_limit == 1 && q.d.hamming == 0) {
@@ -1277,13 +1651,18 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     border_correction correction;
     correct_border_geometry(det, rview, policy, &q, &correction);
     select_curve_geometry(det, rview, policy, &q, &correction);
-    if (polish_decoded_corners(det, rview, policy, &q, &correction) < 0) return REFINE_NO_MEMORY;
+    if (polish_decoded_corners(det, rview, policy, &q, &correction, rview != &lin_view && !widened, placed) < 0)
+        return REFINE_NO_MEMORY;
+    /* Each re-fit was checked against an uncorrected read. The corrections since can clear a wrong bit that the
+     * linear-light one keeps, or bring one back in the wider one. */
+    if (placed->id >= 0 && !same_tag_no_worse(&q.d, placed)) placed->id = -1;
     if (chosen.provisional &&
         (q.d.hamming > policy->decode_params->max_hamming || q.d.id != fit->early.id))
         return REFINE_DECODE_FAILED;
     *result_view = *rview;
     *result = q.d;
     *weighed = q.weighed;
+    /* The next two steps move only the ordinary corners: a re-fit in placed still wins, as it was closer on small tags. */
     if (!q.cut && (compact_search(policy->params) || q.cell < NAPA_SMALL_CELL_PX) && eight_cell(&det->fam)) {
         vec2 prior[4], sample[4], measured[4];
         for (int k = 0; k < 4; k++) prior[k] = (vec2){result->corners[2*k], result->corners[2*k+1]};

@@ -7,7 +7,7 @@ import pytest
 
 from napa_vision import ArtifactProvenance, CameraCalibration, NapaDetector, ProvenanceKind, VisionProcessor
 from napa_vision.napa_detector import _library
-from tests._helpers import DICTIONARY, scene, worst_corner_error
+from tests._helpers import DICTIONARY, encode_gamma, scene, worst_corner_error
 
 K = np.array([[420.0, 0.0, 319.5], [0.0, 420.0, 239.5], [0.0, 0.0, 1.0]])
 BROWN_CONRADY = np.array([-0.32, 0.12, 0.0005, -0.0003, -0.02])
@@ -274,3 +274,11 @@ def test_a_calibration_holds_only_at_its_resolution() -> None:
         assert tuple_detector.detect(np.full((720, 1280), 255, np.uint8)) == []
     finally:
         tuple_detector.close()
+
+
+def test_blurred_gamma_tag_keeps_the_lens_centre_in_its_linear_crop() -> None:
+    image, truth = _lens_render(BROWN_CONRADY, False, (0.3, -0.2), 0.14)
+    light = cv2.blur((image.astype(np.float32) - 30) / 199, (11, 1))
+    [tag] = _detect(encode_gamma(light, 2.2), camera=(K, BROWN_CONRADY))
+    assert tag.tag_id == 7
+    assert worst_corner_error(tag.corners, truth) < 0.3  # 0.11 px; 1.07 without the shift

@@ -12,6 +12,7 @@ import pytest
 from napa_vision import NapaDetector, families
 from napa_vision.napa_detector import _min_tag_px_band
 from napa_vision.tags import family_layout, tag_image
+from tests._helpers import long_streak_tag
 from tests._helpers import scene as _scene
 from tests.test_small_tag_regrowth import _blurred_small_tag
 
@@ -170,6 +171,16 @@ def test_the_second_look_comes_after_every_other_option(options: dict, side: int
     ordinary, with_fine = _detect(_mixed_frame(), **options), _detect(_mixed_frame(), fine_search=True, **options)
     assert 48 not in {o.tag_id for o in ordinary} and 48 in {o.tag_id for o in with_fine}
     assert all(_same(a, b) for a, b in zip(ordinary, with_fine, strict=False))
+
+
+def test_a_gamma_fallback_read_takes_the_last_slot_before_the_second_look() -> None:
+    # Only the retry at gamma 2.2 reads tag 246 and only the second look reads tag 48.
+    image = _saved_tag_frame()
+    blurred, _ = long_streak_tag("tag36h11", 246, 22, 88, 0, 1.51)
+    image[: blurred.shape[0], : blurred.shape[1]] = blurred
+    assert [o.tag_id for o in _detect(image, fine_search=True)] == [246, 48]
+    with pytest.warns(RuntimeWarning, match="max_detections"):
+        assert [o.tag_id for o in _detect(image, fine_search=True, max_detections=1)] == [246]
 
 
 def test_rows_inside_a_wider_buffer_read_like_a_frame_of_their_own() -> None:

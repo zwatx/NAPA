@@ -251,7 +251,7 @@ static void tone_read(const image_view *view, const vec2 q[4], int step, int hav
     }
 }
 
-static void tone_standardize(const double raw[NAPA_SOFT_AREA], int step, float y[NAPA_SOFT_AREA]) {
+static void tone_standardize(const double raw[NAPA_SOFT_AREA], int step, float y[NAPA_SOFT_AREA], double *mean_out, double *sigma_out) {
     double sum = 0, squares = 0;
     int n = 0;
     for (int r = 0; r < 30; r += step) {
@@ -261,6 +261,8 @@ static void tone_standardize(const double raw[NAPA_SOFT_AREA], int step, float y
         }
     }
     const double mean = sum / n, sigma = sqrt(squares / n - mean * mean);
+    if (mean_out != NULL) *mean_out = mean;
+    if (sigma_out != NULL) *sigma_out = sigma;
 #ifdef NAPA_NEON64
     if (step == 1) {
         if (sigma > 1e-6) {
@@ -282,7 +284,7 @@ static void tone_standardize(const double raw[NAPA_SOFT_AREA], int step, float y
 static void tone_sample(const image_view *view, const vec2 q[4], float y[NAPA_SOFT_AREA]) {
     double raw[NAPA_SOFT_AREA];
     tone_read(view, q, 1, 0, raw);
-    tone_standardize(raw, 1, y);
+    tone_standardize(raw, 1, y, NULL, NULL);
 }
 
 /* Fits the blur pairs (us[i], vs[i]) in order, two at a time, keeping a running minimum: each sse strictly below
@@ -324,9 +326,9 @@ typedef struct {
     float cells[10][10]; /* [column][row] */
     float picture[NAPA_SOFT_AREA], seen[NAPA_SOFT_AREA];
     double seen_at[8];
-    double tone[3], fit, curvature, ring_error, blur_u, blur_v, mean_side;
+    double tone[3], fit, curvature, ring_error, blur_u, blur_v, mean_side, raw_mean, raw_sigma;
     double cell[4], nx[4], ny[4], tx[4], ty[4];
-    int sides_visible, straight_only;
+    int sigma_u, sigma_v, sides_visible, straight_only;
     vec2 center;
 } tone_measure;
 
@@ -351,7 +353,7 @@ static int tone_sides_visible(const image_view *view, const vec2 q[4], tone_meas
  * failed solve keeps the tone in start. */
 static void tone_fit_whole(const napa_detector *det, const double raw[NAPA_SOFT_AREA], int u, int v, const double start[3],
                            float y[NAPA_SOFT_AREA], tone_measure *m) {
-    tone_standardize(raw, 1, y);
+    tone_standardize(raw, 1, y, &m->raw_mean, &m->raw_sigma);
     float across[10][32];
     const float (*lanes[2])[32] = {(const float (*)[32])across, NULL};
     const tone_kernel *kernels[2] = {&det->tone_blur[v], NULL};
@@ -363,15 +365,30 @@ static void tone_fit_whole(const napa_detector *det, const double raw[NAPA_SOFT_
     m->fit = 1 - sse[0] / NAPA_SOFT_AREA;
     const double slope = m->tone[1] + m->tone[2];
     m->curvature = fabs(slope) > 1e-9 ? m->tone[2] / slope : 0;
+    m->sigma_u = u, m->sigma_v = v;
     m->blur_u = NAPA_TONE_SIGMA_STEP * (u + 1), m->blur_v = NAPA_TONE_SIGMA_STEP * (v + 1);
 }
 
-static int tone_measure_tag(napa_detector *det, const image_view *view, const napa_detection *d, double edge_width, int aligning, tone_measure *m) {
+/* Fits m's tag again at d's corners, which lie near the ones m was measured at: the blur is kept, and the sides are not
+ * looked at again. */
+static void tone_remeasure(const napa_detector *det, const image_view *view, const napa_detection *d, tone_measure *m) {
     vec2 q[4];
     for (int k = 0; k < 4; k++) q[k].x = d->corners[2 * k], q[k].y = d->corners[2 * k + 1];
     m->center = detection_center(d);
     m->mean_side = mean_side(q);
-    if (m->mean_side < NAPA_TONE_MIN_SIDE || edge_width < NAPA_TONE_MIN_EDGE_CELLS * m->mean_side / 8 || signed_area(q) <= 0) return 0;
+    float y[NAPA_SOFT_AREA];
+    double raw[NAPA_SOFT_AREA];
+    tone_read(view, q, 1, 0, raw);
+    tone_fit_whole(det, raw, m->sigma_u, m->sigma_v, m->tone, y, m);
+}
+
+static int tone_measure_tag(napa_detector *det, const image_view *view, const napa_detection *d, double edge_width,
+                            double min_edge_cells, double straight_edge_cells, int aligning, tone_measure *m) {
+    vec2 q[4];
+    for (int k = 0; k < 4; k++) q[k].x = d->corners[2 * k], q[k].y = d->corners[2 * k + 1];
+    m->center = detection_center(d);
+    m->mean_side = mean_side(q);
+    if (m->mean_side < NAPA_TONE_MIN_SIDE || edge_width < min_edge_cells * m->mean_side / 8 || signed_area(q) <= 0) return 0;
     if (!det->fam.is_tag36h11) return 0;
     if (!tone_prepare(det)) return -2;
     const family_layout *L = &det->fam;
@@ -386,15 +403,15 @@ static int tone_measure_tag(napa_detector *det, const image_view *view, const na
         const int us[3] = {NAPA_TONE_START, NAPA_TONE_START, NAPA_TONE_START}, vs[3] = {2, 4, 6};
         int screen_u = 0, screen_v = 0;
         tone_read(view, q, 3, 0, raw);
-        tone_standardize(raw, 3, y);
+        tone_standardize(raw, 3, y, NULL, NULL);
         tone_fit_pairs(det, (const float (*)[10])m->cells, y, 3, 3, us, vs, &best, &screen_u, &screen_v, tone);
     }
     m->straight_only = fabs(tone[1] + tone[2]) > 1e-9 && tone[2] / (tone[1] + tone[2]) > NAPA_TONE_SCREEN_CURVATURE;
-    if (m->straight_only && !(edge_width >= NAPA_TONE_STRAIGHT_EDGE_CELLS * m->mean_side / 8)) return 0;
+    if (m->straight_only && !(edge_width >= straight_edge_cells * m->mean_side / 8)) return 0;
     m->sides_visible = 1;
     if (!aligning && !tone_sides_visible(view, q, m)) return 0;
     tone_read(view, q, 1, 3, raw);
-    tone_standardize(raw, 2, y);
+    tone_standardize(raw, 2, y, NULL, NULL);
     best = HUGE_VAL;
     int u = NAPA_TONE_START, v = NAPA_TONE_START;
     for (int round = 0, kept_u = u; round < 3 && (round < 2 || u != kept_u); round++) {
@@ -423,6 +440,37 @@ static int tone_measure_tag(napa_detector *det, const image_view *view, const na
 static int tone_anisotropic_gamma(const tone_measure *m, double most, double least) {
     return m->curvature <= NAPA_TONE_ANISO_MAX_CURVATURE && most >= NAPA_TONE_ANISO_MIN_RATIO * least &&
            most >= NAPA_TONE_ANISO_MIN_BLUR;
+}
+
+/* How well the tag of m, drawn at d's corners and then blurred and toned, matches the view there (R^2). */
+static double tone_fit_at(const napa_detector *det, const image_view *view, const napa_detection *d, const tone_measure *m) {
+    tone_measure at = *m;
+    tone_remeasure(det, view, d, &at);
+    return at.fit;
+}
+
+/* The gamma that puts the tag's mid-tone halfway between its black and white in linear light; 0 when none between
+ * NAPA_TONE_GAMMA_MIN and NAPA_TONE_GAMMA_MAX does. Rough: callers keep its re-fit only where the tag fits better. */
+static double tone_estimate_gamma(const tone_measure *m) {
+    if (!m->sides_visible) return 0;
+    double b = (m->raw_mean + m->raw_sigma * m->tone[0]) / 255.0;
+    double w = (m->raw_mean + m->raw_sigma * (m->tone[0] + m->tone[1] + m->tone[2])) / 255.0;
+    double mid = (m->raw_mean + m->raw_sigma * (m->tone[0] + 0.5 * m->tone[1] + 0.25 * m->tone[2])) / 255.0;
+    if (b < 0) b = 0;
+    if (w > 1) w = 1;
+    if (!(w - b > 0.05 && mid > 0.5 * (b + w) + 1e-4 && mid < w - 1e-4)) return 0;
+    const double lb = b > 1e-6 ? portable_log(b) : 0, lm = portable_log(mid), lw = portable_log(w);
+    double lo = 1.0, hi = NAPA_TONE_GAMMA_SOLVER_MAX;
+    const double val_hi = (b > 1e-6 ? portable_exp(hi * lb) : 0.0) + portable_exp(hi * lw) - 2.0 * portable_exp(hi * lm);
+    if (!(val_hi > 0.0)) return 0;
+    for (int iter = 0; iter < 24; iter++) {
+        const double g = 0.5 * (lo + hi);
+        const double val = (b > 1e-6 ? portable_exp(g * lb) : 0.0) + portable_exp(g * lw) - 2.0 * portable_exp(g * lm);
+        if (val < 0) lo = g;
+        else hi = g;
+    }
+    const double gamma = 0.5 * (lo + hi);
+    return gamma >= NAPA_TONE_GAMMA_MIN && gamma <= NAPA_TONE_GAMMA_MAX ? gamma : 0;
 }
 
 static int tone_corrected_quad(const napa_detection *d, const tone_measure *m, vec2 out[4]) {
@@ -454,7 +502,7 @@ static int tone_corrected_quad(const napa_detection *d, const tone_measure *m, v
     return 1;
 }
 
-static int tone_aligned_quad(const image_view *view, const napa_detection *d, const tone_measure *m, vec2 out[4]) {
+static NAPA_NOINLINE int tone_aligned_quad(const image_view *view, const napa_detection *d, const tone_measure *m, vec2 out[4]) {
     const double most = m->blur_u > m->blur_v ? m->blur_u : m->blur_v, least = m->blur_u < m->blur_v ? m->blur_u : m->blur_v;
     if (m->straight_only) return 0;
     const double align_min_fit = tone_anisotropic_gamma(m, most, least) ? NAPA_TONE_ANISO_MIN_FIT : NAPA_ALIGN_MIN_FIT;

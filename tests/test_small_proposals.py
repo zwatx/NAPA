@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from napa_vision import NapaDetector, napa_detector
-from tests._helpers import rot90_corners, worst_corner_error
+from tests._helpers import long_streak_tag, rot90_corners, worst_corner_error
 
 
 def _small_scene(shape: tuple[int, int], phase: tuple[int, int] = (0, 0)) -> tuple[np.ndarray, np.ndarray]:
@@ -173,6 +173,33 @@ def test_guarded_small_recovery_appends_and_respects_limits(threads: int, calibr
     np.testing.assert_array_equal(first.corners, ordinary.corners)
     assert (added.tag_id, added.hamming) == (424, 2)
     np.testing.assert_array_equal(repeated.corners, added.corners)
+
+
+def _tilted_pair_and_near_code(streak: float) -> np.ndarray:
+    """Two tilted prints of tag 274 under a streak, above a smaller tilted pattern two cells off tag 100's."""
+    cv2 = pytest.importorskip("cv2")
+    cases = [(274, 110, -5, 130, streak)] * 2 + [(100, 78, 0, 90, 0.3, ((4, 5), (6, 6)))]
+    images = [long_streak_tag("tag36h11", *case)[0] for case in cases]
+    frame = np.full((300, 580), images[0][0, 0], np.uint8)
+    for image, (x, y) in zip(images, [(0, 0), (290, 0), (190, 165)], strict=True):
+        tilted = cv2.resize(image, None, fx=1, fy=0.57, interpolation=cv2.INTER_AREA)
+        frame[y : y + tilted.shape[0], x : x + tilted.shape[1]] = tilted
+    return frame
+
+
+def test_gamma_fallback_reads_do_not_support_small_recovery() -> None:
+    # A strongly tilted small pattern with wrong bits needs two similar reads nearby. Two sharp tags count. Under the
+    # streak only the gamma-2.2 fallback, itself a last try, reads them: if they counted, this pattern, which is no tag,
+    # would be reported.
+    with (
+        closing(NapaDetector(min_tag_px=80)) as plain,
+        closing(NapaDetector(min_tag_px=80, recover_small_tags=True)) as recovering,
+    ):
+        sharp, streaked = _tilted_pair_and_near_code(0.1), _tilted_pair_and_near_code(1.75)
+        for image in (sharp, streaked):
+            assert [o.tag_id for o in plain.detect(image)] == [274, 274]
+        assert [o.tag_id for o in recovering.detect(sharp)] == [274, 274, 100]
+        assert [o.tag_id for o in recovering.detect(streaked)] == [274, 274]
 
 
 def test_small_recovery_rejects_a_library_that_only_supports_older_options(monkeypatch) -> None:

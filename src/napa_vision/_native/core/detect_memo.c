@@ -27,7 +27,7 @@ static void load_fit_geometry(candidate_fit *fit, const recovery_fit *saved) {
     fit->reach = saved->reach, fit->edge_w = saved->edge_w, fit->frame_sides = saved->frame_sides;
 }
 
-static void remember_recovery_fit(napa_detector *det, const candidate_fit *fit) {
+static void remember_recovery_fit(napa_detector *det, const recovery_fit *fit) {
     if (det->recovery_count == det->recovery_capacity) {
         size_t cap = det->recovery_capacity ? 2 * det->recovery_capacity : 128;
         recovery_fit *next = cap < det->recovery_capacity ? NULL
@@ -38,7 +38,26 @@ static void remember_recovery_fit(napa_detector *det, const candidate_fit *fit) 
         }
         det->recovery_fits = next;
     }
-    save_fit_geometry(&det->recovery_fits[det->recovery_count++], fit);
+    det->recovery_fits[det->recovery_count++] = *fit;
+}
+
+typedef struct blurred_fit {
+    recovery_fit fit;
+    int piece;
+} blurred_fit;
+
+/* Keeps a fit that decoded but could not be refined for gamma_fallback_pass. 0: no memory. */
+static int remember_blurred_fit(napa_detector *det, const recovery_fit *fit, int piece) {
+    if (fit->frame_sides || det->has_camera_gamma || det->fine.pass ||
+        det->fam.nbits < NAPA_GAMMA_FALLBACK_MIN_NBITS) return 1;
+    if (det->blurred_count == det->blurred_capacity) {
+        blurred_fit *next = (blurred_fit *)grown(det->blurred_fits, &det->blurred_capacity,
+                                                 det->blurred_capacity ? 2 * det->blurred_capacity : 16, sizeof *next);
+        if (next == NULL) return 0;
+        det->blurred_fits = next;
+    }
+    det->blurred_fits[det->blurred_count++] = (blurred_fit){*fit, piece};
+    return 1;
 }
 
 typedef struct {
@@ -85,6 +104,7 @@ typedef struct {
     int kept_early; /* d is the first fit's read, kept when refinement lost it */
     refinement_result refined;
     napa_detection d;
+    napa_detection placed; /* d at better corners, redecoded, for the caller only (note_placed); id -1: none */
     image_view view;
 } candidate_outcome;
 

@@ -264,6 +264,10 @@ typedef struct {
     size_t decode_slot_capacity, decode_slot_mask;
 } first_fit_memo;
 
+typedef struct {
+    napa_detection from, to;
+} placed_read;
+
 struct napa_detector {
     family_layout fam;
     int threads;
@@ -308,6 +312,8 @@ struct napa_detector {
     struct recovery_fit *recovery_fits;
     size_t recovery_count, recovery_capacity;
     int recovery_capture, recovery_failed;
+    struct blurred_fit *blurred_fits; /* decoded but not refined, for gamma_fallback_pass */
+    size_t blurred_count, blurred_capacity;
     const napa_detection *recovery_support;
     int recovery_support_count;
     int ssse3, sse41, popcnt, avx2;
@@ -393,6 +399,8 @@ struct napa_detector {
     size_t fine_whole_capacity;
     vec2 *out_centers, *piece_centers;
     size_t out_center_capacity, piece_center_capacity;
+    placed_read *placed; /* reads with better corners than the passes decide by (note_placed) */
+    size_t placed_n, placed_capacity;
     uint8_t *fates;
     size_t fate_capacity;
     first_fit_memo first_fits;

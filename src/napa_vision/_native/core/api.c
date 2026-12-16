@@ -510,9 +510,9 @@ static int lattice_recover(napa_detector *det, const image_view *view, const nap
     }
     const decode_policy policy = {params, params, 0, 0, -1};
     const int parallel = det->pool != NULL && !view->lens && can_decode_ahead(det);
-    lattice_work stack_work[64];
-    lattice_work *work = stack_work;
-    int work_cap = 64;
+    /* Not on the stack: an entry holds a whole outcome, and refining a site needs most of a small thread stack. */
+    lattice_work *work = NULL;
+    int work_cap = 0;
     for (int round = 0, first = 0; round < LATTICE_ROUNDS && n < max_out; round++) {
         const int last = nsites;
         int nwork = 0;
@@ -530,15 +530,12 @@ static int lattice_recover(napa_detector *det, const image_view *view, const nap
                 tried[ntried++] = site;
                 if (side >= 20.0 && !lattice_site_quiet_pass(view, H, du, dv, params->min_contrast)) continue;
                 if (nwork == work_cap) {
-                    const int next_cap = work_cap * 2;
-                    lattice_work *nw = (lattice_work *)(work == stack_work ? malloc((size_t)next_cap * sizeof *nw)
-                                                                           : realloc(work, (size_t)next_cap * sizeof *nw));
+                    const int next_cap = work_cap ? 2 * work_cap : 64;
+                    lattice_work *nw = (lattice_work *)realloc(work, (size_t)next_cap * sizeof *nw);
                     if (nw == NULL) {
-                        if (work != stack_work) free(work);
-                        free(sites), free(tried), free(snext), free(tnext);
+                        free(work), free(sites), free(tried), free(snext), free(tnext);
                         return -2;
                     }
-                    if (work == stack_work) memcpy(nw, stack_work, (size_t)work_cap * sizeof *nw);
                     work = nw;
                     work_cap = next_cap;
                 }
@@ -559,8 +556,7 @@ static int lattice_recover(napa_detector *det, const image_view *view, const nap
         }
         for (int i = 0; i < nwork; i++) {
             if (work[i].status < 0) {
-                if (work != stack_work) free(work);
-                free(sites), free(tried), free(snext), free(tnext);
+                free(work), free(sites), free(tried), free(snext), free(tnext);
                 return -2;
             }
         }
@@ -570,9 +566,8 @@ static int lattice_recover(napa_detector *det, const image_view *view, const nap
             /* A shadow pass after this one tests coverage against every output's saved centre; a soft read
              * of the same tag may replace a lattice read's corners. */
             if (!save_center(&det->out_centers, &det->out_center_capacity, n, &work[i].result.d) ||
-                (soft && !keep_soft_replaceable(det, &work[i].result.d))) {
-                if (work != stack_work) free(work);
-                free(sites), free(tried), free(snext), free(tnext);
+                (soft && !keep_soft_replaceable(det, &work[i].result.d)) || !note_placed(det, &work[i].result)) {
+                free(work), free(sites), free(tried), free(snext), free(tnext);
                 return -2;
             }
             out[n++] = work[i].result.d;
@@ -582,8 +577,44 @@ static int lattice_recover(napa_detector *det, const image_view *view, const nap
         if (nsites == last) break;
         first = last;
     }
-    if (work != stack_work) free(work);
-    free(sites), free(tried), free(snext), free(tnext);
+    free(work), free(sites), free(tried), free(snext), free(tnext);
+    return n;
+}
+
+/* One try at gamma 2.2 for each candidate that decoded but could not be refined, nearly always a blurred tag. It runs
+ * after the other ordinary passes and adds only tags they all missed, so it never takes a tag that one of them places
+ * better. A candidate under the size minimum needs no exact code here, unlike in the ordinary pass: any read must find
+ * the same ID at both tone curves. */
+static int gamma_fallback_pass(napa_detector *det, const image_view *view, const napa_params *params,
+                               napa_detection *out, int n, int max_out) {
+    if (n < 0 || n >= max_out) return n;
+    /* Like lattice sites, these are not ordinary candidates: the soft pass has already noted them. The lens cache is put
+     * back as a precaution: no later pass is known to read differently without it. */
+    const int soft = det->soft_capturing;
+    det->soft_capturing = 0;
+    lens_memo ordinary_lens;
+    if (view->lens) ordinary_lens = det->lens_cache;
+    for (size_t i = 0; i < det->blurred_count && n >= 0 && n < max_out; i++) {
+        const blurred_fit *saved = &det->blurred_fits[i];
+        const decode_policy policy = {params, params, 0, saved->piece, -1};
+        candidate_fit fit;
+        load_fit_geometry(&fit, &saved->fit);
+        const int decoded = decode_initial_candidate(det, view, &policy, &fit, saved->fit.fine, 0);
+        if (decoded < 0) n = -2;
+        /* Undoing the curve can turn a doubtful cell, so the wrong bits are capped as the picture shows them too.
+         * One tag is never reported twice: the re-fit keeps the ID, so the first fit already overlaps that tag's output.
+         * The check after the re-fit only differs where another tag overlaps this one by about half. */
+        if (decoded <= 0 || fit.early.hamming > params->max_hamming || recovery_duplicate(out, n, &fit.early)) continue;
+        napa_detection d;
+        const refinement_result refined = refine_gamma_fallback(det, view, &policy, &fit, &d);
+        if (refined == REFINE_NO_MEMORY) n = -2;
+        if (refined != REFINE_ACCEPTED || (saved->piece && d.hamming > det->fam.piece_hamming) ||
+            recovery_duplicate(out, n, &d)) continue;
+        if (save_center(&det->out_centers, &det->out_center_capacity, n, &d)) out[n++] = d;
+        else n = -2;
+    }
+    det->soft_capturing = soft;
+    if (view->lens) det->lens_cache = ordinary_lens;
     return n;
 }
 
@@ -608,7 +639,13 @@ static int replay_small_candidates(napa_detector *det, const image_view *view, c
             break;
         }
         if (result.decoded && result.refined == REFINE_ACCEPTED && result.d.hamming <= 2 &&
-            !recovery_duplicate(out, n, &result.d)) out[n++] = result.d;
+            !recovery_duplicate(out, n, &result.d)) {
+            if (!note_placed(det, &result)) {
+                n = -2;
+                break;
+            }
+            out[n++] = result.d;
+        }
     }
     det->recovery_support = NULL;
     if (view->lens) det->lens_cache = ordinary_lens;
@@ -650,6 +687,7 @@ int napa_detect_options(napa_detector *det, const uint8_t *img, int width, int h
     det->fine.defer = 0, det->align_corners = align;
     n = fine_search_pass(det, img, width, height, stride, params, out, max_out, n, centred);
     det->align_corners = 0;
+    substitute_placed(det, out, n);
     return n;
 }
 

@@ -10,6 +10,7 @@ import pytest
 from napa_vision import NapaDetector
 from napa_vision import tags as tag_art
 from napa_vision.napa_detector import _Detection, _library, _Params
+from tests._helpers import DICTIONARY, long_streak_tag
 from tests._helpers import scene as _scene
 
 RECOVERY = {"min_tag_px": 16, "split_touching": True, "recover_shadows": True}
@@ -127,6 +128,21 @@ def test_blank_squares_are_not_soft_tags() -> None:
             cv2.rectangle(image, (x, y), (x + 11, y + 11), 30, -1)
     noisy = np.clip(cv2.GaussianBlur(image, (0, 0), 0.7) + rng.normal(0, 2, image.shape), 0, 255).astype(np.uint8)
     assert NapaDetector(soft_decode=True, max_detections=64, **RECOVERY).detect(noisy) == []
+
+
+def test_a_trial_read_in_a_crop_is_not_captured_for_the_soft_pass() -> None:
+    # The streaked tag is also read in a linear-light crop. Captured, that read would send the soft pass to the crop's
+    # coordinates in the frame, near its corner, where this copy is under min_contrast and nothing else proposes it.
+    tag, _ = long_streak_tag("tag36h11", 42, 17, 0, 0, 0.5)
+    paper = int(tag[0, 0])
+    marker = cv2.resize(cv2.aruco.generateImageMarker(DICTIONARY, 42, 136), (17, 17), interpolation=cv2.INTER_AREA)
+    faint = np.rint(paper - 14 * (1 - marker / 255.0)).astype(np.uint8)
+    detector = NapaDetector(soft_decode=True, min_contrast=20)
+    for corner in range(8, 17):  # 12 is where the crop puts the tag; the rest allow for another crop margin
+        image = np.full((140, 180), paper, np.uint8)
+        image[30 : 30 + tag.shape[0], 70 : 70 + tag.shape[1]] = tag
+        image[corner : corner + 17, corner : corner + 17] = faint
+        assert [(o.tag_id, o.hamming) for o in detector.detect(image)] == [(42, 0)], corner
 
 
 def _random_pattern_squares(seed: int) -> np.ndarray:
