@@ -124,6 +124,7 @@ void napa_destroy(napa_detector *det) {
     free(det->soft_candidates);
     free(det->kept_early);
     free(det->recovery_fits);
+    free(det->blurred_fits);
     free_family(&det->fam);
     free(det->runs);
     free(det->parent);
@@ -142,6 +143,7 @@ void napa_destroy(napa_detector *det) {
     free(det->shape_centers);
     free(det->fine_wholes);
     free(det->out_centers);
+    free(det->placed);
     free(det->piece_centers);
     free(det->fates);
     free(det->first_fits.entries), free(det->first_fits.slots);

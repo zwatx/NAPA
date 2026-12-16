@@ -28,8 +28,13 @@ static void *stage_malloc(size_t bytes, const char *stage) {
 static void *stage_calloc(size_t count, size_t bytes, const char *stage) {
     return fail_here(stage, 1) ? NULL : calloc(count, bytes);
 }
+static void *stage_realloc(void *p, size_t bytes, const char *stage) {
+    return fail_here(stage, 0) ? NULL : realloc(p, bytes);
+}
 #define malloc(bytes) stage_malloc(bytes, __func__)
 #define calloc(count, bytes) stage_calloc(count, bytes, __func__)
+#define realloc(p, bytes) stage_realloc(p, bytes, __func__)
 #include "../src/napa_vision/_native/napa_core.c"
 #undef malloc
 #undef calloc
+#undef realloc

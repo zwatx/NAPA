@@ -136,6 +136,9 @@ static void check_tables(void) {
         }
     assert(napa_set_camera_gamma(det, 2.2) == 0);
     for (int v = 0; v < 256; v++) gamma = fnv(gamma, det->linearize[v], 1);
+    /* The constant tables hold exactly what the functions they replace return. */
+    assert(memcmp(det->linearize, gamma22_lut, sizeof gamma22_lut) == 0);
+    for (int v = 1; v < 256; v++) assert(tone_log_lut[v] == portable_log(v / 255.0));
     const int same = soft == 0xfc40096489d4d5feULL && tone == 0x98365f82fed2a6c7ULL && gamma == 0x7f2061f259576d22ULL;
     if (!same)
         printf("table hashes soft %016llx tone %016llx gamma %016llx\n", (unsigned long long)soft,

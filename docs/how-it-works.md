@@ -67,8 +67,16 @@ A few shapes need repairs. Each is kept only if the tag still decodes to the sam
   corrected bits and a dark border all hold.
 - **Clipped exposure**: the border must be exactly one cell wide; measure the shrink on the tag and undo it.
 - **Blur and tone curves**: blur on gamma-encoded cameras reads tags a few percent small. NAPA measures blur and tone
-  per tag after decoding and shifts sides back. [`camera_gamma`](detection.md#camera-gamma) goes further with a value
-  you supply.
+  per tag after decoding. On blurred tag36h11 tags it estimates the curve from the tag and re-fits the sides in linear
+  light. It keeps that fit only if the tag, drawn at the new corners and blurred, matches the view better than after
+  simply shifting the sides back. A candidate that decodes but cannot be refined, nearly always a blurred tag, is
+  retried once assuming a gamma of 2.2 if no other ordinary pass reads it (tag36h11, tag36h10 and tag25h9). Like the
+  wider fit below, the re-fit only changes what NAPA returns, the corners and the `hamming` and `decision_margin` read
+  at them: every other step still uses the ordinary ones, so it never costs a tag.
+  [`camera_gamma`](detection.md#camera-gamma) replaces the estimate with a value you supply.
+- **Long motion streaks**: when a blurred side of a tag36h11 tag fills the fitting window, fit once more with a wider
+  one, and keep it if the tag matches the view better. On a Raspberry Pi 5 this adds about 0.25 ms per streaked tag, or
+  about 0.7 ms together with the linear-light re-fit.
 - **Board-lattice recovery**: when at least three decoded tags form a regular grid pitch (and `split_touching` is not
   `False`, or at compact `min_tag_px < 16`), NAPA predicts missing neighbouring grid sites along each tag's axes,
   screens their quiet zones, fits and reads them (in parallel when `threads > 1`), and keeps in-frame reads that match

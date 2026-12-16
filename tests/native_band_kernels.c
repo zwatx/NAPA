@@ -366,6 +366,61 @@ static void check_streamed_band_joins(int avx2) {
     napa_destroy(det);
 }
 
+static void check_tone_estimate_gamma(void) {
+    /* Synthetic quadratic coefficients representing (b, mid, w) in [0, 255]. */
+    tone_measure m;
+    memset(&m, 0, sizeof m);
+    m.sides_visible = 1;
+    m.raw_mean = 0.0;
+    m.raw_sigma = 255.0;
+
+    /* Helper: set exact quadratic tone[0..2] passing through (0, b), (0.5, mid), (1, w). */
+    const double gammas[] = {1.8, 2.2, 2.4};
+    for (int i = 0; i < 3; i++) {
+        const double g = gammas[i];
+        const double b = pow(0.08, 1.0 / g), w = pow(0.80, 1.0 / g), mid = pow(0.44, 1.0 / g);
+        m.tone[0] = b;
+        m.tone[2] = 2.0 * (b + w - 2.0 * mid);
+        m.tone[1] = (w - b) - m.tone[2];
+        const double est = tone_estimate_gamma(&m);
+        assert(fabs(est - g) < 0.05);
+    }
+    /* Linear light (gamma = 1.0) must return 0. */
+    {
+        const double b = 0.08, w = 0.80, mid = 0.44;
+        m.tone[0] = b;
+        m.tone[2] = 2.0 * (b + w - 2.0 * mid);
+        m.tone[1] = (w - b) - m.tone[2];
+        assert(tone_estimate_gamma(&m) == 0.0);
+    }
+    /* Near-linear curves are left alone. */
+    for (int near_linear = 0; near_linear <= 1; near_linear++) {
+        const double g = near_linear ? 1.28 : 1.35;
+        const double b = pow(0.005, 1.0 / g), w = pow(0.90, 1.0 / g), mid = pow(0.4525, 1.0 / g);
+        m.tone[0] = b;
+        m.tone[2] = 2.0 * (b + w - 2.0 * mid);
+        m.tone[1] = (w - b) - m.tone[2];
+        assert((tone_estimate_gamma(&m) > 0) == !near_linear);
+    }
+    /* Unbracketed upper bound (no root in [1, 3]) must reject rather than clamp to 2.8. */
+    {
+        const double b = 0.10, w = 0.90, mid = 0.85;
+        m.tone[0] = b;
+        m.tone[2] = 2.0 * (b + w - 2.0 * mid);
+        m.tone[1] = (w - b) - m.tone[2];
+        assert(tone_estimate_gamma(&m) == 0.0);
+    }
+    /* Root above NAPA_TONE_GAMMA_MAX (2.8) must reject rather than clamp. */
+    {
+        const double g = 2.95;
+        const double b = pow(0.08, 1.0 / g), w = pow(0.80, 1.0 / g), mid = pow(0.44, 1.0 / g);
+        m.tone[0] = b;
+        m.tone[2] = 2.0 * (b + w - 2.0 * mid);
+        m.tone[1] = (w - b) - m.tone[2];
+        assert(tone_estimate_gamma(&m) == 0.0);
+    }
+}
+
 /* The tone kernels' definitions: cells row-major, every blur weight, one fit at a time, the incumbent skipped. */
 static void ref_tone_across(const float cells[10][10], const float blur[30][10], int step, float across[10][32]) {
     memset(across, 0, 10 * 32 * sizeof **across);
@@ -425,7 +480,7 @@ static unsigned long check_tone_fits(void) {
         const double power = 0.6 + 0.1 * (tag % 12);
         for (int i = 0; i < NAPA_SOFT_AREA; i++) raw[i] = 255 * pow((cells[i / 90][i % 30 / 3] > 0 ? 0.8 : 0.15) + 0.002 * next_byte(), power);
         for (int step = 1; step <= 3; step++) {
-            tone_standardize(raw, step, y);
+            tone_standardize(raw, step, y, NULL, NULL);
             for (int u = 0; u < NAPA_TONE_SIGMAS; u++) {
                 float across[10][32], want[10][32];
                 /* Poisoned beforehand, so the zero padding up to a multiple of four columns is checked too. */
@@ -475,7 +530,7 @@ static unsigned long check_tone_fits(void) {
             int u = -1, v = -1, ru = -1, rv = -1;
             double best = HUGE_VAL, rbest = HUGE_VAL, tone[3] = {1, 2, 3}, rtone[3] = {1, 2, 3};
             float across[10][32];
-            tone_standardize(raw, 3, y);
+            tone_standardize(raw, 3, y, NULL, NULL);
             tone_fit_pairs(det, (const float (*)[10])by_column, y, 3, 3, us, vs, &best, &u, &v, tone);
             ref_tone_across((const float (*)[10])cells, (const float (*)[10])det->tone_blur[NAPA_TONE_START].weights, 3, across);
             for (int i = 0; i < 3; i++) {
@@ -490,7 +545,7 @@ static unsigned long check_tone_fits(void) {
          * tie, so only the first of equal sse values may win. */
         for (int flat_y = 0; flat_y <= 1; flat_y++)
         for (int start = 0; start < NAPA_TONE_SIGMAS; start++) {
-            tone_standardize(raw, 2, y);
+            tone_standardize(raw, 2, y, NULL, NULL);
             if (flat_y) memset(y, 0, sizeof y);
             int u = start, v = start, ru = start, rv = start;
             double best = HUGE_VAL, rbest = HUGE_VAL, tone[3] = {1, 2, 3}, rtone[3] = {1, 2, 3};
@@ -531,7 +586,7 @@ static void check_ring_error(void) {
     const double lo = 3 * CELL - 0.5, hi = 11 * CELL - 0.5;
     const napa_detection d = {.id = 42, .corners = {lo, lo, hi, lo, hi, hi, lo, hi}};
     tone_measure m;
-    assert(tone_measure_tag(det, &view, &d, CELL, 1, &m) == 1);
+    assert(tone_measure_tag(det, &view, &d, CELL, NAPA_TONE_MIN_EDGE_CELLS, NAPA_TONE_STRAIGHT_EDGE_CELLS, 1, &m) == 1);
     double ring = 0;
     int n = 0;
     for (int r = 0; r < 30; r++)
@@ -703,11 +758,63 @@ static unsigned long check_pair_runs(int avx2) {
     return cases;
 }
 
+/* Each output read takes the better corners noted for its ID and bitwise corners, the first one noted, once (not
+ * again where a replacement's corners are another read's); two reads of one ID take their own. */
+static void check_placed_reads(void) {
+    napa_detector *det = napa_create();
+    placed_read table[6];
+    napa_detection out[4], a = {3, 0, 50, {1, 2, 3, 4, 5, 6, 7, 8}}, b = a, c = a;
+    b.id = 4, c.corners[7] = 9;
+    table[0] = (placed_read){a, a}, table[1] = (placed_read){a, a}, table[2] = (placed_read){b, b};
+    table[0].to.corners[0] = 1.5, table[1].to.corners[0] = 1.25, table[2].to.corners[0] = 1.75;
+    table[3] = (placed_read){table[0].to, table[0].to}, table[3].to.corners[0] = 1.125;
+    table[4] = (placed_read){c, c}, table[4].to.corners[0] = 1.0625;
+    det->placed = table, det->placed_n = 5;
+    out[0] = b, out[1] = a, out[2] = c, out[3] = a;
+    out[3].corners[7] = 10;
+    substitute_placed(det, out, 4);
+    assert(out[0].id == 4 && out[0].corners[0] == 1.75 && out[1].id == 3 && out[1].corners[0] == 1.5);
+    assert(out[2].id == 3 && out[2].corners[0] == 1.0625 && out[3].corners[0] == 1 && out[3].corners[7] == 10);
+    /* A rejected read of one wrong bit, noted first, shares an exact output's corners. */
+    napa_detection wrong = a;
+    wrong.hamming = 1;
+    table[0] = (placed_read){wrong, wrong}, table[0].to.corners[0] = 1.875;
+    out[0] = a;
+    substitute_placed(det, out, 1);
+    assert(out[0].hamming == 0 && out[0].corners[0] == 1.25);
+    det->placed = NULL, det->placed_n = 0;
+    napa_destroy(det);
+}
+
+/* A trial read captures no soft-pass candidate and shares no lens memo; the scope restores both captures. */
+static void check_trial_scope(void) {
+    napa_detector *det = napa_create();
+    soft_candidate *const probe = (soft_candidate *)(void *)det;
+    lens_memo *const memo = (lens_memo *)(void *)det;
+    napa_lens lens;
+    memset(&lens, 0, sizeof lens);
+    lens.memo = memo;
+    image_view view;
+    memset(&view, 0, sizeof view);
+    view.lens = &lens;
+    det->soft_capturing = 1, det->grid_probe = probe;
+    trial_scope trial;
+    begin_trial(det, &view, &trial);
+    assert(det->soft_capturing == 0 && det->grid_probe == NULL && trial.view.lens->memo == NULL && lens.memo == memo);
+    end_trial(det, &trial);
+    assert(det->soft_capturing == 1 && det->grid_probe == probe);
+    det->soft_capturing = 0, det->grid_probe = NULL;
+    napa_destroy(det);
+}
+
 int main(void) {
     napa_detector *probe = napa_create();
     assert(probe);
     const int cpu_avx2 = probe->avx2, probe_ssse3 = probe->ssse3, cpu_bmi2 = (probe->popcnt & 2) != 0;
     napa_destroy(probe);
+    check_tone_estimate_gamma();
+    check_placed_reads();
+    check_trial_scope();
     printf("%lu tone fits, blurs and sweeps match the one-fit definition\n", check_tone_fits());
     check_ring_error();
     for (int ssse3 = 0; ssse3 <= probe_ssse3; ssse3++)

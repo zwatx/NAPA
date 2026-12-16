@@ -41,8 +41,11 @@ hand-tuned distance table needed.
 Order is `[x, y, z, rx, ry, rz]`, in the parent frame. [Uncertainty](api.md#uncertainty) defines it exactly.
 
 Covariance covers scatter, not bias. On gamma-encoded cameras, blur makes tags read a few percent small (about 15 cm
-at 5 m in one test), the same every frame. Averaging cannot fix that. [`camera_gamma`](detection.md#camera-gamma)
-can: in that test it cut the error to under 0.1%.
+at 5 m in one test), the same every frame. Averaging cannot fix that. NAPA corrects part of it by itself on blurred
+tag36h11 tags. [`camera_gamma`](detection.md#camera-gamma) does better: in that test it cut the error to under 0.1%.
+A few heavily blurred tags are read with corners several pixels off, most often those that only the [gamma 2.2
+retry](detection.md#camera-gamma) reads: of 19 such rendered tags, half had a corner more than 1.3 px off and the worst
+was 14 px off. A multi-tag solve can drop such a tag as an outlier; a single-tag pose cannot.
 
 ## Rolling-shutter cameras
 

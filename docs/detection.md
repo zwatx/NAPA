@@ -53,6 +53,10 @@ Two things the default gives up. It misses 1-3.5% of the 22-37 px tags `min_tag_
 them differently), though it still finds more tags overall on every set measured. And it misses more tags whose border
 merges into a dim background. That is what the shadow pass in the table is for.
 
+Every setting corrects blurred and motion-streaked tag36h11 tags by itself, which takes 0.25 to 0.7 ms per streaked tag
+on a Raspberry Pi 5. It also reads a few more blurred tags, whose corners can be several pixels off; see [Camera
+gamma](#camera-gamma).
+
 The 0.5.1 settings above run faster than 0.5.1 (0.85x its mean time on those Pi 5 frames) with the newer corner
 fitting, and found at least as many tags as 0.5.1 everywhere.
 
@@ -157,10 +161,10 @@ size. `VisionProcessor` gives its calibration to the detector it creates.
 On rendered frames with exact truth, a fisheye lens's worst-corner error fell from 0.17 to 0.04 px (median) and from
 0.59 to 0.16 px (95th percentile), and multi-tag camera positions came out about three times closer, through both a
 fisheye and a strong standard lens. A calibration with 20% error in `k1`, or 10% in focal length, kept most of the gain;
-a badly wrong one was about as good as none. Tags the lens leaves straight to within 0.02 px are fitted exactly as
-without a camera. Bowed tags cost a little more to fit (about 4% of frame time on frames full of large tags through a
-strong standard lens); through a fisheye lens, where the after-the-fact corrections it replaces ran on most tags,
-detection got faster.
+a badly wrong one was about as good as none. Tags the lens leaves straight to within 0.02 px get the same ordinary
+corners as without a camera. Bowed tags cost a little more to fit (about 4% of frame time on frames full of large tags
+through a strong standard lens); through a fisheye lens, where the after-the-fact corrections it replaces ran on most
+tags, detection got faster.
 
 ## Threads
 
@@ -205,7 +209,8 @@ is verified and `work_budget_cut` stays 0: `split_touching=True`, `tag_shape`, `
 the default `split_touching`, a frame that needs the pass that splits touching tags is read again in full by that
 pass, and `recover_shadows` adds a shadow pass that verifies everything: neither frame is bounded. `fine_search`'s
 second look verifies every blob it takes, but it takes only blobs the ordinary pass tried, so a candidate the budget
-left untried gets no second look.
+left untried gets no second look. The one [gamma 2.2](#camera-gamma) retry of a candidate that decoded but could not be
+refined is not counted, and a candidate left untried gets none.
 
 ## Tag families
 
@@ -337,15 +342,17 @@ Fitting and decoding still read the full image, and `recover_shadows` still runs
 `recover_small_tags=True` retries undersized tag36h11 candidates that reached a first fit in the ordinary search.
 It leaves the detections from the other enabled modes intact and appends non-overlapping recoveries.
 For a corrected read, at least one of four sharpening and threshold combinations must match, and every matching
-combination must return the same ID and orientation. Corrected reads also need a strong dark border. Strongly
-slanted corrected reads require two nearby detections of similar size and aspect. Exact reads skip these extra checks.
-The retry runs only when `max_hamming` allows at least two corrections, and it may add incorrect IDs.
+combination must return the same ID and orientation. Corrected reads also need a strong dark border. Strongly slanted
+corrected reads require two nearby detections of similar size and aspect, not counting tags read only at gamma 2.2.
+Exact reads skip these extra checks. The retry runs only when `max_hamming` allows at least two corrections, and it may
+add incorrect IDs.
 
 ### Corner alignment
 
 `align_corners=True` re-fits blurred tags' corners after decoding, using each tag's own blur and tone. Counts do not
-change. It mainly helps motion blur: worst-corner p95 on rendered gamma/sRGB motion blur fell about 1.0 → 0.7 px and
-1.9 → 0.8 px. No change on linear images. Cost ~4% on typical FRC frames.
+change. It mainly helps motion blur, and adds less now that NAPA estimates a tone curve per blurred tag by itself: on
+rendered motion blur at gamma 1.8 to 2.2, the median worst-corner error fell from 0.22-0.25 to 0.19-0.21 px and the p95
+from 0.9-1.6 to 0.7-0.9 px. Almost no change on linear images. Cost ~4% on typical FRC frames.
 
 Real-camera accuracy is unmeasured. On 637 real tags it moved 8 by up to 0.5 px, with no truth to judge by.
 
@@ -353,6 +360,33 @@ Real-camera accuracy is unmeasured. On 637 real tags it moved 8 by up to 0.5 px,
 
 Webcams and phones store brightness on a curve (~2.2), so blur makes black borders read narrow and every tag reads a
 few percent small: a direct range error. `NapaDetector(camera_gamma=2.2)` fits corners in linear light instead.
+
+Without it, NAPA still corrects what it can, tag by tag:
+
+- **Linear-light re-fit**: NAPA estimates a curve for each clearly blurred tag36h11 tag and re-fits that tag in linear
+  light. Overexposed, blurred tags from a linear camera are re-fitted too, since clipping bends their edges much as a
+  curve does. The new corners are kept only if they explain the tag's picture better than the ordinary ones.
+- **Retry at gamma 2.2**: a tag36h11, tag36h10 or tag25h9 candidate that decodes but that the ordinary passes cannot
+  refine, nearly always a blurred tag, is tried once more at gamma 2.2, so more such tags are read. They are ordinary
+  reads: when `max_detections` is full, one can take the place of a tag that only `fine_search` or a recovery option
+  finds.
+- **Wider fit**: a tag36h11 tag whose streak fills the fitting window is fitted once more with a wider one, kept only if
+  the tag matches the view better than with the first fit, both compared before any gamma correction. This one runs with
+  a set gamma too.
+
+The estimate is noisy, so a known camera gamma is still more accurate. `camera_gamma=1.0` is the same as leaving it
+unset; a higher value replaces the estimate and the retry. What to expect without one:
+
+- Some large tags (over about 150 px) under a streak longer than a cell stay several pixels off.
+- Something covering part of a blurred tag's border can still pull its corners by a pixel or more.
+- A few other blurred tags get slightly worse: of 6,042 rendered defocused tags, 1,605 ended more than 0.1 px closer to
+  the truth and 36 more than 0.1 px farther, the worst by 2 px.
+- Under a long streak or overexposure, the corners of a tag read only by the retry can be several pixels off.
+- A re-fitted tag's `hamming` and `decision_margin` are read again at its new corners: `hamming` never rises and can
+  fall. A tag read at gamma 2.2 has its margin measured with that curve undone, so a fixed limit on `decision_margin`
+  treats it differently from other tags.
+- On a Raspberry Pi 5 a streaked tag takes about 0.25 ms longer for the wider fit, or about 0.7 ms with the
+  linear-light re-fit, whether it is 40 or 500 px wide.
 
 Only set this for a gamma-encoded camera. On a linear (machine-vision) camera it makes corners much worse. Unsure?
 Measure:
@@ -369,9 +403,10 @@ The estimate is rough: within 0.04 on renders, about 10% low on real optics, and
 compression or in-camera sharpening. Treat it as a range of a few tenths. `gamma` 1.0 means linear: leave the option
 unset.
 
-Payoff, worst-corner p95 on rendered motion-blur tags: 1.1-1.9 px unset → 0.1-0.3 px at the true gamma. Half a point
-off still beats unset. On re-encoded real frames, mean worst-corner distance fell 0.93 → 0.08 px. Dark tags and
-strongly lens-bowed tags benefit less, and bowed tags occasionally get worse. Cost is small (±10% of frame time).
+Payoff, worst-corner error on rendered motion-blurred tags at gamma 1.8 to 2.2: median 0.22-0.25 px unset →
+0.05-0.08 px at the true gamma, p95 0.9-1.6 → 0.6-0.7 px. A value half a point too high is worse than leaving it unset
+for most tags (median 0.3-0.5 px); half a point too low is about the same. Dark tags and strongly lens-bowed tags
+benefit less, and bowed tags occasionally get worse. Cost is small (±10% of frame time).
 
 ## Switching from pupil_apriltags
 

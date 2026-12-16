@@ -1004,7 +1004,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
 static int decode_and_refine(napa_detector *det, const image_view *view, const decode_policy *policy, candidate_fit *fit,
                              const vec2 rough[4], double regrow_extent, candidate_outcome *out) {
     out->view = *view;
-    out->weighed = 0, out->kept_early = 0;
+    out->weighed = 0, out->kept_early = 0, out->placed.id = -1;
     out->decoded = decode_initial_candidate(det, view, policy, fit, rough, regrow_extent);
     if (out->decoded < 0) return -2;
     if (!out->decoded) return 0;
@@ -1023,10 +1023,10 @@ static int decode_and_refine(napa_detector *det, const image_view *view, const d
         redecode_within_limits(det, policy, fit->early.hamming);
     candidate_fit early_fit;
     if (keep_early) early_fit = *fit;
-    out->refined = refine_decoded_candidate(det, view, policy, fit, &out->d, &out->view, &out->weighed);
+    out->refined = refine_decoded_candidate(det, view, policy, fit, &out->d, &out->view, &out->weighed, &out->placed);
     if (keep_early && (out->refined == REFINE_DECODE_FAILED || out->refined == REFINE_FIT_FAILED)) {
         *fit = early_fit;
-        out->d = fit->early;
+        out->d = fit->early, out->placed.id = -1;
         out->view = *view;
         out->refined = REFINE_ACCEPTED;
         out->kept_early = 1;
@@ -1203,6 +1203,34 @@ static int append_extra(napa_detection **list, size_t *capacity, vec2 **centers,
     if (!save_center(centers, center_capacity, *count, d)) return 0;
     (*list)[(*count)++] = *d;
     return 1;
+}
+
+/* Better corners for an accepted read (the linear-light and wider re-fits) are set aside, so
+ * that every later decision (coverage, duplicates, board sites) is made with the ordinary ones and no correction can cost
+ * a tag. substitute_placed swaps them in when the call returns. 0 when out of memory. */
+static int note_placed(napa_detector *det, const candidate_outcome *o) {
+    if (o->placed.id < 0) return 1;
+    if (det->placed_n == det->placed_capacity) {
+        placed_read *p = (placed_read *)grown(det->placed, &det->placed_capacity,
+                                              det->placed_capacity ? 2 * det->placed_capacity : 64, sizeof *p);
+        if (p == NULL) return 0;
+        det->placed = p;
+    }
+    det->placed[det->placed_n++] = (placed_read){o->d, o->placed};
+    return 1;
+}
+
+/* Each output takes the first replacement noted for its ID, hamming and bitwise corners. A rejected read is noted too,
+ * and one with more wrong bits could share an output's corners. Quadratic in the reads, which costs little next to the
+ * re-fit each replacement took. */
+static void substitute_placed(const napa_detector *det, napa_detection *out, int n) {
+    for (int k = 0; k < n; k++)
+        for (size_t i = 0; i < det->placed_n; i++)
+            if (det->placed[i].from.id == out[k].id && det->placed[i].from.hamming == out[k].hamming &&
+                !memcmp(det->placed[i].from.corners, out[k].corners, sizeof out[k].corners)) {
+                out[k] = det->placed[i].to;
+                break;
+            }
 }
 
 static int process_level_candidates(napa_detector *det, const pass_config *config, pass_outputs *outputs,
@@ -1428,8 +1456,8 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         }
         decode_policy policy = {params, decode_params, shadow, piece, bit_limit};
         const int retry = det->recovery_capture && !det->recovery_failed && undersized_whole && !shadow;
-        candidate_fit initial;
-        if (retry) memcpy(&initial, &fit, sizeof initial);
+        recovery_fit initial;
+        save_fit_geometry(&initial, &fit);
         candidate_outcome computed;
         const candidate_outcome *outcome = &computed;
         if (mm && mm->ahead < 0) return -2;
@@ -1453,8 +1481,11 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         if (rejected) {
             int fate = rejected == REFINE_FIT_FAILED ? CANDIDATE_REFINE_FIT_FAILED : CANDIDATE_REFINE_DECODE_FAILED;
             if (rejected != REFINE_CUT_FAILED) *candidate_fate = extended_shape ? CANDIDATE_ROUGH_REJECTED : fate;
+            if (rejected != REFINE_CUT_FAILED && !shadow && !extended_shape && !view.invert &&
+                !remember_blurred_fit(det, &initial, piece)) return -2;
             continue;
         }
+        if (!note_placed(det, outcome)) return -2;
         napa_detection d = outcome->d;
         const int limit = bit_limit == 0 && outcome->confirmed_one_bit ? 1 : bit_limit;
         if ((shadow && d.hamming != 0) || (limit >= 0 && d.hamming > limit && !outcome->weighed)) continue;
@@ -1564,6 +1595,7 @@ static int detect_args_valid(const napa_detector *det, const uint8_t *img, int w
 static int detect_pass(napa_detector *det, const uint8_t *img, int width, int height, int stride, const napa_params *params,
                 napa_detection *out, int max_out, int found, int shadow) {
     det->touching_seen = 0;
+    if (!shadow && !det->fine.pass) det->blurred_count = 0, det->placed_n = 0;
     if (width < 16 || height < 16) return found;
     const int split = params->split_touching == 1 && det->fam.piece_hamming >= 0;
     const int watch = params->split_touching == 2 && !shadow && det->fam.piece_hamming >= 0;
@@ -1691,6 +1723,17 @@ static int fine_search_pass(napa_detector *det, const uint8_t *img, int width, i
     return found;
 }
 
+static int gamma_fallback_pass(napa_detector *det, const image_view *view, const napa_params *params,
+                               napa_detection *out, int n, int max_out);
+
+/* The end of a call without napa_detect_options, which does the same after its own passes. */
+static int finish_detect(napa_detector *det, const uint8_t *img, int width, int height, int stride,
+                         const napa_params *params, napa_detection *out, int max_out, int n) {
+    n = fine_search_pass(det, img, width, height, stride, params, out, max_out, n, n);
+    substitute_placed(det, out, n);
+    return n;
+}
+
 int napa_detect(napa_detector *det, const uint8_t *img, int width, int height, int stride,
                 const napa_params *params, napa_detection *out, int max_out) {
     if (!detect_args_valid(det, img, width, height, stride, params, out, max_out)) return -1;
@@ -1731,8 +1774,14 @@ int napa_detect(napa_detector *det, const uint8_t *img, int width, int height, i
         n = lattice_recover(det, &view, params, out, n, max_out, soft, generalized_lattice);
         det->soft_capturing = soft;
     }
+    /* The fallback's reads below are left out: they are no support for recover_small_tags. */
     if (det->recovery_capture && n >= 0) det->recovery_support_count = n;
-    return det->fine.defer ? n : fine_search_pass(det, img, width, height, stride, params, out, max_out, n, n);
+    if (det->blurred_count) {
+        const image_view view = {img, width, height, stride, det->fam.f->reversed, det->lens.model ? &det->lens : NULL,
+                                 det->ssse3, det->sse41, det->avx2};
+        n = gamma_fallback_pass(det, &view, params, out, n, max_out);
+    }
+    return det->fine.defer ? n : finish_detect(det, img, width, height, stride, params, out, max_out, n);
 }
 
 int napa_detect_shadows_configured(napa_detector *det, const uint8_t *img, int width, int height, int stride,
@@ -1756,7 +1805,7 @@ int napa_detect_shadows_configured(napa_detector *det, const uint8_t *img, int w
         n = detect_pass(det, img, width, height, stride, &recovery, out, max_out, n, 1);
     }
     det->fine.defer = defer;
-    return defer ? n : fine_search_pass(det, img, width, height, stride, params, out, max_out, n, n);
+    return defer ? n : finish_detect(det, img, width, height, stride, params, out, max_out, n);
 }
 
 int napa_detect_shadows(napa_detector *det, const uint8_t *img, int width, int height, int stride,

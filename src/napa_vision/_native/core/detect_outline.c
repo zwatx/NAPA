@@ -2,9 +2,10 @@
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
 
-static int linear_contrast_enough(const napa_detector *det, const edge_levels *lv, const napa_params *params) {
-    const int black = lv->black < 0 ? 0 : lv->black > 255 ? 255 : (int)(lv->black + 0.5), white = lv->white < 0 ? 0 : lv->white > 255 ? 255 : (int)(lv->white + 0.5);
-    return (double)det->linearize[white] - det->linearize[black] >= NAPA_LINEAR_MIN_CONTRAST * params->min_contrast;
+/* lut undoes a camera's gamma: enough of the tag's contrast must be left after it. */
+static int linear_contrast_enough(const uint8_t lut[256], double black, double white, const napa_params *params) {
+    const int b = black < 0 ? 0 : black > 255 ? 255 : (int)(black + 0.5), w = white < 0 ? 0 : white > 255 ? 255 : (int)(white + 0.5);
+    return (double)lut[w] - lut[b] >= NAPA_LINEAR_MIN_CONTRAST * params->min_contrast;
 }
 
 static int halve_frame(napa_detector *det, const uint8_t *img, int width, int height, int stride, int across, int *ow,

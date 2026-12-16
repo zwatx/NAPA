@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from napa_vision import NapaDetector, napa_detector
-from tests._helpers import encode_gamma, scene, streaked_scene
+from tests._helpers import encode_gamma, long_streak_tag, scene, streaked_scene
 from tests.conftest import NATIVE_CFLAGS
 from tests.test_small_tag_regrowth import _blurred_small_tag
 
@@ -138,7 +138,20 @@ def fault_library(tmp_path_factory):
     return output
 
 
-@pytest.mark.parametrize("case", ["gamma-initial", "gamma-resize", "regrow-stack", "regrow-marks", "tone-table"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "gamma-initial",
+        "gamma-resize",
+        "regrow-stack",
+        "regrow-marks",
+        "tone-table",
+        "tone-crop",
+        "fallback-crop",
+        "fallback-list",
+        "placed-list",
+    ],
+)
 @pytest.mark.parametrize(
     "entry_options",
     [{}, {"recover_shadows": True}, {"soft_decode": True}, {"align_corners": True}],
@@ -155,13 +168,15 @@ def test_behavior_allocations_fail_explicitly_and_can_retry(fault_library, monke
         gamma = case.startswith("gamma")
         image = (
             streaked_scene(24 if case == "tone-table" else 80, 20, 0.9, 25, 2.2)[0]
-            if gamma or case == "tone-table"
+            if gamma or case.startswith(("tone", "placed"))
             else _blurred_small_tag(7, 20, 25, 95)[0]
         )
         options = {"min_tag_px": 16, "camera_gamma": 2.2} if gamma else {"min_tag_px": 22, "regrow_small_tags": True}
-        if case == "tone-table":
+        if case.startswith(("tone", "placed")):
             options = {"min_tag_px": 16}
         options.update(entry_options)
+        if case.startswith("fallback"):
+            image, options = long_streak_tag("tag36h11", 0, 110, 55, 162, 1.7)[0], {"min_tag_px": 16, **entry_options}
         if case == "gamma-resize":
             image = cv2.copyMakeBorder(image, 0, 32, 0, 64, cv2.BORDER_REPLICATE)
         library.napa_test_fail_allocation(None, 0)
@@ -170,13 +185,31 @@ def test_behavior_allocations_fail_explicitly_and_can_retry(fault_library, monke
             expected = fresh.detect(image)
         finally:
             fresh.close()
-        assert [o.tag_id for o in expected] == [42 if gamma or case == "tone-table" else 7]
+        assert [o.tag_id for o in expected] == [
+            0 if case.startswith("fallback") else 42 if gamma or case.startswith(("tone", "placed")) else 7
+        ]
         detector = NapaDetector(**options)
         try:
             if case == "gamma-resize":
                 assert detector.detect(image[:480, :640])
+            if case == "fallback-list":
+                # The same tag read without the fallback grows every other table first.
+                assert detector.detect(long_streak_tag("tag36h11", 0, 110, 55, 162, 0.2)[0])
+            if case == "placed-list":
+                # The same frame without a corrected tag grows every other table first.
+                assert library.napa_set_camera_gamma(detector._handle, 1.1) == 0
+                assert detector.detect(image)
+                assert library.napa_set_camera_gamma(detector._handle, 1.0) == 0
             stage = (
-                b"refine_decoded_candidate" if gamma else b"tone_prepare" if case == "tone-table" else b"regrow_small"
+                b"refine_decoded_candidate"
+                if gamma
+                else b"tone_prepare"
+                if case == "tone-table"
+                else b"make_gamma_crop"
+                if case in ("tone-crop", "fallback-crop")
+                else b"grown"
+                if case in ("placed-list", "fallback-list")
+                else b"regrow_small"
             )
             library.napa_test_fail_allocation(stage, int(gamma or case == "regrow-marks"))
             status = detector._detect(

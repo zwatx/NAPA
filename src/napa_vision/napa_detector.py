@@ -280,6 +280,7 @@ class NapaDetector:
     ``min_tag_px`` is the side of the square whose corners are reported (the tag size for poses). Smaller
     tags may be missed. Corners are fitted at full resolution and returned in OpenCV's AprilTag corner
     order, in pixel-centre coordinates. The default is 22; increasing it trades small-tag sensitivity for speed.
+    Blurred and motion-streaked tag36h11 tags are corrected automatically; see ``camera_gamma`` below.
 
     ``split_touching`` finds tags whose border touches another dark shape at a corner, as in AprilGrid calibration
     boards and tags set in a checkerboard: such a tag and its neighbours form one blob, which isn't tag-shaped. The
@@ -314,7 +315,8 @@ class NapaDetector:
     ``camera_gamma`` (experimental, tag36h11 only, unset by default) is the gamma of a camera that outputs
     gamma-encoded video, such as most USB and sRGB cameras. Corners are then refined in linear light, which removes
     most of the error blur causes on those cameras. Leave it unset for a linear machine-vision camera, where a value
-    makes corners worse. ``estimate_camera_gamma`` reads it from a recording; see the detection guide.
+    makes corners worse. ``None`` and 1.0 are the same: NAPA estimates a curve per blurred tag, which a value above 1
+    replaces. ``estimate_camera_gamma`` reads it from a recording; see the detection guide.
 
     ``tag_shape="tall"`` samples every other row while searching, for tags turned about the vertical axis, which look
     narrow and tall; ``"wide"`` samples every other column instead, for a camera mounted on its side. It needs
