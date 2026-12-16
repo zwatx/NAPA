@@ -488,28 +488,66 @@ static int shared_lens_quad(const image_view *im, side_samples *s, const int sid
     return 1;
 }
 
-/* Newton root of integral_{c-h}^{c+h} (prof - mid) = 0 (equal-area crossing over +/-1 px). */
-static double balanced_crossing(const uint32_t *prof, int K, double step, double c, double mid) {
-    const double h = 1.0 / step, start = c;
+/* One Newton step of the equal-area crossing at c; 0 when the window leaves the profile or the edge does not fall. */
+static NAPA_FORCE_INLINE int balance_step(const uint32_t *prof, int K, double h, double c, double mid, double *move) {
+    const double a = c - h, b = c + h;
+    if (!(a >= 0) || !(b <= K - 1)) return 0;
+    const int ja = (int)a, jb = (int)b;
+    const double fa = a - ja, fb = b - jb;
+    const double pa = (double)prof[ja] + ((double)prof[ja + (ja < K - 1)] - (double)prof[ja]) * fa;
+    const double pb = (double)prof[jb] + ((double)prof[jb + (jb < K - 1)] - (double)prof[jb]) * fb;
+    double area = 0, x0 = a, v0 = pa;
+    for (int j = ja + 1; j <= jb; j++) {
+        area += 0.5 * (v0 + (double)prof[j] - 2 * mid) * (j - x0);
+        x0 = j, v0 = (double)prof[j];
+    }
+    area += 0.5 * (v0 + pb - 2 * mid) * (b - x0);
+    if (!(pa - pb > 0)) return 0;
+    *move = area / (pa - pb);
+    return 1;
+}
+
+/* Newton root of integral_{c-h}^{c+h} (prof - mid) = 0 (equal-area crossing over +/-1 px, h = 1 / step). */
+static double balanced_crossing(const uint32_t *prof, int K, double h, double c, double mid) {
+    const double start = c;
     for (int it = 0; it < 3; it++) {
-        const double a = c - h, b = c + h;
-        if (!(a >= 0) || !(b <= K - 1)) return start;
-        const int ja = (int)a, jb = (int)b;
-        const double fa = a - ja, fb = b - jb;
-        const double pa = (double)prof[ja] + ((double)prof[ja + (ja < K - 1)] - (double)prof[ja]) * fa;
-        const double pb = (double)prof[jb] + ((double)prof[jb + (jb < K - 1)] - (double)prof[jb]) * fb;
-        double area = 0, x0 = a, v0 = pa;
-        for (int j = ja + 1; j <= jb; j++) {
-            area += 0.5 * (v0 + (double)prof[j] - 2 * mid) * (j - x0);
-            x0 = j, v0 = (double)prof[j];
-        }
-        area += 0.5 * (v0 + pb - 2 * mid) * (b - x0);
-        if (!(pa - pb > 0)) return start;
-        const double move = area / (pa - pb);
+        double move;
+        if (!balance_step(prof, K, h, c, mid, &move)) return start;
         c += move;
         if (fabs(move) < 1e-3) break;
     }
     return fabs(c - start) < NAPA_BALANCE_MAX_MOVE * h ? c : start;
+}
+
+enum { PROFILE_STRIDE = (REFINEMENT_PROFILE_POINTS + 3) & ~3 };
+
+/* balanced_crossing of profiles prof[m] for m in pick[0..n), from and into c[m]; pick holds distinct indices below
+ * NAPA_SIDE_SAMPLES. Steps run round by round across profiles, so independent Newton chains overlap and convergence
+ * is a count, not a branch. */
+static void balanced_crossings(const uint32_t (*prof)[PROFILE_STRIDE], int K, double h, const int *pick, int n,
+                               const double *mid, double *c) {
+    double start[NAPA_SIDE_SAMPLES];
+    int active[NAPA_SIDE_SAMPLES], na = n;
+    for (int j = 0; j < n; j++) start[pick[j]] = c[pick[j]], active[j] = pick[j];
+    for (int it = 0; it < 3 && na > 0; it++) {
+        int still = 0;
+        for (int j = 0; j < na; j++) {
+            const int m = active[j];
+            double move;
+            if (!balance_step(prof[m], K, h, c[m], mid[m], &move)) {
+                c[m] = start[m];
+                continue;
+            }
+            c[m] += move;
+            active[still] = m;
+            still += !(fabs(move) < 1e-3);
+        }
+        na = still;
+    }
+    for (int j = 0; j < n; j++) {
+        const int m = pick[j];
+        if (!(fabs(c[m] - start[m]) < NAPA_BALANCE_MAX_MOVE * h)) c[m] = start[m];
+    }
 }
 
 static int fit_side_line_soft(const double px[], const double py[], const double wt[], int good, double reach,

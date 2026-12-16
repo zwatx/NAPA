@@ -103,27 +103,36 @@ static double tone_straight_shift(double s) {
     return 0.015747 + s * (-0.166991 + s * (0.386275 + s * 0.339914));
 }
 
-static void tone_across(const float cells[10][10], const float (*blur)[10], int step, float across[10][32]) {
-    float by_column[10][10];
-    for (int r = 0; r < 10; r++)
-        for (int k = 0; k < 10; k++) by_column[k][r] = cells[r][k];
+/* by_column[k][r] is tag cell (row r, column k). Zero weights outside [first, end) would add nothing. */
+static void tone_across(const float by_column[10][10], const tone_kernel *blur, int step, float across[10][32]) {
     for (int col = 0; col < 30; col += step) {
         float value[10];
 #ifdef NAPA_NEON64
         float32x4_t v0 = vdupq_n_f32(0), v1 = vdupq_n_f32(0);
         float32x2_t v2 = vdup_n_f32(0);
-        for (int k = 0; k < 10; k++) {
-            const float weight = blur[col][k];
+        for (int k = blur->first[col]; k < blur->end[col]; k++) {
+            const float weight = blur->weights[col][k];
             const float32x4_t w = vdupq_n_f32(weight);
             v0 = vaddq_f32(v0, vmulq_f32(vld1q_f32(by_column[k]), w));
             v1 = vaddq_f32(v1, vmulq_f32(vld1q_f32(by_column[k] + 4), w));
             v2 = vadd_f32(v2, vmul_f32(vld1_f32(by_column[k] + 8), vdup_n_f32(weight)));
         }
         vst1q_f32(value, v0), vst1q_f32(value + 4, v1), vst1_f32(value + 8, v2);
+#elif defined(NAPA_SSE2)
+        __m128 v0 = _mm_setzero_ps(), v1 = _mm_setzero_ps(), v2 = _mm_setzero_ps();
+        for (int k = blur->first[col]; k < blur->end[col]; k++) {
+            const __m128 w = _mm_set1_ps(blur->weights[col][k]);
+            v0 = _mm_add_ps(v0, _mm_mul_ps(_mm_loadu_ps(by_column[k]), w));
+            v1 = _mm_add_ps(v1, _mm_mul_ps(_mm_loadu_ps(by_column[k] + 4), w));
+            const __m128 tail = _mm_castsi128_ps(_mm_loadl_epi64((const __m128i *)(by_column[k] + 8)));
+            v2 = _mm_add_ps(v2, _mm_mul_ps(tail, w));
+        }
+        _mm_storeu_ps(value, v0), _mm_storeu_ps(value + 4, v1);
+        _mm_storel_epi64((__m128i *)(value + 8), _mm_castps_si128(v2));
 #else
         memset(value, 0, sizeof value);
-        for (int k = 0; k < 10; k++) {
-            const float weight = blur[col][k];
+        for (int k = blur->first[col]; k < blur->end[col]; k++) {
+            const float weight = blur->weights[col][k];
             for (int r = 0; r < 10; r++) value[r] += by_column[k][r] * weight;
         }
 #endif
@@ -135,40 +144,96 @@ static void tone_across(const float cells[10][10], const float (*blur)[10], int 
             for (int i = cols; i < (cols + 3) / 4 * 4; i++) across[r][i] = 0;
 }
 
-/* Requires y standardized (mean 0, var 1) over the stepped subset so sum(y)=0, sum(y^2)=count. */
-static double tone_fit(const float y[NAPA_SOFT_AREA], const float across[10][32], const tone_kernel *kernel, int step, double c[3]) {
-    double m[5] = {0, 0, 0, 0, 0}, v[2] = {0, 0}, a[3][4];
-    int count = 0;
-    const int columns = (30 + step - 1) / step;
-    for (int r = 0; r < 30; r += step) {
-        float values[32];
-        memset(values, 0, sizeof values);
-        for (int k = kernel->first[r]; k < kernel->end[r]; k++) {
-            const float weight = kernel->weights[r][k];
+static NAPA_FORCE_INLINE void tone_blur_row(const float across[10][32], const tone_kernel *kernel, int r, int columns, float values[32]) {
+    memset(values, 0, 32 * sizeof *values);
+    for (int k = kernel->first[r]; k < kernel->end[r]; k++) {
+        const float weight = kernel->weights[r][k];
 #ifdef NAPA_NEON64
-            const float32x4_t w = vdupq_n_f32(weight);
-            const float *pk = across[k];
-            int i = 0;
-            for (; i < columns; i += 4)
-                vst1q_f32(values + i, vaddq_f32(vld1q_f32(values + i), vmulq_f32(w, vld1q_f32(pk + i))));
+        const float32x4_t w = vdupq_n_f32(weight);
+        const float *pk = across[k];
+        for (int i = 0; i < columns; i += 4)
+            vst1q_f32(values + i, vaddq_f32(vld1q_f32(values + i), vmulq_f32(w, vld1q_f32(pk + i))));
+#elif defined(NAPA_SSE2)
+        const __m128 w = _mm_set1_ps(weight);
+        const float *pk = across[k];
+        for (int i = 0; i < columns; i += 4)
+            _mm_storeu_ps(values + i, _mm_add_ps(_mm_loadu_ps(values + i), _mm_mul_ps(w, _mm_loadu_ps(pk + i))));
 #else
-            for (int i = 0; i < columns; i++) values[i] += weight * across[k][i];
+        for (int i = 0; i < columns; i++) values[i] += weight * across[k][i];
+#endif
+    }
+}
+
+/* Fits n (1 or 2) blurred pictures to y: fit j blurs across[j] by kernel[j]. Two fits share the SIMD double vectors,
+ * fit j in lane j repeating the scalar loop's operations in order, so on the 64-bit targets NAPA supports a fit's result
+ * never depends on its partner (x87 arithmetic would differ).
+ * c[j] is written only when its solve succeeds. Requires y standardized (mean 0, var 1) over the stepped subset so
+ * sum(y)=0, sum(y^2)=count. */
+static void tone_fit(const float y[NAPA_SOFT_AREA], int step, int n, const float (*const across[2])[32],
+                     const tone_kernel *const kernel[2], double sse[2], double c[2][3]) {
+    const int columns = (30 + step - 1) / step;
+    /* Per fit: sums of t, t^2, t^3, t^4, y t and y t^2 over the points. */
+    double sums[6][2];
+    memset(sums, 0, sizeof sums);
+#ifdef NAPA_NEON64
+    const float64x2_t half = vdupq_n_f64(0.5);
+    float64x2_t s1 = vdupq_n_f64(0), s2 = s1, s3 = s1, s4 = s1, sy1 = s1, sy2 = s1;
+#elif defined(NAPA_SSE2)
+    const __m128d half = _mm_set1_pd(0.5);
+    __m128d s1 = _mm_setzero_pd(), s2 = s1, s3 = s1, s4 = s1, sy1 = s1, sy2 = s1;
+#endif
+    /* With SIMD two fits share the vector loop below; otherwise the scalar loop after it runs one or both. */
+    for (int r = 0; r < 30; r += step) {
+        float values[2][32];
+        const float *row = y + r * 30;
+        tone_blur_row(across[0], kernel[0], r, columns, values[0]);
+        if (n == 2) {
+            tone_blur_row(across[1], kernel[1], r, columns, values[1]);
+#if defined(NAPA_NEON64) || defined(NAPA_SSE2)
+            for (int i = 0; i < columns; i++) {
+#ifdef NAPA_NEON64
+                const float32x2_t value = vld1_lane_f32(values[1] + i, vld1_dup_f32(values[0] + i), 1);
+                const float64x2_t t = vaddq_f64(vmulq_f64(half, vcvt_f64_f32(value)), half), t2 = vmulq_f64(t, t);
+                const float64x2_t yi = vdupq_n_f64(row[i * step]);
+                s1 = vaddq_f64(s1, t), s2 = vaddq_f64(s2, t2), s3 = vaddq_f64(s3, vmulq_f64(t2, t)), s4 = vaddq_f64(s4, vmulq_f64(t2, t2));
+                sy1 = vaddq_f64(sy1, vmulq_f64(yi, t)), sy2 = vaddq_f64(sy2, vmulq_f64(yi, t2));
+#else
+                const __m128 value = _mm_unpacklo_ps(_mm_load_ss(values[0] + i), _mm_load_ss(values[1] + i));
+                const __m128d t = _mm_add_pd(_mm_mul_pd(half, _mm_cvtps_pd(value)), half), t2 = _mm_mul_pd(t, t);
+                const __m128d yi = _mm_set1_pd(row[i * step]);
+                s1 = _mm_add_pd(s1, t), s2 = _mm_add_pd(s2, t2), s3 = _mm_add_pd(s3, _mm_mul_pd(t2, t)), s4 = _mm_add_pd(s4, _mm_mul_pd(t2, t2));
+                sy1 = _mm_add_pd(sy1, _mm_mul_pd(yi, t)), sy2 = _mm_add_pd(sy2, _mm_mul_pd(yi, t2));
+#endif
+            }
+            continue;
 #endif
         }
-        for (int i = 0; i < columns; i++) {
-            const int col = i * step;
-            const float value = values[i];
-            const double t = 0.5 * value + 0.5, t2 = t * t;
-            m[1] += t, m[2] += t2, m[3] += t2 * t, m[4] += t2 * t2;
-            v[0] += y[r * 30 + col] * t, v[1] += y[r * 30 + col] * t2;
-            count++;
-        }
+        for (int j = 0; j < n; j++)
+            for (int i = 0; i < columns; i++) {
+                const double t = 0.5 * values[j][i] + 0.5, t2 = t * t, yi = row[i * step];
+                sums[0][j] += t, sums[1][j] += t2, sums[2][j] += t2 * t, sums[3][j] += t2 * t2;
+                sums[4][j] += yi * t, sums[5][j] += yi * t2;
+            }
     }
-    m[0] = count;
-    for (int r = 0; r < 3; r++) for (int q = 0; q < 3; q++) a[r][q] = m[r + q];
-    a[0][3] = 0, a[1][3] = v[0], a[2][3] = v[1];
-    if (!solve_linear((double *)a, 3, c)) return HUGE_VAL;
-    return count - (c[1] * v[0] + c[2] * v[1]);
+#ifdef NAPA_NEON64
+    if (n == 2) {
+        vst1q_f64(sums[0], s1), vst1q_f64(sums[1], s2), vst1q_f64(sums[2], s3), vst1q_f64(sums[3], s4);
+        vst1q_f64(sums[4], sy1), vst1q_f64(sums[5], sy2);
+    }
+#elif defined(NAPA_SSE2)
+    if (n == 2) {
+        _mm_storeu_pd(sums[0], s1), _mm_storeu_pd(sums[1], s2), _mm_storeu_pd(sums[2], s3), _mm_storeu_pd(sums[3], s4);
+        _mm_storeu_pd(sums[4], sy1), _mm_storeu_pd(sums[5], sy2);
+    }
+#endif
+    for (int j = 0; j < n; j++) {
+        /* Rows step like columns over the 30 x 30 picture: columns * columns points. */
+        const double m[5] = {columns * columns, sums[0][j], sums[1][j], sums[2][j], sums[3][j]};
+        double a[3][4];
+        for (int r = 0; r < 3; r++) for (int q = 0; q < 3; q++) a[r][q] = m[r + q];
+        a[0][3] = 0, a[1][3] = sums[4][j], a[2][3] = sums[5][j];
+        sse[j] = solve_linear((double *)a, 3, c[j]) ? m[0] - (c[j][1] * sums[4][j] + c[j][2] * sums[5][j]) : HUGE_VAL;
+    }
 }
 
 static void tone_read(const image_view *view, const vec2 q[4], int step, int have, double raw[NAPA_SOFT_AREA]) {
@@ -220,23 +285,44 @@ static void tone_sample(const image_view *view, const vec2 q[4], float y[NAPA_SO
     tone_standardize(raw, 1, y);
 }
 
-static void tone_sweep(const napa_detector *det, const float cells[10][10], const float y[NAPA_SOFT_AREA], int step, int vary_v, int *u, int *v,
-                       double *best, double tone[3]) {
-    float across[10][32];
-    const int was_u = *u, was_v = *v;
-    for (int b = 0; b < NAPA_TONE_SIGMAS; b++) {
-        const int su = vary_v ? was_u : b, sv = vary_v ? b : was_v;
-        const int incumbent = *best != HUGE_VAL && su == *u && sv == *v;
-        if ((!vary_v && !incumbent) || b == 0) tone_across(cells, (const float (*)[10])det->tone_blur[su].weights, step, across);
-        if (incumbent) continue;
-        double c[3];
-        const double sse = tone_fit(y, (const float (*)[32])across, &det->tone_blur[sv], step, c);
-        if (sse < *best) *best = sse, *u = su, *v = sv, memcpy(tone, c, 3 * sizeof *tone);
+/* Fits the blur pairs (us[i], vs[i]) in order, two at a time, keeping a running minimum: each sse strictly below
+ * *best replaces *best, *u, *v and tone. */
+static void tone_fit_pairs(const napa_detector *det, const float by_column[10][10], const float y[NAPA_SOFT_AREA], int step, int n,
+                           const int us[], const int vs[], double *best, int *u, int *v, double tone[3]) {
+    float across[2][10][32];
+    int held[2] = {-1, -1};
+    for (int i = 0; i < n; i += 2) {
+        const int fits = n - i < 2 ? n - i : 2;
+        const float (*lane_across[2])[32];
+        const tone_kernel *lane_kernel[2];
+        for (int j = 0; j < fits; j++) {
+            const int buf = j && us[i + 1] == us[i] ? 0 : j;
+            if (held[buf] != us[i + j])
+                tone_across(by_column, &det->tone_blur[us[i + j]], step, across[buf]), held[buf] = us[i + j];
+            lane_across[j] = (const float (*)[32])across[buf], lane_kernel[j] = &det->tone_blur[vs[i + j]];
+        }
+        double sse[2], c[2][3];
+        tone_fit(y, step, fits, lane_across, lane_kernel, sse, c);
+        for (int j = 0; j < fits; j++)
+            if (sse[j] < *best) *best = sse[j], *u = us[i + j], *v = vs[i + j], memcpy(tone, c[j], 3 * sizeof *tone);
     }
 }
 
+/* One round of tone_measure_tag's search: refits every blur along one axis with the other fixed. On entry *best is
+ * HUGE_VAL or the sse of (*u, *v) at this y and step. */
+static void tone_sweep(const napa_detector *det, const float by_column[10][10], const float y[NAPA_SOFT_AREA], int step, int vary_v, int *u, int *v,
+                       double *best, double tone[3]) {
+    const int was_u = *u, was_v = *v;
+    int us[NAPA_TONE_SIGMAS], vs[NAPA_TONE_SIGMAS], n = 0;
+    /* *best is the sse of (*u, *v) at this y and step, so refitting that incumbent would repeat it and never win. */
+    for (int b = 0; b < NAPA_TONE_SIGMAS; b++)
+        if (*best == HUGE_VAL || b != (vary_v ? was_v : was_u)) us[n] = vary_v ? was_u : b, vs[n++] = vary_v ? b : was_v;
+    tone_fit_pairs(det, by_column, y, step, n, us, vs, best, u, v, tone);
+}
+
 typedef struct {
-    float cells[10][10], picture[NAPA_SOFT_AREA], seen[NAPA_SOFT_AREA];
+    float cells[10][10]; /* [column][row] */
+    float picture[NAPA_SOFT_AREA], seen[NAPA_SOFT_AREA];
     double seen_at[8];
     double tone[3], fit, curvature, ring_error, blur_u, blur_v, mean_side;
     double cell[4], nx[4], ny[4], tx[4], ty[4];
@@ -244,9 +330,9 @@ typedef struct {
     vec2 center;
 } tone_measure;
 
-static void tone_picture(const napa_detector *det, const float cells[10][10], int u, int v, float picture[NAPA_SOFT_AREA]) {
+static void tone_picture(const napa_detector *det, const float by_column[10][10], int u, int v, float picture[NAPA_SOFT_AREA]) {
     float across[10][32];
-    tone_across(cells, (const float (*)[10])det->tone_blur[u].weights, 1, across);
+    tone_across(by_column, &det->tone_blur[u], 1, across);
     for (int r = 0; r < 30; r++)
         for (int col = 0; col < 30; col++) {
             float value = 0;
@@ -261,6 +347,25 @@ static int tone_sides_visible(const image_view *view, const vec2 q[4], tone_meas
     return 1;
 }
 
+/* The last step of a measurement: one fit at blurs u and v over every point of raw. y receives raw standardized. A
+ * failed solve keeps the tone in start. */
+static void tone_fit_whole(const napa_detector *det, const double raw[NAPA_SOFT_AREA], int u, int v, const double start[3],
+                           float y[NAPA_SOFT_AREA], tone_measure *m) {
+    tone_standardize(raw, 1, y);
+    float across[10][32];
+    const float (*lanes[2])[32] = {(const float (*)[32])across, NULL};
+    const tone_kernel *kernels[2] = {&det->tone_blur[v], NULL};
+    double sse[2], c[2][3];
+    memcpy(c[0], start, sizeof c[0]);
+    tone_across((const float (*)[10])m->cells, &det->tone_blur[u], 1, across);
+    tone_fit(y, 1, 1, lanes, kernels, sse, c);
+    memcpy(m->tone, c[0], sizeof m->tone);
+    m->fit = 1 - sse[0] / NAPA_SOFT_AREA;
+    const double slope = m->tone[1] + m->tone[2];
+    m->curvature = fabs(slope) > 1e-9 ? m->tone[2] / slope : 0;
+    m->blur_u = NAPA_TONE_SIGMA_STEP * (u + 1), m->blur_v = NAPA_TONE_SIGMA_STEP * (v + 1);
+}
+
 static int tone_measure_tag(napa_detector *det, const image_view *view, const napa_detection *d, double edge_width, int aligning, tone_measure *m) {
     vec2 q[4];
     for (int k = 0; k < 4; k++) q[k].x = d->corners[2 * k], q[k].y = d->corners[2 * k + 1];
@@ -272,21 +377,17 @@ static int tone_measure_tag(napa_detector *det, const image_view *view, const na
     const family_layout *L = &det->fam;
     float y[NAPA_SOFT_AREA];
     double raw[NAPA_SOFT_AREA];
-    for (int r = 0; r < 10; r++) for (int c = 0; c < 10; c++) m->cells[r][c] = (r == 0 || r == 9 || c == 0 || c == 9) ? 1.0f : -1.0f;
+    for (int k = 0; k < 10; k++) for (int r = 0; r < 10; r++) m->cells[k][r] = (k == 0 || k == 9 || r == 0 || r == 9) ? 1.0f : -1.0f;
     const uint64_t code = L->f->codes[d->id];
-    for (int k = 0; k < 36; k++) m->cells[L->cell[k] / L->grid + 1][L->cell[k] % L->grid + 1] = (code >> (35 - k) & 1) ? 1.0f : -1.0f;
-    int u = NAPA_TONE_START, v = NAPA_TONE_START;
+    for (int k = 0; k < 36; k++) m->cells[L->cell[k] % L->grid + 1][L->cell[k] / L->grid + 1] = (code >> (35 - k) & 1) ? 1.0f : -1.0f;
     double best = HUGE_VAL, tone[3] = {0, 0, 0};
     {
-        float across[10][32];
-        tone_across((const float (*)[10])m->cells, (const float (*)[10])det->tone_blur[NAPA_TONE_START].weights, 3, across);
+        /* A coarse screen: only the best blur's tone is kept. */
+        const int us[3] = {NAPA_TONE_START, NAPA_TONE_START, NAPA_TONE_START}, vs[3] = {2, 4, 6};
+        int screen_u = 0, screen_v = 0;
         tone_read(view, q, 3, 0, raw);
         tone_standardize(raw, 3, y);
-        for (int b = 2; b <= 6; b += 2) {
-            double c[3];
-            const double sse = tone_fit(y, (const float (*)[32])across, &det->tone_blur[b], 3, c);
-            if (sse < best) best = sse, memcpy(tone, c, sizeof tone);
-        }
+        tone_fit_pairs(det, (const float (*)[10])m->cells, y, 3, 3, us, vs, &best, &screen_u, &screen_v, tone);
     }
     m->straight_only = fabs(tone[1] + tone[2]) > 1e-9 && tone[2] / (tone[1] + tone[2]) > NAPA_TONE_SCREEN_CURVATURE;
     if (m->straight_only && !(edge_width >= NAPA_TONE_STRAIGHT_EDGE_CELLS * m->mean_side / 8)) return 0;
@@ -294,22 +395,13 @@ static int tone_measure_tag(napa_detector *det, const image_view *view, const na
     if (!aligning && !tone_sides_visible(view, q, m)) return 0;
     tone_read(view, q, 1, 3, raw);
     tone_standardize(raw, 2, y);
-    best = HUGE_VAL, u = NAPA_TONE_START, v = NAPA_TONE_START;
+    best = HUGE_VAL;
+    int u = NAPA_TONE_START, v = NAPA_TONE_START;
     for (int round = 0, kept_u = u; round < 3 && (round < 2 || u != kept_u); round++) {
         if (round == 1) kept_u = u;
         tone_sweep(det, (const float (*)[10])m->cells, y, 2, !(round & 1), &u, &v, &best, tone);
     }
-    tone_standardize(raw, 1, y);
-    {
-        float across[10][32];
-        tone_across((const float (*)[10])m->cells, (const float (*)[10])det->tone_blur[u].weights, 1, across);
-        best = tone_fit(y, (const float (*)[32])across, &det->tone_blur[v], 1, tone);
-    }
-    memcpy(m->tone, tone, sizeof tone);
-    m->fit = 1 - best / NAPA_SOFT_AREA;
-    const double slope = tone[1] + tone[2];
-    m->curvature = fabs(slope) > 1e-9 ? tone[2] / slope : 0;
-    m->blur_u = NAPA_TONE_SIGMA_STEP * (u + 1), m->blur_v = NAPA_TONE_SIGMA_STEP * (v + 1);
+    tone_fit_whole(det, raw, u, v, tone, y, m);
     if (aligning) {
         m->sides_visible = tone_sides_visible(view, q, m);
         memcpy(m->seen, y, sizeof m->seen), memcpy(m->seen_at, d->corners, sizeof m->seen_at);
@@ -319,7 +411,7 @@ static int tone_measure_tag(napa_detector *det, const image_view *view, const na
         for (int r = 0; r < 30; r++) {
             for (int c = 0; c < 30; c++) {
                 if (r > 2 && r < 27 && c > 2 && c < 27) continue;
-                const double p = m->picture[r * 30 + c], e = y[r * 30 + c] - (tone[0] + p * (tone[1] + p * tone[2]));
+                const double p = m->picture[r * 30 + c], e = y[r * 30 + c] - (m->tone[0] + p * (m->tone[1] + p * m->tone[2]));
                 ring += e * e, ring_n++;
             }
         }

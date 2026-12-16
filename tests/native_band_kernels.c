@@ -36,12 +36,16 @@ static unsigned long check_dark_bits(int avx2) {
             assert(words[rounded / 64 + 1] == UINT64_C(0xa57ca57ca57ca57c));
             for (int x = 0; x < rounded; x++)
                 assert(((words[1 + x / 64] >> (x % 64)) & 1) == (unsigned)(row[x] < thr[x]));
-#if defined(NAPA_NEON64_LE)
+#if defined(NAPA_NEON64_LE) || defined(NAPA_SSE2)
             uint8_t other[256];
             for (int x = 0; x < rounded; x++) other[x] = mode & 1 ? next_byte() : (uint8_t)(row[x] ^ 1);
             uint64_t first[6], second[6];
             for (int j = 0; j < 6; j++) first[j] = second[j] = UINT64_C(0xa57ca57ca57ca57c);
+#if defined(NAPA_NEON64_LE)
             dark_bits_pair(row, other, thr, width, first + 1, second + 1);
+#else
+            dark_bits_pair_x86(row, other, thr, width, first + 1, second + 1, avx2);
+#endif
             assert(first[0] == UINT64_C(0xa57ca57ca57ca57c) && second[0] == UINT64_C(0xa57ca57ca57ca57c));
             assert(first[rounded / 64 + 1] == UINT64_C(0xa57ca57ca57ca57c));
             assert(second[rounded / 64 + 1] == UINT64_C(0xa57ca57ca57ca57c));
@@ -362,13 +366,358 @@ static void check_streamed_band_joins(int avx2) {
     napa_destroy(det);
 }
 
+/* The tone kernels' definitions: cells row-major, every blur weight, one fit at a time, the incumbent skipped. */
+static void ref_tone_across(const float cells[10][10], const float blur[30][10], int step, float across[10][32]) {
+    memset(across, 0, 10 * 32 * sizeof **across);
+    for (int col = 0; col < 30; col += step)
+        for (int r = 0; r < 10; r++) {
+            float value = 0;
+            for (int k = 0; k < 10; k++) value += cells[r][k] * blur[col][k];
+            across[r][col / step] = value;
+        }
+}
+
+static double ref_tone_fit(const float y[NAPA_SOFT_AREA], const float across[10][32], const tone_kernel *kernel, int step, double c[3]) {
+    double m[5] = {0, 0, 0, 0, 0}, v[2] = {0, 0}, a[3][4];
+    int count = 0;
+    for (int r = 0; r < 30; r += step)
+        for (int col = 0; col < 30; col += step) {
+            float value = 0;
+            for (int k = kernel->first[r]; k < kernel->end[r]; k++) value += kernel->weights[r][k] * across[k][col / step];
+            const double t = 0.5 * value + 0.5, t2 = t * t;
+            m[1] += t, m[2] += t2, m[3] += t2 * t, m[4] += t2 * t2;
+            v[0] += y[r * 30 + col] * t, v[1] += y[r * 30 + col] * t2;
+            count++;
+        }
+    m[0] = count;
+    for (int r = 0; r < 3; r++) for (int q = 0; q < 3; q++) a[r][q] = m[r + q];
+    a[0][3] = 0, a[1][3] = v[0], a[2][3] = v[1];
+    if (!solve_linear((double *)a, 3, c)) return HUGE_VAL;
+    return count - (c[1] * v[0] + c[2] * v[1]);
+}
+
+static void ref_tone_sweep(const napa_detector *det, const float cells[10][10], const float y[NAPA_SOFT_AREA], int vary_v, int *u, int *v,
+                           double *best, double tone[3]) {
+    float across[10][32];
+    const int was_u = *u, was_v = *v;
+    for (int b = 0; b < NAPA_TONE_SIGMAS; b++) {
+        const int su = vary_v ? was_u : b, sv = vary_v ? b : was_v;
+        if (*best != HUGE_VAL && su == *u && sv == *v) continue;
+        double c[3];
+        ref_tone_across(cells, (const float (*)[10])det->tone_blur[su].weights, 2, across);
+        const double sse = ref_tone_fit(y, (const float (*)[32])across, &det->tone_blur[sv], 2, c);
+        if (sse < *best) *best = sse, *u = su, *v = sv, memcpy(tone, c, 3 * sizeof *tone);
+    }
+}
+
+static unsigned long check_tone_fits(void) {
+    napa_detector *det = napa_create_family("tag36h11");
+    assert(det && tone_prepare(det));
+    tone_kernel flat;
+    memset(&flat, 0, sizeof flat);
+    unsigned long cases = 0;
+    for (int tag = 0; tag < 24; tag++) {
+        float cells[10][10], by_column[10][10], y[NAPA_SOFT_AREA];
+        double raw[NAPA_SOFT_AREA];
+        for (int r = 0; r < 10; r++)
+            for (int k = 0; k < 10; k++) by_column[k][r] = cells[r][k] = r % 9 == 0 || k % 9 == 0 || next_byte() & 1 ? 1.0f : -1.0f;
+        /* Piecewise-constant cells through a power curve, plus noise. */
+        const double power = 0.6 + 0.1 * (tag % 12);
+        for (int i = 0; i < NAPA_SOFT_AREA; i++) raw[i] = 255 * pow((cells[i / 90][i % 30 / 3] > 0 ? 0.8 : 0.15) + 0.002 * next_byte(), power);
+        for (int step = 1; step <= 3; step++) {
+            tone_standardize(raw, step, y);
+            for (int u = 0; u < NAPA_TONE_SIGMAS; u++) {
+                float across[10][32], want[10][32];
+                /* Poisoned beforehand, so the zero padding up to a multiple of four columns is checked too. */
+                memset(across, 0xa5, sizeof across);
+                tone_across((const float (*)[10])by_column, &det->tone_blur[u], step, across);
+                ref_tone_across((const float (*)[10])cells, (const float (*)[10])det->tone_blur[u].weights, step, want);
+                const int padded = ((30 + step - 1) / step + 3) / 4 * 4;
+                for (int r = 0; r < 10; r++) assert(memcmp(across[r], want[r], (size_t)padded * sizeof **across) == 0);
+                for (int v = 0; v < NAPA_TONE_SIGMAS; v++) {
+                    const int other = (v + 1 + tag) % NAPA_TONE_SIGMAS;
+                    float other_across[10][32];
+                    tone_across((const float (*)[10])by_column, &det->tone_blur[other], step, other_across);
+                    const float (*lanes[2])[32] = {(const float (*)[32])across, (const float (*)[32])other_across};
+                    const tone_kernel *kernels[2] = {&det->tone_blur[v], &det->tone_blur[u]};
+                    double c_want[2][3] = {{7, 7, 7}, {7, 7, 7}}, sse[2], c[2][3] = {{7, 7, 7}, {7, 7, 7}}, one[2] = {5, 9};
+                    double c_one[2][3] = {{5, 5, 5}, {9, 9, 9}};
+                    const double untouched[3] = {9, 9, 9};
+                    const double sse_want[2] = {ref_tone_fit(y, (const float (*)[32])across, kernels[0], step, c_want[0]),
+                                                ref_tone_fit(y, (const float (*)[32])other_across, kernels[1], step, c_want[1])};
+                    tone_fit(y, step, 2, lanes, kernels, sse, c);
+                    tone_fit(y, step, 1, lanes, kernels, one, c_one);
+                    assert(memcmp(sse, sse_want, sizeof sse) == 0 && memcmp(c, c_want, sizeof c) == 0);
+                    /* A single fit writes only its own sse and coefficients. */
+                    assert(memcmp(one, sse_want, sizeof *one) == 0 && memcmp(c_one[0], c_want[0], sizeof c_one[0]) == 0);
+                    assert(one[1] == 9 && memcmp(c_one[1], untouched, sizeof untouched) == 0);
+                    cases += 3;
+                }
+                /* A kernel with no weights gives a flat picture: that lane's solve fails and leaves its c alone, in
+                 * either lane or both. */
+                for (int failing = 1; failing <= 3; failing++) {
+                    const float (*lanes[2])[32] = {(const float (*)[32])across, (const float (*)[32])across};
+                    const tone_kernel *kernels[2] = {failing & 1 ? &flat : &det->tone_blur[u], failing & 2 ? &flat : &det->tone_blur[u]};
+                    double sse[2], c[2][3] = {{7, 7, 7}, {7, 7, 7}}, c_want[3];
+                    const double sse_want = ref_tone_fit(y, (const float (*)[32])across, &det->tone_blur[u], step, c_want);
+                    tone_fit(y, step, 2, lanes, kernels, sse, c);
+                    for (int j = 0; j < 2; j++) {
+                        if (failing >> j & 1) assert(sse[j] == HUGE_VAL && c[j][0] == 7 && c[j][1] == 7 && c[j][2] == 7);
+                        else assert(memcmp(&sse[j], &sse_want, sizeof sse_want) == 0 && memcmp(c[j], c_want, sizeof c_want) == 0);
+                    }
+                    cases++;
+                }
+            }
+        }
+        /* The coarse screen's three fits at step 3, one blur across and three along, as a running minimum. */
+        {
+            const int us[3] = {NAPA_TONE_START, NAPA_TONE_START, NAPA_TONE_START}, vs[3] = {2, 4, 6};
+            int u = -1, v = -1, ru = -1, rv = -1;
+            double best = HUGE_VAL, rbest = HUGE_VAL, tone[3] = {1, 2, 3}, rtone[3] = {1, 2, 3};
+            float across[10][32];
+            tone_standardize(raw, 3, y);
+            tone_fit_pairs(det, (const float (*)[10])by_column, y, 3, 3, us, vs, &best, &u, &v, tone);
+            ref_tone_across((const float (*)[10])cells, (const float (*)[10])det->tone_blur[NAPA_TONE_START].weights, 3, across);
+            for (int i = 0; i < 3; i++) {
+                double c[3];
+                const double sse = ref_tone_fit(y, (const float (*)[32])across, &det->tone_blur[vs[i]], 3, c);
+                if (sse < rbest) rbest = sse, ru = us[i], rv = vs[i], memcpy(rtone, c, sizeof rtone);
+            }
+            assert(u == ru && v == rv && memcmp(&best, &rbest, sizeof best) == 0 && memcmp(tone, rtone, sizeof tone) == 0);
+            cases++;
+        }
+        /* Three sweep rounds, as tone_measure_tag runs them, from every start; a flat picture also makes every fit
+         * tie, so only the first of equal sse values may win. */
+        for (int flat_y = 0; flat_y <= 1; flat_y++)
+        for (int start = 0; start < NAPA_TONE_SIGMAS; start++) {
+            tone_standardize(raw, 2, y);
+            if (flat_y) memset(y, 0, sizeof y);
+            int u = start, v = start, ru = start, rv = start;
+            double best = HUGE_VAL, rbest = HUGE_VAL, tone[3] = {1, 2, 3}, rtone[3] = {1, 2, 3};
+            for (int round = 0; round < 3; round++) {
+                tone_sweep(det, (const float (*)[10])by_column, y, 2, !(round & 1), &u, &v, &best, tone);
+                ref_tone_sweep(det, (const float (*)[10])cells, y, !(round & 1), &ru, &rv, &rbest, rtone);
+                assert(u == ru && v == rv && memcmp(&best, &rbest, sizeof best) == 0 && memcmp(tone, rtone, sizeof tone) == 0);
+                cases++;
+            }
+        }
+    }
+    napa_destroy(det);
+    return cases;
+}
+
+/* align_corners' ring error is measured against the tone the measurement returns, not an earlier pass's. */
+static void check_ring_error(void) {
+    enum { CELL = 8, SIZE = 14 * CELL };
+    napa_detector *det = napa_create_family("tag36h11");
+    assert(det);
+    uint8_t sharp[SIZE][SIZE], image[SIZE][SIZE];
+    const family_layout *L = &det->fam;
+    const uint64_t code = L->f->codes[42];
+    memset(sharp, 230, sizeof sharp);
+    for (int y = 0; y < 8 * CELL; y++) memset(&sharp[3 * CELL + y][3 * CELL], 20, 8 * CELL);
+    for (int k = 0; k < 36; k++)
+        if (code >> (35 - k) & 1)
+            for (int y = 0; y < CELL; y++)
+                memset(&sharp[(3 + L->cell[k] / L->grid) * CELL + y][(3 + L->cell[k] % L->grid) * CELL], 230, CELL);
+    /* A blur of 7 px across and a tone curve. */
+    for (int y = 0; y < SIZE; y++)
+        for (int x = 0; x < SIZE; x++) {
+            double sum = 0;
+            for (int j = -3; j <= 3; j++) sum += sharp[y][x + j < 0 ? 0 : x + j >= SIZE ? SIZE - 1 : x + j];
+            image[y][x] = (uint8_t)(255 * pow(sum / 7 / 255, 0.6) + 0.5);
+        }
+    const image_view view = {&image[0][0], SIZE, SIZE, SIZE, 0, NULL, det->ssse3, det->sse41, det->avx2};
+    const double lo = 3 * CELL - 0.5, hi = 11 * CELL - 0.5;
+    const napa_detection d = {.id = 42, .corners = {lo, lo, hi, lo, hi, hi, lo, hi}};
+    tone_measure m;
+    assert(tone_measure_tag(det, &view, &d, CELL, 1, &m) == 1);
+    double ring = 0;
+    int n = 0;
+    for (int r = 0; r < 30; r++)
+        for (int c = 0; c < 30; c++)
+            if (r < 3 || r > 26 || c < 3 || c > 26) {
+                const double p = m.picture[r * 30 + c], e = m.seen[r * 30 + c] - (m.tone[0] + m.tone[1] * p + m.tone[2] * p * p);
+                ring += e * e, n++;
+            }
+    assert(fabs(m.ring_error - sqrt(ring / n)) < 1e-9);
+    napa_destroy(det);
+}
+
+/* rough_pick on outlines of every size: the largest quad of even points (first wins a tie), then each vertex moved to
+ * the farthest point between its neighbours until none moves. */
+static unsigned long check_rough_pick(int ssse3) {
+    unsigned long cases = 0;
+    for (int k = 0; k < 40000; k++) {
+        const int big = k % 3, side = big == 2 ? NAPA_MAX_SIDE - 1 : big ? 120 + (next_byte() & 15) : 8 + (next_byte() & 63);
+        component comp;
+        memset(&comp, 0, sizeof comp);
+        comp.minx = comp.miny = 65535;
+        /* Clockwise from the top right, as outlines are; coarse radii make ties. */
+        for (int j = 0; j < 16; j++) {
+            const double angle = (j - 2 + next_byte() / 256.0) * 3.14159265358979 / 8, radius = (1 + (next_byte() & 3)) / 8.0 * side;
+            const int x = (int)(side / 2.0 + radius * cos(angle)), y = (int)(side / 2.0 + radius * sin(angle));
+            comp.ext[j][0] = (uint16_t)x, comp.ext[j][1] = (uint16_t)y;
+            comp.minx = x < comp.minx ? x : comp.minx, comp.maxx = x > comp.maxx ? x : comp.maxx;
+            comp.miny = y < comp.miny ? y : comp.miny, comp.maxy = y > comp.maxy ? y : comp.maxy;
+        }
+        const uint16_t (*E)[2] = (const uint16_t (*)[2])comp.ext;
+        int idx[4] = {0, 4, 8, 12}, pick[4][2];
+        int64_t best = -1;
+        for (int a = 0; a < 16; a += 2)
+            for (int b = a + 2; b < 16; b += 2)
+                for (int c = b + 2; c < 16; c += 2)
+                    for (int d = c + 2; d < 16; d += 2) {
+                        const int64_t area = (int64_t)(E[c][0] - E[a][0]) * (E[d][1] - E[b][1]) - (int64_t)(E[c][1] - E[a][1]) * (E[d][0] - E[b][0]);
+                        if (area > best) best = area, idx[0] = a, idx[1] = b, idx[2] = c, idx[3] = d;
+                    }
+        if (best <= 0) continue;
+        for (int moved = 1, sweep = 0; moved && sweep < 4; sweep++) {
+            moved = 0;
+            for (int v = 0; v < 4; v++) {
+                const int from = idx[(v + 3) & 3], to = idx[(v + 1) & 3];
+                const int64_t ex = E[to][0] - E[from][0], ey = E[to][1] - E[from][1];
+                int64_t far = E[idx[v]][0] * ey - E[idx[v]][1] * ex;
+                for (int j = (from + 1) & 15; j != to; j = (j + 1) & 15)
+                    if (E[j][0] * ey - E[j][1] * ex > far) far = E[j][0] * ey - E[j][1] * ex, idx[v] = j, moved = 1;
+            }
+        }
+        rough_pick(&comp, 0, ssse3, pick);
+        for (int v = 0; v < 4; v++) assert(pick[v][0] == E[idx[v]][0] && pick[v][1] == E[idx[v]][1]);
+        cases++;
+    }
+    return cases;
+}
+
+/* A little-endian ARM64 build with the Linux flag must take the cursor and vector paths, or this file would only
+   compare the scalar forms with themselves. */
+#if defined(NAPA_LINUX_AARCH64) && defined(__AARCH64EL__) && !defined(NAPA_NO_SIMD)
+typedef char napa_linux_aarch64_paths_built[LINK_CURSOR == 1 ? 1 : -1];
+#endif
+
+/* box_add_run against the box definition: minx, maxx and maxy widen; count and miny stay. */
+static unsigned long check_box_add_run(void) {
+    unsigned long cases = 0;
+    for (int k = 0; k < 20000; k++) {
+        uint16_t v[7];
+        for (int j = 0; j < 7; j++) {
+            const uint16_t wide = (uint16_t)(next_byte() << 8 | next_byte());
+            v[j] = k % 4 == 0 ? wide : k % 4 == 1 ? (uint16_t)(next_byte() & 7) : k % 4 == 2 ? (uint16_t)(wide | 0xfff8) : wide & 0x7ff;
+        }
+        blob_box b = {(int32_t)(k * 7919 - 1000), v[0], v[1], v[2], v[3]};
+        const blob_box was = b;
+        const napa_run r = {v[4], v[5], (uint16_t)k, (uint16_t)(k & 3)};
+        box_add_run(&b, &r, v[6]);
+        assert(b.count == was.count && b.miny == was.miny);
+        assert(b.minx == (r.x0 < was.minx ? r.x0 : was.minx) && b.maxx == (r.x1 > was.maxx ? r.x1 : was.maxx));
+        assert(b.maxy == (v[6] > was.maxy ? v[6] : was.maxy));
+        cases++;
+    }
+    return cases;
+}
+
+/* The box screen against each box's sides, packed as assemble_level_candidates packs them: groups it passes over hold no
+ * box of a wanted size, and the group it stops at holds one. Sides reach the largest frame, NAPA_MAX_SIDE. */
+static unsigned long check_box_screen(void) {
+    unsigned long groups = 0;
+#if defined(NAPA_NEON64) || defined(NAPA_SSE2)
+    enum { N = 6 * BOX_LANES + 3 };
+    static const int limits[10] = {1, 2, 8, 23, 24, 300, 29999, 32766, 32767, 32768};
+    for (int k = 0; k < 20000; k++) {
+        pair_box boxes[N];
+        int side[N][2];
+        const int min_m1 = k % 11 == 0 ? 0 : limits[next_byte() % 7] - 1, check_max = next_byte() & 1;
+        const int max_m1 = check_max ? (k & 1 ? limits[next_byte() % 10] : (next_byte() << 8 | next_byte())) : 65535;
+        for (int i = 0; i < N; i++) {
+            int lo[2], hi[2];
+            for (int a = 0; a < 2; a++) {
+                /* Mostly unwanted, near a limit, or anything. */
+                const int kind = next_byte() % 16, off = next_byte() % 3 - 1;
+                int m1 = kind < 13 ? min_m1 - 1 - next_byte() % 4 : kind == 13 ? min_m1 + off : kind == 14 ? max_m1 + off
+                                                                                : (next_byte() << 8 | next_byte());
+                m1 = m1 < 0 ? 0 : m1 > NAPA_MAX_SIDE - 1 ? NAPA_MAX_SIDE - 1 : m1;
+                const int room = NAPA_MAX_SIDE - m1;
+                side[i][a] = m1, lo[a] = (next_byte() << 8 | next_byte()) % room, hi[a] = lo[a] + m1;
+            }
+#ifdef NAPA_SSE2
+            boxes[i] = (pair_box){(uint16_t)(lo[0] ^ 0x7fff), (uint16_t)(hi[0] ^ 0x8000), (uint16_t)(lo[1] ^ 0x8000),
+                                  (uint16_t)(hi[1] ^ 0x8000)};
+#else
+            boxes[i] = (pair_box){(uint16_t)(lo[0] ^ 0xffff), (uint16_t)hi[0], (uint16_t)lo[1], (uint16_t)hi[1]};
+#endif
+        }
+        int expected = 0;
+        for (; N - expected >= BOX_LANES; expected += BOX_LANES, groups++) {
+            int wanted = 0;
+            for (int i = expected; i < expected + BOX_LANES; i++)
+                wanted |= side[i][0] >= min_m1 && side[i][1] >= min_m1 &&
+                          (!check_max || (side[i][0] <= max_m1 && side[i][1] <= max_m1));
+            if (wanted) break;
+        }
+        assert(skip_unsized_boxes(boxes, 0, N, min_m1, check_max, (uint16_t)max_m1) == expected);
+    }
+#endif
+    return groups;
+}
+
+/* Two runs of one row pair, of any length and position, against their pixels counted one at a time. */
+static unsigned long check_pair_runs(int avx2) {
+    enum { WORDS = 4, STRIDE = WORDS + 1 };
+    unsigned long cases = 0;
+    for (int k = 0; k < 20000; k++) {
+        uint64_t bits[2 * STRIDE] = {0};
+        for (int w = 0; w < 2 * STRIDE; w++)
+            if (w % STRIDE < WORDS)
+                for (int j = 0; j < 8; j++)
+                    bits[w] = bits[w] << 8 | (k % 3 == 0 ? 0xff : k % 3 == 1 ? next_byte() : next_byte() & next_byte());
+        napa_run r[2];
+        int count = 0, lo[2] = {999, 999}, hi[2] = {-1, -1};
+        for (int j = 0; j < 2; j++) {
+            const int x0 = 128 * j + next_byte() % 64, x1 = x0 + next_byte() % (k & 1 ? 64 : 8);
+            r[j] = (napa_run){(uint16_t)x0, (uint16_t)x1, 0, 3};
+            /* A run spans the pixels of both rows, so each of its columns is dark in at least one of them. */
+            for (int x = x0; x <= x1; x++)
+                if (!((bits[x / 64] | bits[STRIDE + x / 64]) >> (x % 64) & 1)) bits[x / 64] |= (uint64_t)1 << (x % 64);
+            bits[x0 / 64] |= (uint64_t)1 << (x0 % 64), bits[STRIDE + x1 / 64] |= (uint64_t)1 << (x1 % 64);
+            for (int x = x0; x <= x1; x++)
+                for (int y = 0; y < 2; y++)
+                    if (bits[y * STRIDE + x / 64] >> (x % 64) & 1)
+                        count++, lo[y] = x < lo[y] ? x : lo[y], hi[y] = x;
+        }
+        component c = {0}, expected = {0};
+        c.miny = -2, c.work.rows.pair_y = c.work.rows.y = -1;
+        update_extrema(&expected, 0, lo[0], hi[0], 1, lo[1], hi[1], 0);
+#ifdef NAPA_AVX2_DISPATCH
+        const int32_t list[4] = {0, 0, 1, 0};
+        if (avx2) comp_add_pair_runs_avx2(&c, 1, r, list, 2, bits, STRIDE);
+        else
+#endif
+        {
+            for (int j = 0; j < 2; j++) comp_add_pair_run(&c, &r[j], bits, STRIDE);
+            comp_flush_pair(&c, bits, STRIDE);
+        }
+        assert(c.count == count && c.has_extrema && memcmp(c.ext, expected.ext, sizeof c.ext) == 0);
+        cases++;
+    }
+    (void)avx2;
+    return cases;
+}
+
 int main(void) {
     napa_detector *probe = napa_create();
     assert(probe);
-    const int cpu_avx2 = probe->avx2, probe_ssse3 = probe->ssse3;
+    const int cpu_avx2 = probe->avx2, probe_ssse3 = probe->ssse3, cpu_bmi2 = (probe->popcnt & 2) != 0;
     napa_destroy(probe);
+    printf("%lu tone fits, blurs and sweeps match the one-fit definition\n", check_tone_fits());
+    check_ring_error();
+    for (int ssse3 = 0; ssse3 <= probe_ssse3; ssse3++)
+        printf("%lu outline quads match the definition\n", check_rough_pick(ssse3));
     check_minimum_frame_floor();
+    printf("%lu box widenings match the definition\n", check_box_add_run());
+    printf("%lu groups of boxes screened as their sides say\n", check_box_screen());
     for (int avx2 = 0; avx2 <= cpu_avx2; avx2++) {
+        state = 49281;
+        printf("%lu row-pair runs match their pixels\n", check_pair_runs(avx2 && cpu_bmi2));
         state = 49281;
         check_streamed_band_joins(avx2);
         check_gather(probe_ssse3, avx2);

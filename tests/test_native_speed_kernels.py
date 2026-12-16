@@ -1,6 +1,7 @@
 """Compare optimized private C kernels to exact reference algorithms."""
 
 import json
+import platform
 import shutil
 import subprocess
 import sys
@@ -18,7 +19,10 @@ EXPECTED_OUTPUT: dict[str, tuple[str, ...]] = {
         "10000 profile/median/paired sampling cases passed",
         "40000 median network cases match the quickselect; 60000 expanded-index reads match a full scan",
     ),
-    "native_curve_kernels.c": ("curved-edge numerical guard cases passed",),
+    "native_curve_kernels.c": (
+        "curved-edge numerical guard cases passed",
+        "38400 balanced crossings match the plain Newton loop",
+    ),
     "native_contact_kernels.c": ("pixel connectivity oracle cases passed",),
     "native_coverage_kernels.c": ("coverage cache exact-oracle cases passed",),
     "native_footprint_kernels.c": ("30000 independent convex footprint/query oracle cases passed",),
@@ -35,6 +39,10 @@ EXPECTED_OUTPUT: dict[str, tuple[str, ...]] = {
         "20480 exact dark-bit cases, 13608 exact tile-extrema rows passed",
         "tile rows paired from exact half-tile extrema, 84 half-tile levels match the definition",
         "301 hinted stride-2 gathers match the definition",
+        "20000 box widenings match the definition",
+        "20000 row-pair runs match their pixels",
+        "30120 tone fits, blurs and sweeps match the one-fit definition",
+        "40000 outline quads match the definition",
     ),
     "native_box_rake.c": ("6000 box_rake cases match the block-mean definition",),
     "native_extrema_cache.c": ("14 recovery cases at 1 and 4 threads match fresh thresholds, 24 saved levels reused",),
@@ -82,36 +90,47 @@ def _shape_growth_input(tmp_path: Path, small: bool = False) -> Path:
     return path
 
 
-@pytest.mark.parametrize("scalar", [False, True], ids=["native", "scalar"])
-@pytest.mark.parametrize(
-    "source_name",
-    [
-        "native_speed_kernels.c",
-        "native_curve_kernels.c",
-        "native_contact_kernels.c",
-        "native_coverage_kernels.c",
-        "native_footprint_kernels.c",
-        "native_shape_storage.c",
-        "native_run_kernels.c",
-        "native_small_outline.c",
-        "native_borrowed_gray.c",
-        "native_border_batch.c",
-        "native_box_rake.c",
-        "native_band_kernels.c",
-        "native_pool.c",
-        "native_extrema_cache.c",
-        "native_nearest_code.c",
-        "native_aligned_payload.c",
-        "native_early_read.c",
-        "native_line_fit.c",
-        "native_lens_estimate.c",
-        "native_thin_border.c",
-        "native_portable_math.c",
-        "native_fine_search.c",
-    ],
+KERNEL_SOURCES = (
+    "native_speed_kernels.c",
+    "native_curve_kernels.c",
+    "native_contact_kernels.c",
+    "native_coverage_kernels.c",
+    "native_footprint_kernels.c",
+    "native_shape_storage.c",
+    "native_run_kernels.c",
+    "native_small_outline.c",
+    "native_borrowed_gray.c",
+    "native_border_batch.c",
+    "native_box_rake.c",
+    "native_band_kernels.c",
+    "native_pool.c",
+    "native_extrema_cache.c",
+    "native_nearest_code.c",
+    "native_aligned_payload.c",
+    "native_early_read.c",
+    "native_line_fit.c",
+    "native_lens_estimate.c",
+    "native_thin_border.c",
+    "native_portable_math.c",
+    "native_fine_search.c",
 )
+
+
+@pytest.mark.parametrize("scalar", [False, True], ids=["native", "scalar"])
+@pytest.mark.parametrize("source_name", KERNEL_SOURCES)
 def test_native_speed_kernels(tmp_path: Path, scalar: bool, source_name: str) -> None:
     _run_native_kernels(tmp_path, scalar, source_name)
+
+
+@pytest.mark.skipif(
+    platform.machine().lower() not in {"arm64", "aarch64"} or sys.platform == "linux",
+    reason="forces the Linux AArch64 paths on another ARM64 host; Linux AArch64 runs them natively",
+)
+@pytest.mark.parametrize("source_name", KERNEL_SOURCES)
+def test_native_kernels_on_linux_aarch64_paths(tmp_path: Path, source_name: str) -> None:
+    # Apple Silicon builds leave out the paths tuned for Linux AArch64 (cursor row links, vector box widening, the
+    # kept tile-row prefetch), so without this they would only ever run on a Linux ARM machine.
+    _run_native_kernels(tmp_path, False, source_name, flags=("-DNAPA_LINUX_AARCH64=1",))
 
 
 @pytest.mark.parametrize("scalar", [False, True], ids=["native", "scalar"])
@@ -119,7 +138,9 @@ def test_small_proposal_storage(tmp_path: Path, scalar: bool) -> None:
     _run_native_kernels(tmp_path, scalar, "native_shape_storage.c", small_storage=True)
 
 
-def _run_native_kernels(tmp_path: Path, scalar: bool, source_name: str, small_storage: bool = False) -> None:
+def _run_native_kernels(
+    tmp_path: Path, scalar: bool, source_name: str, small_storage: bool = False, flags: tuple[str, ...] = ()
+) -> None:
     compiler = shutil.which("cc")
     if compiler is None:
         pytest.skip("standalone C kernel checks require a cc compiler")
@@ -127,7 +148,7 @@ def _run_native_kernels(tmp_path: Path, scalar: bool, source_name: str, small_st
     if not (root / "src/napa_vision/_native/napa_core.c").is_file():
         pytest.skip("private C kernel checks require a source checkout")
     executable = tmp_path / "kernels"
-    command = [compiler, *NATIVE_CFLAGS, "-UNDEBUG"]
+    command = [compiler, *NATIVE_CFLAGS, "-UNDEBUG", *flags]
     if scalar:
         command.append("-DNAPA_NO_SIMD")
     if source_name == "native_shape_storage.c":

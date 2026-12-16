@@ -66,6 +66,12 @@ static void check_initial_plateau_peak(void) {
     tied[10] -= 133121449;
     assert(initial_plateau_peak(tied, 11, 0) == 2);
 
+    /* Splits 3 and 7 score one unit in the last place apart and 7 is larger. Multiplying by a rounded reciprocal
+     * instead of dividing makes them equal, and the tie then goes to split 3. */
+    const uint32_t near_tie[11] = {2443378689, 2455857724, 2455857724, 1817535743, 2163537562, 2164265173,
+                                   2517720235, 1898934713, 1898934713, 1900636030, 1905661822};
+    assert(initial_plateau_peak(near_tie, 11, 0) == 7);
+
     /* Equality passes; one fixed-point unit above the measured step does not. */
     for (int i = 0; i < 11; i++) p[i] = i < 6 ? 140 : 100;
     assert(check_profile_against_residuals(p, 40 * unit, &split) == 5 && split == 6);
@@ -254,7 +260,216 @@ static void check_visible_light(void) {
     napa_destroy(det);
 }
 
+/* Cover every above-floor pattern, including separated peaks and ties.
+ * An initial plateau may select a different run from the first maximum. */
+static void check_gradient_lobes(int K) {
+    const uint32_t cutoff = UINT32_MAX / NAPA_LOBE_FLOOR_DIV;
+    uint32_t g[REFINEMENT_PROFILE_POINTS + 1] = {0};
+    /* Only interior gradients are initialized by the sampler. */
+    g[0] = g[K - 1] = g[K] = UINT32_MAX;
+    /* Zero floor, then a tie across the sign bit after a weaker run. */
+    int start, end;
+    g[1] = g[K - 2] = 1;
+    gradient_lobe(g, K, 1, -1, &start, &end);
+    assert(start == 1 && end == 1);
+    g[1] = INT32_MAX;
+    g[3] = g[5] = UINT32_C(0x80000000);
+    gradient_lobe(g, K, g[3], -1, &start, &end);
+    assert(start == 3 && end == 3);
+
+    for (unsigned mask = 1; mask < (1u << (K - 2)); mask++) {
+        int first = 0;
+        for (int j = 1; j < K - 1; j++) {
+            g[j] = mask & (1u << (j - 1)) ? cutoff + 1 : cutoff;
+            if (!first && g[j] > cutoff) first = j;
+        }
+        assert(gradient_mask(g, K, cutoff) == (mask << 1));
+        for (int peak = first; peak < K - 1; peak++) {
+            if (g[peak] <= cutoff) continue;
+            g[peak] = UINT32_MAX;
+            for (int mode = 0; mode < 3; mode++) {
+                /* Unique maximum, tied maximum, then the supplied plateau. */
+                g[first] = (mode != 0 || peak == first) ? UINT32_MAX : cutoff + 1;
+                int lo = mode == 1 ? first : peak, hi = lo, left, right;
+                while (lo > 1 && g[lo - 1] > cutoff) lo--;
+                while (hi < K - 2 && g[hi + 1] > cutoff) hi++;
+                gradient_lobe(g, K, UINT32_MAX, mode == 2 ? peak : -1, &left, &right);
+                assert(left == lo && right == hi);
+            }
+            g[first] = cutoff + 1;
+            g[peak] = cutoff + 1;
+        }
+    }
+}
+
+/* Exercise unequal and empty margins. Weak samples in the middle
+ * contribute to the reference line, but only weak ends force a retake. */
+static void check_side_margins(void) {
+    /* Compare with the original per-sample check, including positions
+     * that round onto a margin. Drop each scheduled sample in turn. */
+    const double margins[] = {0.09, 3.0 / 30.000000000000004};
+    for (int k = 0; k < 2; k++) {
+        const double margin = margins[k], dt = (1 - 2 * margin) / 20;
+        for (int skip = 0; skip < 20; skip++) {
+            int left = 0, right = 0, missed = 0;
+            for (int i = 0; i < 20; i++) {
+                const double t = margin + dt * (i + 0.5);
+                if (i == skip) missed = t < NAPA_SIDE_MARGIN || t > 1 - NAPA_SIDE_MARGIN;
+                else {
+                    left += t < NAPA_SIDE_MARGIN;
+                    right += t > 1 - NAPA_SIDE_MARGIN;
+                }
+            }
+            assert(missed_end_sample(20, margin, dt, left, right) == missed);
+        }
+    }
+
+    const double x[] = {0, 1, 2, 3, 4, 5, 6, 7};
+    const double y[8] = {0};
+    double w[] = {1, 1, 1, 1, 1, 1, 1, 1};
+    for (int first = 0; first <= 2; first++) {
+        for (int end = 6; end <= 8; end++) {
+            for (int i = 0; i < 8; i++) {
+                w[i] = 0.25;
+                const int broken = side_ends_broken(x, y, w, 8, first, end, (vec2){0, 0}, 1, 0, 0, 1, 8, 8);
+                assert(broken == (i < first || i >= end));
+                w[i] = 1;
+            }
+        }
+    }
+}
+
+/* The top edge loses one end and must be resampled. Its dim half never
+ * reaches the model midpoint, so only the bright half shifts outward. */
+static void check_alternate_retake(void) {
+    enum { W = 256 };
+    uint8_t pixels[W * W];
+    const image_view im = {.p = pixels, .w = W, .h = W, .stride = W};
+    const vec2 square[4] = {{48, 48}, {208, 48}, {208, 208}, {48, 208}};
+    for (int y = 0; y < W; y++) for (int x = 0; x < W; x++) {
+        const double d = fmin(fmin(x - 48, 208 - x), fmin(y - 48, 208 - y));
+        const double mix = fmax(0, fmin(1, 0.5 - d / 14));
+        pixels[y * W + x] = (uint8_t)(20 + (x < 128 ? 86 : 212) * mix + 0.5);
+    }
+    for (int y = 26; y < 68; y++) memset(pixels + y * W + 56, 220, 9);
+    edge_levels lv = {.white = 220, .black = 20, .has_model = 1, .scale = 160, .midpoint = {133, 0, 0}};
+    vec2 plain[4], alt[4];
+    double width;
+    assert(fit_sides_alternate(&im, square, plain, 9.5, 9.5, 4, NAPA_FINAL_POINTS, &width, &lv, 8,
+                               alt, NULL, NULL, NULL, NULL, NULL));
+    assert(fabs(plain[0].y - 48) < 0.01 && fabs(plain[1].y - 48) < 0.01);
+    assert(fabs(alt[0].y - 48) < 0.25 && alt[1].y < 47.5);
+}
+
+/* Positive central differences allow alternating high and low samples.
+ * Check the shortcut against a full search, including ties and both ends. */
+static void check_lobe_crossings(void) {
+    enum { K = REFINEMENT_PROFILE_POINTS };
+    uint32_t p[K];
+    for (int offset = -6; offset <= 6; offset++) {
+        for (int j = 0; j < K; j++)
+            p[j] = (uint32_t)(100 - 3 * j + (j % 2) * offset) << 24;
+        for (int left = 1; left < K - 1; left++)
+            for (int right = left; right < K - 1; right++)
+                for (int j = left - 1; j <= right + 1; j++) {
+                    for (int k = 0; k < K; k++) {
+                        const double mid = p[k] + (k % 2) * 0.5;
+                        for (int h = 0; h <= 1; h++) {
+                            const double center = j + h * 0.5;
+                            assert(lobe_crossing(p, K, left, right, mid, center) ==
+                                   nearest_midpoint_crossing(p, K, left, right, mid, center));
+                        }
+                    }
+                }
+    }
+
+    /* Uneven slopes with several falling edges near the same level. */
+    const uint32_t uneven[K] = {UINT32_MAX, 250, 210, 230, 192, 220, 78, 196, 64, 80, 61, 65, 20, 12, 0};
+    const double levels[] = {-1, 64, nextafter(64, INFINITY), 70, UINT32_MAX, INFINITY, NAN};
+    const double centers[] = {-0.5, 0, 6.5, 8, nextafter(K - 1, 0), K - 1, NAN};
+    for (size_t i = 0; i < sizeof levels / sizeof levels[0]; i++)
+        for (size_t j = 0; j < sizeof centers / sizeof centers[0]; j++)
+            assert(lobe_crossing(uneven, K, 1, K - 2, levels[i], centers[j]) ==
+                   nearest_midpoint_crossing(uneven, K, 1, K - 2, levels[i], centers[j]));
+}
+
+/* The equal-area crossing as one plain Newton loop per profile. */
+static double balanced_reference(const uint32_t *prof, int K, double step, double c, double mid) {
+    const double h = 1.0 / step, start = c;
+    for (int it = 0; it < 3; it++) {
+        const double a = c - h, b = c + h;
+        if (!(a >= 0) || !(b <= K - 1)) return start;
+        const int ja = (int)a, jb = (int)b;
+        const double fa = a - ja, fb = b - jb;
+        const double pa = (double)prof[ja] + ((double)prof[ja + (ja < K - 1)] - (double)prof[ja]) * fa;
+        const double pb = (double)prof[jb] + ((double)prof[jb + (jb < K - 1)] - (double)prof[jb]) * fb;
+        double area = 0, x0 = a, v0 = pa;
+        for (int j = ja + 1; j <= jb; j++) {
+            area += 0.5 * (v0 + (double)prof[j] - 2 * mid) * (j - x0);
+            x0 = j, v0 = (double)prof[j];
+        }
+        area += 0.5 * (v0 + pb - 2 * mid) * (b - x0);
+        if (!(pa - pb > 0)) return start;
+        const double move = area / (pa - pb);
+        c += move;
+        if (fabs(move) < 1e-3) break;
+    }
+    return fabs(c - start) < NAPA_BALANCE_MAX_MOVE * h ? c : start;
+}
+
+/* Batches of none, one, all and most profiles mix one, two and three Newton steps, windows of zero to several
+ * samples, windows that leave the profile, flat or rising edges and non-finite starts and levels. Every crossing,
+ * single or batched, must be the plain loop's double, and profiles left out of the batch must keep their value. */
+static void check_balanced_crossings(void) {
+    enum { K = REFINEMENT_PROFILE_POINTS, N = NAPA_SIDE_SAMPLES };
+    static uint32_t prof[N][PROFILE_STRIDE];
+    const double steps[] = {0.3, 0.6, 0.75, 1.0, 1.35, 2.5, 4.0};
+    uint32_t seed = 2024;
+    long cases = 0, steps3 = 0;
+    for (int round = 0; round < 400; round++) {
+        double c[N], mid[N], want[N];
+        int pick[N], n = 0;
+        const double step = steps[round % 7];
+        for (int m = 0; m < N; m++) {
+            seed = seed * 1664525u + 1013904223u;
+            const double edge = 2 + (seed >> 8) % 1000 / 100.0, width = m % 4 ? 0.3 + (seed >> 20) % 400 / 100.0 : 0;
+            for (int j = 0; j < K; j++) {
+                double v = width > 0 ? 0.5 - atan((j - edge) / width) / 3.15 : j < edge ? 0.9 : 0.1;
+                if (m % 5 == 1) v += ((int)((seed >> (j % 16)) % 64) - 32) / 400.0;
+                if (m % 7 == 2 && j == (int)edge) v = 1.2 - v;
+                prof[m][j] = (uint32_t)((v < 0 ? 0 : v > 1 ? 1 : v) * 4278190080.0);
+            }
+            if (m == 3) for (int j = 0; j < K; j++) prof[m][j] = j < 7 ? UINT32_MAX : 0;
+            const double levels[] = {prof[m][(int)edge], 0.5 * ((double)prof[m][0] + prof[m][K - 1]), prof[m][0],
+                                     prof[m][K - 1] + 1.0, 1.7e9, -1, INFINITY, NAN};
+            c[m] = m % 31 == 30 ? (m % 2 ? NAN : -INFINITY) : -1.25 + (K + 1.5) * ((seed >> 12) % 4096) / 4096.0;
+            mid[m] = levels[(m + round) % 8];
+            want[m] = balanced_reference(prof[m], K, step, c[m], mid[m]);
+            assert(memcmp(&want[m], &(double){balanced_crossing(prof[m], K, 1.0 / step, c[m], mid[m])},
+                          sizeof want[m]) == 0);
+            const int batch = round % 4, chosen = batch == 0 ? 0 : batch == 1 ? m == round % N : batch == 2 || m % 6 != 5;
+            if (chosen) pick[n++] = m;
+            else want[m] = c[m];
+            double move = 0, next = 0, last = 0;
+            steps3 += chosen && balance_step(prof[m], K, 1.0 / step, c[m], mid[m], &move) && !(fabs(move) < 1e-3) &&
+                      balance_step(prof[m], K, 1.0 / step, c[m] + move, mid[m], &next) && !(fabs(next) < 1e-3) &&
+                      balance_step(prof[m], K, 1.0 / step, c[m] + move + next, mid[m], &last);
+        }
+        balanced_crossings((const uint32_t (*)[PROFILE_STRIDE])prof, K, 1.0 / step, pick, n, mid, c);
+        assert(memcmp(c, want, sizeof c) == 0);
+        cases += N;
+    }
+    assert(steps3 > 0);
+    printf("%ld balanced crossings match the plain Newton loop\n", cases);
+}
+
 int main(void) {
+    check_balanced_crossings();
+    check_gradient_lobes(INITIAL_PROFILE_POINTS);
+    check_gradient_lobes(REFINEMENT_PROFILE_POINTS);
+    check_lobe_crossings();
+    check_side_margins();
+    check_alternate_retake();
     check_observed_profiles();
     check_visible_light();
     check_initial_plateau_peak();

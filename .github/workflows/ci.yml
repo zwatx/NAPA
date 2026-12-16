@@ -75,6 +75,10 @@ jobs:
                   target.parent.mkdir(parents=True, exist_ok=True)
                   (shutil.copytree if source.is_dir() else shutil.copy)(source, target)
               subprocess.run(wheels["test-command"], shell=True, cwd=root, check=True)
+      - name: NEON kernel checks
+        # The only arm64 runner here; Linux and Windows run these on x86.
+        if: matrix.os == 'macos-latest'
+        run: python -m pytest tests/test_native_speed_kernels.py
 
   c-library:
     # The core on its own, as C and C++ programs build it: CMake, no Python in the library.
