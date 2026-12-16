@@ -277,6 +277,113 @@ static NAPA_NOINLINE void rough_pick(const component *comp, int undersized_whole
     }
 #endif
     }
+#if defined(NAPA_NEON64) || defined(NAPA_SSE2)
+    /* SIMD sweep narrows coordinates to int16_t and cross products to int32_t; safe because NAPA_MAX_SIDE <= 30000. */
+    typedef char napa_rough_pick_side_check[(NAPA_MAX_SIDE <= 32767 && 2LL * NAPA_MAX_SIDE * NAPA_MAX_SIDE < INT32_MAX) ? 1 : -1];
+    (void)sizeof(napa_rough_pick_side_check);
+#endif
+#if defined(NAPA_NEON64)
+    {
+        const uint16x8x2_t e_lo = vld2q_u16(&E[0][0]);
+        const uint16x8x2_t e_hi = vld2q_u16(&E[8][0]);
+        const int16x4_t x0v = vreinterpret_s16_u16(vget_low_u16(e_lo.val[0]));
+        const int16x4_t y0v = vreinterpret_s16_u16(vget_low_u16(e_lo.val[1]));
+        const int16x4_t x1v = vreinterpret_s16_u16(vget_high_u16(e_lo.val[0]));
+        const int16x4_t y1v = vreinterpret_s16_u16(vget_high_u16(e_lo.val[1]));
+        const int16x4_t x2v = vreinterpret_s16_u16(vget_low_u16(e_hi.val[0]));
+        const int16x4_t y2v = vreinterpret_s16_u16(vget_low_u16(e_hi.val[1]));
+        const int16x4_t x3v = vreinterpret_s16_u16(vget_high_u16(e_hi.val[0]));
+        const int16x4_t y3v = vreinterpret_s16_u16(vget_high_u16(e_hi.val[1]));
+        static const uint32_t idx_arr[4][4] = {{0, 1, 2, 3}, {4, 5, 6, 7}, {8, 9, 10, 11}, {12, 13, 14, 15}};
+        static const uint32_t bit_w[4] = {1u, 2u, 4u, 8u};
+        const uint32x4_t i0 = vld1q_u32(idx_arr[0]), i1 = vld1q_u32(idx_arr[1]);
+        const uint32x4_t i2 = vld1q_u32(idx_arr[2]), i3 = vld1q_u32(idx_arr[3]);
+        const uint32x4_t m15 = vdupq_n_u32(15u), bw = vld1q_u32(bit_w);
+        const int32x4_t neg_inf = vdupq_n_s32(INT32_MIN);
+        for (int moved = 1, sweep = 0; moved && sweep < 4; sweep++) {
+            moved = 0;
+            for (int v = 0; v < 4; v++) {
+                const int pv = idx[(v + 3) & 3], nv = idx[(v + 1) & 3];
+                const uint32_t start = (uint32_t)((pv + 1) & 15);
+                const uint32_t span = (uint32_t)((nv - pv - 1) & 15);
+                if (!span) continue;
+                const int ex = E[nv][0] - E[pv][0], ey = E[nv][1] - E[pv][1];
+                const int32_t cur = (int32_t)E[idx[v]][0] * ey - (int32_t)E[idx[v]][1] * ex;
+                const int16x4_t vex = vdup_n_s16((int16_t)ex), vey = vdup_n_s16((int16_t)ey);
+                const uint32x4_t vs = vdupq_n_u32(start), vspan = vdupq_n_u32(span);
+                const int32x4_t g0 = vbslq_s32(vcltq_u32(vandq_u32(vsubq_u32(i0, vs), m15), vspan),
+                                               vmlsl_s16(vmull_s16(x0v, vey), y0v, vex), neg_inf);
+                const int32x4_t g1 = vbslq_s32(vcltq_u32(vandq_u32(vsubq_u32(i1, vs), m15), vspan),
+                                               vmlsl_s16(vmull_s16(x1v, vey), y1v, vex), neg_inf);
+                const int32x4_t g2 = vbslq_s32(vcltq_u32(vandq_u32(vsubq_u32(i2, vs), m15), vspan),
+                                               vmlsl_s16(vmull_s16(x2v, vey), y2v, vex), neg_inf);
+                const int32x4_t g3 = vbslq_s32(vcltq_u32(vandq_u32(vsubq_u32(i3, vs), m15), vspan),
+                                               vmlsl_s16(vmull_s16(x3v, vey), y3v, vex), neg_inf);
+                const int32_t best = vmaxvq_s32(vmaxq_s32(vmaxq_s32(g0, g1), vmaxq_s32(g2, g3)));
+                if (best > cur) {
+                    const int32x4_t vb = vdupq_n_s32(best);
+                    const uint32x4_t m0 = vandq_u32(vceqq_s32(g0, vb), bw);
+                    const uint32x4_t m1 = vshlq_n_u32(vandq_u32(vceqq_s32(g1, vb), bw), 4);
+                    const uint32x4_t m2 = vshlq_n_u32(vandq_u32(vceqq_s32(g2, vb), bw), 8);
+                    const uint32x4_t m3 = vshlq_n_u32(vandq_u32(vceqq_s32(g3, vb), bw), 12);
+                    const uint32_t eq = vaddvq_u32(vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3)));
+                    const uint32_t rot = (eq | (eq << 16)) >> start;
+                    idx[v] = (int)((start + (uint32_t)napa_ctz64(rot)) & 15u);
+                    moved = 1;
+                }
+            }
+        }
+    }
+#elif defined(NAPA_SSE2)
+    {
+        const __m128i e0 = _mm_loadu_si128((const __m128i *)&E[0][0]);
+        const __m128i e1 = _mm_loadu_si128((const __m128i *)&E[4][0]);
+        const __m128i e2 = _mm_loadu_si128((const __m128i *)&E[8][0]);
+        const __m128i e3 = _mm_loadu_si128((const __m128i *)&E[12][0]);
+        const __m128i i0 = _mm_setr_epi32(0, 1, 2, 3), i1 = _mm_setr_epi32(4, 5, 6, 7);
+        const __m128i i2 = _mm_setr_epi32(8, 9, 10, 11), i3 = _mm_setr_epi32(12, 13, 14, 15);
+        const __m128i m15 = _mm_set1_epi32(15), neg_inf = _mm_set1_epi32(INT32_MIN);
+        for (int moved = 1, sweep = 0; moved && sweep < 4; sweep++) {
+            moved = 0;
+            for (int v = 0; v < 4; v++) {
+                const int pv = idx[(v + 3) & 3], nv = idx[(v + 1) & 3];
+                const int start = (pv + 1) & 15, span = (nv - pv - 1) & 15;
+                if (!span) continue;
+                const int ex = E[nv][0] - E[pv][0], ey = E[nv][1] - E[pv][1];
+                const int32_t cur = (int32_t)E[idx[v]][0] * ey - (int32_t)E[idx[v]][1] * ex;
+                const __m128i dir = _mm_set1_epi32((int)(((uint32_t)(uint16_t)(-ex) << 16) | (uint16_t)ey));
+                const __m128i vs = _mm_set1_epi32(start), vspan = _mm_set1_epi32(span);
+                const __m128i g0 = sse2_select(_mm_cmpgt_epi32(vspan, _mm_and_si128(_mm_sub_epi32(i0, vs), m15)),
+                                               _mm_madd_epi16(e0, dir), neg_inf);
+                const __m128i g1 = sse2_select(_mm_cmpgt_epi32(vspan, _mm_and_si128(_mm_sub_epi32(i1, vs), m15)),
+                                               _mm_madd_epi16(e1, dir), neg_inf);
+                const __m128i g2 = sse2_select(_mm_cmpgt_epi32(vspan, _mm_and_si128(_mm_sub_epi32(i2, vs), m15)),
+                                               _mm_madd_epi16(e2, dir), neg_inf);
+                const __m128i g3 = sse2_select(_mm_cmpgt_epi32(vspan, _mm_and_si128(_mm_sub_epi32(i3, vs), m15)),
+                                               _mm_madd_epi16(e3, dir), neg_inf);
+                __m128i mx01 = sse2_select(_mm_cmpgt_epi32(g0, g1), g0, g1);
+                __m128i mx23 = sse2_select(_mm_cmpgt_epi32(g2, g3), g2, g3);
+                __m128i mx = sse2_select(_mm_cmpgt_epi32(mx01, mx23), mx01, mx23);
+                __m128i sh = _mm_shuffle_epi32(mx, _MM_SHUFFLE(1, 0, 3, 2));
+                mx = sse2_select(_mm_cmpgt_epi32(sh, mx), sh, mx);
+                sh = _mm_shuffle_epi32(mx, _MM_SHUFFLE(2, 3, 0, 1));
+                mx = sse2_select(_mm_cmpgt_epi32(sh, mx), sh, mx);
+                const int32_t best = _mm_cvtsi128_si32(mx);
+                if (best > cur) {
+                    const __m128i vb = _mm_set1_epi32(best);
+                    const unsigned eq0 = (unsigned)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(g0, vb)));
+                    const unsigned eq1 = (unsigned)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(g1, vb)));
+                    const unsigned eq2 = (unsigned)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(g2, vb)));
+                    const unsigned eq3 = (unsigned)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(g3, vb)));
+                    const uint32_t eq = eq0 | (eq1 << 4) | (eq2 << 8) | (eq3 << 12);
+                    const uint32_t rot = (eq | (eq << 16)) >> start;
+                    idx[v] = (int)((start + napa_ctz64(rot)) & 15);
+                    moved = 1;
+                }
+            }
+        }
+    }
+#else
     for (int moved = 1, sweep = 0; moved && sweep < 4; sweep++) {
         moved = 0;
         for (int v = 0; v < 4; v++) {
@@ -289,6 +396,7 @@ static NAPA_NOINLINE void rough_pick(const component *comp, int undersized_whole
             }
         }
     }
+#endif
     for (int t = 0; t < 4; t++) pick[t][0] = E[idx[t]][0], pick[t][1] = E[idx[t]][1];
     if (undersized_whole) complete_small_outline(pick, comp->minx, comp->maxx, comp->miny, comp->maxy);
 }
