@@ -28,6 +28,7 @@ _TAG_SHAPES = {"tall": 1, "wide": 2}
 _OPTION_SOFT_DECODE = 1
 _OPTION_ALIGN_CORNERS = 2
 _OPTION_RECOVER_SMALL_TAGS = 4
+_OPTION_FIT_TAG_EDGES = 8
 _LENS_MODELS = {"brown_conrady": 1, "fisheye": 2}
 _MIN_WORK_BUDGET = 16
 _MAX_WORK_BUDGET = 65535
@@ -312,6 +313,20 @@ class NapaDetector:
     their own picture after decoding. It mainly helps motion blur, costs time on every blurred tag, and has no check
     on a real camera; see the detection guide.
 
+    ``fit_tag_edges=True`` (experimental, tag36h11 only, off by default) re-fits each decoded tag's corners to all
+    its outer and interior edges at once, with one shift per tag axis of its edges toward the dark side for blur,
+    clipping and gamma. It keeps the ordinary corners whenever that fit would move a corner more than half a pixel,
+    leaves part of a side or an interior line unexplained (bowed sides from an uncalibrated lens, creases, uneven
+    cell sizes), puts a corner where the outer edges alone do not (a warped plate), puts the corners where the
+    interior lines alone do not (clutter in a narrow quiet zone), or has too few edge points left on one side or
+    axis to check it, and for tags it does not model: touching the frame, curved, cells under 3 pixels, even blur
+    over about a tenth of a cell, or most motion streaks over half a cell. With ``camera`` the tag's edges are
+    fitted in the lens' undistorted plane; without it, even mild lens distortion makes the corners slightly worse.
+    It never changes which tags are found or their IDs. On synthetic frames it mostly helps overexposed, small and
+    gamma-encoded blurred tags; on most real footage it moves few tags, and whether it improves them is not
+    established. A fitted tag costs about 0.2 ms on a Raspberry Pi 5; tags a first fit on a few edge points turns
+    away cost about a third of that.
+
     ``camera_gamma`` (experimental, tag36h11 only, unset by default) is the gamma of a camera that outputs
     gamma-encoded video, such as most USB and sRGB cameras. Corners are then refined in linear light, which removes
     most of the error blur causes on those cameras. Leave it unset for a linear machine-vision camera, where a value
@@ -386,6 +401,7 @@ class NapaDetector:
         soft_decode: bool = False,
         align_corners: bool = False,
         recover_small_tags: bool = False,
+        fit_tag_edges: bool = False,
         camera_gamma: float | None = None,
         tag_shape: str | None = None,
         fast_lens_guide: bool = False,
@@ -446,6 +462,10 @@ class NapaDetector:
             raise ValueError("fine_search does not combine with tag_shape")
         if align_corners and family != "tag36h11":
             raise ValueError("align_corners is calibrated for tag36h11 only")
+        if not isinstance(fit_tag_edges, bool):
+            raise ValueError("fit_tag_edges must be True or False")
+        if fit_tag_edges and family != "tag36h11":
+            raise ValueError("fit_tag_edges is calibrated for tag36h11 only")
         if camera_gamma is not None:
             if (
                 isinstance(camera_gamma, bool)
@@ -489,13 +509,14 @@ class NapaDetector:
                 raise NativeLibraryError("shadow_min_tag_px requires an updated native library; rebuild napa-vision")
             self._detect = library.napa_detect_shadows_configured
             self._extra_args = (shadow_min_tag_px,)
-        if soft_decode or align_corners or recover_small_tags:
+        if soft_decode or align_corners or recover_small_tags or fit_tag_edges:
             if not hasattr(library, "napa_detect_options"):
                 raise NativeLibraryError("detector options require an updated native library; rebuild napa-vision")
             options = (
                 (_OPTION_SOFT_DECODE if soft_decode else 0)
                 | (_OPTION_ALIGN_CORNERS if align_corners else 0)
                 | (_OPTION_RECOVER_SMALL_TAGS if recover_small_tags else 0)
+                | (_OPTION_FIT_TAG_EDGES if fit_tag_edges else 0)
             )
             self._extra_args = (int(recover_shadows), shadow_min_tag_px or 0, options)
             self._detect = library.napa_detect_options
@@ -518,18 +539,19 @@ class NapaDetector:
         self._library = library
         self._handle = ctypes.c_void_p(handle)
         try:
-            if recover_small_tags:
-                # Older cores may export napa_detect_options without recognising the recovery flag.
-                # Probe only the recovery flag with known-good parameters and no shadow threshold.
+            for wanted, name, flag in (
+                (recover_small_tags, "recover_small_tags", _OPTION_RECOVER_SMALL_TAGS),
+                (fit_tag_edges, "fit_tag_edges", _OPTION_FIT_TAG_EDGES),
+            ):
+                if not wanted:
+                    continue
+                # Older cores may export napa_detect_options without a newer flag, which they refuse. Probe each flag
+                # alone, with known-good parameters and no shadow threshold.
                 pixel = ctypes.c_uint8()
                 probe_params = _Params(22, 0, 20, 22, 25, 2)
-                status = self._detect(
-                    self._handle, ctypes.byref(pixel), 1, 1, 1, probe_params, None, 0, 0, 0, _OPTION_RECOVER_SMALL_TAGS
-                )
+                status = self._detect(self._handle, ctypes.byref(pixel), 1, 1, 1, probe_params, None, 0, 0, 0, flag)
                 if status != 0:
-                    raise NativeLibraryError(
-                        "recover_small_tags requires an updated native library; rebuild napa-vision"
-                    )
+                    raise NativeLibraryError(f"{name} requires an updated native library; rebuild napa-vision")
             if camera_gamma is not None:
                 if not hasattr(library, "napa_set_camera_gamma"):
                     raise NativeLibraryError("camera_gamma requires an updated native library; rebuild napa-vision")
@@ -588,6 +610,7 @@ class NapaDetector:
         self.soft_decode = soft_decode
         self.align_corners = align_corners
         self.recover_small_tags = recover_small_tags
+        self.fit_tag_edges = fit_tag_edges
         self.camera_gamma = camera_gamma
         self.tag_shape = tag_shape
         self.fast_lens_guide = fast_lens_guide

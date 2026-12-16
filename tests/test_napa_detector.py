@@ -755,7 +755,7 @@ def test_a_cut_border_is_not_confused_with_a_dark_row_inside_it() -> None:
             assert all(o.tag_id == 12 for o in detector.detect(frame)), cut
 
 
-# Runs on every platform the wheels are built for; test_camera_gamma.py has the rest.
+# The next two run on every platform the wheels are built for; test_camera_gamma.py and test_tag_edges.py have the rest.
 
 
 @pytest.mark.parametrize(
@@ -770,3 +770,14 @@ def test_streaked_tags_are_refitted_by_default(
     [tag] = NapaDetector().detect(image)
     assert tag.tag_id == 42
     assert worst_corner_error(tag.corners, corners) < 0.3  # the ordinary fit is 1.0 to 1.1 px off
+
+
+def test_fit_tag_edges_places_an_overexposed_tag_better() -> None:
+    image, corners = _scene(42, 120, angle_deg=12)
+    image = np.clip(1.4 * cv2.GaussianBlur(image, (0, 0), 1.0) + 20, 0, 255).astype(np.uint8)
+    [ordinary] = NapaDetector().detect(image)
+    detector = NapaDetector(fit_tag_edges=True)
+    [fitted], [again] = detector.detect(image), detector.detect(image)
+    assert (fitted.tag_id, fitted.hamming) == (ordinary.tag_id, ordinary.hamming) == (42, 0)
+    assert worst_corner_error(fitted.corners, corners) < 0.5 * worst_corner_error(ordinary.corners, corners)
+    np.testing.assert_array_equal(fitted.corners, again.corners)  # measured 0.047 -> 0.004 px

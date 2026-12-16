@@ -111,7 +111,8 @@ static int detect(napa_detector *det, const uint8_t *img, int w, int h, int stri
     case 2: return napa_detect_shadows_configured(det, img, w, h, stride, p, out, max_out,
                                                 data[19] % 2 ? 0 : p->min_tag_px + data[19] % 64);
     case 3: return napa_detect_soft(det, img, w, h, stride, p, out, max_out, data[19] & 1, 0);
-    case 4: return napa_detect_options(det, img, w, h, stride, p, out, max_out, data[19] & 1, 0, data[20] % 8);
+    case 4: return napa_detect_options(det, img, w, h, stride, p, out, max_out, data[19] & 1, 0,
+                                       data[20] % 8 | (data[19] & 2 ? NAPA_OPTION_FIT_TAG_EDGES : 0));
     default: {
         double corners[8], bias = 0, edge = 0;
         for (int k = 0; k < 8; k++) corners[k] = (double)byte_at(data, size, 21 + k) * (k & 1 ? h : w) / 255.0;
@@ -318,6 +319,32 @@ static void check_deterministic_cases(void) {
         int nr = napa_detect(ref, img, w, h, w, &p, exp, 4);
         check(n == 0, "narrow empty");
         compare(n, out, nr, exp, 4);
+        napa_destroy(det);
+        napa_destroy(ref);
+        free(img);
+    }
+    /* A tag whose edge fit is kept: random inputs almost never draw one, and the hash compares builds. */
+    {
+        const int w = 240, h = 240;
+        napa_family_layout L;
+        uint64_t code = 0;
+        check(napa_family_info("tag36h11", &L) == 0 && napa_family_code("tag36h11", 5, &code) == 0, "fit family");
+        uint8_t *img = (uint8_t *)malloc((size_t)w * h);
+        check(img != NULL, "fit alloc");
+        memset(img, 240, (size_t)w * h);
+        draw_tag(img, w, h, w, &L, code, 40, 40, 8, 5, 15, 240);
+        napa_detector *det = napa_create(), *ref = napa_create();
+        check(det != NULL && ref != NULL, "fit create");
+        check(napa_set_threads(det, 4) == 0 && napa_set_threads(ref, 1) == 0, "fit threads");
+        napa_params p = {22, 3, 20, 22, 25, 2};
+        napa_detection out[4], exp[4], off[4];
+        int n = napa_detect_options(det, img, w, h, w, &p, out, 4, 0, 0, NAPA_OPTION_FIT_TAG_EDGES);
+        int nr = napa_detect_options(ref, img, w, h, w, &p, exp, 4, 0, 0, NAPA_OPTION_FIT_TAG_EDGES);
+        int no = napa_detect(ref, img, w, h, w, &p, off, 4);
+        compare(n, out, nr, exp, 4);
+        hash_detections(n, out);
+        check(n == 1 && no == 1 && out[0].id == off[0].id && out[0].hamming == off[0].hamming, "fit keeps the read");
+        check(memcmp(out[0].corners, off[0].corners, sizeof off[0].corners) != 0, "fit kept");
         napa_destroy(det);
         napa_destroy(ref);
         free(img);

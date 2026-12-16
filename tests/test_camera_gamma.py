@@ -505,13 +505,14 @@ def test_worker_threads_correct_blurred_tags_like_one_thread() -> None:
         np.testing.assert_array_equal(a.corners, b.corners)
 
 
-@pytest.mark.parametrize("options", ["", "align_corners=True"])
+@pytest.mark.parametrize("options", ["", "align_corners=True", "fit_tag_edges=True"])
 def test_blurred_tags_fit_a_small_thread_stack(tmp_path: Path, options: str) -> None:
     # musl gives a thread 128 KB. In its own process, as running out would crash. A core built
     # with AddressSanitizer (preloaded in CI) needs far more. Boards refine predicted tags deeper in the stack than
-    # separate ones are.
+    # separate ones are. The last board is sharp, so that tag edge fits run in full.
     stack_kb = 1024 if "libasan" in os.environ.get("LD_PRELOAD", "") else 128
-    np.savez(tmp_path / "frames.npz", _twelve_streaked_tags()[0], _streaked_board()[0])
+    sharp, _ = _aprilgrid(list(range(100, 116)), columns=4, tag_px=64, angle_deg=8)
+    np.savez(tmp_path / "frames.npz", _twelve_streaked_tags()[0], _streaked_board()[0], sharp)
     script = f"""
 import sys, threading
 import numpy as np
@@ -527,7 +528,7 @@ thread.join()
     done = subprocess.run(
         command, env=os.environ | {"PYTHONPATH": os.pathsep.join(sys.path)}, capture_output=True, text=True
     )
-    assert (done.returncode, done.stdout.split()) == (0, ["12", "16"]), done.stderr
+    assert (done.returncode, done.stdout.split()) == (0, ["12", "16", "16"]), done.stderr
 
 
 def test_gamma_fallback_leaves_short_codes_out() -> None:

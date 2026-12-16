@@ -69,8 +69,8 @@ the camera. [Uncertainty](#uncertainty) explains how the numbers are computed.
 NapaDetector(*, family="tag36h11", min_tag_px=22, max_hamming=None, min_contrast=20, min_border_cells=22,
              sharpening=0.25, max_detections=64, split_touching="auto", recover_shadows=False,
              shadow_min_tag_px=None, soft_decode=False, align_corners=False, recover_small_tags=False,
-             camera_gamma=None, tag_shape=None, fast_lens_guide=False, regrow_small_tags=False, fine_search=False,
-             camera=None, threads=1, work_budget=None)
+             fit_tag_edges=False, camera_gamma=None, tag_shape=None, fast_lens_guide=False, regrow_small_tags=False,
+             fine_search=False, camera=None, threads=1, work_budget=None)
 ```
 
 The native detector for one tag family. [Choosing settings](detection.md#choosing-settings) and
@@ -92,6 +92,7 @@ feature the loaded native library does not have raises `NativeLibraryError`.
 | `soft_decode` | `bool` | Experimental, tag36h11 only. Add tiny tags (about 8 to 19 px) read as a whole picture, and tags with a flat patch over part of the payload. They carry `soft_decoded=True` and `hamming=None`. Non-tags can pass. |
 | `align_corners` | `bool` | Experimental, tag36h11 only. Move blurred tags' corners onto their own picture after decoding. Costs time on blurred tags. |
 | `recover_small_tags` | `bool` | Experimental, tag36h11 only. Append guarded reads of undersized candidates from the ordinary scan. Has no effect when the correction budget is below two bits. |
+| `fit_tag_edges` | `bool` | Experimental, tag36h11 only. Re-fit each decoded tag's corners to all its outer and interior edges at once, with one shift per tag axis for blur, clipping and gamma. With `camera`, the edges are fitted in the lens' undistorted plane; without it, even mild lens distortion makes the corners slightly worse. Keeps the ordinary corners when the fit does not explain the tag's edges or too few edges measure, which on most real footage is nearly always. Never changes which tags are found or their IDs. Costs about 0.2 ms per fitted tag on a Raspberry Pi 5. See [Tag edge fit](detection.md#tag-edge-fit). |
 | `camera_gamma` | `None`, 1 to 4 | Experimental, tag36h11 only. The gamma of a camera that stores gamma-encoded video. Corners are then fitted in linear light. Leave unset for a linear camera. `None` and 1.0 are the same: NAPA estimates a curve per blurred tag. A value above 1 replaces that estimate. |
 | `tag_shape` | `None`, `"tall"`, `"wide"` | `"tall"` halves the rows the search samples, for tags turned about the vertical axis. `"wide"` halves the columns, for a camera on its side. Fitting and decoding read the whole frame. Needs `min_tag_px` of 31 or less for tag36h11. The exact limit depends on the family's width and is reported in the `ValueError`. |
 | `fast_lens_guide` | `bool` | Experimental, off by default. Speed up large, sparse lens-calibration frames by searching the rectangle around sampled contrast. It can miss tags between samples or change detections within the cropped search. |
@@ -113,7 +114,7 @@ raises `MemoryError`.
 One instance reuses buffers between calls. Use one instance per camera stream, and do not call it from two threads
 at once. The native call releases the GIL, so separate instances run in parallel. The settings in force are readable
 as attributes (`family`, `min_tag_px`, `max_hamming`, `split_touching`, `recover_shadows`, `shadow_min_tag_px`,
-`soft_decode`, `align_corners`, `recover_small_tags`, `camera_gamma`, `tag_shape`, `fast_lens_guide`,
+`soft_decode`, `align_corners`, `recover_small_tags`, `fit_tag_edges`, `camera_gamma`, `tag_shape`, `fast_lens_guide`,
 `regrow_small_tags`, `fine_search`, `camera`, `threads`, `work_budget`). `work_budget_cut` is the number of candidates the last
 `detect` call left untried because of `work_budget`, 0 when its results are those of an unbounded call.
 

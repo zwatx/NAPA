@@ -298,6 +298,7 @@ struct napa_detector {
     size_t linear_capacity;
     soft_tables *soft;
     int align_corners;
+    int fit_tag_edges;
     int touching_seen;
     int split_from_necks;
     soft_candidate *blocked_candidates, *grid_probe;

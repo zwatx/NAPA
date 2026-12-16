@@ -213,6 +213,10 @@ jobs:
           clang $SAN_FLAGS -fsanitize=fuzzer,address,undefined -DNAPA_LIBFUZZER tests/fuzz/napa_fuzz.c \
             src/napa_vision/_native/napa_core.c -lm -o napa_fuzz
           ./napa_fuzz -max_total_time=120 -max_len=8192 -timeout=20
+      - name: Tag edge kernels (gcc, ASan + UBSan)
+        run: |
+          gcc $SAN_FLAGS -fsanitize=address,undefined -UNDEBUG tests/native_tag_edges.c -lm -o native_tag_edges_san
+          ./native_tag_edges_san
       - name: Detector tests on a sanitized core
         run: |
           python -m pip install -e ".[headless,test]"
@@ -224,7 +228,8 @@ jobs:
             tests/test_napa_detector.py tests/test_tiny_geometry.py tests/test_camera_gamma.py \
             tests/test_fast_lens_guide.py tests/test_lens_model.py tests/test_soft_decode.py \
             tests/test_families.py tests/test_threads.py tests/test_shadow_recovery.py \
-            tests/test_small_tag_regrowth.py tests/test_tag_shape.py tests/test_input_formats.py
+            tests/test_small_tag_regrowth.py tests/test_tag_shape.py tests/test_input_formats.py \
+            tests/test_tag_edges.py
 
   package-smoke:
     runs-on: ubuntu-latest

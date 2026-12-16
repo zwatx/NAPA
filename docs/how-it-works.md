@@ -85,6 +85,40 @@ A few shapes need repairs. Each is kept only if the tag still decodes to the sam
 Duplicates across grids are removed by centre distance, then by outline containment. Two real copies of the same ID
 both survive.
 
+### Tag edge fit
+
+With [`fit_tag_edges=True`](detection.md#tag-edge-fit), each read tag's corners are fitted once more, to every outer and
+interior cell edge.
+
+On sharp edges each point carries an error that repeats with the pixel grid, up to about 0.1 px where the light side
+clips. Points spaced evenly along a side can all err the same way, which shifts the side unnoticed, so the fit averages
+or pairs points half a cycle of that error apart.
+
+It keeps the ordinary corners when any of these holds:
+
+- **Not a clean, flat tag**: cut by or touching the frame, curved, an uncertain read, or cells under 3 px.
+- **Blurred**: edges wide for the cell. On rendered tags the fit stopped acting once the blur's standard deviation
+  passed 0.45 px on a 40 px tag, 0.9 px at 65 px, 1.5 px at 100 px and 2.7 px at 180 px, about a tenth of a cell. A
+  motion streak blurs fewer edges: the fit still took two in five rendered tags under a streak of half a cell.
+- **Large correction**: it would move a corner more than 0.5 px, or needs a shift over half an edge width.
+- **Bent or unevenly clipped**: beyond their noise, the edge points of each quarter of an outer side must sit on the
+  fitted tag to within 0.04 px and those of each interior line to within 0.1 px (stretches with fewer than four points
+  are not judged). This catches bowed sides (an uncalibrated lens), creased paper, uneven cell sizes (tags scaled to a
+  non-integer cell size) and clipping that varies across a tag.
+- **Border and cells disagree**: the points of each outer side must, on their own, put both of its corners where the
+  fit does, to within four of their standard errors. On a warped plate, or where clipping moves the cells' edges
+  differently from the border's, the interior lines would pull the corners off the border.
+- **Too few points**: more than half of those planned on each outer side, and on the interior lines across each axis,
+  must be measured and agree with the fit. With fewer, as beside an occluded or cluttered edge, nothing is left to
+  contradict a wrong one.
+- **Interior lines want other corners**: one more solver step using them alone must move no corner by more than 0.14
+  px. A narrow quiet zone over clutter, or clipping that changes along one side, moves the outer edges but not the
+  interior ones.
+- **Interior lines cannot tell**: they must locate each corner on their own to a standard error of 0.5 px. On a small
+  tag, the few interior edges across one axis can all face the same way.
+
+A first fit on one edge point in eight turns many of these tags away before the rest are measured.
+
 ## 5. Look up the ID
 
 36 payload bits against 587 codes in 4 rotations, allowing 3 errors. Any code within 3 bits shares one of the

@@ -1205,7 +1205,7 @@ static int append_extra(napa_detection **list, size_t *capacity, vec2 **centers,
     return 1;
 }
 
-/* Better corners for an accepted read (the linear-light and wider re-fits) are set aside, so
+/* Better corners for an accepted read (the linear-light and wider re-fits, NAPA_OPTION_FIT_TAG_EDGES) are set aside, so
  * that every later decision (coverage, duplicates, board sites) is made with the ordinary ones and no correction can cost
  * a tag. substitute_placed swaps them in when the call returns. 0 when out of memory. */
 static int note_placed(napa_detector *det, const candidate_outcome *o) {
