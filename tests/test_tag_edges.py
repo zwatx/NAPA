@@ -1,0 +1,554 @@
+"""fit_tag_edges: the joint outer and interior edge fit, on tags rendered with exact corners."""
+
+from __future__ import annotations
+
+import re
+from contextlib import closing
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+from napa_vision import NapaDetector, napa_detector
+from tests._helpers import DICTIONARY, long_streak_tag, streaked_scene, worst_corner_error
+from tests.test_lens_model import K, _lens_render
+from tests.test_napa_detector import _aprilgrid
+
+_SIZE = (480, 360)
+_CAMERA = (np.array([[400.0, 0, 240], [0, 400.0, 180], [0, 0, 1]]), np.array([-0.02, 0, 0, 0]))
+
+
+def _render(
+    tag_id: int,
+    corners: np.ndarray,
+    *,
+    sigma: float = 0.0,
+    gain: float = 1.0,
+    strip: tuple[float, float, float, float] | None = None,
+    k1: float = 0.0,
+    bounds: np.ndarray | None = None,
+    quiet: float | None = None,
+    pattern: np.ndarray | None = None,
+) -> np.ndarray:
+    """Tag `tag_id` with its outer corners at `corners` (cells (0,0), (8,0), (8,8), (0,8)), area-sampled 8x8 per
+    pixel, then a Gaussian blur of sd `sigma` px, a gain and uint8 clipping. `strip` = (u0, v0, u1, v1) in cells paints
+    that segment white, 0.3 cell wide, over the tag before blurring. With `k1`, the picture is seen through _CAMERA's
+    matrix with radial distortion k1: `corners` lie in the undistorted image and every sample is undistorted first.
+    `bounds` (uniform: 0..9) gives where pattern columns and rows 1..9 and the outside start, for an unevenly rasterised
+    tag. With `quiet`, the light quiet zone ends that many cells outside the black square, and past it lies a checker of
+    3 px squares. `pattern` replaces the tag's 10x10 cells, quiet ring included."""
+
+    if pattern is None:
+        pattern = np.full((10, 10), 255, np.uint8)
+        pattern[1:9, 1:9] = cv2.aruco.generateImageMarker(DICTIONARY, tag_id, 8, borderBits=1)
+    square = np.array([[0, 0], [8, 0], [8, 8], [0, 8]], np.float64)
+    to_cells = cv2.getPerspectiveTransform(np.asarray(corners, np.float32), square.astype(np.float32))
+    width, height = _SIZE
+    ss = 8
+    offsets = (np.arange(ss) + 0.5) / ss - 0.5
+    ys, xs = np.mgrid[0:height, 0:width].astype(np.float64)
+    light = np.zeros((height, width))
+    for dy in offsets:
+        for dx in offsets:
+            x, y = _undistort(xs + dx, ys + dy, k1) if k1 else (xs + dx, ys + dy)
+            pts = np.stack([x, y, np.ones_like(xs)], -1) @ to_cells.T
+            u, v = pts[..., 0] / pts[..., 2], pts[..., 1] / pts[..., 2]
+            if bounds is None:
+                col, row = np.floor(u).astype(int) + 1, np.floor(v).astype(int) + 1
+            else:
+                col, row = np.searchsorted(bounds, u, "right"), np.searchsorted(bounds, v, "right")
+            inside = (col >= 0) & (col < 10) & (row >= 0) & (row < 10)
+            value = np.full(u.shape, 255.0)
+            value[inside] = pattern[row[inside], col[inside]]
+            if quiet is not None:
+                clutter = (np.minimum(u, v) < -quiet) | (np.maximum(u, v) > 8 + quiet)
+                value[clutter] = 255.0 * ((np.floor(x[clutter] / 3) + np.floor(y[clutter] / 3)) % 2)
+            if strip is not None:
+                u0, v0, u1, v1 = strip
+                along = np.array([u1 - u0, v1 - v0]) / np.hypot(u1 - u0, v1 - v0)
+                t = (u - u0) * along[0] + (v - v0) * along[1]
+                d = np.abs(-(u - u0) * along[1] + (v - v0) * along[0])
+                value[(d < 0.15) & (t > 0) & (t < np.hypot(u1 - u0, v1 - v0))] = 255
+            light += value
+    light = 30 + light / (ss * ss) * (200 / 255)
+    if sigma > 0:
+        light = cv2.GaussianBlur(light, (0, 0), sigma)
+    return np.clip(np.rint(light * gain), 0, 255).astype(np.uint8)
+
+
+def _undistort(x: np.ndarray, y: np.ndarray, k1: float) -> tuple[np.ndarray, np.ndarray]:
+    matrix = _CAMERA[0]
+    xd, yd = (x - matrix[0, 2]) / matrix[0, 0], (y - matrix[1, 2]) / matrix[1, 1]
+    xu, yu = xd, yd
+    for _ in range(20):
+        scale = 1 + k1 * (xu * xu + yu * yu)
+        xu, yu = xd / scale, yd / scale
+    return xu * matrix[0, 0] + matrix[0, 2], yu * matrix[1, 1] + matrix[1, 2]
+
+
+def _distort(points: np.ndarray, k1: float) -> np.ndarray:
+    matrix = _CAMERA[0]
+    xu, yu = (points[:, 0] - matrix[0, 2]) / matrix[0, 0], (points[:, 1] - matrix[1, 2]) / matrix[1, 1]
+    scale = 1 + k1 * (xu * xu + yu * yu)
+    return np.stack([xu * scale * matrix[0, 0] + matrix[0, 2], yu * scale * matrix[1, 1] + matrix[1, 2]], -1)
+
+
+def _tag_corners(side: float, angle: float, tilt: float = 0.1) -> np.ndarray:
+    turn = np.deg2rad(angle)
+    rotation = np.array([[np.cos(turn), -np.sin(turn)], [np.sin(turn), np.cos(turn)]])
+    unit = np.array([[-0.5, -0.5], [0.5 + tilt, -0.5 - tilt / 2], [0.5 + tilt, 0.5 + tilt / 2], [-0.5, 0.5]])
+    return unit @ rotation.T * side + np.array(_SIZE) / 2 + 0.37
+
+
+def _pair(image: np.ndarray, min_tag_px: int = 16, **options: object):
+    with (
+        closing(NapaDetector(min_tag_px=min_tag_px, **options)) as off,
+        closing(NapaDetector(min_tag_px=min_tag_px, fit_tag_edges=True, **options)) as on,
+    ):
+        return off.detect(image), on.detect(image)
+
+
+def _errors(detection, truth: np.ndarray) -> np.ndarray:
+    return np.linalg.norm(np.asarray(detection.corners) - truth, axis=1)
+
+
+def test_overexposed_tag_corners_move_onto_the_edges() -> None:
+    # Clipping blurred white into the black border reads every edge too far into the dark: the per-axis shifts absorb
+    # it.
+    truth = _tag_corners(150, 17)
+    off, on = _pair(_render(7, truth, sigma=0.8, gain=2.2))
+    assert [d.tag_id for d in off] == [d.tag_id for d in on] == [7]
+    assert on[0].hamming <= off[0].hamming
+    before, after = _errors(off[0], truth).max(), _errors(on[0], truth).max()
+    assert after < 0.02  # measured 0.011 px
+    assert after < 0.25 * before  # measured 0.069 px
+
+
+@pytest.mark.parametrize(
+    ("strip", "fitted"), [((1.2, 2.1, 6.8, 5.4), True), ((1.0, 4.06, 7.0, 4.06), False)], ids=["across", "along"]
+)
+def test_white_strip_over_interior_edges_keeps_corners_accurate(
+    strip: tuple[float, float, float, float], fitted: bool
+) -> None:
+    # A glare strip across the payload moves a few stations, which the robust loss drops. One along an interior
+    # boundary moves a whole line, and the fit is refused.
+    truth = _tag_corners(150, -23)
+    off, on = _pair(_render(311, truth, sigma=0.8, strip=strip))
+    assert [d.tag_id for d in off] == [d.tag_id for d in on] == [311]
+    assert on[0].hamming <= off[0].hamming
+    assert np.array_equal(on[0].corners, off[0].corners) is not fitted
+    # Measured 0.0021 px across; along keeps the ordinary 0.0121 px; unstriped 0.0013 px.
+    assert _errors(on[0], truth).max() < 0.02
+
+
+@pytest.mark.parametrize(("direction", "streak"), [(60, 0.4), (100, 0.4), (135, 0.3), (135, 0.4)])
+def test_directional_blur_under_gamma_is_not_misread(direction: float, streak: float) -> None:
+    # A motion streak blurs one tag axis's edges more than the other's, and gamma encoding shifts each blurred edge by a
+    # share of its blur: one shift per axis follows that (a single shared shift moved these corners up to 0.7 px).
+    image, truth = streaked_scene(184, direction, streak, 17, gamma=2.2)
+    off, on = _pair(image)
+    assert [d.tag_id for d in off] == [d.tag_id for d in on] == [42]
+    before, after = worst_corner_error(off[0].corners, truth), worst_corner_error(on[0].corners, truth)
+    assert after < 0.8 * before  # measured 0.030 -> 0.018, 0.051 -> 0.036, 0.174 -> 0.025 and 0.422 -> 0.013 px
+
+
+def _barrel(image: np.ndarray, k: float) -> np.ndarray:
+    """Radial distortion about a point off the image centre, as an uncalibrated lens bends a tag's sides."""
+    height, width = image.shape
+    y, x = np.indices(image.shape, np.float32)
+    cx, cy = width / 2 + 40, height / 2 - 30
+    f = 1 + k * ((x - cx) ** 2 + (y - cy) ** 2) / (width * width / 4)
+    return cv2.remap(image, cx + (x - cx) * f, cy + (y - cy) * f, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
+def _corner_outside_frame() -> np.ndarray:
+    truth = _tag_corners(130, 30)
+    return _render(17, truth - np.array([truth[:, 0].min() + 1, 0]), sigma=0.8)
+
+
+_UNEVEN = np.array([0, 0.96, 2.08, 3.04, 4, 4.96, 5.92, 7.04, 8, 9])  # border 0.96 cell, cells 2 and 7 1.12 cells
+
+
+def _one_axis_unmeasured() -> np.ndarray:
+    """A sharp 128 px tag on the pixel grid whose two pixel rows about every interior row boundary are swapped, so each
+    profile across one crosses twice, with a grey row 1 px outside the top side and one 1 px inside the bottom side."""
+
+    marker = cv2.aruco.generateImageMarker(DICTIONARY, 5, 128)
+    image = np.full((208, 208), 230, np.uint8)
+    image[40:168, 40:168] = np.where(marker, 230, 30)
+    for y in range(56, 153, 16):
+        image[[y - 1, y]] = image[[y, y - 1]]
+    image[[38, 166], 40:168] = 130
+    return image
+
+
+def _side_unmeasured() -> np.ndarray:
+    corners, grid = _tag_corners(134, 37, 0.06), np.arange(9.0)
+    image = _render(104, corners, bounds=grid + 0.23 / (134 / 8) * np.sin(np.pi * grid / 8))
+    square = np.array([[0, 0], [8, 0], [8, 8], [0, 8]], np.float32)
+    to_pixels = cv2.getPerspectiveTransform(square, corners.astype(np.float32))
+    edge = np.array([[[-1.2, -1.2], [-0.21, -1.2], [-0.21, 9.2], [-1.2, 9.2]]])
+    mask = np.zeros_like(image)
+    outline = np.rint(cv2.perspectiveTransform(edge, to_pixels)[0] * 16).astype(np.int32)
+    cv2.fillConvexPoly(mask, outline, 255, cv2.LINE_AA, 4)
+    mounted = np.rint(image + (40.0 - image) * (mask / 255)).astype(np.uint8)
+    return cv2.GaussianBlur(mounted, (0, 0), 0.7)
+
+
+def _interior_underdetermined() -> np.ndarray:
+    """Tag 0 from a 104x103 raster (one row of cells a pixel short), area-sampled onto 28x40 px."""
+
+    raster = cv2.resize(cv2.aruco.generateImageMarker(DICTIONARY, 0, 8), (104, 103), interpolation=cv2.INTER_NEAREST)
+
+    def covered(cells: int, extent: float) -> np.ndarray:
+        edges, pixel = 32.2 + np.arange(cells + 1) * extent / cells, np.arange(96)[:, None]
+        return np.clip(np.minimum(pixel + 0.5, edges[1:]) - np.maximum(pixel - 0.5, edges[:-1]), 0, None)
+
+    dark = covered(103, 40) @ (raster == 0).astype(float) @ covered(104, 28).T
+    return np.rint(230 - 200 * dark).astype(np.uint8)
+
+
+def _over_shifted(across: int, along_sd: float = 0.7, gain: float = 3) -> np.ndarray:
+    """A tag clipped by `gain` and blurred by `along_sd` px along one of its axes (turned `across` degrees from its top
+    side) and 0.5 px along the other."""
+
+    y, x = np.mgrid[-8:9, -8:9].astype(np.float64)
+    turn = np.deg2rad(17 + across)
+    along, aside = x * np.cos(turn) + y * np.sin(turn), y * np.cos(turn) - x * np.sin(turn)
+    kernel = np.exp(-0.5 * ((along / along_sd) ** 2 + (aside / 0.5) ** 2))
+    sharp = _render(7, _tag_corners(150, 17)).astype(np.float64)
+    blurred = cv2.filter2D(sharp, -1, kernel / kernel.sum(), borderType=cv2.BORDER_REPLICATE)
+    return np.clip(np.rint(gain * blurred), 0, 255).astype(np.uint8)
+
+
+@pytest.mark.parametrize(
+    ("make", "options"),
+    [
+        # NAPA's own lobe width says the edges overlap their neighbours (over 0.6 cell).
+        (lambda: _render(44, _tag_corners(100, 14), sigma=2.5), {}),
+        # A corner tip outside the frame (near_frame, which every cut tag also sets).
+        (_corner_outside_frame, {}),
+        # Uncalibrated lens distortion bends the outer sides off the fitted lines by more than their station noise.
+        (lambda: _barrel(_render(23, _tag_corners(170, 13), sigma=0.7), 0.02), {}),
+        # The same bend, milder: the few stations the screening fit measures still fit, every station does not.
+        (lambda: _barrel(_render(23, _tag_corners(170, 13), sigma=0.7), 0.010), {}),
+        # Clipping so strong the shift passes half the edge width: the edge is no longer a blurred step.
+        (lambda: _render(7, _tag_corners(150, 17), sigma=0.7, gain=4), {}),
+        # The shift of one axis alone passes half that axis' edge width: the limit holds for each.
+        (lambda: _over_shifted(0), {}),
+        (lambda: _over_shifted(90), {}),
+        # A long gamma-encoded streak: interior edges across it are too wide to measure, which leaves that axis none.
+        (lambda: streaked_scene(200, 0, 0.8, 0, 2.2)[0], {"min_tag_px": 22}),
+        # Interior cell boundaries up to 0.08 cell off the grid (as in the ICRA 2020 renders): whole interior lines sit
+        # off the fitted ones, which the shifts would otherwise absorb.
+        (lambda: _render(99, _tag_corners(150, 0, 0), bounds=_UNEVEN), {}),
+        # A quiet zone of 0.2 cell over a 3 px checker: the profiles across the outer sides cross into the clutter, and
+        # too few are left to say how wide the edges are.
+        (lambda: _render(262, _tag_corners(110, 7), sigma=0.7, quiet=0.2), {}),
+        # With 0.27 cell of it the outer edges measure, but sit off; the shifts and the tag's scale absorb that, and
+        # only the corners that the interior lines imply contradict the fit, which put these 0.40 px off (ordinary
+        # 0.32 px).
+        (lambda: _render(202, _tag_corners(73.7, 32.9, 0.0214), sigma=0.9, quiet=0.27), {}),
+        # Lightly bowed sides that pass every other check, with corners 0.5 px off either way: only the misfit of all
+        # stations to the fitted lines shows that they do not describe this tag.
+        (lambda: _barrel(_render(33, _tag_corners(178, 4), sigma=0.6), 0.0074), {}),
+        # Cells of 2.75 px: too little for the fit to fit (cells under 3 px are skipped before any measurement; the
+        # native check_eligibility test pins that guard).
+        (lambda: _render(99, _tag_corners(22, 8), sigma=0.5), {"min_tag_px": 8}),
+        # No interior edge across one axis measures, and a grey line beside two sides moves them: nothing contradicts
+        # the fit, which put these corners 0.24 px off (ordinary 0.05 px).
+        (_one_axis_unmeasured, {}),
+        # A dark mount edge 0.21 cell from one side leaves that side no stations, and the interior lines bow up to
+        # 0.23 px: the fit put the corners 0.50 px off (ordinary 0.19 px).
+        (_side_unmeasured, {}),
+        # The interior edges measured across one axis all have one polarity, so they cannot tell the shift from a
+        # translation and contradict no fit: it put these corners 0.17 px off (ordinary 0.01 px).
+        (_interior_underdetermined, {"min_tag_px": 22}),
+    ],
+    ids=[
+        "wide-edges",
+        "corner-outside-frame",
+        "bowed-sides",
+        "mildly-bowed-sides",
+        "over-clipped",
+        "over-shifted-across",
+        "over-shifted-down",
+        "undetermined",
+        "uneven-cells",
+        "cluttered-quiet-zone",
+        "slightly-cluttered-quiet-zone",
+        "lightly-bowed-sides",
+        "small",
+        "one-axis-unmeasured",
+        "side-unmeasured",
+        "interior-underdetermined",
+    ],
+)
+def test_untrusted_fits_keep_the_ordinary_corners(make, options: dict) -> None:
+    image = make()
+    options = {"min_tag_px": 16, **options}
+    with (
+        closing(NapaDetector(**options)) as off_detector,
+        closing(NapaDetector(fit_tag_edges=True, **options)) as on_detector,
+    ):
+        off, on = off_detector.detect(image), on_detector.detect(image)
+    assert len(off) == 1 and [d.tag_id for d in on] == [off[0].tag_id]
+    assert on[0].hamming == off[0].hamming
+    np.testing.assert_array_equal(on[0].corners, off[0].corners)
+
+
+def test_each_shift_is_limited_by_its_own_axis_width() -> None:
+    # The shift across the wider edges passes half the width of the narrower ones, which is not its limit.
+    truth = _tag_corners(150, 17)
+    off, on = _pair(_over_shifted(0, 1.0, 2.2))
+    assert _errors(on[0], truth).max() < 0.02 < _errors(off[0], truth).max()  # measured 0.009 and 0.334 px
+
+
+@pytest.mark.parametrize(
+    ("k1", "shift"),
+    [(-0.008, (0, 0)), (-0.008, (-80, 50)), (-0.15, (0, 0)), (0.08, (0, 0))],
+    ids=["mild-centre", "mild-off-centre", "barrel", "pincushion"],
+)
+def test_camera_lens_is_fitted_in_its_undistorted_plane(k1: float, shift: tuple[int, int]) -> None:
+    # With camera= the edges are straight only in the lens' undistorted plane. A pixel homography through a mildly bent
+    # tag (sides off straight by under 0.05 px) moved these corners 0.03-0.04 px off; bent more, it never ran.
+    corners = _tag_corners(130, 17) + np.array(shift)
+    truth = _distort(corners, k1)
+    off, on = _pair(_render(311, corners, sigma=0.7, k1=k1), camera=(_CAMERA[0], np.array([k1, 0, 0, 0])))
+    assert [d.tag_id for d in off] == [d.tag_id for d in on] == [311]
+    assert not np.array_equal(on[0].corners, off[0].corners)
+    assert _errors(on[0], truth).max() < 0.008  # measured 0.0016, 0.0016, 0.0032, 0.0055 px; off up to 0.0128
+
+
+def test_fisheye_lens_is_fitted_in_its_undistorted_plane() -> None:
+    distortion = np.array([-0.1, 0.02, 0, 0])
+    image, truth = _lens_render(distortion, True, (0, 0), 0.2)
+    off, on = _pair(image, camera=(K, distortion, "fisheye"))
+    assert [d.tag_id for d in off] == [d.tag_id for d in on] == [7]
+    assert _errors(on[0], truth).max() < 0.004 < _errors(off[0], truth).max()  # measured 0.0012 and 0.0082 px
+
+
+@pytest.mark.parametrize(
+    ("side", "direction", "streak", "angle"), [(168, 15, 0.55, 3), (200, 105, 0.55, 3), (232, 15, 0.6, 25)]
+)
+def test_tags_read_through_the_wider_window_are_fitted(side: int, direction: int, streak: float, angle: int) -> None:
+    image, truth = streaked_scene(side, direction, streak, angle)
+    off, on = _pair(image, min_tag_px=22)
+    assert [d.tag_id for d in off] == [d.tag_id for d in on] == [42]
+    # measured 0.35, 0.32 and 0.20 px without the fit, 0.011, 0.018 and 0.014 px with it
+    assert worst_corner_error(on[0].corners, truth) < 0.05 < worst_corner_error(off[0].corners, truth)
+
+
+def test_gamma_fallback_reads_are_left_unfitted() -> None:
+    image, _ = long_streak_tag("tag36h11", 0, 110, 55, 162, 1.7)
+    off, on = _pair(image)
+    assert [d.tag_id for d in off] == [d.tag_id for d in on] == [0]
+    np.testing.assert_array_equal(on[0].corners, off[0].corners)
+
+
+def _board(seed: int) -> np.ndarray:
+    """A crowded board of 24 tags 40-110 px wide, close enough that their quiet zones touch, blurred 0.8 px."""
+
+    rng = np.random.default_rng(seed)
+    canvas = np.full((720, 960), 255, np.uint8)
+    for k in range(24):
+        side = rng.uniform(40, 110)
+        centre = np.array([80 + 160 * (k % 6), 90 + 180 * (k // 6)]) + rng.uniform(-20, 20, 2)
+        corners = _tag_corners(side, rng.uniform(0, 90), rng.uniform(0, 0.2)) - np.array(_SIZE) / 2 - 0.37 + centre
+        marker = cv2.aruco.generateImageMarker(DICTIONARY, int(rng.integers(587)), 80, borderBits=1)
+        source = np.array([[0, 0], [80, 0], [80, 80], [0, 80]], np.float32) - 0.5
+        warp = cv2.getPerspectiveTransform(source, corners.astype(np.float32))
+        mask = cv2.warpPerspective(np.ones_like(marker), warp, canvas.shape[::-1], flags=cv2.INTER_NEAREST)
+        tag = cv2.warpPerspective(marker, warp, canvas.shape[::-1], flags=cv2.INTER_AREA, borderValue=255)
+        canvas = np.where(mask > 0, tag, canvas)
+    return cv2.GaussianBlur(canvas, (0, 0), 0.8)
+
+
+@pytest.mark.parametrize("min_tag_px", [8, 16, 22])
+def test_option_never_changes_which_tags_are_read(min_tag_px: int) -> None:
+    # Every pass decides what to read on the corners the option-off run has (coverage of later candidates, duplicates,
+    # lattice support); the fitted corners replace them only at the end, so the reads are the same tags. Each fitted
+    # tag is read again at its fitted corners, which moves one tag's decision margin on these boards.
+    # No corner, in the returned order, moves past the fit's 0.5 px limit (measured 0.10 px).
+    margins = 0
+    for seed in range(4):
+        image = _board(seed)
+        with (
+            closing(NapaDetector(min_tag_px=min_tag_px)) as off_detector,
+            closing(NapaDetector(min_tag_px=min_tag_px, fit_tag_edges=True)) as on_detector,
+        ):
+            off, on = off_detector.detect(image), on_detector.detect(image)
+        assert [(d.tag_id, d.hamming) for d in off] == [(d.tag_id, d.hamming) for d in on]
+        assert 0 < max(np.linalg.norm(a.corners - b.corners, axis=1).max() for a, b in zip(off, on, strict=True)) <= 0.5
+        margins += sum(a.decision_margin != b.decision_margin for a, b in zip(off, on, strict=True))
+    assert margins > 0
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"fine_search": True},
+        {"recover_shadows": True},
+        {"align_corners": True},
+        {"recover_small_tags": True, "soft_decode": True, "fine_search": True, "recover_shadows": True},
+    ],
+    ids=["fine-search", "shadows", "align-corners", "all-passes"],
+)
+def test_option_combines_with_the_other_passes(options: dict) -> None:
+    # The same boards with the options that add passes or move corners: the same reads, some of them fitted.
+    fitted = 0
+    for seed in range(4):
+        off, on = _pair(_board(seed), min_tag_px=22, **options)
+        assert [(d.tag_id, d.hamming) for d in off] == [(d.tag_id, d.hamming) for d in on]
+        moves = [np.linalg.norm(a.corners - b.corners, axis=1).max() for a, b in zip(off, on, strict=True)]
+        assert max(moves) <= 0.5
+        fitted += np.count_nonzero(moves)
+    assert fitted >= 8
+
+
+@pytest.mark.parametrize("k1", [None, -0.01], ids=["no-camera", "camera"])
+def test_worker_threads_fit_like_one_thread(k1: float | None) -> None:
+    # Worker threads refine candidates too, and fit them: four threads give the one-thread fitted corners, on a board
+    # where some of the tags are fitted (8 of 24; the touching quiet zones refuse the others).
+    image = _board(5)
+    options = {"min_tag_px": 16}
+    if k1 is not None:
+        options["camera"] = (_CAMERA[0], np.array([k1, 0, 0, 0]))
+    with (
+        closing(NapaDetector(**options)) as off_detector,
+        closing(NapaDetector(fit_tag_edges=True, **options)) as one,
+        closing(NapaDetector(fit_tag_edges=True, threads=4, **options)) as four,
+    ):
+        off, single, threaded = off_detector.detect(image), one.detect(image), four.detect(image)
+    assert [d.tag_id for d in threaded] == [d.tag_id for d in single] == [d.tag_id for d in off]
+    for a, b in zip(single, threaded, strict=True):
+        assert (a.hamming, a.decision_margin) == (b.hamming, b.decision_margin)
+        np.testing.assert_array_equal(a.corners, b.corners)
+    assert sum(not np.array_equal(a.corners, b.corners) for a, b in zip(off, single, strict=True)) >= 4
+
+
+def test_lattice_reads_are_fitted() -> None:
+    # On this grid of touching tags the board-lattice pass of split_touching reads 24 of the 36; its reads are fitted
+    # like every other pass's (without its note they kept the option-off corners).
+    image, _ = _aprilgrid(list(range(100, 136)), columns=6, tag_px=90, angle_deg=25.0)
+    options = {"min_tag_px": 32, "max_detections": 128, "split_touching": True, "recover_shadows": False}
+    with (
+        closing(NapaDetector(**options)) as off_detector,
+        closing(NapaDetector(fit_tag_edges=True, **options)) as on_detector,
+    ):
+        off, on = off_detector.detect(image), on_detector.detect(image)
+    assert [d.tag_id for d in off] == [d.tag_id for d in on] and len(on) == 36
+    assert all(not np.array_equal(a.corners, b.corners) for a, b in zip(off, on, strict=True))
+
+
+def test_small_recovery_reads_are_fitted() -> None:
+    # A 30 px tag under min_tag_px with two payload and two border cells inverted: only the recover_small_tags replay
+    # reads it, with both bits corrected, and its read is fitted like every other pass's.
+    pattern = np.full((10, 10), 255, np.uint8)
+    pattern[1:9, 1:9] = cv2.aruco.generateImageMarker(DICTIONARY, 226, 8, borderBits=1)
+    for row, column in [(6, 4), (4, 6), (8, 3), (1, 8)]:
+        pattern[row, column] ^= 255
+    truth = _tag_corners(30, 10, 0.2)
+    image = _render(226, truth, sigma=0.4, gain=0.5, pattern=pattern)
+    options = {"min_tag_px": 64, "max_hamming": 2}
+    with closing(NapaDetector(**options)) as plain:
+        assert plain.detect(image) == []
+    options |= {"recover_small_tags": True}
+    with (
+        closing(NapaDetector(**options)) as off_detector,
+        closing(NapaDetector(fit_tag_edges=True, **options)) as on_detector,
+    ):
+        off, on = off_detector.detect(image), on_detector.detect(image)
+    assert [(d.tag_id, d.hamming) for d in off] == [(d.tag_id, d.hamming) for d in on] == [(226, 2)]
+    assert not np.array_equal(on[0].corners, off[0].corners)
+    assert _errors(on[0], truth).max() < 0.5 * _errors(off[0], truth).max()  # measured 0.034 -> 0.006 px
+
+
+def test_fit_improves_corners_with_camera_gamma() -> None:
+    corners = _tag_corners(140, 21)
+    light = (_render(58, corners, sigma=1.2) / 255.0) ** 2.2
+    encoded = np.rint(255 * cv2.GaussianBlur(light, (0, 0), 1.0) ** (1 / 2.2)).astype(np.uint8)
+    off, on = _pair(encoded, camera_gamma=2.2)
+    assert [d.tag_id for d in on] == [d.tag_id for d in off] == [58]
+    assert not np.array_equal(on[0].corners, off[0].corners)
+    assert _errors(on[0], corners).max() < _errors(off[0], corners).max()
+
+
+@pytest.mark.parametrize(
+    ("macro", "value", "documented"),
+    [
+        ("MOVE_PX", 0.5, "more than 0.5 px"),
+        ("MAX_INSET", 0.5, "half an edge width"),
+        ("OUTER_MISFIT_PX", 0.04, "0.04 px"),
+        ("INNER_MISFIT_PX", 0.10, "0.1 px"),
+        ("SUPPORT_SE", 4, "four of their standard errors"),
+        ("AGREE_PX", 0.14, "0.14 px"),
+        ("LOCATE_PX", 0.5, "standard error of 0.5 px"),
+        ("MIN_CELL_PX", 3, "under 3 px"),
+    ],
+)
+def test_documented_limits_are_the_core_s(macro: str, value: float, documented: str) -> None:
+    root = Path(__file__).resolve().parents[1]
+    source = (root / "src/napa_vision/_native/core/tag_edges.c").read_text(encoding="utf-8")
+    found = re.findall(rf"^#define NAPA_EDGE_{macro} ([\d.]+)", source, re.MULTILINE)
+    assert [float(number) for number in found] == [value]
+    refusals = (
+        (root / "docs/how-it-works.md").read_text(encoding="utf-8").split("It keeps the ordinary corners when")[1]
+    )
+    assert documented in " ".join(refusals.split())
+
+
+def test_option_off_keeps_the_detector_s_corners() -> None:
+    """The corners of the detector before the option existed, on a tag the fit moves."""
+
+    before = [
+        (232.96813790224553, 95.82166247898459),
+        (337.9508292611577, 176.091233282489),
+        (253.09599371608033, 277.2365072934937),
+        (155.83660299542774, 187.75565899551214),
+    ]
+    image = _render(5, _tag_corners(120, 40), sigma=1.0, gain=1.3)
+    with (
+        closing(NapaDetector(min_tag_px=16)) as default,
+        closing(NapaDetector(min_tag_px=16, fit_tag_edges=False)) as off,
+        closing(NapaDetector(min_tag_px=16, fit_tag_edges=True)) as fitted,
+    ):
+        assert default.fit_tag_edges is False
+        found = [detector.detect(image) for detector in (default, off, fitted)]
+    assert [[(d.tag_id, d.hamming, d.decision_margin) for d in reads] for reads in found] == [[(5, 0, 216.0)]] * 3
+    for reads in found[:2]:
+        np.testing.assert_allclose(reads[0].corners, before, rtol=0, atol=1e-6)
+    np.testing.assert_array_equal(found[0][0].corners, found[1][0].corners)
+    assert np.abs(found[2][0].corners - before).max() > 0.01
+
+
+def test_keyword_is_a_tag36h11_bool() -> None:
+    with pytest.raises(ValueError, match="fit_tag_edges must be True or False"):
+        NapaDetector(fit_tag_edges=1)
+    with pytest.raises(ValueError, match="fit_tag_edges is calibrated for tag36h11 only"):
+        NapaDetector(family="tag25h9", fit_tag_edges=True)
+    with closing(NapaDetector(fit_tag_edges=True)) as detector:
+        assert detector.fit_tag_edges is True
+
+
+def test_fit_tag_edges_rejects_a_library_without_the_option(monkeypatch) -> None:
+    library = napa_detector._library()
+    destroyed = []
+
+    class OlderOptions:
+        def __getattr__(self, name):
+            return getattr(library, name)
+
+        def napa_detect_options(self, *args):
+            assert args[-1] == napa_detector._OPTION_FIT_TAG_EDGES
+            return -1
+
+        def napa_destroy(self, handle):
+            destroyed.append(handle)
+            library.napa_destroy(handle)
+
+    monkeypatch.setattr(napa_detector, "_library", lambda: OlderOptions())
+    with pytest.raises(napa_detector.NativeLibraryError, match="fit_tag_edges.*rebuild"):
+        NapaDetector(fit_tag_edges=True)
+    assert len(destroyed) == 1

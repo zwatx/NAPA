@@ -202,6 +202,20 @@ typedef struct {
     lens_frame f;
 } quad_map;
 
+/* How far lens frame f bends a quad, px: at its side midpoints and centre, the distance between the lens image of the
+ * plane quad (homography Hp from the unit square) and the pixel quad (H); HUGE_VAL when the lens cannot map a point. */
+static double lens_departure(const lens_frame *f, const double Hp[9], const double H[9]) {
+    static const double at[5][2] = {{0.5, 0}, {1, 0.5}, {0.5, 1}, {0, 0.5}, {0.5, 0.5}};
+    double departure = 0;
+    for (int k = 0; k < 5; k++) {
+        const vec2 a = project(Hp, at[k][0], at[k][1]), b = project(H, at[k][0], at[k][1]);
+        vec2 c;
+        if (!lens_from_plane(f, a.x, a.y, &c)) return HUGE_VAL;
+        departure = fmax(departure, vec_length(c.x - b.x, c.y - b.y));
+    }
+    return departure;
+}
+
 static void quad_map_init(const image_view *im, const vec2 q[4], quad_map *m) {
     vec2 plane[4];
     square_to_quad(q, m->H);
@@ -213,17 +227,7 @@ static void quad_map_init(const image_view *im, const vec2 q[4], quad_map *m) {
     lens_memo *hit = memo != NULL && memo->valid && same_corners(q, memo->key) ? memo : NULL;
     if (hit != NULL) departure = hit->departure;
     if (departure < 0) {
-        static const double at[5][2] = {{0.5, 0}, {1, 0.5}, {0.5, 1}, {0, 0.5}, {0.5, 0.5}};
-        departure = 0;
-        for (int k = 0; k < 5; k++) {
-            const vec2 a = project(Hp, at[k][0], at[k][1]), b = project(m->H, at[k][0], at[k][1]);
-            vec2 c;
-            if (!lens_from_plane(&m->f, a.x, a.y, &c)) {
-                departure = HUGE_VAL;
-                break;
-            }
-            departure = fmax(departure, vec_length(c.x - b.x, c.y - b.y));
-        }
+        departure = lens_departure(&m->f, Hp, m->H);
         if (hit != NULL) hit->departure = departure;
     }
     if (departure < NAPA_LENS_BIAS_STRAIGHT_PX) return;

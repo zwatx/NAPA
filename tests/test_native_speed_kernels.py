@@ -56,6 +56,12 @@ EXPECTED_OUTPUT: dict[str, tuple[str, ...]] = {
     "native_fine_search.c": (
         "240 fine-search atlases: 185 laid out (1092 windows, 56867 tiles match the whole frame), 50 over budget",
     ),
+    "native_tag_edges.c": (
+        "tag edge fit: 587 templates, 4000 jacobian, 22000 normal, 3200 misfit, 1400 support, 200 agreement, "
+        "200 located, 5626 clearance, 100 axis, 247 screen, 200 lens ray, 240 estimator, 40 second-edge, "
+        "1484 guard, 25 kept, 2000 short, 12182 steep, 989 degenerate, 1 soft, 9 eligibility cases, "
+        "recovery and gates passed",
+    ),
 }
 
 
@@ -113,6 +119,7 @@ KERNEL_SOURCES = (
     "native_thin_border.c",
     "native_portable_math.c",
     "native_fine_search.c",
+    "native_tag_edges.c",
 )
 
 

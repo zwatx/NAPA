@@ -114,6 +114,7 @@ NAPA_API int napa_detect_shadows_configured(napa_detector *det, const uint8_t *i
 #define NAPA_OPTION_SOFT_DECODE 1u
 #define NAPA_OPTION_ALIGN_CORNERS 2u
 #define NAPA_OPTION_RECOVER_SMALL_TAGS 4u
+#define NAPA_OPTION_FIT_TAG_EDGES 8u
 
 /* Experimental, tag36h11 only (-1 otherwise). The ordinary results of napa_detect, or of
  * napa_detect_shadows_configured when recover_shadows is 1, then tiny tags (sides of about 8-19 pixels) recognised
@@ -126,7 +127,10 @@ NAPA_API int napa_detect_soft(napa_detector *det, const uint8_t *img, int width,
                               int shadow_min_tag_px);
 /* As napa_detect_soft with any of the NAPA_OPTION flags. NAPA_OPTION_ALIGN_CORNERS re-aligns blurred tags' corners
  * after decoding. NAPA_OPTION_RECOVER_SMALL_TAGS appends guarded reads from the ordinary scan's undersized fits when
- * max_hamming is at least two. Experimental, tag36h11 only (-1 otherwise); -1 for unknown flags. */
+ * max_hamming is at least two. NAPA_OPTION_FIT_TAG_EDGES re-fits each decoded tag36h11 tag's corners to all its outer
+ * and interior edges at once, with one shift per tag axis for blur, clipping and gamma, in the lens' undistorted plane
+ * when one is set. It keeps the ordinary corners when the fit does not explain the edges or too few of them measure.
+ * Experimental, tag36h11 only (-1 otherwise); -1 for unknown flags. */
 NAPA_API int napa_detect_options(napa_detector *det, const uint8_t *img, int width, int height, int stride,
                                  const napa_params *params, napa_detection *out, int max_out, int recover_shadows,
                                  int shadow_min_tag_px, unsigned options);

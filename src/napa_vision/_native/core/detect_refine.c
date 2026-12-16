@@ -12,7 +12,7 @@ typedef struct {
 } refined_quad;
 
 typedef struct {
-    int corrected_border, accepted_clip, near_frame, corner_out[4];
+    int corrected_border, accepted_clip, accepted_curve, near_frame, corner_out[4];
     double edge_shift, measured_bias, whole_share, bias_estimate, payload_agreement, accepted_border_level, curve_span,
         raw_curve_span;
 } border_correction;
@@ -299,6 +299,7 @@ static void select_curve_geometry(napa_detector *det, const image_view *rview, c
     vec2 ordered[4];
     double span[4], clear_span = 0;
     c->curve_span = 0;
+    c->accepted_curve = 0;
     c->near_frame = 0;
     memcpy(ordered, q->curved, sizeof ordered);
     wind_positive(ordered);
@@ -336,7 +337,7 @@ static void select_curve_geometry(napa_detector *det, const image_view *rview, c
             curve_move += fabs(q->curved[k].x - q->finer[k].x) + fabs(q->curved[k].y - q->finer[k].y);
         if (curve_move > NAPA_MOVED_PX && !c->near_frame) {
             if (c->edge_shift != 0) grow_quad(q->curved, c->edge_shift, q->curved);
-            redecode_no_worse(det, rview, policy, q->curved, 1, &q->d);
+            c->accepted_curve = redecode_no_worse(det, rview, policy, q->curved, 1, &q->d);
         }
     }
 }
@@ -687,6 +688,15 @@ static int polish_decoded_corners(napa_detector *det, const image_view *rview, c
         if (sizable && align_read(det, rview, policy, tone_w, shifted, &tone, &q->d) < 0) return -2;
     }
     return 0;
+}
+
+/* NAPA_OPTION_FIT_TAG_EDGES (tag36h11 only: napa_detect_options) keeps the ordinary corners for tags cut by or touching
+ * the frame (near_frame covers cut and every lens-locked quad), curved tags, uncertain reads, cells under 3 px and
+ * edges wider than NAPA_CROSSING_CELLS (0 width: not measured). */
+static int tag_edges_eligible(const refined_quad *q, const border_correction *c, int provisional) {
+    return !c->near_frame && !c->accepted_curve && c->raw_curve_span < NAPA_CURVED_TAG_MIN &&
+           !q->weighed && !provisional && q->cell >= NAPA_EDGE_MIN_CELL_PX && q->side_widths_seen[1] > 0 &&
+           q->side_widths_seen[1] <= NAPA_CROSSING_CELLS * q->cell;
 }
 
 typedef struct {
@@ -1542,8 +1552,8 @@ static NAPA_NOINLINE refinement_result refine_gamma_fallback(napa_detector *det,
     return REFINE_ACCEPTED;
 }
 
-/* result is the read every later decision uses; placed receives it at better corners, if the linear-light or
- * wider re-fit finds any (left alone otherwise). */
+/* result is the read every later decision uses; placed receives it at better corners, if the linear-light, wider or
+ * NAPA_OPTION_FIT_TAG_EDGES re-fit finds any (left alone otherwise). */
 static refinement_result refine_decoded_candidate(napa_detector *det, const image_view *view, const decode_policy *policy,
                                     candidate_fit *fit, napa_detection *result, image_view *result_view,
                                     int *weighed, napa_detection *placed) {
@@ -1696,6 +1706,19 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
             result->corners[2*k] = p.x;
             result->corners[2*k+1] = p.y;
         }
+    }
+    if (det->fit_tag_edges && tag_edges_eligible(&q, &correction, chosen.provisional)) {
+        vec2 fitted[4];
+        napa_detection e = placed->id >= 0 ? *placed : *result;
+        /* The check returns the fitted corners as they are: only tags with cells under 3 px, not eligible here, can take
+         * a raster's bounds. */
+        trial_scope trial;
+        begin_trial(det, rview, &trial);
+        if (fit_tag_edges(&det->fam, &trial.view, &e, q.final_lv.black, q.final_lv.white, policy->params->min_contrast,
+                          fitted) &&
+            redecode_no_worse(det, &trial.view, policy, fitted, 0, &e))
+            *placed = e;
+        end_trial(det, &trial);
     }
     return REFINE_ACCEPTED;
 }

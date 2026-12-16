@@ -706,7 +706,7 @@ static int can_decode_ahead(napa_detector *det) {
 static void prepare_workers(napa_detector *det) {
     for (int w = 0; w < det->worker_count; w++) {
         napa_detector *wd = &det->workers[w];
-        wd->align_corners = det->align_corners, wd->tone_blur = det->tone_blur;
+        wd->align_corners = det->align_corners, wd->fit_tag_edges = det->fit_tag_edges, wd->tone_blur = det->tone_blur;
     }
 }
 

@@ -655,21 +655,22 @@ static int replay_small_candidates(napa_detector *det, const image_view *view, c
 int napa_detect_options(napa_detector *det, const uint8_t *img, int width, int height, int stride,
                         const napa_params *params, napa_detection *out, int max_out, int recover_shadows,
                         int shadow_min_tag_px, unsigned options) {
-    const unsigned known = NAPA_OPTION_SOFT_DECODE | NAPA_OPTION_ALIGN_CORNERS | NAPA_OPTION_RECOVER_SMALL_TAGS;
+    const unsigned known = NAPA_OPTION_SOFT_DECODE | NAPA_OPTION_ALIGN_CORNERS | NAPA_OPTION_RECOVER_SMALL_TAGS |
+                           NAPA_OPTION_FIT_TAG_EDGES;
     if (det == NULL || (recover_shadows != 0 && recover_shadows != 1) || (options & ~known) != 0 ||
         !det->fam.is_tag36h11) return -1;
     const int soft = (options & NAPA_OPTION_SOFT_DECODE) != 0;
     const int recover_small = (options & NAPA_OPTION_RECOVER_SMALL_TAGS) != 0 &&
         params != NULL && params->max_hamming >= 2 && max_out > 0;
-    const int align = (options & NAPA_OPTION_ALIGN_CORNERS) != 0;
-    det->align_corners = align;
+    const int align = (options & NAPA_OPTION_ALIGN_CORNERS) != 0, edges = (options & NAPA_OPTION_FIT_TAG_EDGES) != 0;
+    det->align_corners = align, det->fit_tag_edges = edges;
     det->soft_count = 0, det->blocked_count = 0, det->soft_failed = 0, det->soft_capturing = soft;
     det->kept_early_count = 0;
     det->recovery_count = 0, det->recovery_failed = 0, det->recovery_capture = recover_small;
     det->fine.defer = 1;
     int n = recover_shadows ? napa_detect_shadows_configured(det, img, width, height, stride, params, out, max_out, shadow_min_tag_px)
                             : napa_detect(det, img, width, height, stride, params, out, max_out);
-    det->soft_capturing = 0, det->recovery_capture = 0, det->align_corners = 0;
+    det->soft_capturing = 0, det->recovery_capture = 0, det->align_corners = 0, det->fit_tag_edges = 0;
     const int centred = n;
     const image_view view = {img, width, height, stride, 0, det->lens.model ? &det->lens : NULL, det->ssse3, det->sse41, det->avx2};
     if (n >= 0 && (det->soft_failed || det->recovery_failed)) n = -2;
@@ -678,15 +679,15 @@ int napa_detect_options(napa_detector *det, const uint8_t *img, int width, int h
         if (n >= 0) n = blocked_pass(det, &view, params, out, n, max_out);
     }
     if (n >= 0 && recover_small) {
-        det->align_corners = align;
+        det->align_corners = align, det->fit_tag_edges = edges;
         n = replay_small_candidates(det, &view, params, out, n, max_out);
-        det->align_corners = 0;
+        det->align_corners = 0, det->fit_tag_edges = 0;
     }
     det->recovery_support_count = 0;
     /* Last, so the fine search only appends to what the other options give. */
-    det->fine.defer = 0, det->align_corners = align;
+    det->fine.defer = 0, det->align_corners = align, det->fit_tag_edges = edges;
     n = fine_search_pass(det, img, width, height, stride, params, out, max_out, n, centred);
-    det->align_corners = 0;
+    det->align_corners = 0, det->fit_tag_edges = 0;
     substitute_placed(det, out, n);
     return n;
 }
