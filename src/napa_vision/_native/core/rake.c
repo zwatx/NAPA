@@ -22,6 +22,13 @@ static NAPA_FORCE_INLINE uint8_t max3_at(const uint8_t *u, const uint8_t *m, con
 #define NAPA_PREFETCH(p) ((void)(p))
 #endif
 
+/* Into L1 and kept, for lines the next stage reads again. */
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(NAPA_NO_SIMD)
+#define NAPA_PREFETCH_KEEP(p) __builtin_prefetch((p), 0, 3)
+#else
+#define NAPA_PREFETCH_KEEP(p) ((void)(p))
+#endif
+
 /* Hinted gathers measured slower on Apple AArch64 (M5 Max), so there they keep the plain gathers. */
 #if defined(__aarch64__) && !defined(NAPA_LINUX_AARCH64)
 enum { GATHER_HINTS = 0 };
@@ -215,21 +222,68 @@ static void block_sums(const uint8_t *row, uint16_t *sum, int count, int kernel)
     }
 }
 
-#if defined(NAPA_LINUX_AARCH64) && defined(NAPA_NEON)
-static void box_rake2_rows(uint8_t *level, int lw, const uint8_t *img, int w, int h, int stride, int begin, int end) {
+#if defined(NAPA_NEON) || defined(NAPA_SSE2)
+#ifdef NAPA_AVX2_DISPATCH
+NAPA_TARGET("avx2") static NAPA_NOINLINE int box_rake2_row_avx2(uint8_t *out, const uint8_t *a, const uint8_t *b, int whole) {
+    const __m256i low = _mm256_set1_epi16(0x00ff), two = _mm256_set1_epi16(2);
+    int x = 0;
+    for (; x + 32 <= whole; x += 32) {
+        const uint8_t *pa = a + x * 2, *pb = b + x * 2;
+        const __m256i a0 = _mm256_loadu_si256((const __m256i *)pa);
+        const __m256i a1 = _mm256_loadu_si256((const __m256i *)(pa + 32));
+        const __m256i b0 = _mm256_loadu_si256((const __m256i *)pb);
+        const __m256i b1 = _mm256_loadu_si256((const __m256i *)(pb + 32));
+        const __m256i s0 = _mm256_add_epi16(_mm256_add_epi16(_mm256_and_si256(a0, low), _mm256_srli_epi16(a0, 8)),
+                                            _mm256_add_epi16(_mm256_and_si256(b0, low), _mm256_srli_epi16(b0, 8)));
+        const __m256i s1 = _mm256_add_epi16(_mm256_add_epi16(_mm256_and_si256(a1, low), _mm256_srli_epi16(a1, 8)),
+                                            _mm256_add_epi16(_mm256_and_si256(b1, low), _mm256_srli_epi16(b1, 8)));
+        const __m256i packed = _mm256_packus_epi16(_mm256_srli_epi16(_mm256_add_epi16(s0, two), 2),
+                                                   _mm256_srli_epi16(_mm256_add_epi16(s1, two), 2));
+        _mm256_storeu_si256((__m256i *)(out + x), _mm256_permute4x64_epi64(packed, 0xd8));
+    }
+    NAPA_AVX2_LEAVE();
+    return x;
+}
+#endif
+
+static void box_rake2_rows(uint8_t *level, int lw, const uint8_t *img, int w, int h, int stride, int begin, int end, int avx2) {
+    (void)avx2;
     const int whole = w / 2;
+#ifdef NAPA_SSE2
+    const __m128i low = _mm_set1_epi16(0x00ff), two = _mm_set1_epi16(2);
+#endif
     for (int y = begin; y < end; y++) {
         const int yy = 2 * y;
         const uint8_t *a = img + (size_t)yy * stride;
         const uint8_t *b = yy + 1 < h ? a + stride : a;
         uint8_t *out = level + (size_t)y * lw;
         int x = 0;
+#ifdef NAPA_AVX2_DISPATCH
+        if (avx2 && whole >= 32) x = box_rake2_row_avx2(out, a, b, whole);
+#endif
+#ifdef NAPA_NEON
         for (; x + 16 <= whole; x += 16) {
             const uint8_t *pa = a + x * 2, *pb = b + x * 2;
             const uint16x8_t lo = vpadalq_u8(vpaddlq_u8(vld1q_u8(pa)), vld1q_u8(pb));
             const uint16x8_t hi = vpadalq_u8(vpaddlq_u8(vld1q_u8(pa + 16)), vld1q_u8(pb + 16));
             vst1q_u8(out + x, vcombine_u8(vrshrn_n_u16(lo, 2), vrshrn_n_u16(hi, 2)));
         }
+#elif defined(NAPA_SSE2)
+        for (; x + 16 <= whole; x += 16) {
+            const uint8_t *pa = a + x * 2, *pb = b + x * 2;
+            const __m128i a0 = _mm_loadu_si128((const __m128i *)pa);
+            const __m128i a1 = _mm_loadu_si128((const __m128i *)(pa + 16));
+            const __m128i b0 = _mm_loadu_si128((const __m128i *)pb);
+            const __m128i b1 = _mm_loadu_si128((const __m128i *)(pb + 16));
+            const __m128i s0 = _mm_add_epi16(_mm_add_epi16(_mm_and_si128(a0, low), _mm_srli_epi16(a0, 8)),
+                                             _mm_add_epi16(_mm_and_si128(b0, low), _mm_srli_epi16(b0, 8)));
+            const __m128i s1 = _mm_add_epi16(_mm_add_epi16(_mm_and_si128(a1, low), _mm_srli_epi16(a1, 8)),
+                                             _mm_add_epi16(_mm_and_si128(b1, low), _mm_srli_epi16(b1, 8)));
+            _mm_storeu_si128((__m128i *)(out + x),
+                             _mm_packus_epi16(_mm_srli_epi16(_mm_add_epi16(s0, two), 2),
+                                              _mm_srli_epi16(_mm_add_epi16(s1, two), 2)));
+        }
+#endif
         for (; x < whole; x++)
             out[x] = (uint8_t)((a[2 * x] + a[2 * x + 1] + b[2 * x] + b[2 * x + 1] + 2) / 4);
         if (x < lw) out[x] = (uint8_t)((a[2 * x] + b[2 * x] + 1) / 2);
@@ -241,7 +295,7 @@ enum { BOX_RAKE_ROWS = 64 };
 typedef struct {
     uint8_t *level;
     const uint8_t *img;
-    int lw, lh, w, h, stride;
+    int lw, lh, w, h, stride, avx2;
 } box_rake2_job;
 
 static void box_rake2_part(void *arg, int k, int worker) {
@@ -250,7 +304,7 @@ static void box_rake2_part(void *arg, int k, int worker) {
     const int begin = k * BOX_RAKE_ROWS;
     int end = begin + BOX_RAKE_ROWS;
     if (end > job->lh) end = job->lh;
-    box_rake2_rows(job->level, job->lw, job->img, job->w, job->h, job->stride, begin, end);
+    box_rake2_rows(job->level, job->lw, job->img, job->w, job->h, job->stride, begin, end, job->avx2);
 }
 #endif
 
@@ -342,6 +396,27 @@ NAPA_TARGET("avx2") static NAPA_NOINLINE void dark_bits_avx2(const uint8_t *row,
     }
     NAPA_AVX2_LEAVE();
 }
+
+NAPA_TARGET("avx2") static NAPA_NOINLINE void dark_bits_pair_avx2(const uint8_t *NAPA_RESTRICT r0,
+                                                                  const uint8_t *NAPA_RESTRICT r1,
+                                                                  const uint8_t *NAPA_RESTRICT thr, int lw,
+                                                                  uint64_t *NAPA_RESTRICT b0,
+                                                                  uint64_t *NAPA_RESTRICT b1) {
+    const int words = (lw + 63) / 64;
+    for (int w = 0; w < words; w++) {
+        const uint8_t *t = thr + 64 * w, *p0 = r0 + 64 * w, *p1 = r1 + 64 * w;
+        const __m256i t0 = _mm256_loadu_si256((const __m256i *)t), t1 = _mm256_loadu_si256((const __m256i *)(t + 32));
+        const __m256i a0 = _mm256_loadu_si256((const __m256i *)p0), a1 = _mm256_loadu_si256((const __m256i *)(p0 + 32));
+        const __m256i c0 = _mm256_loadu_si256((const __m256i *)p1), c1 = _mm256_loadu_si256((const __m256i *)(p1 + 32));
+        const uint32_t g0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(a0, t0), a0));
+        const uint32_t g1 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(a1, t1), a1));
+        const uint32_t g2 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(c0, t0), c0));
+        const uint32_t g3 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(c1, t1), c1));
+        b0[w] = ~((uint64_t)g1 << 32 | g0);
+        b1[w] = ~((uint64_t)g3 << 32 | g2);
+    }
+    NAPA_AVX2_LEAVE();
+}
 #endif
 
 #if defined(NAPA_NEON64_LE)
@@ -429,6 +504,39 @@ static void dark_bits_pair(const uint8_t *r0, const uint8_t *r1, const uint8_t *
         const uint64x2_t w01 = vreinterpretq_u64_u8(vpaddq_u8(q0, q1));
         b0[w] = vgetq_lane_u64(w01, 0);
         b1[w] = vgetq_lane_u64(w01, 1);
+    }
+}
+#elif defined(NAPA_SSE2)
+static void dark_bits_pair_x86(const uint8_t *r0, const uint8_t *r1, const uint8_t *thr, int lw, uint64_t *b0,
+                               uint64_t *b1, int avx2) {
+    (void)avx2;
+#ifdef NAPA_AVX2_DISPATCH
+    if (avx2) {
+        dark_bits_pair_avx2(r0, r1, thr, lw, b0, b1);
+        return;
+    }
+#endif
+    const int words = (lw + 63) / 64;
+    const __m128i zero = _mm_setzero_si128();
+    for (int w = 0; w < words; w++) {
+        const uint8_t *t = thr + 64 * w;
+        const __m128i t0 = _mm_loadu_si128((const __m128i *)t), t1 = _mm_loadu_si128((const __m128i *)(t + 16));
+        const __m128i t2 = _mm_loadu_si128((const __m128i *)(t + 32)), t3 = _mm_loadu_si128((const __m128i *)(t + 48));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(_mm_or_si128(t0, t1), _mm_or_si128(t2, t3)), zero)) == 0xffff) {
+            b0[w] = b1[w] = 0;
+            continue;
+        }
+        const __m128i tv[4] = {t0, t1, t2, t3};
+        const uint8_t *p0 = r0 + 64 * w, *p1 = r1 + 64 * w;
+        uint64_t w0 = 0, w1 = 0;
+        for (int k = 0; k < 4; k++) {
+            const __m128i a0 = _mm_loadu_si128((const __m128i *)(p0 + 16 * k));
+            const __m128i a1 = _mm_loadu_si128((const __m128i *)(p1 + 16 * k));
+            w0 |= (uint64_t)_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_max_epu8(a0, tv[k]), a0)) << (16 * k);
+            w1 |= (uint64_t)_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_max_epu8(a1, tv[k]), a1)) << (16 * k);
+        }
+        b0[w] = ~w0;
+        b1[w] = ~w1;
     }
 }
 #endif

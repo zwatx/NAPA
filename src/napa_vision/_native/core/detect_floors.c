@@ -140,6 +140,18 @@ static void floor_row_regions(void *arg, int ry, int worker) {
             _mm_storeu_si128((__m128i *)(all + k + 8), _mm_add_epi32(_mm_loadu_si128((const __m128i *)(all + k + 8)), v2));
             _mm_storeu_si128((__m128i *)(all + k + 12), _mm_add_epi32(_mm_loadu_si128((const __m128i *)(all + k + 12)), v3));
         }
+#elif defined(NAPA_NEON)
+        for (int k = 0; k < 64; k += 8) {
+            const uint16x8_t ab = vaddl_u8(vld1_u8(h4[0] + k), vld1_u8(h4[1] + k));
+            const uint16x8_t cd = vaddl_u8(vld1_u8(h4[2] + k), vld1_u8(h4[3] + k));
+            const uint16x8_t s = vaddq_u16(ab, cd);
+            const uint32x4_t v0 = vmovl_u16(vget_low_u16(s));
+            const uint32x4_t v1 = vmovl_u16(vget_high_u16(s));
+            vst1q_u32(hist + k, v0);
+            vst1q_u32(hist + k + 4, v1);
+            vst1q_u32(all + k, vaddq_u32(vld1q_u32(all + k), v0));
+            vst1q_u32(all + k + 4, vaddq_u32(vld1q_u32(all + k + 4), v1));
+        }
 #else
         for (int k = 0; k < 64; k++) {
             hist[k] = h4[0][k] + h4[1][k] + h4[2][k] + h4[3][k];

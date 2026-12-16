@@ -484,7 +484,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                         if (has_bottom) filter_boxed_bridges(ctx, lw, lh, y + 1, thresholds, top + stride);
                     }
                 } else {
-#if defined(NAPA_NEON64_LE)
+#if defined(NAPA_NEON64_LE) || defined(NAPA_SSE2)
                     if (has_bottom && level_pair_row_bits(ctx, L, lw, lh, y, trow, top, top + stride)) {
                         top[words] = top[stride + words] = 0;
                     } else
@@ -512,10 +512,17 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                         n = label_row_pair_x86(ctx, lw, lh, factor, y, has_bottom, n, prank, rank,
                                                masks[side], prefixes[side], masks[side ^ 1], prefixes[side ^ 1],
                                                pair_scratch, prefixes[2]);
-                } else
-#endif
+                } else {
+                    n = label_row_pair(ctx, lw, lh, factor, y, has_bottom, n, prank, rank,
+                                       masks[side], prefixes[side], pair_scratch, prefixes[2]);
+                }
+#elif defined(NAPA_NEON64_LE)
+                n = label_row_pair_neon(ctx, lw, lh, factor, y, has_bottom, n, prank, rank, masks, prefixes, side,
+                                        pair_scratch);
+#else
                 n = label_row_pair(ctx, lw, lh, factor, y, has_bottom, n, prank, rank,
                                    masks[side], prefixes[side], pair_scratch, prefixes[2]);
+#endif
                 prev_y = y + has_bottom;
             }
             continue;

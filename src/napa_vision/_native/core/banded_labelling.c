@@ -480,8 +480,10 @@ static NAPA_FORCE_INLINE uint32_t profile_fixed_and_grad_avx2_impl(const uint8_t
         }
         _mm256_storeu_si256((__m256i *)prof, p0);
         _mm256_storeu_si256((__m256i *)(prof + 8), p1);
-        _mm256_storeu_si256((__m256i *)(g + 1), g1_8);
+        /* Write the overlap last with the first vector. Each four-lane
+         * read starting at 1, 5 or 9 then comes from a single store. */
         _mm256_storeu_si256((__m256i *)(g + 6), g6_13);
+        _mm256_storeu_si256((__m256i *)(g + 1), g1_8);
         NAPA_AVX2_LEAVE();
         return best;
     }

@@ -66,6 +66,17 @@ static NAPA_NOINLINE void lens_profiles(const lens_side *ls, vec2 a, vec2 b, dou
     }
 }
 
+static NAPA_FORCE_INLINE double gradient_center(const uint32_t *g, int left, int right, int peak) {
+    int64_t sum = 0, moment = 0;
+    for (int j = left; j <= right; j++) {
+        sum += g[j];
+        moment += (int64_t)g[j] * j;
+    }
+    /* Only a supplied plateau peak can have zero mass. Refinement
+     * lobes always contain a positive gradient, even when peak is -1. */
+    return sum > 0 ? (double)moment / (double)sum : peak;
+}
+
 static double nearest_midpoint_crossing(const uint32_t *prof, int K, int jl, int jr, double mid, double center) {
     double best_c = -1, best_d = 1e9;
     /* prof is 8.24 fixed-point; compare against integer ceil(mid) after guarding int64 range/NaN. */
@@ -79,6 +90,30 @@ static double nearest_midpoint_crossing(const uint32_t *prof, int K, int jl, int
         if (d < best_d) best_d = d, best_c = c;
     }
     return best_c;
+}
+
+/* The lobe satisfies 1 <= jl <= jr <= K-2 and prof[i-1] > prof[i+1]
+ * throughout, so even and odd samples each decrease. Two consecutive
+ * samples on the same side of mid rule out crossings in one direction.
+ * Walk the other way to the first falling edge, or scan if ambiguous. */
+static double lobe_crossing(const uint32_t *prof, int K, int jl, int jr, double mid, double center) {
+    if (!(center >= jl - 1 && center < jr + 1))
+        return nearest_midpoint_crossing(prof, K, jl, jr, mid, center);
+    int j = (int)center;
+    if (prof[j] >= mid && (j < jl || prof[j - 1] >= mid)) {
+        while (prof[j + 1] >= mid) {
+            if (j == jr) return -1;
+            j++;
+        }
+    } else if (prof[j] < mid && prof[j + 1] < mid) {
+        while (prof[j] < mid) {
+            if (j == jl - 1) return -1;
+            j--;
+        }
+    } else {
+        return nearest_midpoint_crossing(prof, K, jl, jr, mid, center);
+    }
+    return j + ((double)prof[j] - mid) / (double)(prof[j] - prof[j + 1]);
 }
 
 static int observed_profile_edge(const image_view *im, const uint32_t *prof, int K, vec2 base, vec2 normal,
@@ -100,18 +135,19 @@ static int observed_profile_edge(const image_view *im, const uint32_t *prof, int
     const int j = lo + (int)crossing;
     const double strength = ((double)prof[j] - prof[j + 1]) / 16777216.0;
     if (!(strength >= 0.25 * min_edge * step)) return 0;
-    crossing = lo + balanced_crossing(prof + lo, hi - lo + 1, step, crossing, mid);
+    crossing = lo + balanced_crossing(prof + lo, hi - lo + 1, 1.0 / step, crossing, mid);
     *position = -r_out + crossing * step;
     *weight = 2 * strength;
     return 1;
 }
 
-static int initial_plateau_peak(const uint32_t *prof, int K, double min_drop) {
+static NAPA_FORCE_INLINE int initial_plateau_peak(const uint32_t *prof, int K, double min_drop) {
     int64_t total = 0, left = 0, right = 0;
     for (int j = 0; j < K; j++) total += prof[j];
     double best_score = 0;
     int split = -1;
-    /* Symmetric splits j and K-j share divisor j*(K-j); maximize (mean_left - mean_right)^2 * j*(K-j). */
+    /* Symmetric splits j and K-j share divisor j*(K-j); maximize (mean_left - mean_right)^2 * j*(K-j). Keep the
+     * division: multiplying by scaled reciprocals rounds near-equal scores differently and can pick another edge. */
     for (int j = 1; j <= K / 2; j++) {
         left += prof[j - 1];
         right += prof[K - j];
@@ -186,31 +222,91 @@ static NAPA_NOINLINE uint32_t profile_grad_sse41(const uint32_t *prof, uint32_t 
 enum { NAPA_LOBE_FLOOR_DIV = 20 };
 #define NAPA_MIN_SIDE_PX 6.0
 
+typedef char napa_gradient_groups_fit[(INITIAL_PROFILE_POINTS - 3) % 4 == 0 &&
+                                      (REFINEMENT_PROFILE_POINTS - 3) % 4 == 0 ? 1 : -1];
+
+/* Bit j selects gradients above the floor. Both windows (11 and 15)
+ * have four-lane groups starting at 1 and one final interior sample. */
+static NAPA_FORCE_INLINE uint64_t gradient_mask(const uint32_t *g, int K, uint32_t floor_weight) {
+    const unsigned tail = (unsigned)(g[K - 2] > floor_weight) << (K - 2);
+#if defined(NAPA_NEON64)
+    static const uint32_t weights[4] = {1, 2, 4, 8};
+    const uint32x4_t floor4 = vdupq_n_u32(floor_weight);
+    uint32x4_t bits = vld1q_u32(weights), mask = vdupq_n_u32(0);
+    for (int j = 1; j < K - 2; j += 4) {
+        const uint32x4_t above = vcgtq_u32(vld1q_u32(g + j), floor4);
+        mask = vorrq_u32(mask, vandq_u32(above, bits));
+        bits = vshlq_n_u32(bits, 4);
+    }
+    return (vaddvq_u32(mask) << 1) | tail;
+#elif defined(NAPA_SSE2)
+    const __m128i sign = _mm_set1_epi32(INT32_MIN);
+    const __m128i floor4 = _mm_set1_epi32((int)(floor_weight ^ UINT32_C(0x80000000)));
+    unsigned mask = tail;
+    for (int j = 1; j < K - 2; j += 4) {
+        const __m128i v = _mm_loadu_si128((const __m128i *)(g + j));
+        const __m128i above = _mm_cmpgt_epi32(_mm_xor_si128(v, sign), floor4);
+        mask |= (unsigned)_mm_movemask_ps(_mm_castsi128_ps(above)) << j;
+    }
+    return mask;
+#else
+    unsigned mask = tail;
+    for (int j = 1; j < K - 2; j++) mask |= (unsigned)(g[j] > floor_weight) << j;
+    return mask;
+#endif
+}
+
+/* Initial fits supply a plateau peak. Refinements pass -1 and a positive
+ * maximum, so at least one bit is set. If there is only one run above
+ * the floor it must contain the maximum. Otherwise use the first maximum. */
+static NAPA_FORCE_INLINE void gradient_lobe(const uint32_t *g, int K, uint32_t best, int peak,
+                                           int *left, int *right) {
+    const uint64_t above = gradient_mask(g, K, best / NAPA_LOBE_FLOOR_DIV);
+    if (peak < 0) {
+        const uint64_t ends = above & ~(above >> 1);
+        if (!(ends & (ends - 1))) {
+            *left = napa_ctz64(above);
+            *right = 63 - napa_clz64(above);
+            return;
+        }
+        peak = napa_ctz64(gradient_mask(g, K, best - 1));
+    }
+    *left = 64 - napa_clz64(~above & ((UINT64_C(1) << peak) - 1));
+    *right = peak + napa_ctz64(~above >> (peak + 1));
+}
+
+/* Ordered samples give a prefix and suffix inside the two margins. Check
+ * the next scheduled position past each retained count. Round to double
+ * just as in the sampling loop, including on extended-precision targets. */
+static NAPA_FORCE_INLINE int missed_end_sample(int np, double margin, double dt, int left_n, int right_n) {
+    const double left = margin + dt * (left_n + 0.5);
+    if (left < NAPA_SIDE_MARGIN) return 1;
+    const double right = margin + dt * (np - right_n - 0.5);
+    return right > 1 - NAPA_SIDE_MARGIN;
+}
+
 static NAPA_FORCE_INLINE int side_ends_broken(const double *px, const double *py, const double *wt,
-                                              const unsigned char *zone, int good, const int tried[3],
-                                              const int got[3], vec2 o, double ex, double ey, double nx, double ny,
-                                              double len, double cells) {
+                                              int good, int first, int end, vec2 o, double ex, double ey,
+                                              double nx, double ny, double len, double cells) {
     double sw = 0, su = 0, sv = 0, suu = 0, suv = 0;
-    for (int i = 0; i < good; i++) {
-        if (zone[i]) continue;
+    for (int i = first; i < end; i++) {
         const double u = (px[i] - o.x) * ex + (py[i] - o.y) * ey, v = (px[i] - o.x) * nx + (py[i] - o.y) * ny;
         sw += wt[i], su += wt[i] * u, sv += wt[i] * v, suu += wt[i] * u * u, suv += wt[i] * u * v;
     }
-    const double typical = sw / got[0], den = sw * suu - su * su;
-    int broken = got[1] < tried[1] || got[2] < tried[2] || !(den > 0);
-    if (!broken) {
-        const double slope = (sw * suv - su * sv) / den, offset = (sv - slope * su) / sw;
-        double reach_px = NAPA_SIDE_END_REACH_CELLS * len / cells;
-        if (reach_px < 0.5) reach_px = 0.5;
-        for (int i = 0; i < good && !broken; i++) {
-            if (!zone[i]) continue;
-            const double u = (px[i] - o.x) * ex + (py[i] - o.y) * ey, v = (px[i] - o.x) * nx + (py[i] - o.y) * ny;
-            broken = !(wt[i] >= NAPA_SIDE_END_MIN_STRENGTH * typical &&
-                       wt[i] <= NAPA_SIDE_END_MAX_STRENGTH * typical) ||
-                     fabs(v - offset - slope * u) > reach_px;
-        }
+    const int middle = end - first;
+    const double typical = sw / middle, den = sw * suu - su * su;
+    if (!(den > 0)) return 1;
+    const double slope = (sw * suv - su * sv) / den, offset = (sv - slope * su) / sw;
+    double reach_px = NAPA_SIDE_END_REACH_CELLS * len / cells;
+    if (reach_px < 0.5) reach_px = 0.5;
+    /* Skip the contiguous middle used to fit the reference line. */
+    for (int j = 0; j < good - middle; j++) {
+        const int i = j < first ? j : j + middle;
+        const double u = (px[i] - o.x) * ex + (py[i] - o.y) * ey, v = (px[i] - o.x) * nx + (py[i] - o.y) * ny;
+        if (!(wt[i] >= NAPA_SIDE_END_MIN_STRENGTH * typical && wt[i] <= NAPA_SIDE_END_MAX_STRENGTH * typical) ||
+            fabs(v - offset - slope * u) > reach_px) return 1;
     }
-    return broken;
+    return 0;
 }
 
 #define NAPA_STRONG_SHARE 0.3
@@ -289,7 +385,7 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
     double width_sum = 0;
     int width_n = 0;
     double reach = 0.5 * (r_out + r_in);
-    enum { MAXP = NAPA_SIDE_SAMPLES, KMAX = REFINEMENT_PROFILE_POINTS };
+    enum { MAXP = NAPA_SIDE_SAMPLES, KMAX = REFINEMENT_PROFILE_POINTS, KPAD = PROFILE_STRIDE };
     const int initial = pass != FIT_REFINE, coarse = pass == FIT_INITIAL_COARSE;
     const int dense = max_points > 24;
     const int K = initial ? INITIAL_PROFILE_POINTS : KMAX;
@@ -358,9 +454,8 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
         if (np > max_points) np = max_points;
         if (np > MAXP) np = MAXP;
         double px[MAXP], py[MAXP], wt[MAXP];
-        double apx[MAXP], apy[MAXP], awt[MAXP];
         double cpx[MAXP], cpy[MAXP];
-        int side_changed = 0, side_crossed = 0;
+        int side_crossed = 0;
         int good = 0;
         const double side_width_sum = width_sum;
         const int side_width_n = width_n;
@@ -383,31 +478,30 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
         const double cell_len = len / cells, cross_limit = NAPA_CROSSING_CELLS * len / cells, half_cell = len / (2.0 * cells);
         /* 16.16 fixed-point step: step < 16384 keeps step * 65536 < 2^30 so int32 casts stay defined. */
         if (!(step > 0.0 && step < 16384.0)) return 0;
+        const double balance_h = 1.0 / step;
         double ixd = nx * step * 65536.0, iyd = ny * step * 65536.0;
         int32_t ixp = (int32_t)(ixd < 0 ? ixd - 0.5 : ixd + 0.5), iyp = (int32_t)(iyd < 0 ? iyd - 0.5 : iyd + 0.5);
         const double guard = profile_reach + 2;
         const int interior = !use_lens && a.x >= guard && b.x >= guard && a.y >= guard && b.y >= guard &&
                              a.x <= w - guard && b.x <= w - guard && a.y <= h - guard && b.y <= h - guard;
-        unsigned char zone[MAXP], alternate_at[MAXP], observed_at[MAXP];
+        unsigned char observed_at[MAXP];
         /* Profiles whose lobe is wide enough for the local-level crossing wait until the side is sampled: their
          * iterations then run round by round across profiles, so independent profiles overlap. */
-        uint32_t late_prof[MAXP][(KMAX + 3) & ~3];
+        uint32_t late_prof[MAXP][KPAD];
         int late_at[MAXP], late_index[MAXP], late_left[MAXP], late_right[MAXP];
         double late_cj[MAXP], late_mass[MAXP], late_mid[MAXP], late_x[MAXP], late_y[MAXP], late_nx[MAXP], late_ny[MAXP];
         unsigned char late_crossed[MAXP];
-        int tried[3] = {0, 0, 0}, got[3] = {0, 0, 0}, retaken = 0;
-        uint32_t profiles[2][(KMAX + 3) & ~3];
+        uint32_t profiles[2][KPAD];
+        int retaken = 0;
         int previous = 0, cached_left = 0, cached_right = 0;
         uint32_t cached_peak = 0;
         double cached_center = 0;
 retake:
         side_crossed = 0;
-        int late = 0;
+        int late = 0, left_n = 0, right_n = 0;
         if (use_lens) lens_profiles(&lside, fit_a, plane[(k + 1) & 3], margin, dt, np, step, &lprof);
         for (int i = 0; i < np && good + (np - i) >= 3; i++) {
             double t = margin + dt * (i + 0.5);
-            const int z = t < NAPA_SIDE_MARGIN ? 1 : t > 1 - NAPA_SIDE_MARGIN ? 2 : 0;
-            tried[z]++;
             double bx, by, pnx = nx, pny = ny, back_x = 0, back_y = 0;
             int32_t pixp = ixp, piyp = iyp;
             vec2 q = {0, 0};
@@ -437,7 +531,7 @@ retake:
                 }
             }
             int fused = 0;
-            uint32_t g[(KMAX + 3) & ~3];
+            uint32_t g[KMAX];
             uint32_t best = 0;
             if (inside) {
 #ifdef NAPA_AVX2_DISPATCH
@@ -513,47 +607,21 @@ retake:
 #endif
                 if (best == 0 || (double)best < min_g) continue;
                 }
-                int bj;
+                int peak = -1;
                 if (initial) {
-                    bj = initial_plateau_peak(prof, K, min_g);
-                    if (bj < 0 || (double)g[bj] < min_g) continue;
-                    best = g[bj];
-                } else {
-                    for (bj = 1; bj < K - 2 && g[bj] != best; bj++) {}
+                    peak = initial_plateau_peak(prof, K, min_g);
+                    if (peak < 0 || (double)g[peak] < min_g) continue;
+                    best = g[peak];
                 }
-                jl = jr = bj;
-                uint32_t floor_weight = best / NAPA_LOBE_FLOOR_DIV;
-                while (jl > 1 && g[jl - 1] > floor_weight) jl--;
-                while (jr < K - 2 && g[jr + 1] > floor_weight) jr++;
-                int64_t sg = 0, sj = 0;
-                for (int j = jl; j <= jr; j++) {
-                    sg += g[j];
-                    sj += (int64_t)g[j] * j;
-                }
-                cj = sg > 0 ? (double)sj / (double)sg : bj;
+                gradient_lobe(g, K, best, peak, &jl, &jr);
+                if (jr > K - 2) jr = K - 2; /* never true: the mask ends there, which GCC cannot see */
+                /* Long streaks often fill the window. Give that sum a fixed trip count. */
+                cj = jl == 1 && jr == K - 2 ? gradient_center(g, 1, K - 2, peak) : gradient_center(g, jl, jr, peak);
                 cached_left = jl, cached_right = jr, cached_center = cj, cached_peak = best;
                 previous ^= 1;
             }
-            const double mass_cj = cj;
-            double acj = 0;
-            int alternate_crossing = 0;
             if (levels != NULL && levels->black < levels->white &&
                 (jr - jl + 1) * step > cross_limit) {
-                if (alternate != NULL) {
-                    if (levels->model_pending) {
-                        refresh_edge_light(im, in, levels, 0);
-                        levels->model_pending = 0;
-                    }
-                    if (levels->has_model) {
-                        double local_mid = levels->midpoint[0] +
-                            levels->midpoint[1] * (bx - levels->cx) / levels->scale +
-                            levels->midpoint[2] * (by - levels->cy) / levels->scale;
-                        double mid = local_mid * 16777216.0;
-                        double crossing = nearest_midpoint_crossing(prof, K, jl, jr, mid, cj);
-                        if (crossing >= 0) acj = crossing, alternate_crossing = 1;
-                        if (alternate_crossing && cell_len >= NAPA_BALANCE_MIN_CELL) acj = balanced_crossing(prof, K, step, acj, mid);
-                    }
-                }
                 memcpy(late_prof[late], prof, (size_t)K * sizeof *prof);
                 late_at[late] = good, late_index[late] = i, late_left[late] = jl, late_right[late] = jr, late_cj[late] = late_mass[late] = cj;
                 late_x[late] = bx, late_y[late] = by, late_nx[late] = pnx, late_ny[late] = pny, late_crossed[late] = 0;
@@ -565,11 +633,7 @@ retake:
             double pos = -r_out + cj * step;
             if (use_lens) px[good] = q.x + back_x * pos, py[good] = q.y + back_y * pos;
             else px[good] = bx + pnx * pos, py[good] = by + pny * pos;
-            if (centred != NULL) {
-                const double mass_pos = -r_out + mass_cj * step;
-                if (use_lens) cpx[good] = q.x + back_x * mass_pos, cpy[good] = q.y + back_y * mass_pos;
-                else cpx[good] = bx + pnx * mass_pos, cpy[good] = by + pny * mass_pos;
-            }
+            if (centred != NULL) cpx[good] = px[good], cpy[good] = py[good];
             wt[good] = (double)best * (1.0 / (1 << 24));
             if (track_lens) {
                 samples.x[k][good] = px[good], samples.y[k][good] = py[good];
@@ -600,15 +664,14 @@ retake:
                     }
                 }
             }
-            if (alternate_crossing) {
-                const double apos = -r_out + acj * step;
-                if (use_lens) apx[good] = q.x + back_x * apos, apy[good] = q.y + back_y * apos;
-                else apx[good] = bx + pnx * apos, apy[good] = by + pny * apos;
-            }
-            alternate_at[good] = (unsigned char)alternate_crossing;
-            side_changed |= alternate_crossing;
-            zone[good] = (unsigned char)z, got[z]++;
+            left_n += t < NAPA_SIDE_MARGIN;
+            right_n += t > 1 - NAPA_SIDE_MARGIN;
             good++;
+        }
+        /* All wide profiles on this side share the same light model. */
+        if (alternate != NULL && late > 0 && levels->model_pending) {
+            refresh_edge_light(im, in, levels, 0);
+            levels->model_pending = 0;
         }
         enum { ROUND = 16 };
         int active[MAXP], na = late;
@@ -630,7 +693,7 @@ retake:
                 for (int j = 0; j < count; j++) {
                     const int m = active[from + j];
                     const double mid = 0.5 * (level[2 * j] + level[2 * j + 1]) * 16777216.0;
-                    const double best_c = nearest_midpoint_crossing(late_prof[m], K, late_left[m], late_right[m], mid, late_cj[m]);
+                    const double best_c = lobe_crossing(late_prof[m], K, late_left[m], late_right[m], mid, late_cj[m]);
                     if (best_c < 0) continue;
                     const double move = fabs(best_c - late_cj[m]);
                     late_cj[m] = best_c, late_mid[m] = mid, late_crossed[m] = 1;
@@ -639,11 +702,13 @@ retake:
             }
             na = still;
         }
-        for (int m = 0; m < late; m++) {
-            if (!late_crossed[m]) continue;
-            const int n = late_at[m], i = late_index[m];
-            const double cj = cell_len >= NAPA_BALANCE_MIN_CELL ?
-                balanced_crossing(late_prof[m], K, step, late_cj[m], late_mid[m]) : late_cj[m];
+        int pick[MAXP], picked = 0;
+        for (int m = 0; m < late; m++) pick[picked] = m, picked += late_crossed[m] != 0;
+        if (picked > 0 && cell_len >= NAPA_BALANCE_MIN_CELL)
+            balanced_crossings((const uint32_t (*)[KPAD])late_prof, K, balance_h, pick, picked, late_mid, late_cj);
+        for (int j = 0; j < picked; j++) {
+            const int m = pick[j], n = late_at[m], i = late_index[m];
+            const double cj = late_cj[m];
             const double pos = -r_out + cj * step;
             if (use_lens) px[n] = lprof.q[i].x + lprof.back[i].x * pos, py[n] = lprof.q[i].y + lprof.back[i].y * pos;
             else px[n] = late_x[m] + late_nx[m] * pos, py[n] = late_y[m] + late_ny[m] * pos;
@@ -652,11 +717,6 @@ retake:
                 samples.x[k][n] = px[n], samples.y[k][n] = py[n];
                 if (!observed_at[n]) crossing_samples.x[k][n] = px[n], crossing_samples.y[k][n] = py[n];
             }
-        }
-        if (side_changed) {
-            for (int n = 0; n < good; n++)
-                if (!alternate_at[n]) apx[n] = px[n], apy[n] = py[n];
-            memcpy(awt, wt, (size_t)good * sizeof(double));
         }
         if (good < 3) {
             width_sum = side_width_sum, width_n = side_width_n;
@@ -682,14 +742,44 @@ retake:
             alx[k] = lx[k], aly[k] = ly[k], adx[k] = dx[k], ady[k] = dy[k];
             continue;
         }
-        if (margin < NAPA_SIDE_MARGIN && !retaken && got[0] >= 4) {
-            if (side_ends_broken(px, py, wt, zone, good, tried, got, fit_a, fit_ex, fit_ey, fit_nx, fit_ny, len,
-                                 cells)) {
-                retaken = 1, margin = NAPA_SIDE_MARGIN, dt = (1 - 2 * margin) / np, good = 0, side_changed = 0;
-                tried[0] = tried[1] = tried[2] = got[0] = got[1] = got[2] = 0;
+        if (margin < NAPA_SIDE_MARGIN && !retaken && good - left_n - right_n >= 4) {
+            const int missed = good != np && missed_end_sample(np, margin, dt, left_n, right_n);
+            if (missed || side_ends_broken(px, py, wt, good, left_n, good - right_n, fit_a, fit_ex, fit_ey,
+                                           fit_nx, fit_ny, len, cells)) {
+                retaken = 1, margin = NAPA_SIDE_MARGIN, dt = (1 - 2 * margin) / np, good = 0;
                 width_sum = side_width_sum, width_n = side_width_n, side_width[k] = 0, side_widths[k] = 0;
                 goto retake;
             }
+        }
+        /* Only fit the alternative once the side survives the margin check.
+         * Keep the local result where the light model has no crossing, and
+         * share the weights before fit_side_line compacts them in place. */
+        int alternate_ok = 0;
+        if (alternate != NULL && late > 0 && levels->has_model) {
+            double apx[MAXP], apy[MAXP];
+            memcpy(apx, px, (size_t)good * sizeof(double));
+            memcpy(apy, py, (size_t)good * sizeof(double));
+            double model_mid[MAXP], acj[MAXP];
+            int crossed = 0;
+            for (int m = 0; m < late; m++) {
+                model_mid[m] = (levels->midpoint[0] +
+                    levels->midpoint[1] * (late_x[m] - levels->cx) / levels->scale +
+                    levels->midpoint[2] * (late_y[m] - levels->cy) / levels->scale) * 16777216.0;
+                acj[m] = lobe_crossing(late_prof[m], K, late_left[m], late_right[m], model_mid[m], late_mass[m]);
+                pick[crossed] = m, crossed += !(acj[m] < 0);
+            }
+            if (crossed > 0 && cell_len >= NAPA_BALANCE_MIN_CELL)
+                balanced_crossings((const uint32_t (*)[KPAD])late_prof, K, balance_h, pick, crossed, model_mid, acj);
+            for (int j = 0; j < crossed; j++) {
+                const int m = pick[j], n = late_at[m], i = late_index[m];
+                const double apos = -r_out + acj[m] * step;
+                if (use_lens)
+                    apx[n] = lprof.q[i].x + lprof.back[i].x * apos, apy[n] = lprof.q[i].y + lprof.back[i].y * apos;
+                else apx[n] = late_x[m] + late_nx[m] * apos, apy[n] = late_y[m] + late_ny[m] * apos;
+            }
+            any_alternate |= crossed > 0;
+            if (crossed > 0)
+                alternate_ok = fit_side_line_soft(apx, apy, wt, good, reach, &alx[k], &aly[k], &adx[k], &ady[k]);
         }
         /* Must run before fit_side_line, which mutates px/py/wt in place. */
         if (curved != NULL) fit_curve_side(&curves[k], fit_a, use_lens ? plane[(k + 1) & 3] : b, px, py, wt, good);
@@ -740,11 +830,8 @@ retake:
         }
         if (centred != NULL && !side_crossed) clx[k] = lx[k], cly[k] = ly[k], cdx[k] = dx[k], cdy[k] = dy[k];
         any_crossed |= side_crossed;
-        if (alternate != NULL) {
-            any_alternate |= side_changed;
-            if (!side_changed || !fit_side_line_soft(apx, apy, awt, good, reach, &alx[k], &aly[k], &adx[k], &ady[k])) {
-                alx[k] = lx[k]; aly[k] = ly[k]; adx[k] = dx[k]; ady[k] = dy[k];
-            }
+        if (alternate != NULL && !alternate_ok) {
+            alx[k] = lx[k], aly[k] = ly[k], adx[k] = dx[k], ady[k] = dy[k];
         }
     }
     *edge_width = width_n ? width_sum / width_n : 0;

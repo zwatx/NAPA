@@ -69,12 +69,15 @@
 #if defined(__GNUC__) || defined(__clang__)
 #define NAPA_FORCE_INLINE inline __attribute__((always_inline))
 #define NAPA_NOINLINE __attribute__((noinline))
+#define NAPA_ALIGN64 __attribute__((aligned(64)))
 #elif defined(_MSC_VER)
 #define NAPA_FORCE_INLINE __forceinline
 #define NAPA_NOINLINE __declspec(noinline)
+#define NAPA_ALIGN64 __declspec(align(64))
 #else
 #define NAPA_FORCE_INLINE inline
 #define NAPA_NOINLINE
+#define NAPA_ALIGN64
 #endif
 
 #ifdef NAPA_SSSE3_DISPATCH
@@ -82,13 +85,11 @@
  * have instructions scheduled ahead of the CPU check. */
 #ifdef NAPA_MSVC
 #define NAPA_TARGET(isa)
-#define NAPA_ALIGN64 __declspec(align(64))
 #define NAPA_HW_POPCOUNT64(x) ((int)__popcnt64(x))
 /* MSVC leaves upper YMM halves dirty for the legacy-SSE code that follows. */
 #define NAPA_AVX2_LEAVE() _mm256_zeroupper()
 #else
 #define NAPA_TARGET(isa) __attribute__((target(isa)))
-#define NAPA_ALIGN64 __attribute__((aligned(64)))
 #define NAPA_HW_POPCOUNT64(x) __builtin_popcountll(x)
 #define NAPA_AVX2_LEAVE() ((void)0)
 #endif

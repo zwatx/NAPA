@@ -22,6 +22,12 @@ static int expected(const uint8_t *img, int w, int h, int stride, int s, int ker
 }
 
 int main(void) {
+#if defined(NAPA_NEON) || defined(NAPA_SSE2)
+    napa_detector *probe = napa_create();
+    if (probe == NULL) return 1;
+    const int cpu_avx2 = probe->avx2;
+    napa_destroy(probe);
+#endif
     /* Real blocks for every representable sum, including ties; no reciprocal in the oracle. */
     for (int k = 2; k <= 16; k++) {
         for (int clipped = 0; clipped <= 1; clipped++) {
@@ -58,15 +64,17 @@ int main(void) {
                     printf("box_rake differs: w %d h %d stride %d s %d kernel %d at %d,%d\n", w, h, stride, s, kernel, x, y);
                     return 1;
                 }
-#if defined(NAPA_LINUX_AARCH64) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+#if defined(NAPA_NEON) || defined(NAPA_SSE2)
         if (s == 2 && kernel == 2) {
             uint8_t *parallel = malloc((size_t)lw * lh);
             if (parallel == NULL) return 1;
-            box_rake2_job job = {parallel, img, lw, lh, w, h, stride};
-            for (int k = (lh - 1) / BOX_RAKE_ROWS; k >= 0; k--) box_rake2_part(&job, k, 0);
-            if (memcmp(parallel, level, (size_t)lw * lh) != 0) {
-                printf("2x2 NEON box differs: w %d h %d stride %d\n", w, h, stride);
-                return 1;
+            for (int avx2 = 0; avx2 <= cpu_avx2; avx2++) {
+                box_rake2_job job = {parallel, img, lw, lh, w, h, stride, avx2};
+                for (int k = (lh - 1) / BOX_RAKE_ROWS; k >= 0; k--) box_rake2_part(&job, k, 0);
+                if (memcmp(parallel, level, (size_t)lw * lh) != 0) {
+                    printf("2x2 box differs: w %d h %d stride %d avx2 %d\n", w, h, stride, avx2);
+                    return 1;
+                }
             }
             free(parallel);
         }

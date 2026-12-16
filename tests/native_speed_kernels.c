@@ -11,6 +11,35 @@
 #include "native_row_pairs.h"
 #include <stdio.h>
 #include <assert.h>
+/* 1 when the fused profile and gradient kernel agrees with its definition: samples p as profile_fixed gives them, or
+ * inverted, g[i] = p[i - 1] - p[i + 1] where positive, and the largest g returned, or 0 when that is below min_g. */
+#ifdef NAPA_AVX2_DISPATCH
+#define FUSED_PROFILE profile_fixed_and_grad_avx2
+#define FUSED_USABLE(det) ((det)->avx2)
+#else
+#define FUSED_USABLE(det) 0
+#endif
+static int fused_profile_agrees(const uint8_t *img, int stride, int32_t x, int32_t y, int32_t dx, int32_t dy, int points,
+                                int invert, const uint32_t *plain) {
+#ifdef FUSED_PROFILE
+    uint32_t p[16], want = 0;
+    for (int i = 0; i < points; i++) p[i] = invert ? (255u << 24) - plain[i] : plain[i];
+    for (int i = 1; i < points - 1; i++)
+        if (p[i - 1] > p[i + 1] && p[i - 1] - p[i + 1] > want) want = p[i - 1] - p[i + 1];
+    const uint32_t floors[4] = {0, want / 2, want, want + 1};
+    for (int f = 0; f < 4; f++) {
+        uint32_t prof[16], g[16];
+        const uint32_t best = FUSED_PROFILE(img, stride, x, y, dx, dy, invert, points, floors[f], prof, g);
+        if (best != (want >= floors[f] ? want : 0)) return 0;
+        if (best == 0) continue;
+        for (int i = 0; i < points; i++) if (prof[i] != p[i]) return 0;
+        for (int i = 1; i < points - 1; i++) if (g[i] != (p[i - 1] > p[i + 1] ? p[i - 1] - p[i + 1] : 0)) return 0;
+    }
+#else
+    (void)img, (void)stride, (void)x, (void)y, (void)dx, (void)dy, (void)points, (void)invert, (void)plain;
+#endif
+    return 1;
+}
 static int threshold_legacy(napa_detector *det, int lw, int lh, int factor, const int split, int shadow) {
     label_context ctx = label_context_for(det);
     label_contacts contacts = label_contacts_for(det);
@@ -332,18 +361,24 @@ int main(void) {
         }
         free(runs);free(roots);free(mask);free(pr);free(proots);napa_destroy(d);
     }
+    napa_detector *probe=napa_create();
+    if(probe==NULL) return 1;
+    const int fused=FUSED_USABLE(probe);
+    napa_destroy(probe);
     uint8_t im[71*64]; for(int i=0;i<71*64;i++) im[i]=rnd()>>24;
     for(int t=0;t<10000;t++) {
         int k=t&1?11:15;
         int32_t x=(20<<16)+(rnd()&65535), y=(20<<16)+(rnd()&65535);
         int32_t dx=(int32_t)(rnd()%131071)-65535, dy=(int32_t)(rnd()%131071)-65535;
         uint32_t p[16]; profile_fixed(im,71,x,y,dx,dy,k,p);
+        const int32_t x0=x,y0=y;
         for(int j=0;j<k;j++,x+=dx,y+=dy) {
             const uint8_t *q=im+(y>>16)*71+(x>>16);
             int fx=(x>>4)&4095,fy=(y>>4)&4095;
             int32_t a=(q[0]<<12)+(q[1]-q[0])*fx,b=(q[71]<<12)+(q[72]-q[71])*fx;
             if(p[j]!=((int64_t)a<<12)+(int64_t)(b-a)*fy) return 12;
         }
+        if(fused&&(!fused_profile_agrees(im,71,x0,y0,dx,dy,k,0,p)||!fused_profile_agrees(im,71,x0,y0,dx,dy,k,1,p))) return 18;
         int n=2+2*(rnd()%34); double a[68],b[68];
         for(int i=0;i<n;i++) a[i]=b[i]=(rnd()%1024)*.25;
         if(median_even(a,n)!=median_legacy(b,n)) return 13;

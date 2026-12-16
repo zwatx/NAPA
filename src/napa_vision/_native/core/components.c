@@ -228,6 +228,29 @@ static void comp_flush_pair(component *c, const uint64_t *bits, int stride) {
     comp_flush_row(c);
 }
 
+#if defined(NAPA_SSE2) || defined(NAPA_NEON64_LE)
+/* A pair of rows whose run fits one 64-bit load; returns 0 for longer runs. The unaligned loads rely on each row's
+ * trailing zero word. */
+static NAPA_FORCE_INLINE int comp_add_short_pair(component *c, const napa_run *r, const uint64_t *t, const uint64_t *b,
+                                                 const int hw) {
+    const int base = r->x0 & ~7, high = r->x1 - base;
+    if (high >= 64) return 0;
+    uint64_t va, vb;
+    memcpy(&va, (const uint8_t *)t + (r->x0 >> 3), sizeof va);
+    memcpy(&vb, (const uint8_t *)b + (r->x0 >> 3), sizeof vb);
+    const int len = r->x1 - r->x0 + 1;
+    const uint64_t mask = (~(uint64_t)0 >> (64 - len)) << (r->x0 & 7);
+    /* rows == 3 guarantees both top (ta) and bottom (tb) have at least one bit set, so ctz64/clz64 are defined. */
+    const uint64_t ta = va & mask, tb = vb & mask;
+    c->count += len + INDEX_POPCOUNT(hw, ta & tb);
+    if (c->work.rows.top_x0 < 0) c->work.rows.top_x0 = base + napa_ctz64(ta);
+    c->work.rows.top_x1 = base + 63 - napa_clz64(ta);
+    if (c->work.rows.bot_x0 < 0) c->work.rows.bot_x0 = base + napa_ctz64(tb);
+    c->work.rows.bot_x1 = base + 63 - napa_clz64(tb);
+    return 1;
+}
+#endif
+
 static NAPA_FORCE_INLINE void comp_add_pair_run_impl(component *c, const napa_run *r, const uint64_t *bits, int stride,
                                                      const int hw) {
     const int pair_y = r->y & ~1;
@@ -251,6 +274,9 @@ static NAPA_FORCE_INLINE void comp_add_pair_run_impl(component *c, const napa_ru
     }
     if (r->rows == 3) {
         const uint64_t *t = bits + (size_t)r->y * stride, *b = t + stride;
+#if defined(NAPA_SSE2) || defined(NAPA_NEON64_LE)
+        if (comp_add_short_pair(c, r, t, b, hw)) return;
+#endif
         c->count += r->x1 - r->x0 + 1 + PAIR_COUNT_BOTH(hw, t, b, r->x0, r->x1);
         if (c->work.rows.top_x0 < 0) c->work.rows.top_x0 = first_bit(t, r->x0);
         c->work.rows.top_x1 = -r->x1 - 1;
@@ -324,6 +350,7 @@ static NAPA_FORCE_INLINE void comp_add_pair_run_avx2(component *c, const napa_ru
     }
     if (r->rows == 3) {
         const uint64_t *t = bits + (size_t)r->y * stride, *b = t + stride;
+        if (comp_add_short_pair(c, r, t, b, 1)) return;
         c->count += r->x1 - r->x0 + 1 + PAIR_COUNT_BOTH(1, t, b, r->x0, r->x1);
         if (c->work.rows.top_x0 < 0) c->work.rows.top_x0 = first_bit(t, r->x0);
         c->work.rows.top_x1 = -r->x1 - 1;
@@ -544,6 +571,16 @@ static NAPA_FORCE_INLINE int first_near(const vec2 *centers, int n, double x, do
         uint64x2_t ma = vcltq_f64(vaddq_f64(vabdq_f64(a.val[0], xx), vabdq_f64(a.val[1], yy)), rr);
         uint64x2_t mb = vcltq_f64(vaddq_f64(vabdq_f64(b.val[0], xx), vabdq_f64(b.val[1], yy)), rr);
         if (vmaxvq_u32(vreinterpretq_u32_u64(vorrq_u64(ma, mb)))) break;
+    }
+#elif defined(NAPA_SSE2)
+    const __m128d xx = _mm_set1_pd(x), yy = _mm_set1_pd(y), rr = _mm_set1_pd(radius);
+    const __m128d neg_zero = _mm_set1_pd(-0.0);
+    for (; sizeof(vec2) == 2 * sizeof(double) && n - i >= 2; i += 2) {
+        __m128d p0 = _mm_loadu_pd(&centers[i].x), p1 = _mm_loadu_pd(&centers[i + 1].x);
+        __m128d xs = _mm_unpacklo_pd(p0, p1), ys = _mm_unpackhi_pd(p0, p1);
+        __m128d dx = _mm_andnot_pd(neg_zero, _mm_sub_pd(xs, xx));
+        __m128d dy = _mm_andnot_pd(neg_zero, _mm_sub_pd(ys, yy));
+        if (_mm_movemask_pd(_mm_cmplt_pd(_mm_add_pd(dx, dy), rr))) break;
     }
 #endif
     for (; i < n; i++)
