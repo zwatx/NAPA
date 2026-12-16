@@ -201,9 +201,16 @@ static void tile_row_minmax(const uint8_t *L, size_t lstride, int lw, int lh, in
     }
     if (x >= lw) return;
 #elif defined(NAPA_NEON64)
-    const uint8_t *row[TILE];
-    for (int k = 0; k < TILE; k++) row[k] = L + (size_t)(y0 + (y0 + k < y1 ? k : 0)) * lstride;
+    /* Each image row's first touch at stride 1: fetch the next tile row into L1 (thresholding re-reads it) while this
+       one is reduced. */
+    const uint8_t *row[TILE], *ahead[TILE];
+    for (int k = 0; k < TILE; k++) {
+        row[k] = L + (size_t)(y0 + (y0 + k < y1 ? k : 0)) * lstride;
+        ahead[k] = L + (size_t)(y1 + k < lh ? y1 + k : lh - 1) * lstride;
+    }
     for (; x + 64 <= lw; x += 64) {
+        if (GATHER_HINTS)
+            for (int k = 0; k < TILE; k++) NAPA_PREFETCH_KEEP(ahead[k] + x);
         uint8x16_t mn[4], mx[4];
         for (int c = 0; c < 4; c++) {
             const int at = x + 16 * c;
@@ -334,13 +341,17 @@ static NAPA_FORCE_INLINE void level_row_bits(const label_context *ctx, const uin
     } else dark_bits(row, trow, lw, bits, ctx->avx2);
 }
 
-#if defined(NAPA_NEON64_LE)
+#if defined(NAPA_NEON64_LE) || defined(NAPA_SSE2)
 /* Rows y and y + 1 in one pass; 0 when the borrowed input's tail needs level_row_bits. */
 static NAPA_FORCE_INLINE int level_pair_row_bits(const label_context *ctx, const uint8_t *L, int lw, int lh, int y,
                                                  const uint8_t *trow, uint64_t *top, uint64_t *bot) {
     const size_t pitch = level_pitch(ctx, lw);
     if (ctx->borrowed && (size_t)(lh - 2 - y) * pitch + (size_t)lw < ((size_t)lw + 63) / 64 * 64) return 0;
+#ifdef NAPA_NEON64_LE
     dark_bits_pair(L + (size_t)y * pitch, L + (size_t)(y + 1) * pitch, trow, lw, top, bot);
+#else
+    dark_bits_pair_x86(L + (size_t)y * pitch, L + (size_t)(y + 1) * pitch, trow, lw, top, bot, ctx->avx2);
+#endif
     return 1;
 }
 #endif
