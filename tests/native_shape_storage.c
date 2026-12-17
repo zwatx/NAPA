@@ -40,14 +40,14 @@ static int same(const napa_detection *a, const napa_detection *b, int n) {
 }
 
 static int reset_shapes(napa_detector *det, int reserve) {
-    free(det->shape_out); free(det->shape_centers);
-    det->shape_out=NULL; det->shape_centers=NULL;
-    det->shape_out_capacity=det->shape_center_capacity=0;
+    free(det->shapes_out.items); free(det->shapes_out.centers);
+    det->shapes_out.items=NULL; det->shapes_out.centers=NULL;
+    det->shapes_out.capacity=det->shapes_out.center_capacity=0;
     if (reserve) {
-        det->shape_out=(napa_detection *)malloc(64*sizeof(napa_detection));
-        det->shape_centers=(vec2 *)malloc(64*sizeof(vec2));
-        if (!det->shape_out || !det->shape_centers) return 0;
-        det->shape_out_capacity=det->shape_center_capacity=64;
+        det->shapes_out.items=(napa_detection *)malloc(64*sizeof(napa_detection));
+        det->shapes_out.centers=(vec2 *)malloc(64*sizeof(vec2));
+        if (!det->shapes_out.items || !det->shapes_out.centers) return 0;
+        det->shapes_out.capacity=det->shapes_out.center_capacity=64;
     }
     return 1;
 }
@@ -58,7 +58,7 @@ int main(void) {
     napa_detector *det=napa_create(); CHECK(det);
     napa_params p={MINIMUM,3,20,22,25,0};
     CHECK(napa_detect(det,image,W,H,W,&p,expected,128)==65);
-    CHECK(det->shape_out_capacity>=128 && det->shape_center_capacity>=128);
+    CHECK(det->shapes_out.capacity>=128 && det->shapes_out.center_capacity>=128);
     CHECK(det->fine_whole_capacity>=128);
     unsigned char seen[72]={0};
     for (int i=0;i<65;i++) {
@@ -73,21 +73,21 @@ int main(void) {
     for (int mode=0;mode<4;mode++) {
         CHECK(reset_shapes(det,mode>=2));
         int centers=mode&1;
-        void *old_shape=det->shape_out, *old_centers=det->shape_centers;
-        fail_pointer=centers?(void *)det->shape_centers:(void *)det->shape_out;
+        void *old_shape=det->shapes_out.items, *old_centers=det->shapes_out.centers;
+        fail_pointer=centers?(void *)det->shapes_out.centers:(void *)det->shapes_out.items;
         fail_bytes=(size_t)(mode>=2?128:64)*(centers?sizeof(vec2):sizeof(napa_detection));
         fail_hits=0; fail_enabled=1;
         int n=napa_detect(det,image,W,H,W,&p,actual,128);
         fail_enabled=0;
         CHECK(n==-2 && fail_hits==1);
         if (!centers) {
-            CHECK(det->shape_out==old_shape && det->shape_centers==old_centers);
-            CHECK(det->shape_out_capacity==(size_t)(mode>=2?64:0));
+            CHECK(det->shapes_out.items==old_shape && det->shapes_out.centers==old_centers);
+            CHECK(det->shapes_out.capacity==(size_t)(mode>=2?64:0));
         } else {
-            CHECK(det->shape_out && det->shape_out_capacity==(size_t)(mode>=2?128:64));
-            CHECK(det->shape_centers==old_centers);
+            CHECK(det->shapes_out.items && det->shapes_out.capacity==(size_t)(mode>=2?128:64));
+            CHECK(det->shapes_out.centers==old_centers);
         }
-        CHECK(det->shape_center_capacity==(size_t)(mode>=2?64:0));
+        CHECK(det->shapes_out.center_capacity==(size_t)(mode>=2?64:0));
         CHECK(napa_detect(det,image,W,H,W,&p,actual,128)==65 && same(expected,actual,65));
     }
     for (int reserve=0;reserve<2;reserve++) {

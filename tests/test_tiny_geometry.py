@@ -259,3 +259,19 @@ def test_strict_rough_read_preserves_supported_rims(fixture, pad, limit, tag_id,
     frame = np.pad(crop, pad, constant_values=160)
     hits = NapaDetector(max_hamming=limit).detect(frame)
     assert (tag_id, bits) in [(hit.tag_id, hit.hamming) for hit in hits]
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_supported_outline_precedes_exact_read_from_partial_border(threads) -> None:
+    # A contiguous border gap makes the preliminary BD-hard 00191 outline uncertain.
+    partial = cv2.imread(str(FIXTURES / "bd-gap-487.png"), cv2.IMREAD_GRAYSCALE)
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
+    ordinary = np.full_like(partial, 255)
+    ordinary[24:88, 24:88] = cv2.aruco.generateImageMarker(dictionary, 19, 64)
+    frame = np.hstack((partial, ordinary))
+    hits = NapaDetector(max_hamming=0, threads=threads).detect(frame)
+    assert [(hit.tag_id, hit.hamming) for hit in hits] == [(19, 0), (487, 0)]
+    with pytest.warns(RuntimeWarning, match="max_detections"):
+        (first,) = NapaDetector(max_hamming=0, threads=threads, max_detections=1).detect(frame)
+    assert first.tag_id == 19
+    np.testing.assert_array_equal(first.corners, hits[0].corners)

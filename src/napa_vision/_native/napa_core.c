@@ -443,6 +443,12 @@ typedef struct {
     double x, y;
 } vec2;
 
+typedef struct {
+    napa_detection *items;
+    vec2 *centers;
+    size_t capacity, center_capacity;
+} detection_buffer;
+
 /* A vector's length. Not libm's hypot: its last bit differs between C libraries (glibc on x86-64 and on ARM disagree),
  * which made detections differ between machines. A correctly rounded square root gives the same bits everywhere, as
  * long as x * x + y * y isn't fused into one multiply-add: the builds turn that off (-ffp-contract=off). Every length
@@ -701,16 +707,11 @@ struct napa_detector {
     component *pieces;
     int32_t *piece_root, *piece_cand, *piece_next;
     size_t piece_capacity;
-    napa_detection *piece_out; /* decoded pieces, appended after the other detections */
-    size_t piece_out_capacity;
-    /* Extended-shape detections wait until ordinary whole detections are complete. */
-    napa_detection *shape_out;
-    vec2 *shape_centers;
-    size_t shape_out_capacity, shape_center_capacity;
+    detection_buffer pieces_out, shapes_out, provisionals_out;
     fine_whole *fine_wholes; /* deferred whole outlines, replayed after proposals */
     size_t fine_whole_capacity;
-    vec2 *out_centers, *piece_centers; /* accepted detections, in output order */
-    size_t out_center_capacity, piece_center_capacity;
+    vec2 *out_centers; /* accepted detections, in output order */
+    size_t out_center_capacity;
     uint8_t *fates; /* before necks are split: each level's candidates' and pieces' fates, for redoing it */
     size_t fate_capacity;
 };
@@ -1093,12 +1094,14 @@ void napa_destroy(napa_detector *det) {
     free(det->piece_root);
     free(det->piece_cand);
     free(det->piece_next);
-    free(det->piece_out);
-    free(det->shape_out);
-    free(det->shape_centers);
+    free(det->pieces_out.items);
+    free(det->pieces_out.centers);
+    free(det->shapes_out.items);
+    free(det->shapes_out.centers);
+    free(det->provisionals_out.items);
+    free(det->provisionals_out.centers);
     free(det->fine_wholes);
     free(det->out_centers);
-    free(det->piece_centers);
     free(det->fates);
     free(det->level_bits);
     scratch_free(&det->scratch);
@@ -3995,7 +3998,7 @@ typedef struct {
     double black, white;
     double midpoint[3], independent_midpoint[3], cx, cy, scale;
     int has_model, model_pending, aligned_payload;
-    unsigned all_border_dark : 1, weak_small_border : 1;
+    unsigned all_border_dark : 1, weak_small_border : 1, defer_provisional : 1;
     const family_layout *model_family;
 } edge_levels;
 
@@ -7249,6 +7252,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     if (levels != NULL) {
         levels->black = black; levels->white = white; levels->has_model = 0; levels->model_pending = 0;
         levels->all_border_dark = dark == 4 * (W - 1);
+        levels->defer_provisional = 0;
         levels->weak_small_border = params->min_tag_px < 16 && W == 8 && !levels->all_border_dark;
     }
     double thr = 0.5 * (black + white);
@@ -7397,8 +7401,12 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         }
     }
     /* A wider match may guide a border repair only after the ordinary read has had priority. */
-    if (bi < 0 && repair && hard >= 0 && (!slack || dark == 4 * (W - 1) ||
-        !border_has_gap(L, params->sharpening_x100 > 0 ? unsharpened : grid, 0.5 * (black + white)))) {
+    if (bi < 0 && repair && hard >= 0) {
+        /* A weak outline can confirm the ID, but an independent component
+         * with a supported rim gets first choice of the reported corners. */
+        if (levels && slack && dark < 4 * (W - 1))
+            levels->defer_provisional = border_has_gap(L, params->sharpening_x100 > 0 ? unsharpened : grid,
+                                                      0.5 * (black + white));
         bi = hard;
         best = hard_distance;
     }
@@ -8070,6 +8078,22 @@ static int already_found_footprint(const napa_detection *out, const vec2 *center
     double radius;
     int first = duplicate_near(centers, n, d, &point, &radius);
     return first && covered_tail(out, centers, n, first - 1, point.x, point.y, radius);
+}
+
+/* Returns one for a new footprint, zero for a duplicate or -2 on allocation failure. */
+static int buffer_detection(detection_buffer *buffer, int *count, const napa_detection *d) {
+    if (already_found_footprint(buffer->items, buffer->centers, *count, d)) return 0;
+    if ((size_t)*count == buffer->capacity) {
+        size_t cap = buffer->capacity ? 2 * buffer->capacity : 64;
+        if (cap < buffer->capacity || cap > SIZE_MAX / sizeof(*buffer->items)) return -2;
+        napa_detection *items = (napa_detection *)realloc(buffer->items, cap * sizeof(*items));
+        if (items == NULL) return -2;
+        buffer->items = items;
+        buffer->capacity = cap;
+    }
+    if (!save_center(&buffer->centers, &buffer->center_capacity, *count, d)) return -2;
+    buffer->items[(*count)++] = *d;
+    return 1;
 }
 
 /* ---------------------------------------------------------------- detect */
@@ -9954,6 +9978,7 @@ typedef enum {
 
 /* What decoding and refining a fitted candidate came to (decode_and_refine). */
 typedef struct {
+    int defer_provisional;     /* append only after confirmed ordinary shapes and split pieces */
     int confirmed_one_bit;     /* accepted undersized read confirmed by the early ID */
     int decoded;               /* decode_initial_candidate: 1 decoded, 0 not */
     refinement_result refined; /* refine_decoded_candidate, when decoded */
@@ -11668,7 +11693,7 @@ typedef struct pass_config {
 /* Counts and restart state persist while each level's scratch is reused. */
 typedef struct {
     napa_detection *out;
-    int max_out, found, piece_found, shape_found;
+    int max_out, found, piece_found, shape_found, provisional_found;
     size_t fine_whole_count, fate_off, fates_kept;
     int necks, redone, touching;
 } pass_outputs;
@@ -12338,13 +12363,14 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
     const double cells = det->fam.cells;
     vec2 finer[4];
     vec2 probe[4];
-    fit->lv.weak_small_border = 0; fit->lv.black = 255; fit->lv.white = 0; fit->lv.has_model = 0; fit->lv.model_pending = 0;
+    fit->lv.defer_provisional = fit->lv.weak_small_border = 0;
+    fit->lv.black = 255; fit->lv.white = 0; fit->lv.has_model = 0; fit->lv.model_pending = 0;
     memcpy(probe, fit->fine, sizeof probe);
     const int ordinary = decode_params->max_hamming > det->fam.soft_hamming
         ? decode_params->max_hamming : det->fam.soft_hamming;
     const int internal = ordinary < det->fam.recommended_hamming &&
         (policy->bit_limit >= 0 || params->max_hamming >= det->fam.recommended_hamming);
-    const int lookahead = !internal && !policy->piece && !policy->shadow && policy->bit_limit < 0 &&
+    const int lookahead = !internal && policy->bit_limit < 0 &&
         params->min_tag_px >= 16 && ordinary < det->fam.recommended_hamming &&
         fabs(signed_area(probe)) >= 4.0 * W * W;
     const sampled_allowance rough_allowance = internal ? SAMPLE_INTERNAL_ROUGH : SAMPLE_CALLER_LIMIT;
@@ -12355,6 +12381,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
                                        lookahead ? SAMPLE_PROVISIONAL_REPAIR : rough_allowance);
     if (reserved) {
         if (!lookahead || fit->early.hamming <= ordinary + 2) return 1;
+        if (policy->piece || policy->shadow) fit->lv.defer_provisional = 1;
         reserve = *fit;
     }
     /* The blob can include the white quiet zone when that margin is darker than the
@@ -12428,7 +12455,9 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
             if (fit_sides(view, inner, finer, r_out, r, params->min_contrast, 0, 8, &fit->edge_w, NULL, cells, &rescue_sides)) {
                 memcpy(probe, finer, sizeof probe);
                 if (decode_sampled_quad(det, view, probe, decode_params, 2, &fit->early, NULL, &fit->lv,
-                                        &fit->early_code, NULL, 0, rough_allowance)) {
+                                        &fit->early_code, NULL, 0,
+                                        lookahead && !reserved ? SAMPLE_PROVISIONAL_REPAIR : rough_allowance)) {
+                    if (lookahead && fit->early.hamming > ordinary + 2) fit->lv.defer_provisional = 1;
                     memcpy(fit->fine, finer, sizeof fit->fine);
                     fit->reach = r_out;
                     fit->frame_sides = rescue_sides;
@@ -12450,10 +12479,12 @@ static int decode_and_refine(napa_detector *det, const image_view *view, const d
     if (out->decoded < 0) return -2;
     PROF_MARK(PROF_DECODE1);
     if (!out->decoded) return 0;
+    out->defer_provisional = fit->lv.defer_provisional;
     out->refined = refine_decoded_candidate(det, view, policy, fit, &out->d, &out->view, timer);
-    if (out->refined == REFINE_ACCEPTED && policy->bit_limit < 0 && !policy->piece && !policy->shadow &&
-        fit->early.hamming > policy->decode_params->max_hamming && !fit->lv.all_border_dark &&
-        policy->params->min_tag_px >= 16 && policy->decode_params->max_hamming < det->fam.recommended_hamming &&
+    const int repaired = policy->bit_limit < 0 && !policy->piece && !policy->shadow && !fit->lv.all_border_dark &&
+        fit->early.hamming > policy->decode_params->max_hamming && policy->params->min_tag_px >= 16 &&
+        policy->decode_params->max_hamming < det->fam.recommended_hamming;
+    if (out->refined == REFINE_ACCEPTED && (out->defer_provisional || repaired) &&
         (out->d.hamming > policy->decode_params->max_hamming || out->d.id != fit->early.id))
         out->refined = REFINE_DECODE_FAILED;
     out->confirmed_one_bit = out->refined == REFINE_ACCEPTED &&
@@ -12609,7 +12640,7 @@ static void memo_pieces(void *ctx, int index, int worker) {
         const double px = 0.5 * (p->minx + p->maxx) * j->s * j->sx + j->offx;
         const double py = 0.5 * (p->miny + p->maxy) * j->s * j->sy + j->offy;
         const double big = j->s * (bw * j->sx > bh * j->sy ? bw * j->sx : bh * j->sy);
-        if (covered_footprint(det->piece_out, det->piece_centers, job->piece_found, px, py, 0.3 * big + 2.0)) {
+        if (covered_footprint(det->pieces_out.items, det->pieces_out.centers, job->piece_found, px, py, 0.3 * big + 2.0)) {
             m->fit = PIECE_COVERED;
             continue;
         }
@@ -12838,7 +12869,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             covered_footprint(outputs->out + coverage_start, det->out_centers + coverage_start,
                               covered_count - coverage_start, ccx, ccy, 0.3 * big_px + 2.0);
         if (covered || (piece && outputs->piece_found > pstart &&
-            covered_footprint(det->piece_out + pstart, det->piece_centers + pstart,
+            covered_footprint(det->pieces_out.items + pstart, det->pieces_out.centers + pstart,
                               outputs->piece_found - pstart, ccx, ccy, 0.3 * big_px + 2.0))) {
             TRACE(5);
             *candidate_fate = CANDIDATE_SKIPPED;
@@ -12877,7 +12908,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             /* Extended wholes retain rough rejection so their additional fitting
              * does not change split-piece eligibility. */
             *candidate_fate = CANDIDATE_ROUGH_REJECTED;
-            if (covered_footprint(det->shape_out, det->shape_centers, outputs->shape_found,
+            if (covered_footprint(det->shapes_out.items, det->shapes_out.centers, outputs->shape_found,
                                   ccx, ccy, 0.3 * big_px + 2.0)) continue;
         }
         decode_params = candidate_decode_params(det, params, extended_shape, undersized_whole, &strict_border);
@@ -12944,6 +12975,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         const refinement_result rejected = outcome->refined;
         if (rejected) {
             int fate = rejected == REFINE_FIT_FAILED ? CANDIDATE_REFINE_FIT_FAILED : CANDIDATE_REFINE_DECODE_FAILED;
+            if (outcome->defer_provisional) fate = CANDIDATE_DECODE_FAILED;
             TRACE(fate);
             if (rejected != REFINE_CUT_FAILED) *candidate_fate = extended_shape ? CANDIDATE_ROUGH_REJECTED : fate;
             continue;
@@ -12955,20 +12987,19 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         const int limit = bit_limit == 0 && outcome->confirmed_one_bit ? 1 : bit_limit;
         if ((shadow && d.hamming != 0) || (limit >= 0 && d.hamming > limit)) continue;
         if (piece) {
-            /* Pieces are many and mostly not tags: correct fewer bits (in tag36h11, three admitted
-             * chance matches from random-payload grids), and keep them apart until the end. */
+            /* Chance matches are more common in split pieces. */
             *candidate_fate = extended_shape ? CANDIDATE_ROUGH_REJECTED : CANDIDATE_DECODED;
-            if (d.hamming > det->fam.piece_hamming || already_found_footprint(det->piece_out, det->piece_centers, outputs->piece_found, &d)) continue;
-            if ((size_t)outputs->piece_found == det->piece_out_capacity) {
-                size_t cap = det->piece_out_capacity ? 2 * det->piece_out_capacity : 64;
-                napa_detection *p = (napa_detection *)realloc(det->piece_out, cap * sizeof(napa_detection));
-                if (p == NULL) return -2;
-                det->piece_out = p;
-                det->piece_out_capacity = cap;
-            }
-            if (!outputs->necks && !outputs->touching) outputs->touching = corners_touch(rview, &d, cells);
-            if (!save_center(&det->piece_centers, &det->piece_center_capacity, outputs->piece_found, &d)) return -2;
-            det->piece_out[outputs->piece_found++] = d;
+            if (d.hamming > det->fam.piece_hamming) continue;
+        }
+        if (outcome->defer_provisional) {
+            *candidate_fate = CANDIDATE_DECODE_FAILED; /* Let independently supported pieces compete. */
+            if (buffer_detection(&det->provisionals_out, &outputs->provisional_found, &d) < 0) return -2;
+            continue;
+        }
+        if (piece) {
+            int added = buffer_detection(&det->pieces_out, &outputs->piece_found, &d);
+            if (added < 0) return -2;
+            if (added && !outputs->necks && !outputs->touching) outputs->touching = corners_touch(rview, &d, cells);
             continue;
         }
         if (already_found_footprint(outputs->out, det->out_centers, outputs->found < outputs->max_out ? outputs->found : outputs->max_out, &d)) {
@@ -12977,18 +13008,9 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             continue;
         }
         if (extended_shape) {
-            if (already_found_footprint(det->shape_out, det->shape_centers, outputs->shape_found, &d)) continue;
-            if ((size_t)outputs->shape_found == det->shape_out_capacity) {
-                size_t cap = det->shape_out_capacity ? 2 * det->shape_out_capacity : 64;
-                if (cap < det->shape_out_capacity || cap > SIZE_MAX / sizeof(napa_detection)) return -2;
-                napa_detection *p = (napa_detection *)realloc(det->shape_out, cap * sizeof(napa_detection));
-                if (p == NULL) return -2;
-                det->shape_out = p;
-                det->shape_out_capacity = cap;
-            }
-            if (!save_center(&det->shape_centers, &det->shape_center_capacity, outputs->shape_found, &d)) return -2;
-            det->shape_out[outputs->shape_found++] = d;
-            TRACE(12);
+            int added = buffer_detection(&det->shapes_out, &outputs->shape_found, &d);
+            if (added < 0) return -2;
+            if (added) TRACE(12);
             continue; /* No ordinary coverage, output count or restart decision changes. */
         }
         TRACE(12);
@@ -13026,19 +13048,16 @@ static int save_level_fates(napa_detector *det, pass_outputs *outputs, const can
 }
 
 static int append_deferred_outputs(napa_detector *det, pass_outputs *outputs) {
-    /* Append extended shapes after ordinary wholes and before optional pieces,
-     * keeping the unsplit detection prefix stable. */
-    for (int k = 0; k < outputs->shape_found && outputs->found < outputs->max_out; k++) {
-        if (!already_found_footprint(outputs->out, det->out_centers, outputs->found, &det->shape_out[k])) {
-            if (!save_center(&det->out_centers, &det->out_center_capacity, outputs->found, &det->shape_out[k])) return -2;
-            outputs->out[outputs->found++] = det->shape_out[k];
-        }
-    }
-    /* Pieces come last, so the other detections are unchanged by split_touching. */
-    for (int k = 0; k < outputs->piece_found && outputs->found < outputs->max_out; k++) {
-        if (!already_found_footprint(outputs->out, det->out_centers, outputs->found, &det->piece_out[k])) {
-            if (!save_center(&det->out_centers, &det->out_center_capacity, outputs->found, &det->piece_out[k])) return -2;
-            outputs->out[outputs->found++] = det->piece_out[k];
+    /* Preserve ordinary, extended-shape and piece priority. A confirmation
+     * from a weak preliminary border fills only an unclaimed footprint. */
+    const detection_buffer *buffers[] = {&det->shapes_out, &det->pieces_out, &det->provisionals_out};
+    const int counts[] = {outputs->shape_found, outputs->piece_found, outputs->provisional_found};
+    for (int i = 0; i < 3; i++) {
+        for (int k = 0; k < counts[i] && outputs->found < outputs->max_out; k++) {
+            const napa_detection *d = &buffers[i]->items[k];
+            if (already_found_footprint(outputs->out, det->out_centers, outputs->found, d)) continue;
+            if (!save_center(&det->out_centers, &det->out_center_capacity, outputs->found, d)) return -2;
+            outputs->out[outputs->found++] = *d;
         }
     }
     return outputs->found < outputs->max_out ? outputs->found : outputs->max_out;

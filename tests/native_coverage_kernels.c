@@ -161,9 +161,9 @@ int main(void) {
                 pieces[i].corners[k] = (int)(rnd() % 20001) - 30000;
             }
             CHECK(save_center(&det->out_centers, &det->out_center_capacity, i, &ordinary[i]));
-            CHECK(save_center(&det->piece_centers, &det->piece_center_capacity, i, &pieces[i]));
+            CHECK(save_center(&det->pieces_out.centers, &det->pieces_out.center_capacity, i, &pieces[i]));
             CHECK(check_center(det->out_centers[i], &ordinary[i]));
-            CHECK(check_center(det->piece_centers[i], &pieces[i]));
+            CHECK(check_center(det->pieces_out.centers[i], &pieces[i]));
         }
         for (int q = 0; q < 100; q++) {
             query = point((int)(rnd() % 40001) - 20000, (int)(rnd() % 40001) - 20000);
@@ -171,8 +171,8 @@ int main(void) {
             double x = query.corners[0], y = query.corners[1], r = rnd() % 20001;
             CHECK(near_cached(det->out_centers, n, x, y, r) == covered_legacy(ordinary, n, x, y, r));
             CHECK(duplicate_near_cached(det->out_centers, n, &query) == already_found_legacy(ordinary, n, &query));
-            CHECK(near_cached(det->piece_centers, n, x, y, r) == covered_legacy(pieces, n, x, y, r));
-            CHECK(duplicate_near_cached(det->piece_centers, n, &query) == already_found_legacy(pieces, n, &query));
+            CHECK(near_cached(det->pieces_out.centers, n, x, y, r) == covered_legacy(pieces, n, x, y, r));
+            CHECK(duplicate_near_cached(det->pieces_out.centers, n, &query) == already_found_legacy(pieces, n, &query));
         }
     }
 
@@ -202,7 +202,7 @@ int main(void) {
         CHECK(duplicate_near_cached(det->out_centers, 1, &q) == (i == 0));
     }
     CHECK(!near_cached(det->out_centers, 1, 0, -0.0, 0));
-    CHECK(det->out_centers != det->piece_centers);
+    CHECK(det->out_centers != det->pieces_out.centers);
     CHECK(check_public_allocation_failure(det) == 0);
     napa_destroy(det);
     puts("coverage cache exact-oracle cases passed");
