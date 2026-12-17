@@ -30,6 +30,7 @@ EXPECTED_OUTPUT: dict[str, tuple[str, ...]] = {
     "native_run_kernels.c": ("459292 exact pixel-scan run oracle cases passed",),
     "native_border_batch.c": (
         "2560 sampler cases, 49408 scalar-oracle points, 152 family profiles, 5016 profile points passed",
+        "24 border cells kept at the payload midpoint cutoff",
     ),
     "native_pool.c": (
         "2400 pool jobs at 1-8 threads, 16 thread settings, 800 contended jobs passed",
