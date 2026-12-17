@@ -104,6 +104,16 @@ NAPA_API int napa_detect_options(napa_detector *det, const uint8_t *img, int wid
  * Corners are then refined on a linearized copy of each tag. Applies to every later call on this detector. A wrong value is
  * worse than none on a linear camera. */
 NAPA_API int napa_set_camera_gamma(napa_detector *det, double gamma);
+/* The camera's lens, from its calibration, in OpenCV's conventions (pixel centres at integers). Sides are then fitted as
+ * straight lines through the lens instead of in pixels, and corners mapped back to pixels; the image is never remapped.
+ * intrinsics: fx, fy, cx, cy, skew (K[0][1]; only the fisheye model uses it, as fx * alpha, like OpenCV). NAPA_LENS_BROWN_CONRADY takes OpenCV's distortion
+ * coefficients (k1, k2, p1, p2[, k3[, k4, k5, k6[, s1, s2, s3, s4[, tau_x, tau_y]]]]): count 4, 5, 8, 12 or 14, tau
+ * values 0. NAPA_LENS_FISHEYE takes cv::fisheye's k1-k4: count 4. NAPA_LENS_NONE (the default) clears it; intrinsics and
+ * coefficients may then be NULL. Applies to every later call on this detector. 0, or -1 for invalid input. */
+#define NAPA_LENS_NONE 0
+#define NAPA_LENS_BROWN_CONRADY 1
+#define NAPA_LENS_FISHEYE 2
+NAPA_API int napa_set_lens(napa_detector *det, int model, const double *intrinsics, const double *coefficients, int count);
 /* How tags look in the frame, for the ordinary pass's sampling: 0 (the default) samples alike both ways. TALL samples
  * half as many rows, for tags turned about the vertical axis, which look narrow and tall; WIDE half as many columns,
  * for a camera on its side. The sampling across the narrow side is unchanged; fitting and decoding read the frame at
