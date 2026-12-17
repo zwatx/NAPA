@@ -36,9 +36,33 @@ Detection needs only numpy. OpenCV converts BGR frames when it's installed, and 
 | `sharpening` | 0.25 | Cell sharpening before decoding, as upstream's `decode_sharpening` |
 | `max_detections` | 64 | Results returned per frame. A frame with more tags warns (`RuntimeWarning`) and drops the rest |
 | `split_touching` | `False` | Also find tags whose border touches another dark shape at a corner, as in AprilGrid boards. Slower; see below |
+| `camera` | `None` | The camera's lens, from its calibration. Corners follow lens distortion; see [Lens distortion](#lens-distortion) |
 
 A detector reuses its buffers between frames. Use one per camera stream, and don't call one from two threads at once.
 The native call releases the GIL, so separate detectors run in parallel. `close()` frees the buffers early.
+
+## Lens distortion
+
+A lens bends a tag's straight sides, most for large tags far from the image centre. Without a calibration NAPA fits
+each side in pixels and corrects the bend afterwards, which leaves errors of a few tenths of a pixel on strongly
+distorted tags. Given the calibration, it fits each side as a straight line through the lens instead, and returns the
+corners in the frame's own pixels. The image is never remapped:
+
+```python
+detector = NapaDetector(camera=calibration)                     # a CameraCalibration
+detector = NapaDetector(camera=(camera_matrix, distortion))      # OpenCV's standard model
+detector = NapaDetector(camera=(camera_matrix, distortion, "fisheye"))  # cv2.fisheye's model
+```
+
+Use the calibration made at the frame's resolution, in OpenCV's pixel-centre convention. `VisionProcessor` gives its
+calibration to the detector it creates.
+
+On renders through a strong standard lens and a fisheye lens, tags of 70 px and more had a mean worst-corner error
+about 2.5–4 times smaller, and multi-tag camera positions several times closer. A calibration with 20% error in `k1`,
+or 3% in focal length, kept most of the gain; even a badly wrong one was about as good as none. Tags the lens leaves
+straight to within 0.02 px are fitted exactly as without a camera, at no cost. Each bowed tag costs a little more to
+fit: frames full of large tags through a strong standard lens took about 10–14% longer, while through the fisheye lens,
+where the corrections it replaces had run on most tags, detection was about 5% faster.
 
 ## Calibration boards and touching tags
 
