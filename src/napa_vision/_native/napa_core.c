@@ -61,9 +61,11 @@ static int napa_popcount64(uint64_t x) {
 }
 #endif
 
-/* A horizontal run of dark samples in one level row, and a blob's sample count and bounding box. */
+/* A horizontal run of dark samples in one level row, and a blob's sample count and bounding box.
+ * Ordinary labelling (no split, no shadow) stores row-pair runs instead (see label_row_pair): samples
+ * x0..x1 where row y or row y + 1 is dark, and rows says which: bit 0 row y, bit 1 row y + 1. */
 typedef struct {
-    uint16_t x0, x1, y, pad;
+    uint16_t x0, x1, y, rows;
 } napa_run;
 
 typedef struct {
@@ -77,6 +79,8 @@ typedef struct {
     int ext[16][2]; /* extreme points along the 16 directions of comp_dirs, in angular order */
     int extv[16];
     int row_y, row_x0, row_x1; /* the blob's current row: its leftmost and rightmost dark sample */
+    /* With row-pair runs: the current pair's top row and its two rows' extents (x0 -1: no sample yet). */
+    int pair_y, top_x0, top_x1, bot_x0, bot_x1;
     /* Spent once the extrema are flushed; napa_detect then reuses row_y for how far the blob got and
      * row_x1 for how many split pieces it has. */
 } component;
@@ -178,6 +182,10 @@ struct napa_detector {
     component *cands;
     size_t cand_capacity;
     uint64_t *row_bits;
+    uint16_t *row_edges; /* row-pair labelling: a pair's run edges, in order */
+    int32_t *pair_rank;  /* row-pair labelling: two pairs' touchable runs in left-to-right order */
+    uint64_t *level_bits; /* row-pair labelling: every labelled row's dark bits, (lw + 63) / 64 + 1 words a row */
+    size_t level_bits_capacity;
     uint8_t *row_min;
     uint8_t *row_max;
     uint8_t *row_thr;
@@ -507,6 +515,9 @@ void napa_destroy(napa_detector *det) {
     free(det->piece_centers);
     free(det->fates);
     free(det->row_bits);
+    free(det->row_edges);
+    free(det->pair_rank);
+    free(det->level_bits);
     free(det->floors);
     free(det->box_rows);
     free(det->row_min);
@@ -516,6 +527,14 @@ void napa_destroy(napa_detector *det) {
 }
 
 static int ensure_buffers(napa_detector *det, size_t pixels, size_t tiles, size_t row, size_t max_runs) {
+    /* pixels / row rows of at least (row + 63) / 64 + 1 words. */
+    const size_t bit_words = (row ? pixels / row : 0) * (row / 64 + 2);
+    if (bit_words > det->level_bits_capacity) {
+        uint64_t *p = (uint64_t *)realloc(det->level_bits, bit_words * sizeof(uint64_t));
+        if (p == NULL) return -1;
+        det->level_bits = p;
+        det->level_bits_capacity = bit_words;
+    }
     if (max_runs > det->run_capacity) {
         void *p;
         if ((p = realloc(det->runs, max_runs * sizeof(napa_run))) == NULL) return -1;
@@ -549,6 +568,13 @@ static int ensure_buffers(napa_detector *det, size_t pixels, size_t tiles, size_
         uint64_t *bits = (uint64_t *)realloc(det->row_bits, (row / 64 + 2) * sizeof(uint64_t));
         if (bits == NULL) return -1;
         det->row_bits = bits;
+        /* Every edge of a row (row + 1 at most) plus decode_edges' eight spare entries. */
+        uint16_t *edges = (uint16_t *)realloc(det->row_edges, (row + 16) * sizeof(uint16_t));
+        if (edges == NULL) return -1;
+        det->row_edges = edges;
+        int32_t *rank = (int32_t *)realloc(det->pair_rank, 2 * (row / 2 + 2) * sizeof(int32_t));
+        if (rank == NULL) return -1;
+        det->pair_rank = rank;
         det->row_capacity = row;
     }
     if (pixels > det->level_capacity) {
@@ -873,10 +899,16 @@ NAPA_API int napa_profile_read(uint64_t *out, int max) {
 
 #if defined(__GNUC__) || defined(__clang__)
 #define napa_ctz64(x) __builtin_ctzll(x)
+#define napa_clz64(x) __builtin_clzll(x)
 #else
 static int napa_ctz64(uint64_t x) {
     int n = 0;
     while (!(x & 1)) x >>= 1, n++;
+    return n;
+}
+static int napa_clz64(uint64_t x) {
+    int n = 0;
+    while (!(x >> 63)) x <<= 1, n++;
     return n;
 }
 #endif
@@ -1100,6 +1132,20 @@ static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *
             __m128i ge = _mm_cmpeq_epi8(_mm_max_epu8(a, b), a); /* a >= b, unsigned */
             word |= (uint64_t)(uint16_t)~_mm_movemask_epi8(ge) << (16 * k);
         }
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD) && \
+      defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        /* Fold all four comparisons together: each final byte holds eight consecutive bits.
+         * Disjoint weights keep every pairwise sum exact in an unsigned byte. The lane-to-word
+         * cast is little-endian; other NEON targets use the path below. */
+        static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+        const uint8x16_t wv = vld1q_u8(weights);
+        uint8x16_t a = vandq_u8(vcltq_u8(vld1q_u8(r), vld1q_u8(t)), wv);
+        uint8x16_t b = vandq_u8(vcltq_u8(vld1q_u8(r + 16), vld1q_u8(t + 16)), wv);
+        uint8x16_t c = vandq_u8(vcltq_u8(vld1q_u8(r + 32), vld1q_u8(t + 32)), wv);
+        uint8x16_t d = vandq_u8(vcltq_u8(vld1q_u8(r + 48), vld1q_u8(t + 48)), wv);
+        uint8x16_t pairs = vpaddq_u8(vpaddq_u8(a, b), vpaddq_u8(c, d));
+        uint8x16_t octets = vpaddq_u8(pairs, pairs);
+        word = vget_lane_u64(vreinterpret_u64_u8(vget_low_u8(octets)), 0);
 #elif defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
         static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
         const uint8x16_t wv = vld1q_u8(weights);
@@ -1210,13 +1256,12 @@ static NAPA_FORCE_INLINE int filled_corner_contact(const uint8_t *L, int w, int 
            L[(size_t)(y + 1) * w + bx + db] <= limit;
 }
 
-/* Both paths must omit the same edges, including across regional noise-floor boundaries. */
-static NAPA_NOINLINE int separate_corner_contact(const napa_detector *det, int lw, int lh, int factor, int a, int b) {
-    const napa_run *R = det->runs;
-    if (R[a].x1 <= R[a].x0 || R[b].x1 <= R[b].x0) return 0;
-    int left = R[a].x1 + 1 == R[b].x0;
-    int x = left ? R[b].x0 - 1 : R[b].x1;
-    int y = R[b].y, floor = det->floors[0];
+/* The corner rule at the diagonal between columns x and x + 1 of rows y - 1 and y, upper-left and
+ * lower-right dark when left is set (else upper-right and lower-left), against the larger noise floor
+ * of the regions around it. Both runs must already span two samples. */
+static NAPA_FORCE_INLINE int corner_contact_at(const napa_detector *det, int lw, int lh, int factor, int x, int y,
+                                               int left) {
+    int floor = det->floors[0];
     if (!det->floor_uniform) {
         int cols = det->floor_cols, rows = det->floor_rows;
         int x0 = (x / TILE) * TILE * factor / NAPA_REGION;
@@ -1234,6 +1279,27 @@ static NAPA_NOINLINE int separate_corner_contact(const napa_detector *det, int l
         if (dn[x1] > floor) floor = dn[x1];
     }
     return filled_corner_contact(det->level_view ? det->level_view : det->level, lw, lh, y, x, left, floor);
+}
+
+/* Both paths must omit the same edges, including across regional noise-floor boundaries. Run a lies in
+ * the row above run b, and they touch only diagonally. */
+static NAPA_NOINLINE int separate_corner_contact(const napa_detector *det, int lw, int lh, int factor, int a, int b) {
+    const napa_run *R = det->runs;
+    if (R[a].x1 <= R[a].x0 || R[b].x1 <= R[b].x0) return 0;
+    int left = R[a].x1 + 1 == R[b].x0;
+    return corner_contact_at(det, lw, lh, factor, left ? R[b].x0 - 1 : R[b].x1, R[b].y, left);
+}
+
+static NAPA_FORCE_INLINE int bit_at(const uint64_t *bits, int x) { return (int)(bits[x >> 6] >> (x & 63)) & 1; }
+
+/* separate_corner_contact for dark bit rows: upper and lower (row y) touch only diagonally between
+ * columns x and x + 1, upper dark at x when left is set. The run ending at x and the run starting at
+ * x + 1 must each span two samples. */
+static NAPA_NOINLINE int separate_bit_contact(const napa_detector *det, int lw, int lh, int factor,
+                                              const uint64_t *upper, const uint64_t *lower, int x, int y, int left) {
+    const uint64_t *ends = left ? upper : lower, *starts = left ? lower : upper;
+    if (x < 1 || x + 2 >= lw || !bit_at(ends, x - 1) || !bit_at(starts, x + 2)) return 0;
+    return corner_contact_at(det, lw, lh, factor, x, y, left);
 }
 
 /* Join adjacent rows for optional splitting. Supported filled-corner contacts stay separate, as in
@@ -1314,6 +1380,24 @@ static void tile_row_minmax(const uint8_t *L, size_t lstride, int lw, int lh, in
                          _mm_packus_epi16(_mm_packs_epi32(lo[0], lo[1]), _mm_packs_epi32(lo[2], lo[3])));
         _mm_storeu_si128((__m128i *)(tmax + x / 4),
                          _mm_packus_epi16(_mm_packs_epi32(hi[0], hi[1]), _mm_packs_epi32(hi[2], hi[3])));
+    }
+    if (x >= lw) return;
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+    /* Whole 64-sample blocks: each sample's min and max over the band's rows (a short band repeats
+     * its first row), then three pairwise min/max steps leave each 4-sample tile in one byte, in order. */
+    const uint8_t *row[TILE];
+    for (int k = 0; k < TILE; k++) row[k] = L + (size_t)(y0 + (y0 + k < y1 ? k : 0)) * lstride;
+    for (; x + 64 <= lw; x += 64) {
+        uint8x16_t mn[4], mx[4];
+        for (int c = 0; c < 4; c++) {
+            const int at = x + 16 * c;
+            uint8x16_t a = vld1q_u8(row[0] + at), b = vld1q_u8(row[1] + at);
+            uint8x16_t d = vld1q_u8(row[2] + at), e = vld1q_u8(row[3] + at);
+            mn[c] = vminq_u8(vminq_u8(a, b), vminq_u8(d, e));
+            mx[c] = vmaxq_u8(vmaxq_u8(a, b), vmaxq_u8(d, e));
+        }
+        vst1q_u8(tmin + x / 4, vpminq_u8(vpminq_u8(mn[0], mn[1]), vpminq_u8(mn[2], mn[3])));
+        vst1q_u8(tmax + x / 4, vpmaxq_u8(vpmaxq_u8(mx[0], mx[1]), vpmaxq_u8(mx[2], mx[3])));
     }
     if (x >= lw) return;
 #endif
@@ -1421,14 +1505,281 @@ static NAPA_FORCE_INLINE int extract_labeled_runs(napa_detector *det, const uint
     return n;
 }
 
+/* Row y's dark bits. Borrowed input need not have the owned level's 64 padding bytes: for narrow
+ * images, rounded word loads can cross the array before the final row. */
+static NAPA_FORCE_INLINE void level_row_bits(const napa_detector *det, const uint8_t *L, int lw, int lh, int y,
+                                             const uint8_t *trow, uint64_t *bits) {
+    if (det->level_view && (size_t)(lh - y) * lw < ((size_t)lw + 63) / 64 * 64) {
+        int whole = lw & ~63;
+        uint8_t tail[64] = {0};
+        memcpy(tail, L + (size_t)y * lw + whole, (size_t)(lw - whole));
+        dark_bits(L + (size_t)y * lw, trow, whole, bits);
+        dark_bits(tail, trow + whole, 64, bits + whole / 64);
+    } else dark_bits(L + (size_t)y * lw, trow, lw, bits);
+}
+
+/* ---- Row-pair labelling: ordinary detection (no split, no shadow).
+ *
+ * Rows go in pairs from each band's first row, so a pair's top row y is even; a level's odd last row
+ * is a pair alone. A run of the pair's union (samples where either row is dark) is one 8-connected
+ * piece of the two rows, unless the rows meet inside it only diagonally at a corner that single-row
+ * labelling keeps apart (separate_corner_contact). A pair without such a corner is labelled as its
+ * union runs (napa_run.rows 1, 2 or 3), about half as many union-find nodes as single rows. A pair
+ * with one (a few percent of pairs) keeps its single-row runs, top row first (rows 1, y their own
+ * row), joined exactly as single-row labelling joins them. Either way the runs the next pair can
+ * touch (all union runs, or the bottom row's runs) are disjoint and separated by columns where the
+ * pair's bottom row is empty, which makes the window test in join_above exact.
+ *
+ * Runs are stored in the order single-row labelling first meets them, so union by smaller index keeps
+ * each blob's root, and the blobs' numbering, as single-row labelling has them. napa_detect's resolve
+ * and extremes passes (comp_add_pair_run) read the rows' extents and counts from det->level_bits. */
+
+/* Edges of the runs of a | b: starts and the samples after ends, alternating. prefix counts them
+ * through each word; word `words` is empty, for edges_before. */
+static NAPA_FORCE_INLINE void index_edges(const uint64_t *a, const uint64_t *b, int words, uint64_t *mask,
+                                          int32_t *prefix, const int hw) {
+    uint64_t carry = 0;
+    int count = 0;
+    for (int w = 0; w < words; w++) {
+        uint64_t x = a[w] | b[w], e = x ^ ((x << 1) | carry);
+        carry = x >> 63;
+        mask[w] = e;
+        count += INDEX_POPCOUNT(hw, e);
+        prefix[w] = count;
+    }
+    mask[words] = 0;
+    prefix[words] = count;
+}
+
+/* Edges before q, for 0 <= q <= lw + 1. Halved and rounded down: runs ending before q - 1; rounded
+ * up: runs starting before q. */
+static NAPA_FORCE_INLINE int edges_before(const uint64_t *mask, const int32_t *prefix, int q, const int hw) {
+    (void)hw;
+    return prefix[q >> 6] - INDEX_POPCOUNT(hw, mask[q >> 6] >> (q & 63));
+}
+
+/* Append the runs whose edges index_edges found, as row y's runs (rows 1). */
+static NAPA_FORCE_INLINE int runs_from_edges(const uint64_t *mask, int lw, int words, int y, napa_run *R, int n) {
+    int open = 0, x0 = 0;
+    for (int w = 0; w < words; w++) {
+        for (uint64_t e = mask[w]; e; e &= e - 1) {
+            int x = 64 * w + napa_ctz64(e);
+            if (!open) {
+                x0 = x, open = 1;
+            } else {
+                R[n].x0 = (uint16_t)x0, R[n].x1 = (uint16_t)(x - 1), R[n].y = (uint16_t)y, R[n].rows = 1;
+                n++, open = 0;
+            }
+        }
+    }
+    if (open) {
+        R[n].x0 = (uint16_t)x0, R[n].x1 = (uint16_t)(lw - 1), R[n].y = (uint16_t)y, R[n].rows = 1;
+        n++;
+    }
+    return n;
+}
+
+/* Whether bits lo..hi (lo <= hi) hold a set bit. */
+static NAPA_FORCE_INLINE int bits_any(const uint64_t *b, int lo, int hi) {
+    int w = lo >> 6, last = hi >> 6;
+    uint64_t v = b[w] & (~(uint64_t)0 << (lo & 63));
+    while (w < last && !v) v = b[++w];
+    if (w == last) v &= ~(uint64_t)0 >> (63 - (hi & 63));
+    return v != 0;
+}
+
+/* Word w of the windows where rows up (y - 1) and dn (y) touch as single-row labelling joins them;
+ * carry holds the rows' bits 63 of word w - 1 (bit 0 up, bit 1 dn). Window x holds samples x - 1 and
+ * x of both rows, so at most one run of each row there, and the rows touch through it when both are
+ * dark in it. A window dark only at opposite corners holds a diagonal contact, which the corner rule
+ * may keep apart; any other holds an overlap. */
+static NAPA_FORCE_INLINE uint64_t boundary_word(const napa_detector *det, int lw, int lh, int factor,
+                                                const uint64_t *up, const uint64_t *dn, int w, int y, int *carry) {
+    const uint64_t u = up[w], d = dn[w], ul = u << 1 | (uint64_t)(*carry & 1), dl = d << 1 | (uint64_t)(*carry >> 1);
+    *carry = (int)(u >> 63) | (int)(d >> 63) << 1;
+    uint64_t win = (u | ul) & (d | dl);
+    for (uint64_t diag = win & ((ul & ~u & d & ~dl) | (dl & ~d & u & ~ul)); diag; diag &= diag - 1) {
+        const int x = 64 * w + napa_ctz64(diag);
+        if (separate_bit_contact(det, lw, lh, factor, up, dn, x - 1, y, (int)(ul >> (x & 63)) & 1))
+            win &= ~((uint64_t)1 << (x & 63));
+    }
+    return win;
+}
+
+/* All the boundary windows. Window lw (in the padding word) is left empty: it holds only column
+ * lw - 1, which window lw - 1 holds too. */
+static NAPA_FORCE_INLINE void boundary_windows(const napa_detector *det, int lw, int lh, int factor,
+                                               const uint64_t *up, const uint64_t *dn, int words, int y,
+                                               uint64_t *junction) {
+    int carry = 0;
+    for (int w = 0; w < words; w++) junction[w] = boundary_word(det, lw, lh, factor, up, dn, w, y, &carry);
+    junction[words] = 0;
+}
+
+/* One pass over a pair's words (two: whether row y + 1 is in it): its union's run edges, as
+ * index_edges; at each run's end + 1, whether the run holds top-row (ft) or bottom-row (fb) samples (a
+ * row's dark bits lie inside the union's runs, so adding them to the union carries out of exactly the
+ * runs holding one); and, given the row above (up), the boundary windows, as boundary_windows. Returns
+ * 0 when the pair's rows meet only diagonally somewhere single-row labelling keeps apart: the pair then
+ * keeps single rows, and the windows are incomplete. */
+static NAPA_FORCE_INLINE int index_pair(const napa_detector *det, int lw, int lh, int factor, const uint64_t *up,
+                                        const uint64_t *top, const uint64_t *bot, int two, int words, int y,
+                                        uint64_t *mask, int32_t *prefix, uint64_t *ft, uint64_t *fb,
+                                        uint64_t *junction, const int hw) {
+    uint64_t carry = 0, ct = 0, cb = 0;
+    int count = 0, boundary = 0;
+    for (int w = 0; w < words; w++) {
+        const uint64_t t = top[w], b = two ? bot[w] : 0, x = t | b;
+        /* Bit x: the rows meet only diagonally between columns x and x + 1 (a row's word past its end
+         * is the zero padding word). */
+        const uint64_t tn = t >> 1 | top[w + 1] << 63, bn = two ? b >> 1 | bot[w + 1] << 63 : 0;
+        for (uint64_t d = (t & ~b & bn & ~tn) | (b & ~t & tn & ~bn); d; d &= d - 1) {
+            const int at = 64 * w + napa_ctz64(d);
+            if (separate_bit_contact(det, lw, lh, factor, top, bot, at, y + 1, (int)(t >> (at & 63)) & 1)) return 0;
+        }
+        const uint64_t e = x ^ (x << 1 | carry);
+        carry = x >> 63;
+        mask[w] = e;
+        count += INDEX_POPCOUNT(hw, e);
+        prefix[w] = count;
+        uint64_t sum = x + t, v = sum + ct;
+        ct = (uint64_t)((sum < x) | (v < sum));
+        ft[w] = v & ~x;
+        sum = x + b, v = sum + cb;
+        cb = (uint64_t)((sum < x) | (v < sum));
+        fb[w] = v & ~x;
+        if (up) junction[w] = boundary_word(det, lw, lh, factor, up, top, w, y, &boundary);
+    }
+    mask[words] = 0, prefix[words] = count;
+    ft[words] = ct, fb[words] = cb;
+    if (up) junction[words] = 0;
+    return 1;
+}
+
+/* The positions of mask's set bits (index_edges' edges), in order, without a branch per edge: eight
+ * at a time, bit 63 stopping count-trailing-zeros on an exhausted word (the spare entries it writes
+ * past the edges are overwritten or unused). Returns how many. */
+static NAPA_FORCE_INLINE int decode_edges(const uint64_t *mask, int words, uint16_t *edge, const int hw) {
+    const uint64_t stop = (uint64_t)1 << 63;
+    int ne = 0;
+    (void)hw;
+    for (int w = 0; w < words; w++) {
+        uint64_t e = mask[w];
+        if (!e) continue;
+        uint16_t *o = edge + ne;
+        ne += INDEX_POPCOUNT(hw, e);
+        do {
+            for (int k = 0; k < 8; k++) {
+                o[k] = (uint16_t)(64 * w + napa_ctz64(e | stop));
+                e &= e - 1;
+            }
+            o += 8;
+        } while (e);
+    }
+    return ne;
+}
+
+/* Join run c (dark in this pair's top row) to the runs of the pair above it touches. That pair's
+ * touchable runs, left to right, are prank[0...], and their edges pmask / pprefix. Windows
+ * max(x0)..min(x1) + 1 of two such runs belong to those two runs, because their rows are empty beside
+ * them. A run touches nothing earlier in its own pair, so the first touching run's parent, which
+ * precedes it, takes it. */
+static NAPA_FORCE_INLINE void join_above(napa_detector *det, int c, const int32_t *prank, const uint64_t *pmask,
+                                         const int32_t *pprefix, const uint64_t *junction, const int hw) {
+    napa_run *R = det->runs;
+    int32_t *P = det->parent;
+    const int f = edges_before(pmask, pprefix, R[c].x0, hw) >> 1;
+    const int g = (edges_before(pmask, pprefix, R[c].x1 + 2, hw) + 1) >> 1;
+    for (int k = f; k < g; k++) {
+        const int a = prank[k];
+        int lo = R[a].x0 > R[c].x0 ? R[a].x0 : R[c].x0;
+        int hi = (R[a].x1 < R[c].x1 ? R[a].x1 : R[c].x1) + 1;
+        if (!bits_any(junction, lo, hi)) continue;
+        if (P[c] == c) {
+            P[c] = P[a];
+        } else if (P[c] != P[a]) {
+            int32_t ra = find_root(P, a), rc = find_root(P, c);
+            if (ra < rc) P[rc] = ra;
+            else if (rc < ra) P[ra] = rc;
+        }
+    }
+}
+
+/* Label row pair y (two: whether row y + 1 is in it), whose dark bits are in det->level_bits, against
+ * the pair above's touchable runs (prank, edges pmask / pprefix; prank NULL when the rows are not
+ * adjacent). Runs are stored in the order single-row labelling meets them first: those dark in the top
+ * row, left to right, then the rest, left to right. Union by smaller index then keeps each blob's root
+ * at its first sample in raster order. This pair's touchable runs go to rank, left to right, and their
+ * edges to mask / prefix. The scratch rows hold the union's run flags and a single-row pair's top-row
+ * edges; det->row_bits holds the boundary windows. */
+static NAPA_FORCE_INLINE int label_row_pair(napa_detector *det, int lw, int lh, int factor, int y, int two, int n,
+                                            const int32_t *prank, const uint64_t *pmask, const int32_t *pprefix,
+                                            int32_t *rank, uint64_t *mask, int32_t *prefix, uint64_t *scratch[3],
+                                            int32_t *tprefix, const int hw) {
+    napa_run *R = det->runs;
+    int32_t *P = det->parent;
+    const int words = (lw + 63) / 64, stride = words + 1, start = n;
+    const uint64_t *top = det->level_bits + (size_t)y * stride, *bot = top + stride;
+    const uint64_t *up = prank ? top - stride : NULL;
+    uint64_t *junction = det->row_bits, *ft = scratch[0], *fb = scratch[1];
+    if (index_pair(det, lw, lh, factor, up, top, bot, two, words, y, mask, prefix, ft, fb, junction, hw)) {
+        uint16_t *edge = det->row_edges;
+        int32_t *later = det->slot; /* free until napa_detect's candidate pass */
+        int ne = decode_edges(mask, words, edge, hw), nlater = 0;
+        if (ne & 1) edge[ne++] = (uint16_t)lw; /* a run still open at the end of a whole last word */
+        for (int k = 0; k < ne; k += 2) {
+            const int x0 = edge[k], end = edge[k + 1];
+            if (!((ft[end >> 6] >> (end & 63)) & 1)) {
+                /* Dark in the bottom row only: stored after the rest. Its edges move down to entry
+                 * 2 * nlater, already read. */
+                edge[2 * nlater] = (uint16_t)x0, edge[2 * nlater + 1] = (uint16_t)end;
+                later[nlater++] = k >> 1;
+                continue;
+            }
+            R[n].x0 = (uint16_t)x0, R[n].x1 = (uint16_t)(end - 1), R[n].y = (uint16_t)y;
+            R[n].rows = (uint16_t)(1 | ((fb[end >> 6] >> (end & 63)) & 1) << 1);
+            P[n] = n;
+            rank[k >> 1] = n;
+            if (prank) join_above(det, n, prank, pmask, pprefix, junction, hw);
+            n++;
+        }
+        for (int j = 0; j < nlater; j++, n++) {
+            R[n].x0 = edge[2 * j], R[n].x1 = (uint16_t)(edge[2 * j + 1] - 1), R[n].y = (uint16_t)y, R[n].rows = 2;
+            P[n] = n;
+            rank[later[j]] = n;
+        }
+    } else {
+        uint64_t *tmask = scratch[2];
+        if (prank) boundary_windows(det, lw, lh, factor, up, top, words, y, junction);
+        index_edges(top, top, words, tmask, tprefix, hw);
+        n = runs_from_edges(tmask, lw, words, y, R, n);
+        for (int c = start; c < n; c++) {
+            P[c] = c;
+            if (prank) join_above(det, c, prank, pmask, pprefix, junction, hw);
+        }
+        const int mid = n;
+        index_edges(bot, bot, words, mask, prefix, hw);
+        n = runs_from_edges(mask, lw, words, y + 1, R, n);
+        for (int b = mid; b < n; b++) {
+            label_indexed_run(det, lw, lh, factor, b, start, tmask, tprefix, 0, hw);
+            rank[b - mid] = b;
+        }
+    }
+    return n;
+}
+
 static NAPA_FORCE_INLINE int threshold_index_impl(napa_detector *det, int lw, int lh, int factor, const int split, int shadow, const int hw) {
     const uint8_t *L = det->level_view ? det->level_view : det->level;
     napa_run *R = det->runs;
     int32_t *P = det->parent;
     /* Image dimensions are validated at <= 30000; q may reach lw + 1. */
     enum { INDEX_WORDS = (30000 + 63) / 64 + 2 };
-    uint64_t masks[2][INDEX_WORDS];
-    int32_t prefixes[2][INDEX_WORDS];
+    /* Run edges of the previous and current row (row pairs: also a fallback pair's top row). */
+    uint64_t masks[3][INDEX_WORDS];
+    int32_t prefixes[3][INDEX_WORDS];
+    uint64_t flags[2][INDEX_WORDS]; /* row pairs: which rows each union run holds */
+    uint64_t *pair_scratch[3] = {flags[0], flags[1], masks[2]};
+    const int paired = !split && !shadow;
     (void)hw; /* portable builds use the generic population count */
     int n = 0, prev_y = -2, prev_start = 0, prev_end = 0;
     det->diag_n = det->neck_n = 0;
@@ -1443,6 +1794,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(napa_detector *det, int lw, in
     /* A tile spans 4 * factor samples of the grid where the floors were measured. */
     int rows = det->floor_rows, cols = det->floor_cols;
     if (det->floor_uniform) memset(fl, det->floors[0], (size_t)tw);
+    int floor_row = -1;
     const uint8_t *saved = det->level_extrema_in;
     const size_t tile_count = (size_t)tw * th;
     const uint8_t *tile_min = saved ? saved : det->tile_min;
@@ -1453,10 +1805,19 @@ static NAPA_FORCE_INLINE int threshold_index_impl(napa_detector *det, int lw, in
             tile_row_minmax(L, lw, lw, lh, ty + 1, tw, vmin, vmax,
                             det->tile_min + (size_t)(ty + 1) * tw, det->tile_max + (size_t)(ty + 1) * tw);
         int ry = ty * TILE * factor / NAPA_REGION;
-        const uint8_t *frow = det->floors + (size_t)(ry < rows ? ry : rows - 1) * cols;
-        for (int tx = 0; tx < tw && !det->floor_uniform; tx++) {
-            int rx = tx * TILE * factor / NAPA_REGION;
-            fl[tx] = frow[rx < cols ? rx : cols - 1];
+        ry = ry < rows ? ry : rows - 1;
+        if (!det->floor_uniform && ry != floor_row) {
+            /* Each floor region covers a run of whole tiles: fill the row's floors run by run,
+             * and only when the tile row enters a new region row. */
+            const uint8_t *frow = det->floors + (size_t)ry * cols;
+            floor_row = ry;
+            for (int tx = 0; tx < tw;) {
+                int rx = tx * TILE * factor / NAPA_REGION;
+                int end = ((rx + 1) * NAPA_REGION + TILE * factor - 1) / (TILE * factor);
+                if (end > tw || rx >= cols - 1) end = tw;
+                memset(fl + tx, frow[rx < cols ? rx : cols - 1], (size_t)(end - tx));
+                tx = end;
+            }
         }
         const uint8_t *lo_up = tile_min + (size_t)(ty > 0 ? ty - 1 : ty) * tw;
         const uint8_t *lo_mid = tile_min + (size_t)ty * tw;
@@ -1484,17 +1845,28 @@ static NAPA_FORCE_INLINE int threshold_index_impl(napa_detector *det, int lw, in
         if (!any) continue; /* no contrast anywhere in this band: no dark samples, no runs */
         expand4(trow, tt, tw);
         memset(trow + lw, 0, (size_t)(4 * tw + 64 - lw)); /* nothing past the row is dark */
+        if (paired) {
+            const int words = (lw + 63) / 64, stride = words + 1;
+            for (int y = y0; y < y1; y += 2) {
+                const int two = y + 1 < y1, side = (y >> 1) & 1;
+                uint64_t *top = det->level_bits + (size_t)y * stride;
+                level_row_bits(det, L, lw, lh, y, trow, top);
+                top[words] = 0;
+                if (two) {
+                    level_row_bits(det, L, lw, lh, y + 1, trow, top + stride);
+                    top[stride + words] = 0;
+                }
+                int32_t *rank = det->pair_rank + (size_t)side * (lw / 2 + 2);
+                const int32_t *prank = prev_y == y - 1 ? det->pair_rank + (size_t)(side ^ 1) * (lw / 2 + 2) : NULL;
+                n = label_row_pair(det, lw, lh, factor, y, two, n, prank, masks[side ^ 1], prefixes[side ^ 1], rank,
+                                   masks[side], prefixes[side], pair_scratch, prefixes[2], hw);
+                prev_y = y + two;
+            }
+            continue;
+        }
         uint64_t *bits = det->row_bits;
         for (int y = y0; y < y1; y++) {
-            if (det->level_view && (size_t)(lh - y) * lw < ((size_t)lw + 63) / 64 * 64) {
-                /* Borrowed input need not have the owned level's 64 padding bytes. For narrow
-                 * images, rounded word loads can cross the array before the final row. */
-                int whole = lw & ~63;
-                uint8_t tail[64] = {0};
-                memcpy(tail, L + (size_t)y * lw + whole, (size_t)(lw - whole));
-                dark_bits(L + (size_t)y * lw, trow, whole, bits);
-                dark_bits(tail, trow + whole, 64, bits + whole / 64);
-            } else dark_bits(L + (size_t)y * lw, trow, lw, bits);
+            level_row_bits(det, L, lw, lh, y, trow, bits);
             if (!split) {
                 uint64_t carry = 0;
                 int count = 0, words = (lw + 63) / 64;
@@ -3361,6 +3733,81 @@ static void comp_add_run(component *c, const napa_run *r) {
     c->count += r->x1 - r->x0 + 1;
 }
 
+/* Row-pair runs (label_row_pair). The first dark bit at or after x, and the last at or before x, of a
+ * row known to have one there. */
+static int first_bit(const uint64_t *b, int x) {
+    int w = x >> 6;
+    uint64_t v = b[w] & (~(uint64_t)0 << (x & 63));
+    while (!v) v = b[++w];
+    return 64 * w + napa_ctz64(v);
+}
+
+static int last_bit(const uint64_t *b, int x) {
+    int w = x >> 6;
+    uint64_t v = b[w] & (~(uint64_t)0 >> (63 - (x & 63)));
+    while (!v) v = b[--w];
+    return 64 * w + 63 - napa_clz64(v);
+}
+
+/* Samples x0..x1 dark in both rows a and b. */
+static int bits_count_both(const uint64_t *a, const uint64_t *b, int x0, int x1) {
+    int w = x0 >> 6, last = x1 >> 6, count = 0;
+    uint64_t v = a[w] & b[w] & (~(uint64_t)0 << (x0 & 63));
+    for (; w < last; w++, v = a[w] & b[w]) count += napa_popcount64(v);
+    return count + napa_popcount64(v & (~(uint64_t)0 >> (63 - (x1 & 63))));
+}
+
+/* Fold the pending row pair into the extremes: its top row, then its bottom row, as comp_add_run's
+ * flushes would. A negative x1 is -x1 - 1 of a union run whose last dark sample is still to find. */
+static void comp_flush_pair(component *c, const uint64_t *bits, int stride) {
+    if (c->pair_y < 0) return;
+    const uint64_t *t = bits + (size_t)c->pair_y * stride;
+    if (c->top_x0 >= 0) {
+        c->row_y = c->pair_y, c->row_x0 = c->top_x0;
+        c->row_x1 = c->top_x1 >= 0 ? c->top_x1 : last_bit(t, -c->top_x1 - 1);
+        comp_flush_row(c);
+    }
+    if (c->bot_x0 >= 0) {
+        c->row_y = c->pair_y + 1, c->row_x0 = c->bot_x0;
+        c->row_x1 = c->bot_x1 >= 0 ? c->bot_x1 : last_bit(t + stride, -c->bot_x1 - 1);
+        comp_flush_row(c);
+    }
+}
+
+/* comp_add_run for row-pair runs, which arrive pair by pair: runs dark in the top row left to right,
+ * then the rest left to right (label_row_pair). A union run dark in one row only is exactly that row's
+ * run. One dark in both counts its samples as its length plus the columns dark in both rows, and its
+ * rows' extents come from the dark bits: the top row's last only at the flush. Runs dark in the bottom
+ * row arrive in two sweeps, so its extents take the outermost. */
+static NAPA_FORCE_INLINE void comp_add_pair_run(component *c, const napa_run *r, const uint64_t *bits, int stride) {
+    const int pair_y = r->y & ~1;
+    if (pair_y != c->pair_y) {
+        comp_flush_pair(c, bits, stride);
+        c->pair_y = pair_y, c->top_x0 = c->bot_x0 = -1;
+    }
+    if (r->rows == 3) {
+        const uint64_t *t = bits + (size_t)r->y * stride, *b = t + stride;
+        c->count += r->x1 - r->x0 + 1 + bits_count_both(t, b, r->x0, r->x1);
+        if (c->top_x0 < 0) c->top_x0 = first_bit(t, r->x0);
+        c->top_x1 = -r->x1 - 1;
+        /* The first such run is the leftmost dark in the bottom row so far: only top-row runs came before. */
+        if (c->bot_x0 < 0) c->bot_x0 = first_bit(b, r->x0);
+        c->bot_x1 = -r->x1 - 1;
+        return;
+    }
+    c->count += r->x1 - r->x0 + 1;
+    if (!(r->y & 1) && r->rows == 1) {
+        if (c->top_x0 < 0) c->top_x0 = r->x0;
+        c->top_x1 = r->x1;
+    } else if (c->bot_x0 < 0) {
+        c->bot_x0 = r->x0, c->bot_x1 = r->x1;
+    } else {
+        /* Runs are disjoint: compare with the range of the run holding the current extreme. */
+        if (r->x0 < c->bot_x0) c->bot_x0 = r->x0;
+        if (r->x1 > (c->bot_x1 >= 0 ? c->bot_x1 : -c->bot_x1 - 1)) c->bot_x1 = r->x1;
+    }
+}
+
 static double quad_area_pts(int p[4][2]) {
     double s = 0;
     for (int k = 0; k < 4; k++) {
@@ -4381,7 +4828,28 @@ start:;
         int32_t *P = det->parent;
         blob_box *B = det->boxes;
         int32_t nroots = 0;
-        for (int i = 0; i < nruns; i++) {
+        const int paired = !split && !shadow; /* row-pair runs (label_row_pair) */
+        if (paired) {
+            /* Row-pair runs: the same, with each run's rows giving its first and last row. A blob's
+             * first run holds its top row; later runs can end above earlier ones. Splitting alone
+             * reads blob counts. */
+            for (int i = 0; i < nruns; i++) {
+                const uint16_t miny = (uint16_t)(R[i].y + !(R[i].rows & 1)), maxy = (uint16_t)(R[i].y + (R[i].rows >> 1));
+                int32_t r;
+                if (P[i] == i) {
+                    r = nroots++;
+                    B[r].count = 0;
+                    B[r].minx = R[i].x0, B[r].maxx = R[i].x1;
+                    B[r].miny = miny, B[r].maxy = maxy;
+                } else {
+                    r = -P[P[i]] - 1;
+                    B[r].minx = R[i].x0 < B[r].minx ? R[i].x0 : B[r].minx;
+                    B[r].maxx = R[i].x1 > B[r].maxx ? R[i].x1 : B[r].maxx;
+                    B[r].maxy = maxy > B[r].maxy ? maxy : B[r].maxy;
+                }
+                P[i] = -r - 1;
+            }
+        } else for (int i = 0; i < nruns; i++) {
             int32_t r;
             if (P[i] == i) {
                 r = nroots++;
@@ -4443,7 +4911,7 @@ start:;
             component *c = &det->cands[ncand];
             c->count = 0;
             for (int k = 0; k < 16; k++) c->extv[k] = INT32_MIN;
-            c->row_y = -1;
+            c->row_y = c->pair_y = -1;
             c->minx = t_minx, c->maxx = t_maxx, c->miny = t_miny, c->maxy = t_maxy;
             det->slot[i] = ncand++;
         }
@@ -4480,7 +4948,15 @@ start:;
                 if (s > 1 || det->piece_cand[k] < 0) det->slot[det->piece_root[k]] = ncand + k;
             }
         }
-        if (npieces == 0) {
+        if (paired) {
+            const uint64_t *bits = det->level_bits;
+            const int stride = (lw + 63) / 64 + 1;
+            for (int i = 0; i < nruns; i++) {
+                int32_t c = det->slot[-P[i] - 1];
+                if (c >= 0) comp_add_pair_run(&det->cands[c], &R[i], bits, stride);
+            }
+            for (int ci = 0; ci < ncand; ci++) comp_flush_pair(&det->cands[ci], bits, stride);
+        } else if (npieces == 0) {
             for (int i = 0; i < nruns; i++) {
                 int32_t c = det->slot[-P[i] - 1];
                 if (c >= 0) comp_add_run(&det->cands[c], &R[i]);
@@ -4494,7 +4970,7 @@ start:;
             for (int k = 0; k < npieces; k++)
                 if (det->pieces[k].row_y >= 0) comp_flush_row(&det->pieces[k]); /* not: pieces given no runs */
         }
-        for (int ci = 0; ci < ncand; ci++) comp_flush_row(&det->cands[ci]);
+        if (!paired) for (int ci = 0; ci < ncand; ci++) comp_flush_row(&det->cands[ci]);
         if (npieces) {
             /* row_x1 is spent after the flush: it counts each candidate blob's proposed pieces. */
             for (int ci = 0; ci < ncand; ci++) det->cands[ci].row_x1 = 0;
