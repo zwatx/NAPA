@@ -5,6 +5,7 @@
  * below deliberately retain the pre-optimization algorithms as independent oracles.
  * Run through test_native_speed_kernels.py; no packaged library is modified. */
 #include "../src/napa_vision/_native/napa_core.c"
+#include "native_row_pairs.h"
 #include <stdio.h>
 #include <assert.h>
 static int threshold_legacy(napa_detector *det, int lw, int lh, int factor, const int split, int shadow) {
@@ -264,6 +265,8 @@ static void independent_floors(void) {
             assert(contrast_floors(&det, image, w, h, settings[s].minimum, settings[s].sigmas, settings[s].cap) == frame);
             assert(det.floor_cols == cols && det.floor_rows == rows && det.floor_uniform == uniform);
             assert(memcmp(det.floors, want, (size_t)total) == 0);
+            free(det.floor_hist); /* contrast_floors' per-row histograms */
+            det.floor_hist = NULL, det.floor_hist_rows = 0;
             for (int i = 0; i < (int)sizeof guarded; i++) if (i < 19 || i >= 19 + total) assert(guarded[i] == 0xa7);
             assert(memcmp(owner, copy, pixels + 38) == 0);
             calls++; regions += (unsigned)total; nonuniform += !uniform;
@@ -282,39 +285,44 @@ int main(void) {
     for (int caseid=0; caseid<600; caseid++) {
         int w=widths[caseid%15], h=1+(int)(rnd()%17), nmax=((w+1)/2)*h+1;
         napa_detector *d=napa_create();
-        d->level=calloc((size_t)w*h+64,1);
-        d->runs=calloc(nmax,sizeof(napa_run)); d->parent=calloc(nmax,sizeof(int32_t));
         int tw=(w+3)/4, th=(h+3)/4;
-        d->tile_min=malloc(tw*th); d->tile_max=malloc(tw*th);
-        d->row_min=malloc(w+4); d->row_max=malloc(w+4); d->row_thr=malloc(w+68);
-        d->row_bits=malloc(((w+63)/64+1)*sizeof(uint64_t));
-        d->nb_lo=malloc(tw+2); d->nb_hi=malloc(tw+2); d->nb_t=malloc(tw+2); d->nb_f=malloc(tw+2);
+        if(!d || ensure_buffers(d,(size_t)w*h,(size_t)tw*th,(size_t)w,(size_t)nmax)) return 9;
+        memset(d->level,0,(size_t)w*h+64);
         d->floors=malloc(1); d->floors[0]=caseid%32; d->floor_cols=d->floor_rows=d->floor_uniform=1;
         for (int i=0;i<w*h;i++) d->level[i]=(caseid%3==0)?(rnd()>>24):((rnd()>>(caseid%17))&1)*255;
         int n=threshold_legacy(d,w,h,1,0,caseid&1);
         napa_run *runs=malloc((n+1)*sizeof(napa_run)); int32_t *roots=malloc((n+1)*sizeof(int32_t));
         memcpy(runs,d->runs,n*sizeof(napa_run));
         for (int i=0;i<n;i++) roots[i]=find_root(d->parent,i);
+        /* Ordinary labelling stores row-pair runs: expand them against the legacy runs' samples. */
+        uint8_t *mask=calloc((size_t)w*h,1); napa_run *pr=malloc((size_t)(w*h+1)*sizeof(napa_run));
+        int32_t *proots=malloc((size_t)(w*h+1)*sizeof(int32_t));
+        for (int i=0;i<n;i++) memset(mask+(size_t)runs[i].y*w+runs[i].x0,1,(size_t)(runs[i].x1-runs[i].x0+1));
         for (int path=0;path<2;path++) {
             int nn;
 #ifdef NAPA_SSSE3_DISPATCH
-            if(path && __builtin_cpu_supports("popcnt")) nn=threshold_index_popcnt(d,w,h,1,0,caseid&1);
+            if(path && __builtin_cpu_supports("popcnt")) nn=threshold_index_popcnt(d,w,h,1,0,caseid&1,0,(h+3)/4,0);
             else
 #endif
-            nn=threshold_index_generic(d,w,h,1,0,caseid&1);
+            nn=threshold_index_generic(d,w,h,1,0,caseid&1,0,(h+3)/4,0);
+            const napa_run *got=d->runs;
+            if(!(caseid&1)) {
+                if((nn=expand_row_pairs(d,mask,w,h,nn,pr,proots,"speed labels"))<0) return 13;
+                got=pr;
+            }
             if(nn!=n) return 10;
             for (int i=0;i<n;i++) {
-                int root = find_root(d->parent,i);
+                int root = caseid&1 ? find_root(d->parent,i) : proots[i];
                 /* Thresholds and raster runs stay exact. Ordinary supported-corner cuts may
                  * partition an old component; shadow retains the original eight-connected graph.
                  * native_contact_kernels.c independently checks the new graph with pixel BFS. */
-                if(runs[i].x0!=d->runs[i].x0 || runs[i].x1!=d->runs[i].x1 || runs[i].y!=d->runs[i].y ||
+                if(runs[i].x0!=got[i].x0 || runs[i].x1!=got[i].x1 || runs[i].y!=got[i].y ||
                    root < 0 || root > i || roots[root] != roots[i] || ((caseid&1) && roots[i]!=root)) {
                     printf("label failure %d %d\n",caseid,i);return 11;
                 }
             }
         }
-        free(runs);free(roots);napa_destroy(d);
+        free(runs);free(roots);free(mask);free(pr);free(proots);napa_destroy(d);
     }
     uint8_t im[71*64]; for(int i=0;i<71*64;i++) im[i]=rnd()>>24;
     for(int t=0;t<10000;t++) {

@@ -49,6 +49,142 @@
 #include "napa_core.h"
 #include "families.h"
 
+/* ---------------------------------------------------------------- worker threads */
+
+/* Optional workers for one detector (napa_set_threads). A job is n independent indices; the caller takes
+ * indices too and returns once every index has run. Work is split so results never depend on which thread
+ * ran an index, so outputs are identical at every thread count. */
+#if defined(_WIN32)
+#include <windows.h>
+typedef HANDLE napa_thread_t;
+typedef SRWLOCK napa_mutex_t;
+typedef CONDITION_VARIABLE napa_cond_t;
+#define napa_mutex_init(m) InitializeSRWLock(m)
+#define napa_mutex_destroy(m) ((void)0)
+#define napa_mutex_lock(m) AcquireSRWLockExclusive(m)
+#define napa_mutex_unlock(m) ReleaseSRWLockExclusive(m)
+#define napa_cond_init(c) InitializeConditionVariable(c)
+#define napa_cond_destroy(c) ((void)0)
+#define napa_cond_wait(c, m) SleepConditionVariableSRW(c, m, INFINITE, 0)
+#define napa_cond_broadcast(c) WakeAllConditionVariable(c)
+#else
+#include <pthread.h>
+typedef pthread_t napa_thread_t;
+typedef pthread_mutex_t napa_mutex_t;
+typedef pthread_cond_t napa_cond_t;
+#define napa_mutex_init(m) pthread_mutex_init(m, NULL)
+#define napa_mutex_destroy(m) pthread_mutex_destroy(m)
+#define napa_mutex_lock(m) pthread_mutex_lock(m)
+#define napa_mutex_unlock(m) pthread_mutex_unlock(m)
+#define napa_cond_init(c) pthread_cond_init(c, NULL)
+#define napa_cond_destroy(c) pthread_cond_destroy(c)
+#define napa_cond_wait(c, m) pthread_cond_wait(c, m)
+#define napa_cond_broadcast(c) pthread_cond_broadcast(c)
+#endif
+
+#define NAPA_MAX_THREADS 16
+
+typedef struct napa_pool {
+    int workers; /* threads besides the caller */
+    napa_thread_t thread[NAPA_MAX_THREADS];
+    napa_mutex_t lock;
+    napa_cond_t work, done_cond;
+    void (*fn)(void *ctx, int index);
+    void *ctx;
+    int jobs, next, done, stop;
+    unsigned generation;
+} napa_pool;
+
+/* Run indices of the current job until none are left. Called with the lock held; returns with it held. */
+static void pool_drain(napa_pool *pool) {
+    while (pool->next < pool->jobs) {
+        int index = pool->next++;
+        void (*fn)(void *, int) = pool->fn;
+        void *ctx = pool->ctx;
+        napa_mutex_unlock(&pool->lock);
+        fn(ctx, index);
+        napa_mutex_lock(&pool->lock);
+        if (++pool->done == pool->jobs) napa_cond_broadcast(&pool->done_cond);
+    }
+}
+
+#if defined(_WIN32)
+static DWORD WINAPI pool_worker(LPVOID arg) {
+#else
+static void *pool_worker(void *arg) {
+#endif
+    napa_pool *pool = (napa_pool *)arg;
+    unsigned seen = 0;
+    napa_mutex_lock(&pool->lock);
+    for (;;) {
+        while (!pool->stop && pool->generation == seen) napa_cond_wait(&pool->work, &pool->lock);
+        if (pool->stop) break;
+        seen = pool->generation;
+        pool_drain(pool);
+    }
+    napa_mutex_unlock(&pool->lock);
+    return 0;
+}
+
+static void pool_destroy(napa_pool *pool) {
+    if (pool == NULL) return;
+    napa_mutex_lock(&pool->lock);
+    pool->stop = 1;
+    napa_cond_broadcast(&pool->work);
+    napa_mutex_unlock(&pool->lock);
+    for (int i = 0; i < pool->workers; i++) {
+#if defined(_WIN32)
+        WaitForSingleObject(pool->thread[i], INFINITE);
+        CloseHandle(pool->thread[i]);
+#else
+        pthread_join(pool->thread[i], NULL);
+#endif
+    }
+    napa_cond_destroy(&pool->work);
+    napa_cond_destroy(&pool->done_cond);
+    napa_mutex_destroy(&pool->lock);
+    free(pool);
+}
+
+/* A pool with `workers` threads besides the caller, or NULL if threads can't be started. */
+static napa_pool *pool_create(int workers) {
+    napa_pool *pool = (napa_pool *)calloc(1, sizeof(napa_pool));
+    if (pool == NULL) return NULL;
+    napa_mutex_init(&pool->lock);
+    napa_cond_init(&pool->work);
+    napa_cond_init(&pool->done_cond);
+    for (int i = 0; i < workers; i++) {
+#if defined(_WIN32)
+        pool->thread[i] = CreateThread(NULL, 0, pool_worker, pool, 0, NULL);
+        int failed = pool->thread[i] == NULL;
+#else
+        int failed = pthread_create(&pool->thread[i], NULL, pool_worker, pool) != 0;
+#endif
+        if (failed) {
+            pool_destroy(pool); /* joins the ones already started */
+            return NULL;
+        }
+        pool->workers = i + 1;
+    }
+    return pool;
+}
+
+/* fn(ctx, i) for every i in [0, n), across the pool and the calling thread; serial without a pool. */
+static void pool_run(napa_pool *pool, void (*fn)(void *, int), void *ctx, int n) {
+    if (pool == NULL || n <= 1) {
+        for (int i = 0; i < n; i++) fn(ctx, i);
+        return;
+    }
+    napa_mutex_lock(&pool->lock);
+    pool->fn = fn, pool->ctx = ctx;
+    pool->jobs = n, pool->next = 0, pool->done = 0;
+    pool->generation++;
+    napa_cond_broadcast(&pool->work);
+    pool_drain(pool);
+    while (pool->done < pool->jobs) napa_cond_wait(&pool->done_cond, &pool->lock);
+    napa_mutex_unlock(&pool->lock);
+}
+
 /* The builtin is one instruction on ARM64 and x86 with POPCNT, but a library call on baseline x86-64. */
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__POPCNT__) || !(defined(__x86_64__) || defined(__i386__)))
 #define napa_popcount64(x) __builtin_popcountll(x)
@@ -61,9 +197,11 @@ static int napa_popcount64(uint64_t x) {
 }
 #endif
 
-/* A horizontal run of dark samples in one level row, and a blob's sample count and bounding box. */
+/* A horizontal run of dark samples in one level row, and a blob's sample count and bounding box.
+ * Ordinary labelling (no split, no shadow) stores row-pair runs instead (see label_row_pair): samples
+ * x0..x1 where row y or row y + 1 is dark, and rows says which: bit 0 row y, bit 1 row y + 1. */
 typedef struct {
-    uint16_t x0, x1, y, pad;
+    uint16_t x0, x1, y, rows;
 } napa_run;
 
 typedef struct {
@@ -77,6 +215,8 @@ typedef struct {
     int ext[16][2]; /* extreme points along the 16 directions of comp_dirs, in angular order */
     int extv[16];
     int row_y, row_x0, row_x1; /* the blob's current row: its leftmost and rightmost dark sample */
+    /* With row-pair runs: the current pair's top row and its two rows' extents (x0 -1: no sample yet). */
+    int pair_y, top_x0, top_x1, bot_x0, bot_x1;
     /* Spent once the extrema are flushed; napa_detect then reuses row_y for how far the blob got and
      * row_x1 for how many split pieces it has. */
 } component;
@@ -127,6 +267,14 @@ typedef struct {
     double x, y;
 } vec2;
 
+/* A calibrated camera's lens (napa_set_lens), OpenCV's conventions: pixel centres at integers, normalized coordinates
+ * x = X/Z, y = Y/Z. Brown-Conrady k: k1 k2 p1 p2 k3 k4 k5 k6 s1 s2 s3 s4; fisheye (Kannala-Brandt) k: k1 k2 k3 k4. */
+typedef struct {
+    int model; /* NAPA_LENS_* */
+    double fx, fy, cx, cy, skew;
+    double k[12];
+} napa_lens;
+
 /* A decode attempt worth a second look by the soft decoder. `order` keeps the first of exact duplicates. */
 typedef struct {
     float quad[8], black, white, grid[64];
@@ -137,10 +285,17 @@ typedef struct soft_tables soft_tables;
 
 struct napa_detector {
     family_layout fam;
+    int threads;      /* napa_set_threads: 1 (the default) runs on the calling thread only */
+    napa_pool *pool;  /* threads - 1 workers, started when threads > 1 */
+    struct napa_band *bands; /* banded labelling buffers, one set per band */
+    uint32_t (*floor_hist)[64]; /* contrast_floors: each region row's histogram */
+    size_t floor_hist_rows;
+    int band_count;
     int tag_shape;        /* NAPA_TAG_SHAPE_*: the ordinary pass samples twice as far apart down (tall) or across (wide) */
     uint8_t *shrunk;      /* the frame halved that way, area-averaged */
     size_t shrunk_capacity;
     int has_camera_gamma;
+    napa_lens lens; /* model NAPA_LENS_NONE unless napa_set_lens gave one */
     uint8_t linearize[256]; /* undoes the camera's tone curve; used only while refining a tag */
     uint8_t *linear_frame;  /* frame-sized so a tag keeps its coordinates; only each tag's own rectangle is ever filled */
     size_t linear_capacity;
@@ -178,6 +333,10 @@ struct napa_detector {
     component *cands;
     size_t cand_capacity;
     uint64_t *row_bits;
+    uint16_t *row_edges; /* row-pair labelling: a pair's run edges, in order */
+    int32_t *pair_rank;  /* row-pair labelling: two pairs' touchable runs in left-to-right order, then a scratch list */
+    uint64_t *level_bits; /* row-pair labelling: every labelled row's dark bits, (lw + 63) / 64 + 1 words a row */
+    size_t level_bits_capacity;
     uint8_t *row_min;
     uint8_t *row_max;
     uint8_t *row_thr;
@@ -458,6 +617,7 @@ napa_detector *napa_create_family(const char *family) {
             napa_destroy(det);
             return NULL;
         }
+        det->threads = 1;
 #ifdef NAPA_SSSE3_DISPATCH
         __builtin_cpu_init();
         det->ssse3 = __builtin_cpu_supports("ssse3") != 0;
@@ -466,10 +626,14 @@ napa_detector *napa_create_family(const char *family) {
     return det;
 }
 
+static void band_free(napa_detector *det);
 void napa_destroy(napa_detector *det) {
     if (det == NULL) {
         return;
     }
+    pool_destroy(det->pool);
+    band_free(det);
+    free(det->floor_hist);
     for (int i = 0; i < 32; i++) free(det->saved_extrema[i]);
     free(det->level);
     free(det->failed);
@@ -507,6 +671,9 @@ void napa_destroy(napa_detector *det) {
     free(det->piece_centers);
     free(det->fates);
     free(det->row_bits);
+    free(det->row_edges);
+    free(det->pair_rank);
+    free(det->level_bits);
     free(det->floors);
     free(det->box_rows);
     free(det->row_min);
@@ -516,6 +683,14 @@ void napa_destroy(napa_detector *det) {
 }
 
 static int ensure_buffers(napa_detector *det, size_t pixels, size_t tiles, size_t row, size_t max_runs) {
+    /* pixels / row rows of at least (row + 63) / 64 + 1 words. */
+    const size_t bit_words = (row ? pixels / row : 0) * (row / 64 + 2);
+    if (bit_words > det->level_bits_capacity) {
+        uint64_t *p = (uint64_t *)realloc(det->level_bits, bit_words * sizeof(uint64_t));
+        if (p == NULL) return -1;
+        det->level_bits = p;
+        det->level_bits_capacity = bit_words;
+    }
     if (max_runs > det->run_capacity) {
         void *p;
         if ((p = realloc(det->runs, max_runs * sizeof(napa_run))) == NULL) return -1;
@@ -549,6 +724,13 @@ static int ensure_buffers(napa_detector *det, size_t pixels, size_t tiles, size_
         uint64_t *bits = (uint64_t *)realloc(det->row_bits, (row / 64 + 2) * sizeof(uint64_t));
         if (bits == NULL) return -1;
         det->row_bits = bits;
+        /* Every edge of a row (row + 1 at most) plus decode_edges' eight spare entries. */
+        uint16_t *edges = (uint16_t *)realloc(det->row_edges, (row + 16) * sizeof(uint16_t));
+        if (edges == NULL) return -1;
+        det->row_edges = edges;
+        int32_t *rank = (int32_t *)realloc(det->pair_rank, 3 * (row / 2 + 2) * sizeof(int32_t));
+        if (rank == NULL) return -1;
+        det->pair_rank = rank;
         det->row_capacity = row;
     }
     if (pixels > det->level_capacity) {
@@ -576,6 +758,7 @@ static int ensure_buffers(napa_detector *det, size_t pixels, size_t tiles, size_
 typedef struct {
     const uint8_t *p;
     int w, h, stride, invert;
+    const napa_lens *lens; /* NULL: fit straight sides in pixels */
 } image_view;
 
 /* Exact integer-to-double values for scalar byte samples and signed differences. */
@@ -715,6 +898,10 @@ static inline double sample_bilinear(const image_view *im, double x, double y) {
  * much bow, this much less residual than straight sides, and this close to four independent quadratics. */
 #define NAPA_SIDE_SAMPLES 96
 #define NAPA_LENS_MIN_KAPPA 0.02
+/* With a calibrated lens, tags whose sides it bows less than this (pixels, at the middle) are fitted in pixels. */
+#define NAPA_LENS_STRAIGHT_PX 0.02
+#define NAPA_LENS_STRAIGHT_COARSE_PX 0.25 /* the same for the coarse passes, which only have to converge */
+#define NAPA_LENS_KNOT_PX 20.0 /* spacing of exact lens evaluations along a side */
 #define NAPA_LENS_MIN_GAIN 0.3
 #define NAPA_LENS_MAX_EXCESS 1.5
 /* Blur shifts a tag's apparent edges by an amount set by the tone curve. After decoding, the tag's own picture gives its
@@ -873,10 +1060,16 @@ NAPA_API int napa_profile_read(uint64_t *out, int max) {
 
 #if defined(__GNUC__) || defined(__clang__)
 #define napa_ctz64(x) __builtin_ctzll(x)
+#define napa_clz64(x) __builtin_clzll(x)
 #else
 static int napa_ctz64(uint64_t x) {
     int n = 0;
     while (!(x & 1)) x >>= 1, n++;
+    return n;
+}
+static int napa_clz64(uint64_t x) {
+    int n = 0;
+    while (!(x >> 63)) x <<= 1, n++;
     return n;
 }
 #endif
@@ -1100,6 +1293,20 @@ static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *
             __m128i ge = _mm_cmpeq_epi8(_mm_max_epu8(a, b), a); /* a >= b, unsigned */
             word |= (uint64_t)(uint16_t)~_mm_movemask_epi8(ge) << (16 * k);
         }
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD) && \
+      defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        /* Fold all four comparisons together: each final byte holds eight consecutive bits.
+         * Disjoint weights keep every pairwise sum exact in an unsigned byte. The lane-to-word
+         * cast is little-endian; other NEON targets use the path below. */
+        static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+        const uint8x16_t wv = vld1q_u8(weights);
+        uint8x16_t a = vandq_u8(vcltq_u8(vld1q_u8(r), vld1q_u8(t)), wv);
+        uint8x16_t b = vandq_u8(vcltq_u8(vld1q_u8(r + 16), vld1q_u8(t + 16)), wv);
+        uint8x16_t c = vandq_u8(vcltq_u8(vld1q_u8(r + 32), vld1q_u8(t + 32)), wv);
+        uint8x16_t d = vandq_u8(vcltq_u8(vld1q_u8(r + 48), vld1q_u8(t + 48)), wv);
+        uint8x16_t pairs = vpaddq_u8(vpaddq_u8(a, b), vpaddq_u8(c, d));
+        uint8x16_t octets = vpaddq_u8(pairs, pairs);
+        word = vget_lane_u64(vreinterpret_u64_u8(vget_low_u8(octets)), 0);
 #elif defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
         static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
         const uint8x16_t wv = vld1q_u8(weights);
@@ -1210,13 +1417,12 @@ static NAPA_FORCE_INLINE int filled_corner_contact(const uint8_t *L, int w, int 
            L[(size_t)(y + 1) * w + bx + db] <= limit;
 }
 
-/* Both paths must omit the same edges, including across regional noise-floor boundaries. */
-static NAPA_NOINLINE int separate_corner_contact(const napa_detector *det, int lw, int lh, int factor, int a, int b) {
-    const napa_run *R = det->runs;
-    if (R[a].x1 <= R[a].x0 || R[b].x1 <= R[b].x0) return 0;
-    int left = R[a].x1 + 1 == R[b].x0;
-    int x = left ? R[b].x0 - 1 : R[b].x1;
-    int y = R[b].y, floor = det->floors[0];
+/* The corner rule at the diagonal between columns x and x + 1 of rows y - 1 and y, upper-left and
+ * lower-right dark when left is set (else upper-right and lower-left), against the larger noise floor
+ * of the regions around it. Both runs must already span two samples. */
+static NAPA_FORCE_INLINE int corner_contact_at(const napa_detector *det, int lw, int lh, int factor, int x, int y,
+                                               int left) {
+    int floor = det->floors[0];
     if (!det->floor_uniform) {
         int cols = det->floor_cols, rows = det->floor_rows;
         int x0 = (x / TILE) * TILE * factor / NAPA_REGION;
@@ -1234,6 +1440,27 @@ static NAPA_NOINLINE int separate_corner_contact(const napa_detector *det, int l
         if (dn[x1] > floor) floor = dn[x1];
     }
     return filled_corner_contact(det->level_view ? det->level_view : det->level, lw, lh, y, x, left, floor);
+}
+
+/* Both paths must omit the same edges, including across regional noise-floor boundaries. Run a lies in
+ * the row above run b, and they touch only diagonally. */
+static NAPA_NOINLINE int separate_corner_contact(const napa_detector *det, int lw, int lh, int factor, int a, int b) {
+    const napa_run *R = det->runs;
+    if (R[a].x1 <= R[a].x0 || R[b].x1 <= R[b].x0) return 0;
+    int left = R[a].x1 + 1 == R[b].x0;
+    return corner_contact_at(det, lw, lh, factor, left ? R[b].x0 - 1 : R[b].x1, R[b].y, left);
+}
+
+static NAPA_FORCE_INLINE int bit_at(const uint64_t *bits, int x) { return (int)(bits[x >> 6] >> (x & 63)) & 1; }
+
+/* separate_corner_contact for dark bit rows: upper and lower (row y) touch only diagonally between
+ * columns x and x + 1, upper dark at x when left is set. The run ending at x and the run starting at
+ * x + 1 must each span two samples. */
+static NAPA_NOINLINE int separate_bit_contact(const napa_detector *det, int lw, int lh, int factor,
+                                              const uint64_t *upper, const uint64_t *lower, int x, int y, int left) {
+    const uint64_t *ends = left ? upper : lower, *starts = left ? lower : upper;
+    if (x < 1 || x + 2 >= lw || !bit_at(ends, x - 1) || !bit_at(starts, x + 2)) return 0;
+    return corner_contact_at(det, lw, lh, factor, x, y, left);
 }
 
 /* Join adjacent rows for optional splitting. Supported filled-corner contacts stay separate, as in
@@ -1314,6 +1541,24 @@ static void tile_row_minmax(const uint8_t *L, size_t lstride, int lw, int lh, in
                          _mm_packus_epi16(_mm_packs_epi32(lo[0], lo[1]), _mm_packs_epi32(lo[2], lo[3])));
         _mm_storeu_si128((__m128i *)(tmax + x / 4),
                          _mm_packus_epi16(_mm_packs_epi32(hi[0], hi[1]), _mm_packs_epi32(hi[2], hi[3])));
+    }
+    if (x >= lw) return;
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+    /* Whole 64-sample blocks: each sample's min and max over the band's rows (a short band repeats
+     * its first row), then three pairwise min/max steps leave each 4-sample tile in one byte, in order. */
+    const uint8_t *row[TILE];
+    for (int k = 0; k < TILE; k++) row[k] = L + (size_t)(y0 + (y0 + k < y1 ? k : 0)) * lstride;
+    for (; x + 64 <= lw; x += 64) {
+        uint8x16_t mn[4], mx[4];
+        for (int c = 0; c < 4; c++) {
+            const int at = x + 16 * c;
+            uint8x16_t a = vld1q_u8(row[0] + at), b = vld1q_u8(row[1] + at);
+            uint8x16_t d = vld1q_u8(row[2] + at), e = vld1q_u8(row[3] + at);
+            mn[c] = vminq_u8(vminq_u8(a, b), vminq_u8(d, e));
+            mx[c] = vmaxq_u8(vmaxq_u8(a, b), vmaxq_u8(d, e));
+        }
+        vst1q_u8(tmin + x / 4, vpminq_u8(vpminq_u8(mn[0], mn[1]), vpminq_u8(mn[2], mn[3])));
+        vst1q_u8(tmax + x / 4, vpmaxq_u8(vpmaxq_u8(mx[0], mx[1]), vpmaxq_u8(mx[2], mx[3])));
     }
     if (x >= lw) return;
 #endif
@@ -1421,14 +1666,309 @@ static NAPA_FORCE_INLINE int extract_labeled_runs(napa_detector *det, const uint
     return n;
 }
 
-static NAPA_FORCE_INLINE int threshold_index_impl(napa_detector *det, int lw, int lh, int factor, const int split, int shadow, const int hw) {
+/* Row y's dark bits. Borrowed input need not have the owned level's 64 padding bytes: for narrow
+ * images, rounded word loads can cross the array before the final row. */
+static NAPA_FORCE_INLINE void level_row_bits(const napa_detector *det, const uint8_t *L, int lw, int lh, int y,
+                                             const uint8_t *trow, uint64_t *bits) {
+    if (det->level_view && (size_t)(lh - y) * lw < ((size_t)lw + 63) / 64 * 64) {
+        int whole = lw & ~63;
+        uint8_t tail[64] = {0};
+        memcpy(tail, L + (size_t)y * lw + whole, (size_t)(lw - whole));
+        dark_bits(L + (size_t)y * lw, trow, whole, bits);
+        dark_bits(tail, trow + whole, 64, bits + whole / 64);
+    } else dark_bits(L + (size_t)y * lw, trow, lw, bits);
+}
+
+/* ---- Row-pair labelling: ordinary detection (no split, no shadow).
+ *
+ * Rows go in pairs from each band's first row, so a pair's top row y is even; a level's odd last row
+ * is a pair alone. A run of the pair's union (samples where either row is dark) is one 8-connected
+ * piece of the two rows, unless the rows meet inside it only diagonally at a corner that single-row
+ * labelling keeps apart (separate_corner_contact). A pair without such a corner is labelled as its
+ * union runs (napa_run.rows 1, 2 or 3), about half as many union-find nodes as single rows. A pair
+ * with one (a few percent of pairs) keeps its single-row runs, top row first (rows 1, y their own
+ * row), joined exactly as single-row labelling joins them. Either way the runs the next pair can
+ * touch (all union runs, or the bottom row's runs) are disjoint and separated by columns where the
+ * pair's bottom row is empty, which makes the window test in join_above exact.
+ *
+ * Runs are stored in the order single-row labelling first meets them, so union by smaller index keeps
+ * each blob's root, and the blobs' numbering, as single-row labelling has them. napa_detect's resolve
+ * and extremes passes (comp_add_pair_run) read the rows' extents and counts from det->level_bits. */
+
+/* Edges of the runs of a | b: starts and the samples after ends, alternating. prefix counts them
+ * through each word; word `words` is empty, for edges_before. */
+static NAPA_FORCE_INLINE void index_edges(const uint64_t *a, const uint64_t *b, int words, uint64_t *mask,
+                                          int32_t *prefix, const int hw) {
+    uint64_t carry = 0;
+    int count = 0;
+    for (int w = 0; w < words; w++) {
+        uint64_t x = a[w] | b[w], e = x ^ ((x << 1) | carry);
+        carry = x >> 63;
+        mask[w] = e;
+        count += INDEX_POPCOUNT(hw, e);
+        prefix[w] = count;
+    }
+    mask[words] = 0;
+    prefix[words] = count;
+}
+
+/* Edges before q, for 0 <= q <= lw + 1. Halved and rounded down: runs ending before q - 1; rounded
+ * up: runs starting before q. */
+static NAPA_FORCE_INLINE int edges_before(const uint64_t *mask, const int32_t *prefix, int q, const int hw) {
+    (void)hw;
+    return prefix[q >> 6] - INDEX_POPCOUNT(hw, mask[q >> 6] >> (q & 63));
+}
+
+/* Append the runs whose edges index_edges found, as row y's runs (rows 1). */
+static NAPA_FORCE_INLINE int runs_from_edges(const uint64_t *mask, int lw, int words, int y, napa_run *R, int n) {
+    int open = 0, x0 = 0;
+    for (int w = 0; w < words; w++) {
+        for (uint64_t e = mask[w]; e; e &= e - 1) {
+            int x = 64 * w + napa_ctz64(e);
+            if (!open) {
+                x0 = x, open = 1;
+            } else {
+                R[n].x0 = (uint16_t)x0, R[n].x1 = (uint16_t)(x - 1), R[n].y = (uint16_t)y, R[n].rows = 1;
+                n++, open = 0;
+            }
+        }
+    }
+    if (open) {
+        R[n].x0 = (uint16_t)x0, R[n].x1 = (uint16_t)(lw - 1), R[n].y = (uint16_t)y, R[n].rows = 1;
+        n++;
+    }
+    return n;
+}
+
+/* Whether bits lo..hi (lo <= hi) hold a set bit. */
+static NAPA_FORCE_INLINE int bits_any(const uint64_t *b, int lo, int hi) {
+    int w = lo >> 6, last = hi >> 6;
+    uint64_t v = b[w] & (~(uint64_t)0 << (lo & 63));
+    while (w < last && !v) v = b[++w];
+    if (w == last) v &= ~(uint64_t)0 >> (63 - (hi & 63));
+    return v != 0;
+}
+
+/* Word w of the windows where rows up (y - 1) and dn (y) touch as single-row labelling joins them;
+ * carry holds the rows' bits 63 of word w - 1 (bit 0 up, bit 1 dn). Window x holds samples x - 1 and
+ * x of both rows, so at most one run of each row there, and the rows touch through it when both are
+ * dark in it. A window dark only at opposite corners holds a diagonal contact, which the corner rule
+ * may keep apart; any other holds an overlap. */
+static NAPA_FORCE_INLINE uint64_t boundary_word(const napa_detector *det, int lw, int lh, int factor,
+                                                const uint64_t *up, const uint64_t *dn, int w, int y, int *carry) {
+    const uint64_t u = up[w], d = dn[w], ul = u << 1 | (uint64_t)(*carry & 1), dl = d << 1 | (uint64_t)(*carry >> 1);
+    *carry = (int)(u >> 63) | (int)(d >> 63) << 1;
+    uint64_t win = (u | ul) & (d | dl);
+    for (uint64_t diag = win & ((ul & ~u & d & ~dl) | (dl & ~d & u & ~ul)); diag; diag &= diag - 1) {
+        const int x = 64 * w + napa_ctz64(diag);
+        if (separate_bit_contact(det, lw, lh, factor, up, dn, x - 1, y, (int)(ul >> (x & 63)) & 1))
+            win &= ~((uint64_t)1 << (x & 63));
+    }
+    return win;
+}
+
+/* All the boundary windows. Window lw (in the padding word) is left empty: it holds only column
+ * lw - 1, which window lw - 1 holds too. */
+static NAPA_FORCE_INLINE void boundary_windows(const napa_detector *det, int lw, int lh, int factor,
+                                               const uint64_t *up, const uint64_t *dn, int words, int y,
+                                               uint64_t *junction) {
+    int carry = 0;
+    for (int w = 0; w < words; w++) junction[w] = boundary_word(det, lw, lh, factor, up, dn, w, y, &carry);
+    junction[words] = 0;
+}
+
+/* One pass over a pair's words (two: whether row y + 1 is in it): its union's run edges, as
+ * index_edges; at each run's end + 1, whether the run holds top-row (ft) or bottom-row (fb) samples (a
+ * row's dark bits lie inside the union's runs, so adding them to the union carries out of exactly the
+ * runs holding one); and, given the row above (up), the boundary windows, as boundary_windows. Returns
+ * 0 when the pair's rows meet only diagonally somewhere single-row labelling keeps apart: the pair then
+ * keeps single rows, and the windows are incomplete. */
+static NAPA_FORCE_INLINE int index_pair(const napa_detector *det, int lw, int lh, int factor, const uint64_t *up,
+                                        const uint64_t *top, const uint64_t *bot, int two, int words, int y,
+                                        uint64_t *mask, int32_t *prefix, uint64_t *ft, uint64_t *fb,
+                                        uint64_t *junction, const int hw) {
+    uint64_t carry = 0, ct = 0, cb = 0;
+    int count = 0, boundary = 0;
+    for (int w = 0; w < words; w++) {
+        const uint64_t t = top[w], b = two ? bot[w] : 0, x = t | b;
+        /* Bit x: the rows meet only diagonally between columns x and x + 1 (a row's word past its end
+         * is the zero padding word). */
+        const uint64_t tn = t >> 1 | top[w + 1] << 63, bn = two ? b >> 1 | bot[w + 1] << 63 : 0;
+        for (uint64_t d = (t & ~b & bn & ~tn) | (b & ~t & tn & ~bn); d; d &= d - 1) {
+            const int at = 64 * w + napa_ctz64(d);
+            if (separate_bit_contact(det, lw, lh, factor, top, bot, at, y + 1, (int)(t >> (at & 63)) & 1)) return 0;
+        }
+        const uint64_t e = x ^ (x << 1 | carry);
+        carry = x >> 63;
+        mask[w] = e;
+        count += INDEX_POPCOUNT(hw, e);
+        prefix[w] = count;
+        uint64_t sum = x + t, v = sum + ct;
+        ct = (uint64_t)((sum < x) | (v < sum));
+        ft[w] = v & ~x;
+        sum = x + b, v = sum + cb;
+        cb = (uint64_t)((sum < x) | (v < sum));
+        fb[w] = v & ~x;
+        if (up) junction[w] = boundary_word(det, lw, lh, factor, up, top, w, y, &boundary);
+    }
+    mask[words] = 0, prefix[words] = count;
+    ft[words] = ct, fb[words] = cb;
+    if (up) junction[words] = 0;
+    return 1;
+}
+
+/* The positions of mask's set bits (index_edges' edges), in order, without a branch per edge: eight
+ * at a time, bit 63 stopping count-trailing-zeros on an exhausted word (the spare entries it writes
+ * past the edges are overwritten or unused). Returns how many. */
+static NAPA_FORCE_INLINE int decode_edges(const uint64_t *mask, int words, uint16_t *edge, const int hw) {
+    const uint64_t stop = (uint64_t)1 << 63;
+    int ne = 0;
+    (void)hw;
+    for (int w = 0; w < words; w++) {
+        uint64_t e = mask[w];
+        if (!e) continue;
+        uint16_t *o = edge + ne;
+        ne += INDEX_POPCOUNT(hw, e);
+        do {
+            for (int k = 0; k < 8; k++) {
+                o[k] = (uint16_t)(64 * w + napa_ctz64(e | stop));
+                e &= e - 1;
+            }
+            o += 8;
+        } while (e);
+    }
+    return ne;
+}
+
+/* Join run c (dark in this pair's top row) to the runs of the pair above it touches. That pair's
+ * touchable runs, left to right, are prank[0...], and their edges pmask / pprefix. Windows
+ * max(x0)..min(x1) + 1 of two such runs belong to those two runs, because their rows are empty beside
+ * them. A run touches nothing earlier in its own pair, so the first touching run's parent, which
+ * precedes it, takes it. */
+static NAPA_FORCE_INLINE void join_above(napa_detector *det, int c, const int32_t *prank, const uint64_t *pmask,
+                                         const int32_t *pprefix, const uint64_t *junction, const int hw) {
+    napa_run *R = det->runs;
+    int32_t *P = det->parent;
+    const int f = edges_before(pmask, pprefix, R[c].x0, hw) >> 1;
+    const int g = (edges_before(pmask, pprefix, R[c].x1 + 2, hw) + 1) >> 1;
+    for (int k = f; k < g; k++) {
+        const int a = prank[k];
+        int lo = R[a].x0 > R[c].x0 ? R[a].x0 : R[c].x0;
+        int hi = (R[a].x1 < R[c].x1 ? R[a].x1 : R[c].x1) + 1;
+        if (!bits_any(junction, lo, hi)) continue;
+        if (P[c] == c) {
+            P[c] = P[a];
+        } else if (P[c] != P[a]) {
+            int32_t ra = find_root(P, a), rc = find_root(P, c);
+            if (ra < rc) P[rc] = ra;
+            else if (rc < ra) P[ra] = rc;
+        }
+    }
+}
+
+/* Label row pair y (two: whether row y + 1 is in it), whose dark bits are in det->level_bits, against
+ * the pair above's touchable runs (prank, edges pmask / pprefix; prank NULL when the rows are not
+ * adjacent). Runs are stored in the order single-row labelling meets them first: those dark in the top
+ * row, left to right, then the rest, left to right. Union by smaller index then keeps each blob's root
+ * at its first sample in raster order. This pair's touchable runs go to rank, left to right, and their
+ * edges to mask / prefix. The scratch rows hold the union's run flags and a single-row pair's top-row
+ * edges; det->row_bits holds the boundary windows. */
+static NAPA_FORCE_INLINE int label_row_pair(napa_detector *det, int lw, int lh, int factor, int y, int two, int n,
+                                            const int32_t *prank, const uint64_t *pmask, const int32_t *pprefix,
+                                            int32_t *rank, uint64_t *mask, int32_t *prefix, uint64_t *scratch[3],
+                                            int32_t *tprefix, const int hw) {
+    napa_run *R = det->runs;
+    int32_t *P = det->parent;
+    const int words = (lw + 63) / 64, stride = words + 1, start = n;
+    const uint64_t *top = det->level_bits + (size_t)y * stride, *bot = top + stride;
+    const uint64_t *up = prank ? top - stride : NULL;
+    uint64_t *junction = det->row_bits, *ft = scratch[0], *fb = scratch[1];
+    if (index_pair(det, lw, lh, factor, up, top, bot, two, words, y, mask, prefix, ft, fb, junction, hw)) {
+        uint16_t *edge = det->row_edges;
+        int32_t *later = det->pair_rank + 2 * (size_t)(lw / 2 + 2);
+        int ne = decode_edges(mask, words, edge, hw), nlater = 0;
+        if (ne & 1) edge[ne++] = (uint16_t)lw; /* a run still open at the end of a whole last word */
+        for (int k = 0; k < ne; k += 2) {
+            const int x0 = edge[k], end = edge[k + 1];
+            if (!((ft[end >> 6] >> (end & 63)) & 1)) {
+                /* Dark in the bottom row only: stored after the rest. Its edges move down to entry
+                 * 2 * nlater, already read. */
+                edge[2 * nlater] = (uint16_t)x0, edge[2 * nlater + 1] = (uint16_t)end;
+                later[nlater++] = k >> 1;
+                continue;
+            }
+            R[n].x0 = (uint16_t)x0, R[n].x1 = (uint16_t)(end - 1), R[n].y = (uint16_t)y;
+            R[n].rows = (uint16_t)(1 | ((fb[end >> 6] >> (end & 63)) & 1) << 1);
+            P[n] = n;
+            rank[k >> 1] = n;
+            if (prank) join_above(det, n, prank, pmask, pprefix, junction, hw);
+            n++;
+        }
+        for (int j = 0; j < nlater; j++, n++) {
+            R[n].x0 = edge[2 * j], R[n].x1 = (uint16_t)(edge[2 * j + 1] - 1), R[n].y = (uint16_t)y, R[n].rows = 2;
+            P[n] = n;
+            rank[later[j]] = n;
+        }
+    } else {
+        uint64_t *tmask = scratch[2];
+        if (prank) boundary_windows(det, lw, lh, factor, up, top, words, y, junction);
+        index_edges(top, top, words, tmask, tprefix, hw);
+        n = runs_from_edges(tmask, lw, words, y, R, n);
+        for (int c = start; c < n; c++) {
+            P[c] = c;
+            if (prank) join_above(det, c, prank, pmask, pprefix, junction, hw);
+        }
+        const int mid = n;
+        index_edges(bot, bot, words, mask, prefix, hw);
+        n = runs_from_edges(mask, lw, words, y + 1, R, n);
+        for (int b = mid; b < n; b++) {
+            label_indexed_run(det, lw, lh, factor, b, start, tmask, tprefix, 0, hw);
+            rank[b - mid] = b;
+        }
+    }
+    return n;
+}
+
+/* Join the first pair of a band (threshold_banded), whose runs are c..end - 1 and whose top row y is even, to
+ * the pair above it (top row y - 2), the last of the band before, whose runs end at c. That pair's touchable
+ * runs and their edges are rebuilt from the dark bits, and each run of the band's first pair that is dark in
+ * row y joins them as label_row_pair would have: through join_above, with the same windows. */
+static void join_band_pairs(napa_detector *det, int lw, int lh, int factor, int y, int c, int end) {
+    enum { INDEX_WORDS = (30000 + 63) / 64 + 2 };
+    uint64_t mask[INDEX_WORDS];
+    int32_t prefix[INDEX_WORDS];
+    const napa_run *R = det->runs;
+    const int words = (lw + 63) / 64, stride = words + 1;
+    int above = c;
+    while (above > 0 && R[above - 1].y >= y - 2) above--;
+    if (above == c || c == end || R[c].y != y || !(R[c].rows & 1)) return; /* nothing labelled to join on one side */
+    const uint64_t *top = det->level_bits + (size_t)(y - 2) * stride, *bot = top + stride;
+    /* A pair kept as single rows stores its bottom row's runs last; they are its touchable runs. */
+    const int single = R[c - 1].y == y - 1;
+    int32_t *prank = det->pair_rank;
+    index_edges(single ? bot : top, bot, words, mask, prefix, 0);
+    for (int a = above; a < c; a++)
+        if (!single || R[a].y == y - 1) prank[edges_before(mask, prefix, R[a].x0, 0) >> 1] = a;
+    boundary_windows(det, lw, lh, factor, bot, bot + stride, words, y, det->row_bits);
+    for (; c < end && R[c].y == y && (R[c].rows & 1); c++) join_above(det, c, prank, mask, prefix, det->row_bits, 0);
+}
+
+/* Tile rows [ty0, ty1) of the level. Tile extrema come from level_extrema_in when saved; otherwise they are
+ * computed here one tile row ahead, into det->tile_min and det->tile_max, which hold tile rows from `base` on
+ * (a band keeps only its own rows and the one on each side). */
+static NAPA_FORCE_INLINE int threshold_index_impl(napa_detector *det, int lw, int lh, int factor, const int split, int shadow, const int hw,
+                                                  int ty0, int ty1, int base) {
     const uint8_t *L = det->level_view ? det->level_view : det->level;
     napa_run *R = det->runs;
     int32_t *P = det->parent;
     /* Image dimensions are validated at <= 30000; q may reach lw + 1. */
     enum { INDEX_WORDS = (30000 + 63) / 64 + 2 };
-    uint64_t masks[2][INDEX_WORDS];
-    int32_t prefixes[2][INDEX_WORDS];
+    /* Run edges of the previous and current row (row pairs: also a fallback pair's top row). */
+    uint64_t masks[3][INDEX_WORDS];
+    int32_t prefixes[3][INDEX_WORDS];
+    uint64_t flags[2][INDEX_WORDS]; /* row pairs: which rows each union run holds */
+    uint64_t *pair_scratch[3] = {flags[0], flags[1], masks[2]};
+    const int paired = !split && !shadow;
     (void)hw; /* portable builds use the generic population count */
     int n = 0, prev_y = -2, prev_start = 0, prev_end = 0;
     det->diag_n = det->neck_n = 0;
@@ -1443,27 +1983,41 @@ static NAPA_FORCE_INLINE int threshold_index_impl(napa_detector *det, int lw, in
     /* A tile spans 4 * factor samples of the grid where the floors were measured. */
     int rows = det->floor_rows, cols = det->floor_cols;
     if (det->floor_uniform) memset(fl, det->floors[0], (size_t)tw);
+    int floor_row = -1;
     const uint8_t *saved = det->level_extrema_in;
     const size_t tile_count = (size_t)tw * th;
+    if (saved) base = 0;
     const uint8_t *tile_min = saved ? saved : det->tile_min;
     const uint8_t *tile_max = saved ? saved + tile_count : det->tile_max;
-    if (!saved) tile_row_minmax(L, lw, lw, lh, 0, tw, vmin, vmax, det->tile_min, det->tile_max);
-    for (int ty = 0; ty < th; ty++) {
+    if (!saved)
+        for (int r = ty0 > 0 ? ty0 - 1 : 0; r <= ty0 && r < th; r++)
+            tile_row_minmax(L, lw, lw, lh, r, tw, vmin, vmax, det->tile_min + (size_t)(r - base) * tw,
+                            det->tile_max + (size_t)(r - base) * tw);
+    for (int ty = ty0; ty < ty1; ty++) {
         if (!saved && ty + 1 < th)
             tile_row_minmax(L, lw, lw, lh, ty + 1, tw, vmin, vmax,
-                            det->tile_min + (size_t)(ty + 1) * tw, det->tile_max + (size_t)(ty + 1) * tw);
+                            det->tile_min + (size_t)(ty + 1 - base) * tw, det->tile_max + (size_t)(ty + 1 - base) * tw);
         int ry = ty * TILE * factor / NAPA_REGION;
-        const uint8_t *frow = det->floors + (size_t)(ry < rows ? ry : rows - 1) * cols;
-        for (int tx = 0; tx < tw && !det->floor_uniform; tx++) {
-            int rx = tx * TILE * factor / NAPA_REGION;
-            fl[tx] = frow[rx < cols ? rx : cols - 1];
+        ry = ry < rows ? ry : rows - 1;
+        if (!det->floor_uniform && ry != floor_row) {
+            /* Each floor region covers a run of whole tiles: fill the row's floors run by run,
+             * and only when the tile row enters a new region row. */
+            const uint8_t *frow = det->floors + (size_t)ry * cols;
+            floor_row = ry;
+            for (int tx = 0; tx < tw;) {
+                int rx = tx * TILE * factor / NAPA_REGION;
+                int end = ((rx + 1) * NAPA_REGION + TILE * factor - 1) / (TILE * factor);
+                if (end > tw || rx >= cols - 1) end = tw;
+                memset(fl + tx, frow[rx < cols ? rx : cols - 1], (size_t)(end - tx));
+                tx = end;
+            }
         }
-        const uint8_t *lo_up = tile_min + (size_t)(ty > 0 ? ty - 1 : ty) * tw;
-        const uint8_t *lo_mid = tile_min + (size_t)ty * tw;
-        const uint8_t *lo_dn = tile_min + (size_t)(ty + 1 < th ? ty + 1 : ty) * tw;
-        const uint8_t *hi_up = tile_max + (size_t)(ty > 0 ? ty - 1 : ty) * tw;
-        const uint8_t *hi_mid = tile_max + (size_t)ty * tw;
-        const uint8_t *hi_dn = tile_max + (size_t)(ty + 1 < th ? ty + 1 : ty) * tw;
+        const uint8_t *lo_up = tile_min + (size_t)((ty > 0 ? ty - 1 : ty) - base) * tw;
+        const uint8_t *lo_mid = tile_min + (size_t)(ty - base) * tw;
+        const uint8_t *lo_dn = tile_min + (size_t)((ty + 1 < th ? ty + 1 : ty) - base) * tw;
+        const uint8_t *hi_up = tile_max + (size_t)((ty > 0 ? ty - 1 : ty) - base) * tw;
+        const uint8_t *hi_mid = tile_max + (size_t)(ty - base) * tw;
+        const uint8_t *hi_dn = tile_max + (size_t)((ty + 1 < th ? ty + 1 : ty) - base) * tw;
         min3_max3(nlo + 1, nhi + 1, lo_up, lo_mid, lo_dn, hi_up, hi_mid, hi_dn, tw);
         nlo[0] = nlo[1], nhi[0] = nhi[1], nlo[tw + 1] = nlo[tw], nhi[tw + 1] = nhi[tw];
         uint8_t any = 0;
@@ -1484,17 +2038,28 @@ static NAPA_FORCE_INLINE int threshold_index_impl(napa_detector *det, int lw, in
         if (!any) continue; /* no contrast anywhere in this band: no dark samples, no runs */
         expand4(trow, tt, tw);
         memset(trow + lw, 0, (size_t)(4 * tw + 64 - lw)); /* nothing past the row is dark */
+        if (paired) {
+            const int words = (lw + 63) / 64, stride = words + 1;
+            for (int y = y0; y < y1; y += 2) {
+                const int two = y + 1 < y1, side = (y >> 1) & 1;
+                uint64_t *top = det->level_bits + (size_t)y * stride;
+                level_row_bits(det, L, lw, lh, y, trow, top);
+                top[words] = 0;
+                if (two) {
+                    level_row_bits(det, L, lw, lh, y + 1, trow, top + stride);
+                    top[stride + words] = 0;
+                }
+                int32_t *rank = det->pair_rank + (size_t)side * (lw / 2 + 2);
+                const int32_t *prank = prev_y == y - 1 ? det->pair_rank + (size_t)(side ^ 1) * (lw / 2 + 2) : NULL;
+                n = label_row_pair(det, lw, lh, factor, y, two, n, prank, masks[side ^ 1], prefixes[side ^ 1], rank,
+                                   masks[side], prefixes[side], pair_scratch, prefixes[2], hw);
+                prev_y = y + two;
+            }
+            continue;
+        }
         uint64_t *bits = det->row_bits;
         for (int y = y0; y < y1; y++) {
-            if (det->level_view && (size_t)(lh - y) * lw < ((size_t)lw + 63) / 64 * 64) {
-                /* Borrowed input need not have the owned level's 64 padding bytes. For narrow
-                 * images, rounded word loads can cross the array before the final row. */
-                int whole = lw & ~63;
-                uint8_t tail[64] = {0};
-                memcpy(tail, L + (size_t)y * lw + whole, (size_t)(lw - whole));
-                dark_bits(L + (size_t)y * lw, trow, whole, bits);
-                dark_bits(tail, trow + whole, 64, bits + whole / 64);
-            } else dark_bits(L + (size_t)y * lw, trow, lw, bits);
+            level_row_bits(det, L, lw, lh, y, trow, bits);
             if (!split) {
                 uint64_t carry = 0;
                 int count = 0, words = (lw + 63) / 64;
@@ -1549,23 +2114,206 @@ static NAPA_FORCE_INLINE int threshold_index_impl(napa_detector *det, int lw, in
     }
     return n;
 }
-static int threshold_index_generic(napa_detector *det, int lw, int lh, int factor, int split, int shadow) {
+static int threshold_index_generic(napa_detector *det, int lw, int lh, int factor, int split, int shadow, int ty0, int ty1, int base) {
     /* Keep the common ordinary loop free of recovery-mode branches. */
-    if (!split && !shadow) return threshold_index_impl(det, lw, lh, factor, 0, 0, 0);
-    return threshold_index_impl(det, lw, lh, factor, split, shadow, 0);
+    if (!split && !shadow) return threshold_index_impl(det, lw, lh, factor, 0, 0, 0, ty0, ty1, base);
+    return threshold_index_impl(det, lw, lh, factor, split, shadow, 0, ty0, ty1, base);
 }
 #ifdef NAPA_SSSE3_DISPATCH
-__attribute__((target("popcnt"))) static int threshold_index_popcnt(napa_detector *det, int lw, int lh, int factor, int split, int shadow) {
+__attribute__((target("popcnt"))) static int threshold_index_popcnt(napa_detector *det, int lw, int lh, int factor, int split, int shadow, int ty0, int ty1, int base) {
     /* Keep the common ordinary loop free of recovery-mode branches. */
-    if (!split && !shadow) return threshold_index_impl(det, lw, lh, factor, 0, 0, 1);
-    return threshold_index_impl(det, lw, lh, factor, split, shadow, 1);
+    if (!split && !shadow) return threshold_index_impl(det, lw, lh, factor, 0, 0, 1, ty0, ty1, base);
+    return threshold_index_impl(det, lw, lh, factor, split, shadow, 1, ty0, ty1, base);
 }
 #endif
+static int threshold_rows(napa_detector *det, int lw, int lh, int factor, int split, int shadow, int ty0, int ty1, int base) {
+#ifdef NAPA_SSSE3_DISPATCH
+    if (__builtin_cpu_supports("popcnt")) return threshold_index_popcnt(det, lw, lh, factor, split, shadow, ty0, ty1, base);
+#endif
+    return threshold_index_generic(det, lw, lh, factor, split, shadow, ty0, ty1, base);
+}
+
+/* Banded labelling (napa_set_threads). The level's tile rows are cut into contiguous bands; each band is
+ * thresholded and labelled on its own, into its own runs, exactly as the serial pass would, except that its
+ * first row has no row above. The bands' runs are then concatenated in raster order and each band's first
+ * row is joined to the row above it with the same contact rule. Every union links the larger root to the
+ * smaller, so a component's root is always its first run: the components, their raster order and every
+ * later stage are identical to the serial pass. Only ordinary and shadow labelling are banded; split
+ * labelling defers contacts in order and stays serial. Ordinary labelling's row pairs start on each tile
+ * row's first row, so a band (whole tile rows) starts on a pair, and join_band_pairs joins it to the pair
+ * above; each band writes only its own rows of the shared dark bits (level_bits). */
+#define NAPA_BAND_MIN_SAMPLES (96 * 1024) /* smaller levels: thread hand-offs would cost more than they save */
+
+typedef struct napa_band napa_band;
+struct napa_band {
+    napa_run *runs;
+    int32_t *parent;
+    size_t run_capacity;
+    uint8_t *row_min, *row_max, *row_thr, *nb_lo, *nb_hi, *nb_t, *nb_f;
+    uint64_t *row_bits;
+    uint16_t *row_edges; /* row-pair labelling's per-row scratch (the level's dark bits, level_bits, are shared: */
+    int32_t *pair_rank;  /* each band writes only its own rows) */
+    size_t row_capacity;
+    uint8_t *tile_min, *tile_max; /* the band's tile rows and one on each side */
+    size_t tile_capacity;
+    int ty0, ty1, n, offset; /* offset: where the band's runs go in the level's runs */
+};
+
+typedef struct {
+    napa_detector *det;
+    int lw, lh, factor, shadow, tw, th, bands, failed;
+} band_job;
+
+static int band_reserve(napa_band *b, size_t runs, size_t row, size_t tiles) {
+    if (tiles > b->tile_capacity) {
+        uint8_t *p;
+        if ((p = (uint8_t *)realloc(b->tile_min, tiles)) == NULL) return -1;
+        b->tile_min = p;
+        if ((p = (uint8_t *)realloc(b->tile_max, tiles)) == NULL) return -1;
+        b->tile_max = p;
+        b->tile_capacity = tiles;
+    }
+    if (runs > b->run_capacity) {
+        void *p;
+        if ((p = realloc(b->runs, runs * sizeof(napa_run))) == NULL) return -1;
+        b->runs = (napa_run *)p;
+        if ((p = realloc(b->parent, runs * sizeof(int32_t))) == NULL) return -1;
+        b->parent = (int32_t *)p;
+        b->run_capacity = runs;
+    }
+    if (row > b->row_capacity) {
+        uint8_t **bytes[3] = {&b->row_min, &b->row_max, &b->row_thr}, **tiles[4] = {&b->nb_lo, &b->nb_hi, &b->nb_t, &b->nb_f};
+        for (int k = 0; k < 3; k++) {
+            uint8_t *p = (uint8_t *)realloc(*bytes[k], row + 128); /* as ensure_buffers */
+            if (p == NULL) return -1;
+            *bytes[k] = p;
+        }
+        for (int k = 0; k < 4; k++) {
+            uint8_t *p = (uint8_t *)realloc(*tiles[k], row / 4 + 3);
+            if (p == NULL) return -1;
+            *tiles[k] = p;
+        }
+        uint64_t *bits = (uint64_t *)realloc(b->row_bits, (row / 64 + 2) * sizeof(uint64_t));
+        if (bits == NULL) return -1;
+        b->row_bits = bits;
+        uint16_t *edges = (uint16_t *)realloc(b->row_edges, (row + 16) * sizeof(uint16_t)); /* as ensure_buffers */
+        if (edges == NULL) return -1;
+        b->row_edges = edges;
+        int32_t *rank = (int32_t *)realloc(b->pair_rank, 3 * (row / 2 + 2) * sizeof(int32_t));
+        if (rank == NULL) return -1;
+        b->pair_rank = rank;
+        b->row_capacity = row;
+    }
+    return 0;
+}
+
+static void band_free(napa_detector *det) {
+    for (int i = 0; i < det->band_count; i++) {
+        napa_band *b = &det->bands[i];
+        free(b->runs), free(b->parent), free(b->row_min), free(b->row_max), free(b->row_thr);
+        free(b->nb_lo), free(b->nb_hi), free(b->nb_t), free(b->nb_f), free(b->row_bits);
+        free(b->row_edges), free(b->pair_rank);
+        free(b->tile_min), free(b->tile_max);
+    }
+    free(det->bands);
+    det->bands = NULL, det->band_count = 0;
+}
+
+/* Band k's runs, labelled within the band, through a copy of the detector that points at the band's buffers. */
+static void band_label(void *arg, int k) {
+    band_job *job = (band_job *)arg;
+    napa_band *b = &job->det->bands[k];
+    napa_detector local = *job->det;
+    local.runs = b->runs, local.parent = b->parent;
+    local.row_min = b->row_min, local.row_max = b->row_max, local.row_thr = b->row_thr;
+    local.nb_lo = b->nb_lo, local.nb_hi = b->nb_hi, local.nb_t = b->nb_t, local.nb_f = b->nb_f;
+    local.row_bits = b->row_bits, local.row_edges = b->row_edges, local.pair_rank = b->pair_rank;
+    local.tile_min = b->tile_min, local.tile_max = b->tile_max;
+    local.level_extrema_out = NULL;
+    const int base = b->ty0 > 0 ? b->ty0 - 1 : 0;
+    b->n = threshold_rows(&local, job->lw, job->lh, job->factor, 0, job->shadow, b->ty0, b->ty1, base);
+    uint8_t *out = job->det->level_extrema_out;
+    if (out != NULL) { /* the band's own rows, saved for a later pass over this level (never set with saved input) */
+        const size_t at = (size_t)b->ty0 * job->tw, count = (size_t)(b->ty1 - b->ty0) * job->tw;
+        const size_t skip = (size_t)(b->ty0 - base) * job->tw, tile_count = (size_t)job->tw * job->th;
+        memcpy(out + at, b->tile_min + skip, count);
+        memcpy(out + tile_count + at, b->tile_max + skip, count);
+    }
+}
+
+/* Band k's runs into the level's arrays at its offset, parents shifted with them. */
+static void band_place(void *arg, int k) {
+    band_job *job = (band_job *)arg;
+    napa_detector *det = job->det;
+    const napa_band *b = &det->bands[k];
+    memcpy(det->runs + b->offset, b->runs, (size_t)b->n * sizeof(napa_run));
+    int32_t *P = det->parent + b->offset;
+    for (int i = 0; i < b->n; i++) P[i] = b->parent[i] + b->offset;
+}
+
+static int threshold_banded(napa_detector *det, int lw, int lh, int factor, int shadow) {
+    const int tw = (lw + TILE - 1) / TILE, th = (lh + TILE - 1) / TILE;
+    /* A few bands per thread even out uneven rows; each keeps at least four tile rows. */
+    int bands = det->threads * 3;
+    if (bands > th / 4) bands = th / 4;
+    if (bands < 2) return threshold_rows(det, lw, lh, factor, 0, shadow, 0, th, 0);
+    if (bands > det->band_count) {
+        napa_band *p = (napa_band *)realloc(det->bands, (size_t)bands * sizeof(napa_band));
+        if (p == NULL) return -1;
+        memset(p + det->band_count, 0, (size_t)(bands - det->band_count) * sizeof(napa_band));
+        det->bands = p, det->band_count = bands;
+    }
+    for (int k = 0; k < bands; k++) {
+        napa_band *b = &det->bands[k];
+        b->ty0 = (int)((long long)th * k / bands), b->ty1 = (int)((long long)th * (k + 1) / bands);
+        int rows = (b->ty1 - b->ty0) * TILE;
+        if (band_reserve(b, (size_t)rows * ((size_t)lw / 2 + 1) + 1, (size_t)lw, (size_t)(b->ty1 - b->ty0 + 2) * tw) != 0) return -1;
+    }
+    band_job job = {det, lw, lh, factor, shadow, tw, th, bands, 0};
+    pool_run(det->pool, band_label, &job, bands);
+
+    napa_run *R = det->runs;
+    int32_t *P = det->parent;
+    int n = 0;
+    det->diag_n = det->neck_n = 0;
+    for (int k = 0; k < bands; k++) {
+        if (det->bands[k].n < 0) return -1;
+        det->bands[k].offset = n;
+        n += det->bands[k].n;
+    }
+    pool_run(det->pool, band_place, &job, bands);
+    n = 0;
+    for (int k = 0; k < bands; k++) {
+        const napa_band *b = &det->bands[k];
+        const int y = b->ty0 * TILE;
+        if (k > 0 && !shadow) join_band_pairs(det, lw, lh, factor, y, n, n + b->n);
+        else if (k > 0) {
+            /* Shadow labelling's single rows: join the band's first row to the last row of the band above, as
+             * label_indexed_run would have: f is the first run above whose end reaches c's left neighbour, g the
+             * first that starts past c's right one (the counts its edge-mask prefixes give). Shadow labelling
+             * keeps corner contacts, so every run in f..g joins. */
+            int above = n, left, right;
+            while (above > 0 && R[above - 1].y == y - 1) above--;
+            left = right = above;
+            for (int c = n; above < n && c < n + b->n && R[c].y == y; c++) {
+                while (left < n && R[left].x1 + 1 < R[c].x0) left++;
+                if (right < left) right = left;
+                while (right < n && R[right].x0 <= R[c].x1 + 1) right++;
+                for (int a = left; a < right; a++) {
+                    int32_t ra = find_root(P, a), rc = find_root(P, c);
+                    if (ra < rc) P[rc] = ra;
+                    else if (rc < ra) P[ra] = rc;
+                }
+            }
+        }
+        n += b->n;
+    }
+    return n;
+}
+
 static int threshold_level(napa_detector *det, int lw, int lh, int factor, int split, int shadow) {
-#ifdef NAPA_SSSE3_DISPATCH
-    if (__builtin_cpu_supports("popcnt")) return threshold_index_popcnt(det, lw, lh, factor, split, shadow);
-#endif
-    return threshold_index_generic(det, lw, lh, factor, split, shadow);
+    if (det->pool && !split && (size_t)lw * lh >= NAPA_BAND_MIN_SAMPLES) return threshold_banded(det, lw, lh, factor, shadow);
+    return threshold_rows(det, lw, lh, factor, split, shadow, 0, (lh + TILE - 1) / TILE, 0);
 }
 
 
@@ -2095,6 +2843,194 @@ static int fit_side_line_soft(const double px[], const double py[], const double
     return 1;
 }
 
+/* ---------------------------------------------------------------- lens */
+
+/* The pixel where the lens images a camera ray (any length, pointing into the scene); 0 if it can't. */
+static int lens_project(const napa_lens *L, const double r[3], vec2 *p) {
+    const double *k = L->k;
+    double x = 0, y = 0;
+    if (L->model == NAPA_LENS_FISHEYE) {
+        const double rho = sqrt(r[0] * r[0] + r[1] * r[1]);
+        if (rho > 0) {
+            const double t = atan2(rho, r[2]), t2 = t * t;
+            const double td = t * (1 + t2 * (k[0] + t2 * (k[1] + t2 * (k[2] + t2 * k[3])))) / rho;
+            x = td * r[0], y = td * r[1];
+        } else if (!(r[2] > 0)) return 0;
+    } else {
+        if (!(r[2] > 0)) return 0;
+        const double iz = 1 / r[2], a = r[0] * iz, b = r[1] * iz, r2 = a * a + b * b;
+        if (!(r2 < 1e12)) return 0;
+        const double radial = (1 + r2 * (k[0] + r2 * (k[1] + r2 * k[4]))) / (1 + r2 * (k[5] + r2 * (k[6] + r2 * k[7])));
+        x = a * radial + 2 * k[2] * a * b + k[3] * (r2 + 2 * a * a) + r2 * (k[8] + r2 * k[9]);
+        y = b * radial + k[2] * (r2 + 2 * b * b) + 2 * k[3] * a * b + r2 * (k[10] + r2 * k[11]);
+    }
+    p->x = L->fx * x + L->skew * y + L->cx, p->y = L->fy * y + L->cy;
+    return isfinite(p->x) && isfinite(p->y);
+}
+
+/* The camera ray a pixel sees, by Newton's method from the distorted point; 0 if it doesn't settle or the lens folds there. */
+static int lens_ray(const napa_lens *L, vec2 p, double r[3]) {
+    const double *k = L->k, yd = (p.y - L->cy) / L->fy, xd = (p.x - L->cx - L->skew * yd) / L->fx;
+    if (L->model == NAPA_LENS_FISHEYE) {
+        const double td = hypot(xd, yd);
+        double t = td < 3.0 ? td : 3.0, f = 0;
+        if (!(td > 1e-12)) {
+            r[0] = 0, r[1] = 0, r[2] = 1;
+            return td >= 0;
+        }
+        for (int i = 0; i < 30; i++) {
+            const double t2 = t * t;
+            f = t * (1 + t2 * (k[0] + t2 * (k[1] + t2 * (k[2] + t2 * k[3])))) - td;
+            const double g = 1 + t2 * (3 * k[0] + t2 * (5 * k[1] + t2 * (7 * k[2] + t2 * 9 * k[3])));
+            if (!(g > 0)) return 0;
+            const double step = f / g;
+            t -= step;
+            if (!(t > 0 && t < 3.14159265358979)) return 0;
+            if (fabs(step) < 1e-14) break;
+        }
+        if (!(fabs(f) < 1e-9)) return 0;
+        const double s = sin(t) / td;
+        r[0] = xd * s, r[1] = yd * s, r[2] = cos(t);
+        return 1;
+    }
+    double x = xd, y = yd;
+    for (int i = 0; i < 30; i++) {
+        const double r2 = x * x + y * y;
+        const double num = 1 + r2 * (k[0] + r2 * (k[1] + r2 * k[4])), den = 1 + r2 * (k[5] + r2 * (k[6] + r2 * k[7]));
+        const double dnum = k[0] + r2 * (2 * k[1] + 3 * r2 * k[4]), dden = k[5] + r2 * (2 * k[6] + 3 * r2 * k[7]);
+        const double R = num / den, dR = (dnum * den - num * dden) / (den * den); /* dR/dr2 */
+        const double su = k[8] + r2 * k[9], sv = k[10] + r2 * k[11], dsu = k[8] + 2 * r2 * k[9], dsv = k[10] + 2 * r2 * k[11];
+        const double u = x * R + 2 * k[2] * x * y + k[3] * (r2 + 2 * x * x) + r2 * su - xd;
+        const double v = y * R + k[2] * (r2 + 2 * y * y) + 2 * k[3] * x * y + r2 * sv - yd;
+        const double ux = R + 2 * x * x * dR + 2 * k[2] * y + 6 * k[3] * x + 2 * x * dsu;
+        const double uy = 2 * x * y * dR + 2 * k[2] * x + 2 * k[3] * y + 2 * y * dsu;
+        const double vx = 2 * x * y * dR + 2 * k[2] * x + 2 * k[3] * y + 2 * x * dsv;
+        const double vy = R + 2 * y * y * dR + 6 * k[2] * y + 2 * k[3] * x + 2 * y * dsv;
+        const double det = ux * vy - uy * vx;
+        if (!(det > 0) || !(den > 0)) return 0;
+        const double sx = (u * vy - v * uy) / det, sy = (v * ux - u * vx) / det;
+        x -= sx, y -= sy;
+        if (!isfinite(x) || !isfinite(y)) return 0;
+        if (fabs(sx) + fabs(sy) < 1e-14) break;
+        if (i == 29 && !(fabs(u) + fabs(v) < 1e-9)) return 0;
+    }
+    r[0] = x, r[1] = y, r[2] = 1;
+    return 1;
+}
+
+/* One tag's view through the lens: the plane square to the ray through the tag's middle, where every straight edge of the
+ * tag is a straight line, scaled to about one unit per pixel there. Plane x follows the image's x. */
+typedef struct {
+    const napa_lens *L;
+    double e[3][3]; /* plane x, plane y, view axis */
+    double scale;
+} lens_frame;
+
+static int lens_to_plane(const lens_frame *f, const double r[3], vec2 *q) {
+    const double z = r[0] * f->e[2][0] + r[1] * f->e[2][1] + r[2] * f->e[2][2];
+    if (!(z > 0.05 * sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]))) return 0;
+    q->x = f->scale * (r[0] * f->e[0][0] + r[1] * f->e[0][1] + r[2] * f->e[0][2]) / z;
+    q->y = f->scale * (r[0] * f->e[1][0] + r[1] * f->e[1][1] + r[2] * f->e[1][2]) / z;
+    return 1;
+}
+
+static int lens_from_plane(const lens_frame *f, double x, double y, vec2 *p) {
+    double r[3];
+    for (int i = 0; i < 3; i++) r[i] = f->e[2][i] + (x * f->e[0][i] + y * f->e[1][i]) / f->scale;
+    return lens_project(f->L, r, p);
+}
+
+static int lens_frame_init(const napa_lens *L, const vec2 in[4], lens_frame *f, vec2 plane[4], double straight) {
+    double ray[4][3], m[3] = {0, 0, 0};
+    for (int k = 0; k < 4; k++) {
+        if (!lens_ray(L, in[k], ray[k])) return 0;
+        const double n = sqrt(ray[k][0] * ray[k][0] + ray[k][1] * ray[k][1] + ray[k][2] * ray[k][2]);
+        for (int i = 0; i < 3; i++) m[i] += ray[k][i] / n;
+    }
+    double n = sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+    if (!(n > 0)) return 0;
+    for (int i = 0; i < 3; i++) f->e[2][i] = m[i] / n;
+    const double *z = f->e[2];
+    double x[3] = {1 - z[0] * z[0], -z[0] * z[1], -z[0] * z[2]};
+    n = sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+    if (!(n > 0.1)) return 0;
+    for (int i = 0; i < 3; i++) f->e[0][i] = x[i] / n;
+    f->e[1][0] = z[1] * f->e[0][2] - z[2] * f->e[0][1];
+    f->e[1][1] = z[2] * f->e[0][0] - z[0] * f->e[0][2];
+    f->e[1][2] = z[0] * f->e[0][1] - z[1] * f->e[0][0];
+    f->L = L, f->scale = 1;
+    vec2 c, cx, cy;
+    const double h = 1e-4;
+    if (!lens_from_plane(f, 0, 0, &c) || !lens_from_plane(f, h, 0, &cx) || !lens_from_plane(f, 0, h, &cy)) return 0;
+    const double area = ((cx.x - c.x) * (cy.y - c.y) - (cx.y - c.y) * (cy.x - c.x)) / (h * h);
+    if (!(area > 0)) return 0;
+    f->scale = sqrt(area);
+    for (int k = 0; k < 4; k++)
+        if (!lens_to_plane(f, ray[k], &plane[k])) return 0;
+    /* Where the lens leaves every side straight to within `straight` pixels, pixels serve as well and cost less. */
+    double bow = 0;
+    for (int k = 0; k < 4; k++) {
+        const vec2 a = plane[k], b = plane[(k + 1) & 3];
+        vec2 m;
+        if (!lens_from_plane(f, 0.5 * (a.x + b.x), 0.5 * (a.y + b.y), &m)) return 0;
+        const double d = hypot(m.x - 0.5 * (in[k].x + in[(k + 1) & 3].x), m.y - 0.5 * (in[k].y + in[(k + 1) & 3].y));
+        if (d > bow) bow = d;
+    }
+    return bow >= straight;
+}
+
+/* One side as the lens draws it: at knots about NAPA_LENS_KNOT_PX apart, the pixel, its rate along the side, and the
+ * lens's local map from plane to pixels. Profiles between knots interpolate them (cubic Hermite for the position), which
+ * costs far less than projecting every profile and is exact to well under a thousandth of a pixel. */
+enum { NAPA_LENS_KNOTS = 33 };
+typedef struct {
+    int m;
+    vec2 p[NAPA_LENS_KNOTS], dp[NAPA_LENS_KNOTS];
+    double j[NAPA_LENS_KNOTS][4]; /* d pixel / d plane: x by x, x by y, y by x, y by y */
+    double sx, sy;                /* the side's unit direction in the plane */
+} lens_side;
+
+static NAPA_NOINLINE int lens_side_init(const lens_frame *f, vec2 a, vec2 b, double pixel_len, lens_side *ls) {
+    const double h = 1e-3, ex = b.x - a.x, ey = b.y - a.y, len = hypot(ex, ey);
+    int m = (int)(pixel_len / NAPA_LENS_KNOT_PX) + 2;
+    if (m > NAPA_LENS_KNOTS) m = NAPA_LENS_KNOTS;
+    if (!(len > 0)) return 0;
+    ls->m = m, ls->sx = ex / len, ls->sy = ey / len;
+    for (int i = 0; i < m; i++) {
+        const double t = (double)i / (m - 1), x = a.x + ex * t, y = a.y + ey * t;
+        vec2 u, v;
+        if (!lens_from_plane(f, x, y, &ls->p[i]) || !lens_from_plane(f, x + h, y, &u) || !lens_from_plane(f, x, y + h, &v)) return 0;
+        double *J = ls->j[i];
+        J[0] = (u.x - ls->p[i].x) / h, J[1] = (v.x - ls->p[i].x) / h, J[2] = (u.y - ls->p[i].y) / h, J[3] = (v.y - ls->p[i].y) / h;
+        ls->dp[i].x = J[0] * ex + J[1] * ey, ls->dp[i].y = J[2] * ex + J[3] * ey;
+    }
+    return 1;
+}
+
+/* A profile across the side at t (0 to 1 along it): the pixel there, the side's pixel normal there oriented like
+ * (cnx, cny), and the plane offset per pixel moved along that normal. */
+static int lens_profile(const lens_side *ls, double t, double cnx, double cny, vec2 *b, double *nx, double *ny,
+                        double *back_x, double *back_y) {
+    const double g = t * (ls->m - 1);
+    int i = (int)g;
+    if (i < 0) i = 0;
+    if (i > ls->m - 2) i = ls->m - 2;
+    const double s = g - i, step = 1.0 / (ls->m - 1), s2 = s * s, s3 = s2 * s;
+    const double h00 = 2 * s3 - 3 * s2 + 1, h10 = (s3 - 2 * s2 + s) * step, h01 = 3 * s2 - 2 * s3, h11 = (s3 - s2) * step;
+    b->x = h00 * ls->p[i].x + h10 * ls->dp[i].x + h01 * ls->p[i + 1].x + h11 * ls->dp[i + 1].x;
+    b->y = h00 * ls->p[i].y + h10 * ls->dp[i].y + h01 * ls->p[i + 1].y + h11 * ls->dp[i + 1].y;
+    double J[4];
+    for (int k = 0; k < 4; k++) J[k] = ls->j[i][k] + s * (ls->j[i + 1][k] - ls->j[i][k]);
+    const double det = J[0] * J[3] - J[1] * J[2], tx = J[0] * ls->sx + J[1] * ls->sy, ty = J[2] * ls->sx + J[3] * ls->sy;
+    const double len = sqrt(tx * tx + ty * ty);
+    if (!(det > 0) || !(len > 0)) return 0;
+    double mx = -ty / len, my = tx / len;
+    if (mx * cnx + my * cny < 0) mx = -mx, my = -my;
+    *nx = mx, *ny = my;
+    *back_x = (J[3] * mx - J[1] * my) / det, *back_y = (J[0] * my - J[2] * mx) / det;
+    return 1;
+}
+
 static inline double fade(double x, double lo, double hi);
 static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in, int min_edge,
                      int outermost, int max_points, double *edge_width, edge_levels *levels, double cells, vec2 alternate[4], vec2 curved[4], vec2 lens[4], int *lens_ok, double *width_ratio, initial_capture *capture) {
@@ -2116,6 +3052,11 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
     double alx[4], aly[4], adx[4], ady[4];
     int any_alternate = 0;
     curve_side curves[4];
+    /* Through a known lens the sides are fitted where they are straight: in the plane facing the tag (lens_frame). */
+    lens_frame lens_view;
+    vec2 plane[4], plane_out[4];
+    const int use_lens = im->lens != NULL && !outermost && capture == NULL && lens_frame_init(im->lens, in, &lens_view, plane,
+                                                        max_points > 24 ? NAPA_LENS_STRAIGHT_PX : NAPA_LENS_STRAIGHT_COARSE_PX);
     side_samples samples;
     double side_width[4] = {0, 0, 0, 0};
     int side_widths[4] = {0, 0, 0, 0};
@@ -2130,6 +3071,14 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
         if ((cen.x - a.x) * nx + (cen.y - a.y) * ny < 0) {
             nx = -nx;
             ny = -ny;
+        }
+        /* The side's own frame for the samples: the pixels, or through a lens the plane. */
+        vec2 fa = a;
+        double fex = ex, fey = ey, fnx = nx, fny = ny;
+        lens_side lside;
+        if (use_lens) {
+            if (!lens_side_init(&lens_view, plane[k], plane[(k + 1) & 3], len, &lside)) return 0;
+            fa = plane[k], fex = lside.sx, fey = lside.sy, fnx = -fey, fny = fex;
         }
         /* Dense passes (max_points > 24) take a profile every 1.5 px, averaging down sensor noise. */
         int np = (int)(len / (max_points > 24 ? 1.5 : 4.0));
@@ -2161,10 +3110,23 @@ retake:
             double t = margin + dt * (i + 0.5);
             const int z = t < NAPA_SIDE_MARGIN ? 1 : t > 1 - NAPA_SIDE_MARGIN ? 2 : 0;
             tried[z]++;
-            double bx = a.x + (b.x - a.x) * t, by = a.y + (b.y - a.y) * t;
+            double bx, by, pnx = nx, pny = ny, back_x = 0, back_y = 0;
+            int32_t pixp = ixp, piyp = iyp;
+            vec2 q = {0, 0};
+            if (use_lens) {
+                /* The profile crosses the side where the lens draws it, square to it there. */
+                q.x = fa.x + (plane[(k + 1) & 3].x - fa.x) * t, q.y = fa.y + (plane[(k + 1) & 3].y - fa.y) * t;
+                vec2 pb;
+                if (!lens_profile(&lside, t, nx, ny, &pb, &pnx, &pny, &back_x, &back_y)) continue;
+                bx = pb.x, by = pb.y;
+                const double sx = pnx * step * 65536.0, sy = pny * step * 65536.0;
+                pixp = (int32_t)(sx < 0 ? sx - 0.5 : sx + 0.5), piyp = (int32_t)(sy < 0 ? sy - 0.5 : sy + 0.5);
+            } else {
+                bx = a.x + (b.x - a.x) * t, by = a.y + (b.y - a.y) * t;
+            }
             int64_t prof[(KMAX + 3) & ~3]; /* grey levels in 40.24 fixed point */
-            double sx0 = bx - nx * r_out, sy0 = by - ny * r_out;
-            double sx1 = bx + nx * r_in, sy1 = by + ny * r_in;
+            double sx0 = bx - pnx * r_out, sy0 = by - pny * r_out;
+            double sx1 = bx + pnx * r_in, sy1 = by + pny * r_in;
             /* Whole profile inside the image: skip per-sample clamping, and step in 16.16 fixed point
              * with 12-bit interpolation weights (1/8192 px); the profile and its gradient stay in fixed
              * point, with no conversion per sample. The fixed-point
@@ -2175,17 +3137,17 @@ retake:
                          sy0 < h - 1 && sy1 < h - 1;
             if (inside) {
                 fxp = (int32_t)(sx0 * 65536.0), fyp = (int32_t)(sy0 * 65536.0);
-                int64_t endx = fxp + (int64_t)(K - 1) * ixp, endy = fyp + (int64_t)(K - 1) * iyp;
+                int64_t endx = fxp + (int64_t)(K - 1) * pixp, endy = fyp + (int64_t)(K - 1) * piyp;
                 inside = endx >= 0 && endy >= 0 && endx < ((int64_t)(w - 1) << 16) && endy < ((int64_t)(h - 1) << 16);
             }
             if (inside) {
-                profile_fixed(img, stride, fxp, fyp, ixp, iyp, K, prof);
+                profile_fixed(img, stride, fxp, fyp, pixp, piyp, K, prof);
                 if (im->invert)
                     for (int j = 0; j < K; j++) prof[j] = ((int64_t)255 << 24) - prof[j];
             } else {
                 for (int j = 0; j < K; j++) {
                     double o = -r_out + j * step;
-                    prof[j] = (int64_t)(sample_bilinear(im, bx + nx * o, by + ny * o) * 16777216.0 + 0.5);
+                    prof[j] = (int64_t)(sample_bilinear(im, bx + pnx * o, by + pny * o) * 16777216.0 + 0.5);
                 }
             }
             /* outside (white) minus inside (black): the outer border edge is a positive peak. */
@@ -2261,8 +3223,8 @@ retake:
                 double half = len / (2.0 * cells);
                 for (int iter = 0; iter < NAPA_CROSS_ITERS; iter++) {
                     double pos0 = -r_out + cj * step;
-                    double wl = sample_bilinear(im, bx + nx * (pos0 - half), by + ny * (pos0 - half));
-                    double bl = sample_bilinear(im, bx + nx * (pos0 + half), by + ny * (pos0 + half));
+                    double wl = sample_bilinear(im, bx + pnx * (pos0 - half), by + pny * (pos0 - half));
+                    double bl = sample_bilinear(im, bx + pnx * (pos0 + half), by + pny * (pos0 + half));
                     double mid = 0.5 * (wl + bl) * 16777216.0;
                     double best_c = -1, best_d = 1e9;
                     for (int j = jl - 1; j <= jr && j + 1 < K; j++) {
@@ -2283,8 +3245,8 @@ retake:
             width_n++;
             side_width[k] += (jr - jl + 1) * step, side_widths[k]++;
             double pos = -r_out + cj * step;
-            px[good] = bx + nx * pos;
-            py[good] = by + ny * pos;
+            if (use_lens) px[good] = q.x + back_x * pos, py[good] = q.y + back_y * pos;
+            else px[good] = bx + pnx * pos, py[good] = by + pny * pos;
             wt[good] = (double)best * (1.0 / (1 << 24));
             if (alternate != NULL && (alternate_crossing || side_changed)) {
                 if (!side_changed) {
@@ -2293,7 +3255,9 @@ retake:
                     memcpy(awt, wt, (size_t)good * sizeof(double));
                 }
                 double apos = alternate_crossing ? -r_out + acj * step : pos;
-                apx[good] = bx + nx * apos; apy[good] = by + ny * apos; awt[good] = wt[good];
+                if (use_lens) apx[good] = q.x + back_x * apos, apy[good] = q.y + back_y * apos;
+                else apx[good] = bx + pnx * apos, apy[good] = by + pny * apos;
+                awt[good] = wt[good];
                 side_changed |= alternate_crossing;
             }
             zone[good] = (unsigned char)z, got[z]++;
@@ -2307,7 +3271,7 @@ retake:
             double sw = 0, su = 0, sv = 0, suu = 0, suv = 0;
             for (int i = 0; i < good; i++) {
                 if (zone[i]) continue;
-                const double u = (px[i] - a.x) * ex + (py[i] - a.y) * ey, v = (px[i] - a.x) * nx + (py[i] - a.y) * ny;
+                const double u = (px[i] - fa.x) * fex + (py[i] - fa.y) * fey, v = (px[i] - fa.x) * fnx + (py[i] - fa.y) * fny;
                 sw += wt[i], su += wt[i] * u, sv += wt[i] * v, suu += wt[i] * u * u, suv += wt[i] * u * v;
             }
             const double typical = sw / got[0], den = sw * suu - su * su;
@@ -2318,7 +3282,7 @@ retake:
                 if (reach_px < 0.5) reach_px = 0.5;
                 for (int i = 0; i < good && !broken; i++) {
                     if (!zone[i]) continue;
-                    const double u = (px[i] - a.x) * ex + (py[i] - a.y) * ey, v = (px[i] - a.x) * nx + (py[i] - a.y) * ny;
+                    const double u = (px[i] - fa.x) * fex + (py[i] - fa.y) * fey, v = (px[i] - fa.x) * fnx + (py[i] - fa.y) * fny;
                     broken = !(wt[i] >= NAPA_SIDE_END_MIN_STRENGTH * typical && wt[i] <= NAPA_SIDE_END_MAX_STRENGTH * typical) ||
                              fabs(v - offset - slope * u) > reach_px;
                 }
@@ -2331,8 +3295,8 @@ retake:
             }
         }
         /* TLS compacts its arrays, so assess curvature from the original weighted samples first. */
-        if (curved != NULL) fit_curve_side(&curves[k], a, b, px, py, wt, good);
-        if (lens != NULL) {
+        if (curved != NULL) fit_curve_side(&curves[k], fa, use_lens ? plane[(k + 1) & 3] : b, px, py, wt, good);
+        if (lens != NULL && !use_lens) {
             samples.n[k] = good;
             memcpy(samples.x[k], px, (size_t)good * sizeof(double));
             memcpy(samples.y[k], py, (size_t)good * sizeof(double));
@@ -2369,6 +3333,10 @@ retake:
         double t = (ddx * dy[k] - ddy * dx[k]) / cross;
         out[k].x = lx[p] + t * dx[p];
         out[k].y = ly[p] + t * dy[p];
+        if (use_lens) {
+            plane_out[k] = out[k];
+            if (!lens_from_plane(&lens_view, out[k].x, out[k].y, &out[k])) return 0;
+        }
         double mv = fabs(out[k].x - in[k].x) + fabs(out[k].y - in[k].y);
         if (mv > 4.0 * reach + 2.0) return 0;
     }
@@ -2383,6 +3351,7 @@ retake:
             double t = (ddx * ady[k] - ddy * adx[k]) / cross;
             alternate[k].x = alx[p] + t * adx[p];
             alternate[k].y = aly[p] + t * ady[p];
+            if (use_lens && !lens_from_plane(&lens_view, alternate[k].x, alternate[k].y, &alternate[k])) { valid = 0; break; }
             double mv = fabs(alternate[k].x - in[k].x) + fabs(alternate[k].y - in[k].y);
             if (!(mv <= 4.0 * reach + 2.0)) { valid = 0; break; }
         }
@@ -2391,7 +3360,14 @@ retake:
     if (curved != NULL) {
         vec2 proposal[4];
         memcpy(curved, out, 4 * sizeof(vec2));
-        if (intersect_curves(curves, in, out, lx, ly, dx, dy, reach, proposal)) memcpy(curved, proposal, sizeof proposal);
+        if (!use_lens) {
+            if (intersect_curves(curves, in, out, lx, ly, dx, dy, reach, proposal)) memcpy(curved, proposal, sizeof proposal);
+        } else if (intersect_curves(curves, plane, plane_out, lx, ly, dx, dy, reach, proposal)) {
+            /* What bow is left in the plane is the tag's own (a bent sheet), not the lens. */
+            int mapped = 1;
+            for (int k = 0; k < 4 && mapped; k++) mapped = lens_from_plane(&lens_view, proposal[k].x, proposal[k].y, &proposal[k]);
+            if (mapped) memcpy(curved, proposal, sizeof proposal);
+        }
     }
     if (width_ratio != NULL) {
         double narrow = HUGE_VAL, wide = 0;
@@ -2403,7 +3379,8 @@ retake:
         width_ratio[0] = narrow > 0 ? wide / narrow : 1;
         width_ratio[1] = wide;
     }
-    if (lens != NULL) {
+    if (lens != NULL && use_lens) *lens_ok = 0; /* the lens is already known */
+    else if (lens != NULL) {
         int near_frame = 0, corner_clear[4], side_clear[4];
         for (int k = 0; k < 4; k++) {
             corner_clear[k] = inside_frame(im, out[k]) && inside_frame(im, curved[k]);
@@ -2547,6 +3524,57 @@ static void sample_points(const image_view *im, const double H[9], double *u, do
     sample_points_impl(im, H, u, v, n, out, NULL);
 }
 
+/* A tag's cell grid in the frame: the homography from the unit square, through the lens when the view has one (the
+ * homography then maps to the plane facing the tag, where the grid is straight). */
+typedef struct {
+    double H[9];
+    int lens;
+    lens_frame f;
+} quad_map;
+
+static void quad_map_init(const image_view *im, const vec2 q[4], quad_map *m) {
+    vec2 plane[4];
+    m->lens = im->lens != NULL && lens_frame_init(im->lens, q, &m->f, plane, NAPA_LENS_STRAIGHT_PX);
+    square_to_quad(m->lens ? plane : q, m->H);
+}
+
+static inline vec2 quad_point(const quad_map *m, double u, double v) {
+    vec2 p = project(m->H, u, v);
+    if (m->lens) {
+        vec2 d = {-1, -1}; /* not imaged: read as the frame's corner pixel, like any point outside it */
+        lens_from_plane(&m->f, p.x, p.y, &d);
+        return d;
+    }
+    return p;
+}
+
+/* Sample n >= 4 points (u, v) of the square, evenly spaced along one line of it. Through a lens, four of them are projected
+ * and the rest follow the cubic through those, which over the short lines this reads is as good as projecting each. */
+static void quad_sample_line(const image_view *im, const quad_map *m, double *u, double *v, int n, double *out, vec2 *raw) {
+    if (!m->lens) {
+        sample_points_impl(im, m->H, u, v, n, out, raw);
+        return;
+    }
+    const int at[4] = {0, (n - 1) / 3, 2 * (n - 1) / 3, n - 1};
+    vec2 node[4];
+    for (int k = 0; k < 4; k++) {
+        double d = 1;
+        for (int l = 0; l < 4; l++)
+            if (l != k) d *= at[k] - at[l];
+        node[k] = quad_point(m, u[at[k]], v[at[k]]);
+        node[k].x /= d, node[k].y /= d; /* Lagrange weights' denominators, folded into the nodes */
+    }
+    for (int i = 0; i < n; i++) {
+        const double a = i - at[0], b = i - at[1], c = i - at[2], e = i - at[3];
+        const double w0 = b * c * e, w1 = a * c * e, w2 = a * b * e, w3 = a * b * c;
+        const vec2 q = {w0 * node[0].x + w1 * node[1].x + w2 * node[2].x + w3 * node[3].x,
+                        w0 * node[0].y + w1 * node[1].y + w2 * node[2].y + w3 * node[3].y};
+        raw[i] = q;
+        out[i] = sample_bilinear(im, q.x, q.y);
+    }
+}
+
+
 /* Non-mutating median of an even number of finite samples, 2 <= n <= 68.
  * Partition into separate buffers; repeated values occupy the pivot's equal range. */
 static double median_even(const double *v, int n) {
@@ -2618,9 +3646,10 @@ static int border_bias(const family_layout *L, const image_view *im, const vec2 
     enum { N = 33 };
     double cell_d[NAPA_BORDER_CELLS_MAX], mean_cell = 0;
     unsigned char cell_side[NAPA_BORDER_CELLS_MAX];
-    double H[9], sum = 0, side_sum[4] = {0, 0, 0, 0};
+    quad_map M;
+    double sum = 0, side_sum[4] = {0, 0, 0, 0};
     int n = 0, side_n[4] = {0, 0, 0, 0};
-    square_to_quad(q, H);
+    quad_map_init(im, q, &M);
     double mid = 0.5 * (black + white);
     for (int side = 0; side < 4; side++) {
         /* grow_quad moves sides along their normals; measure border widths in those same units.
@@ -2640,7 +3669,7 @@ static int border_bias(const family_layout *L, const image_view *im, const vec2 
     } while (0)
             double u, v;
             UNIT(1.5, u, v);
-            vec2 pc = project(H, u, v);
+            vec2 pc = quad_point(&M, u, v);
             double payload = sample_bilinear(im, pc.x, pc.y);
             if (payload < mid) continue; /* dark payload cell */
             double prof[N], us[N - 1], vs[N - 1];
@@ -2648,7 +3677,7 @@ static int border_bias(const family_layout *L, const image_view *im, const vec2 
             for (int j = 0; j < N - 1; j++) {
                 UNIT(-0.5 + 2.0 * j / (N - 1), us[j], vs[j]);
             }
-            sample_points_impl(im, H, us, vs, N - 1, prof, pts);
+            quad_sample_line(im, &M, us, vs, N - 1, prof, pts);
             pts[N - 1] = pc;
             prof[N - 1] = payload;
             /* Outer edge within half a cell of t = 0, inner edge within half a cell of t = 1. */
@@ -2706,11 +3735,39 @@ static int border_bias(const family_layout *L, const image_view *im, const vec2 
  * edges included. A border that simply is not one cell wide moves only its own inner edge. Measure how far the
  * payload's own edges sit from the cell grid, signed so + means black regions are smaller, in pixels per edge.
  * Edges entering and leaving black are averaged separately so a small grid shift cancels. */
+/* One line of the square, across fixed and x running along it in cells: (u, v) = (x, across) / cells, or swapped. Through a
+ * lens it is the cubic through four projected points, which over one tag is as good as projecting each point. */
+typedef struct {
+    const quad_map *m;
+    int axis;
+    double across, cells, x0, step;
+    vec2 node[4];
+} quad_line;
+
+static void quad_line_init(quad_line *l, const quad_map *m, int axis, double across, double cells, double x0, double x1) {
+    l->m = m, l->axis = axis, l->across = across, l->cells = cells, l->x0 = x0, l->step = (x1 - x0) / 3;
+    if (m->lens)
+        for (int k = 0; k < 4; k++) {
+            const double x = (x0 + k * l->step) / cells;
+            l->node[k] = axis ? quad_point(m, across, x) : quad_point(m, x, across);
+        }
+}
+
+static inline vec2 quad_line_point(const quad_line *l, double x) {
+    if (!l->m->lens) return l->axis ? project(l->m->H, l->across, x / l->cells) : project(l->m->H, x / l->cells, l->across);
+    const double s = (x - l->x0) / l->step;
+    const double w[4] = {-(s - 1) * (s - 2) * (s - 3) / 6, s * (s - 2) * (s - 3) / 2, -s * (s - 1) * (s - 3) / 2, s * (s - 1) * (s - 2) / 6};
+    vec2 p = {0, 0};
+    for (int k = 0; k < 4; k++) p.x += w[k] * l->node[k].x, p.y += w[k] * l->node[k].y;
+    return p;
+}
+
 static int payload_bias(const family_layout *L, const image_view *im, const vec2 q[4], double black, double white, double *delta) {
     enum { PER = 3, MAXC = 16 };
-    double H[9], A[2][3][3] = {{{0}}}, B[2][3] = {{0}};
+    quad_map M;
+    double A[2][3][3] = {{{0}}}, B[2][3] = {{0}};
     int n[2] = {0, 0};
-    square_to_quad(q, H);
+    quad_map_init(im, q, &M);
     const double mid = 0.5 * (black + white);
     const int cells = L->cells, steps = (cells - 3) * PER;
     for (int axis = 0; axis < 2; axis++)
@@ -2718,21 +3775,23 @@ static int payload_bias(const family_layout *L, const image_view *im, const vec2
             double prev = 0, xprev = 0, xs[MAXC], px[MAXC];
             int dark_after[MAXC], count = 0;
             const double across = (line + 0.5) / cells;
+            quad_line ln;
+            quad_line_init(&ln, &M, axis, across, cells, 1.0, cells - 1.0);
             for (int j = 0; j <= steps && count < MAXC; j++) {
                 const double x = 1.5 + (double)j / PER;
-                const vec2 p = axis ? project(H, across, x / cells) : project(H, x / cells, across);
+                const vec2 p = quad_line_point(&ln, x);
                 const double val = sample_bilinear(im, p.x, p.y);
                 if (j > 0 && (prev < mid) != (val < mid)) {
                     double xa = xprev, xb = x, va = prev, vb = val;
                     for (int it = 0; it < 5; it++) {
                         const double xm = 0.5 * (xa + xb);
-                        const vec2 pm = axis ? project(H, across, xm / cells) : project(H, xm / cells, across);
+                        const vec2 pm = quad_line_point(&ln, xm);
                         const double vm = sample_bilinear(im, pm.x, pm.y);
                         if ((vm < mid) == (va < mid)) xa = xm, va = vm; else xb = xm, vb = vm;
                     }
                     xs[count] = vb != va ? xa + (mid - va) / (vb - va) * (xb - xa) : 0.5 * (xa + xb);
-                    const vec2 p0 = axis ? project(H, across, (xs[count] - 0.5) / cells) : project(H, (xs[count] - 0.5) / cells, across);
-                    const vec2 p1 = axis ? project(H, across, (xs[count] + 0.5) / cells) : project(H, (xs[count] + 0.5) / cells, across);
+                    const vec2 p0 = quad_line_point(&ln, xs[count] - 0.5);
+                    const vec2 p1 = quad_line_point(&ln, xs[count] + 0.5);
                     px[count] = hypot(p1.x - p0.x, p1.y - p0.y);
                     dark_after[count++] = val < mid;
                 }
@@ -3361,6 +4420,81 @@ static void comp_add_run(component *c, const napa_run *r) {
     c->count += r->x1 - r->x0 + 1;
 }
 
+/* Row-pair runs (label_row_pair). The first dark bit at or after x, and the last at or before x, of a
+ * row known to have one there. */
+static int first_bit(const uint64_t *b, int x) {
+    int w = x >> 6;
+    uint64_t v = b[w] & (~(uint64_t)0 << (x & 63));
+    while (!v) v = b[++w];
+    return 64 * w + napa_ctz64(v);
+}
+
+static int last_bit(const uint64_t *b, int x) {
+    int w = x >> 6;
+    uint64_t v = b[w] & (~(uint64_t)0 >> (63 - (x & 63)));
+    while (!v) v = b[--w];
+    return 64 * w + 63 - napa_clz64(v);
+}
+
+/* Samples x0..x1 dark in both rows a and b. */
+static int bits_count_both(const uint64_t *a, const uint64_t *b, int x0, int x1) {
+    int w = x0 >> 6, last = x1 >> 6, count = 0;
+    uint64_t v = a[w] & b[w] & (~(uint64_t)0 << (x0 & 63));
+    for (; w < last; w++, v = a[w] & b[w]) count += napa_popcount64(v);
+    return count + napa_popcount64(v & (~(uint64_t)0 >> (63 - (x1 & 63))));
+}
+
+/* Fold the pending row pair into the extremes: its top row, then its bottom row, as comp_add_run's
+ * flushes would. A negative x1 is -x1 - 1 of a union run whose last dark sample is still to find. */
+static void comp_flush_pair(component *c, const uint64_t *bits, int stride) {
+    if (c->pair_y < 0) return;
+    const uint64_t *t = bits + (size_t)c->pair_y * stride;
+    if (c->top_x0 >= 0) {
+        c->row_y = c->pair_y, c->row_x0 = c->top_x0;
+        c->row_x1 = c->top_x1 >= 0 ? c->top_x1 : last_bit(t, -c->top_x1 - 1);
+        comp_flush_row(c);
+    }
+    if (c->bot_x0 >= 0) {
+        c->row_y = c->pair_y + 1, c->row_x0 = c->bot_x0;
+        c->row_x1 = c->bot_x1 >= 0 ? c->bot_x1 : last_bit(t + stride, -c->bot_x1 - 1);
+        comp_flush_row(c);
+    }
+}
+
+/* comp_add_run for row-pair runs, which arrive pair by pair: runs dark in the top row left to right,
+ * then the rest left to right (label_row_pair). A union run dark in one row only is exactly that row's
+ * run. One dark in both counts its samples as its length plus the columns dark in both rows, and its
+ * rows' extents come from the dark bits: the top row's last only at the flush. Runs dark in the bottom
+ * row arrive in two sweeps, so its extents take the outermost. */
+static NAPA_FORCE_INLINE void comp_add_pair_run(component *c, const napa_run *r, const uint64_t *bits, int stride) {
+    const int pair_y = r->y & ~1;
+    if (pair_y != c->pair_y) {
+        comp_flush_pair(c, bits, stride);
+        c->pair_y = pair_y, c->top_x0 = c->bot_x0 = -1;
+    }
+    if (r->rows == 3) {
+        const uint64_t *t = bits + (size_t)r->y * stride, *b = t + stride;
+        c->count += r->x1 - r->x0 + 1 + bits_count_both(t, b, r->x0, r->x1);
+        if (c->top_x0 < 0) c->top_x0 = first_bit(t, r->x0);
+        c->top_x1 = -r->x1 - 1;
+        /* The first such run is the leftmost dark in the bottom row so far: only top-row runs came before. */
+        if (c->bot_x0 < 0) c->bot_x0 = first_bit(b, r->x0);
+        c->bot_x1 = -r->x1 - 1;
+        return;
+    }
+    c->count += r->x1 - r->x0 + 1;
+    if (!(r->y & 1) && r->rows == 1) {
+        if (c->top_x0 < 0) c->top_x0 = r->x0;
+        c->top_x1 = r->x1;
+    } else if (c->bot_x0 < 0) {
+        c->bot_x0 = r->x0, c->bot_x1 = r->x1;
+    } else {
+        /* Runs are disjoint: compare with the range of the run holding the current extreme. */
+        if (r->x0 < c->bot_x0) c->bot_x0 = r->x0;
+        if (r->x1 > (c->bot_x1 >= 0 ? c->bot_x1 : -c->bot_x1 - 1)) c->bot_x1 = r->x1;
+    }
+}
+
 static double quad_area_pts(int p[4][2]) {
     double s = 0;
     for (int k = 0; k < 4; k++) {
@@ -3669,6 +4803,66 @@ static void pair_diffs(const uint8_t *row, int n, uint8_t *out) {
 
 /* Each region's floor into det->floors (from pairs of samples on every 8th row), at most the frame's,
  * which is returned; a region too small to measure takes the frame's. Returns -1 if out of memory. */
+typedef struct {
+    napa_detector *det;
+    const uint8_t *L;
+    int lw, lh, cols, rows, min_contrast, cap;
+    double sigmas;
+    uint32_t (*all)[64]; /* per region row: the sum of its regions' histograms */
+} floor_job;
+
+/* The noise floors of region row ry, and that row's share of the frame histogram. */
+static void floor_row_regions(void *arg, int ry) {
+    floor_job *job = (floor_job *)arg;
+    const int lw = job->lw, lh = job->lh, cols = job->cols;
+    uint32_t *all = job->all[ry];
+    memset(all, 0, 64 * sizeof(uint32_t));
+    for (int rx = 0; rx < cols; rx++) {
+        /* Four interleaved histograms: a flat region repeats the same few differences, and
+         * consecutive increments of one counter would wait on each other. */
+        uint32_t h4[4][64], hist[64], n = 0;
+        memset(h4, 0, sizeof h4);
+        int x0 = rx * NAPA_REGION, x1 = x0 + NAPA_REGION < lw ? x0 + NAPA_REGION : lw;
+        int y1 = (ry + 1) * NAPA_REGION < lh ? (ry + 1) * NAPA_REGION : lh;
+        int pairs = (x1 - x0) / 2;
+        for (int y = ry * NAPA_REGION; y < y1; y += 8) {
+            uint8_t d[NAPA_REGION / 2];
+            pair_diffs(job->L + (size_t)y * lw + x0, pairs, d);
+            int k = 0;
+            for (; k + 4 <= pairs; k += 4) {
+                h4[0][d[k]]++;
+                h4[1][d[k + 1]]++;
+                h4[2][d[k + 2]]++;
+                h4[3][d[k + 3]]++;
+            }
+            for (; k < pairs; k++) h4[k & 3][d[k]]++;
+        }
+        for (int k = 0; k < 64; k++) {
+            hist[k] = h4[0][k] + h4[1][k] + h4[2][k] + h4[3][k];
+            n += hist[k], all[k] += hist[k];
+        }
+        job->det->floors[ry * cols + rx] = (uint8_t)(n >= 16 ? floor_from(hist, n, job->min_contrast, job->sigmas, job->cap) : 0);
+    }
+}
+
+/* The rows the noise floors skipped (all but every 8th), in chunks of 64 rows; inverted for reversed families. */
+static void invert_bytes(uint8_t *p, size_t n);
+typedef struct {
+    napa_detector *det;
+    const uint8_t *img;
+    int stride, lw, lh, s, invert, chunks;
+} gather_job;
+
+static void gather_rest(void *arg, int k) {
+    gather_job *job = (gather_job *)arg;
+    const int y1 = (k + 1) * 64 < job->lh ? (k + 1) * 64 : job->lh;
+    for (int y = k * 64; y < y1; y++) {
+        uint8_t *row = job->det->level + (size_t)y * job->lw;
+        if (y & 7) gather_row(row, job->img + (size_t)y * job->s * job->stride, job->lw, job->s, job->det->ssse3);
+        if (job->invert) invert_bytes(row, (size_t)job->lw);
+    }
+}
+
 static int contrast_floors(napa_detector *det, const uint8_t *L, int lw, int lh, int min_contrast, double sigmas, int cap) {
     int cols = (lw + NAPA_REGION - 1) / NAPA_REGION, rows = (lh + NAPA_REGION - 1) / NAPA_REGION;
     if ((size_t)cols * rows > det->floor_alloc) {
@@ -3677,37 +4871,19 @@ static int contrast_floors(napa_detector *det, const uint8_t *L, int lw, int lh,
         det->floors = p;
         det->floor_alloc = (size_t)cols * rows;
     }
-    det->floor_cols = cols, det->floor_rows = rows;
-    uint32_t all[64] = {0}, n_all = 0;
-    for (int ry = 0; ry < rows; ry++) {
-        for (int rx = 0; rx < cols; rx++) {
-            /* Four interleaved histograms: a flat region repeats the same few differences, and
-             * consecutive increments of one counter would wait on each other. */
-            uint32_t h4[4][64], hist[64], n = 0;
-            memset(h4, 0, sizeof h4);
-            int x0 = rx * NAPA_REGION, x1 = x0 + NAPA_REGION < lw ? x0 + NAPA_REGION : lw;
-            int y1 = (ry + 1) * NAPA_REGION < lh ? (ry + 1) * NAPA_REGION : lh;
-            int pairs = (x1 - x0) / 2;
-            for (int y = ry * NAPA_REGION; y < y1; y += 8) {
-                uint8_t d[NAPA_REGION / 2];
-                pair_diffs(L + (size_t)y * lw + x0, pairs, d);
-                int k = 0;
-                for (; k + 4 <= pairs; k += 4) {
-                    h4[0][d[k]]++;
-                    h4[1][d[k + 1]]++;
-                    h4[2][d[k + 2]]++;
-                    h4[3][d[k + 3]]++;
-                }
-                for (; k < pairs; k++) h4[k & 3][d[k]]++;
-            }
-            for (int k = 0; k < 64; k++) {
-                hist[k] = h4[0][k] + h4[1][k] + h4[2][k] + h4[3][k];
-                n += hist[k], all[k] += hist[k];
-            }
-            n_all += n;
-            det->floors[ry * cols + rx] = (uint8_t)(n >= 16 ? floor_from(hist, n, min_contrast, sigmas, cap) : 0);
-        }
+    if ((size_t)rows > det->floor_hist_rows) {
+        uint32_t (*p)[64] = (uint32_t (*)[64])realloc(det->floor_hist, (size_t)rows * sizeof *p);
+        if (p == NULL) return -1;
+        det->floor_hist = p;
+        det->floor_hist_rows = (size_t)rows;
     }
+    det->floor_cols = cols, det->floor_rows = rows;
+    floor_job job = {det, L, lw, lh, cols, rows, min_contrast, cap, sigmas, det->floor_hist};
+    /* Region rows are independent and the frame histogram is a sum, so threads change nothing. */
+    pool_run((size_t)lw * lh >= NAPA_BAND_MIN_SAMPLES ? det->pool : NULL, floor_row_regions, &job, rows);
+    uint32_t all[64] = {0}, n_all = 0;
+    for (int ry = 0; ry < rows; ry++)
+        for (int k = 0; k < 64; k++) all[k] += det->floor_hist[ry][k], n_all += det->floor_hist[ry][k];
     int frame = n_all ? floor_from(all, n_all, min_contrast, sigmas, cap) : min_contrast;
     det->floor_uniform = 1;
     for (int i = 0; i < cols * rows; i++) {
@@ -4248,7 +5424,7 @@ static int detect_pass(napa_detector *det, const uint8_t *img, int width, int he
     /* Reversed families print the square light in a dark frame: read inverted, they look like every other
      * family, a dark square in a light quiet ring. The raked levels are inverted as they're made, and
      * full-resolution reads sample by sample (image_view). */
-    const image_view view = {img, width, height, stride, det->fam.f->reversed};
+    const image_view view = {img, width, height, stride, det->fam.f->reversed, det->lens.model ? &det->lens : NULL};
     /* A tag cell is min_tag_px / W wide, but blur turns its edges grey, so only its core is
      * reliably dark. Sampling every 3/4 cell guarantees a sample inside that core. */
     int base = params->min_tag_px * 3 / (4 * W);
@@ -4328,9 +5504,8 @@ start:;
             int cap = s == 1 && !last ? 255 : NAPA_FLOOR_CAP;
             contrast = contrast_floors(det, gray, lw, lh, params->min_contrast, sigmas, cap);
             if (lazy_rows && !(contrast > NAPA_NOISY_FLOOR && s > 1 && s <= 16)) {
-                for (int y = 0; y < lh; y++)
-                    if (y & 7) gather_row(det->level + (size_t)y * lw, pimg + (size_t)y * s * pstride, lw, s, det->ssse3);
-                if (view.invert) invert_bytes(det->level, pixels);
+                gather_job job = {det, pimg, pstride, lw, lh, s, view.invert, (lh + 63) / 64};
+                pool_run(pixels >= NAPA_BAND_MIN_SAMPLES ? det->pool : NULL, gather_rest, &job, job.chunks);
             }
             /* A noisy frame: rake again, averaging each sample's block, and re-measure the noise. */
             if (contrast > NAPA_NOISY_FLOOR && s > 1 && s <= 16) {
@@ -4381,7 +5556,28 @@ start:;
         int32_t *P = det->parent;
         blob_box *B = det->boxes;
         int32_t nroots = 0;
-        for (int i = 0; i < nruns; i++) {
+        const int paired = !split && !shadow; /* row-pair runs (label_row_pair) */
+        if (paired) {
+            /* Row-pair runs: the same, with each run's rows giving its first and last row. A blob's
+             * first run holds its top row; later runs can end above earlier ones. Splitting alone
+             * reads blob counts. */
+            for (int i = 0; i < nruns; i++) {
+                const uint16_t miny = (uint16_t)(R[i].y + !(R[i].rows & 1)), maxy = (uint16_t)(R[i].y + (R[i].rows >> 1));
+                int32_t r;
+                if (P[i] == i) {
+                    r = nroots++;
+                    B[r].count = 0;
+                    B[r].minx = R[i].x0, B[r].maxx = R[i].x1;
+                    B[r].miny = miny, B[r].maxy = maxy;
+                } else {
+                    r = -P[P[i]] - 1;
+                    B[r].minx = R[i].x0 < B[r].minx ? R[i].x0 : B[r].minx;
+                    B[r].maxx = R[i].x1 > B[r].maxx ? R[i].x1 : B[r].maxx;
+                    B[r].maxy = maxy > B[r].maxy ? maxy : B[r].maxy;
+                }
+                P[i] = -r - 1;
+            }
+        } else for (int i = 0; i < nruns; i++) {
             int32_t r;
             if (P[i] == i) {
                 r = nroots++;
@@ -4443,7 +5639,7 @@ start:;
             component *c = &det->cands[ncand];
             c->count = 0;
             for (int k = 0; k < 16; k++) c->extv[k] = INT32_MIN;
-            c->row_y = -1;
+            c->row_y = c->pair_y = -1;
             c->minx = t_minx, c->maxx = t_maxx, c->miny = t_miny, c->maxy = t_maxy;
             det->slot[i] = ncand++;
         }
@@ -4480,7 +5676,15 @@ start:;
                 if (s > 1 || det->piece_cand[k] < 0) det->slot[det->piece_root[k]] = ncand + k;
             }
         }
-        if (npieces == 0) {
+        if (paired) {
+            const uint64_t *bits = det->level_bits;
+            const int stride = (lw + 63) / 64 + 1;
+            for (int i = 0; i < nruns; i++) {
+                int32_t c = det->slot[-P[i] - 1];
+                if (c >= 0) comp_add_pair_run(&det->cands[c], &R[i], bits, stride);
+            }
+            for (int ci = 0; ci < ncand; ci++) comp_flush_pair(&det->cands[ci], bits, stride);
+        } else if (npieces == 0) {
             for (int i = 0; i < nruns; i++) {
                 int32_t c = det->slot[-P[i] - 1];
                 if (c >= 0) comp_add_run(&det->cands[c], &R[i]);
@@ -4494,7 +5698,7 @@ start:;
             for (int k = 0; k < npieces; k++)
                 if (det->pieces[k].row_y >= 0) comp_flush_row(&det->pieces[k]); /* not: pieces given no runs */
         }
-        for (int ci = 0; ci < ncand; ci++) comp_flush_row(&det->cands[ci]);
+        if (!paired) for (int ci = 0; ci < ncand; ci++) comp_flush_row(&det->cands[ci]);
         if (npieces) {
             /* row_x1 is spent after the flush: it counts each candidate blob's proposed pieces. */
             for (int ci = 0; ci < ncand; ci++) det->cands[ci].row_x1 = 0;
@@ -5954,6 +7158,99 @@ static int blocked_pass(napa_detector *det, const image_view *view, const napa_p
     return n;
 }
 
+/* ---------------------------------------------------------------- input conversion */
+
+/* OpenCV's BGR-to-grey weights, in 15-bit fixed point: cv2.cvtColor gives exactly these values. */
+#define NAPA_GRAY_B 3735u
+#define NAPA_GRAY_G 19235u
+#define NAPA_GRAY_R 9798u
+
+typedef struct {
+    const uint8_t *src;
+    uint8_t *dst;
+    int width, height, stride, dst_stride, pixel_bytes, colour, chunks;
+} gray_job;
+
+static void gray_rows(void *arg, int k) {
+    const gray_job *job = (const gray_job *)arg;
+    const int y0 = (int)((long long)job->height * k / job->chunks), y1 = (int)((long long)job->height * (k + 1) / job->chunks);
+    const int w = job->width, step = job->pixel_bytes;
+    /* Vector loads read every byte of their 16 pixels; a view's last pixel can end a byte or more early (its last
+     * channel only), so the last pixel of each row is always left to the scalar loop. */
+    const int vector_end = w - 1;
+    (void)vector_end;
+    for (int y = y0; y < y1; y++) {
+        const uint8_t *s = job->src + (size_t)y * job->stride;
+        uint8_t *d = job->dst + (size_t)y * job->dst_stride;
+        int x = 0;
+        if (!job->colour) { /* one byte of each pixel: a strided view, such as YUYV's luma */
+#if defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+            if (step == 2)
+                for (; x + 16 <= vector_end; x += 16) vst1q_u8(d + x, vld2q_u8(s + 2 * x).val[0]);
+            else if (step == 3)
+                for (; x + 16 <= vector_end; x += 16) vst1q_u8(d + x, vld3q_u8(s + 3 * x).val[0]);
+            else if (step == 4)
+                for (; x + 16 <= vector_end; x += 16) vst1q_u8(d + x, vld4q_u8(s + 4 * x).val[0]);
+#endif
+            for (; x < w; x++) d[x] = s[(size_t)x * step];
+            continue;
+        }
+#if defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+        for (; x + 16 <= vector_end; x += 16) {
+            uint8x16_t b, g, r;
+            if (step == 3) {
+                uint8x16x3_t p = vld3q_u8(s + 3 * x);
+                b = p.val[0], g = p.val[1], r = p.val[2];
+            } else {
+                uint8x16x4_t p = vld4q_u8(s + 4 * x);
+                b = p.val[0], g = p.val[1], r = p.val[2];
+            }
+            uint16x8_t parts[3][2] = {{vmovl_u8(vget_low_u8(b)), vmovl_u8(vget_high_u8(b))},
+                                      {vmovl_u8(vget_low_u8(g)), vmovl_u8(vget_high_u8(g))},
+                                      {vmovl_u8(vget_low_u8(r)), vmovl_u8(vget_high_u8(r))}};
+            uint16x8_t half[2];
+            for (int h = 0; h < 2; h++) {
+                uint32x4_t lo = vmull_n_u16(vget_low_u16(parts[0][h]), NAPA_GRAY_B);
+                uint32x4_t hi = vmull_n_u16(vget_high_u16(parts[0][h]), NAPA_GRAY_B);
+                lo = vmlal_n_u16(lo, vget_low_u16(parts[1][h]), NAPA_GRAY_G);
+                hi = vmlal_n_u16(hi, vget_high_u16(parts[1][h]), NAPA_GRAY_G);
+                lo = vmlal_n_u16(lo, vget_low_u16(parts[2][h]), NAPA_GRAY_R);
+                hi = vmlal_n_u16(hi, vget_high_u16(parts[2][h]), NAPA_GRAY_R);
+                half[h] = vcombine_u16(vrshrn_n_u32(lo, 15), vrshrn_n_u32(hi, 15)); /* + 2^14, >> 15 */
+            }
+            vst1q_u8(d + x, vcombine_u8(vmovn_u16(half[0]), vmovn_u16(half[1])));
+        }
+#endif
+        for (; x < w; x++) {
+            const uint8_t *p = s + (size_t)x * step;
+            d[x] = (uint8_t)((p[0] * NAPA_GRAY_B + p[1] * NAPA_GRAY_G + p[2] * NAPA_GRAY_R + 16384u) >> 15);
+        }
+    }
+}
+
+int napa_gray_from_pixels(napa_detector *det, const uint8_t *src, int width, int height, int stride, int pixel_bytes,
+                          int colour, uint8_t *dst, int dst_stride) {
+    if (src == NULL || dst == NULL || width < 1 || height < 1 || width > 30000 || height > 30000) return -1;
+    if (pixel_bytes < 1 || pixel_bytes > 4 || (colour && pixel_bytes < 3) || dst_stride < width) return -1;
+    if (stride < (width - 1) * pixel_bytes + (colour ? 3 : 1)) return -1;
+    const size_t pixels = (size_t)width * height;
+    /* Copying one byte per pixel is all memory traffic: threads only help the arithmetic of colour. */
+    const int chunks = colour && det != NULL && det->pool != NULL && pixels >= NAPA_BAND_MIN_SAMPLES ? det->threads * 2 : 1;
+    gray_job job = {src, dst, width, height, stride, dst_stride, pixel_bytes, colour != 0, chunks};
+    pool_run(chunks > 1 ? det->pool : NULL, gray_rows, &job, chunks);
+    return 0;
+}
+
+int napa_set_threads(napa_detector *det, int threads) {
+    if (det == NULL || threads < 1 || threads > NAPA_MAX_THREADS) return -1;
+    if (threads == det->threads) return 0;
+    napa_pool *pool = NULL;
+    if (threads > 1 && (pool = pool_create(threads - 1)) == NULL) return -2;
+    pool_destroy(det->pool);
+    det->pool = pool, det->threads = threads;
+    return 0;
+}
+
 int napa_set_tag_shape(napa_detector *det, int shape) {
     if (det == NULL || (shape != 0 && shape != NAPA_TAG_SHAPE_TALL && shape != NAPA_TAG_SHAPE_WIDE)) return -1;
     det->tag_shape = shape;
@@ -5967,10 +7264,32 @@ int napa_set_camera_gamma(napa_detector *det, double gamma) {
     return 0;
 }
 
+int napa_set_lens(napa_detector *det, int model, const double *intrinsics, const double *coefficients, int count) {
+    if (det == NULL) return -1;
+    if (model == NAPA_LENS_NONE) {
+        memset(&det->lens, 0, sizeof det->lens);
+        return 0;
+    }
+    if ((model != NAPA_LENS_BROWN_CONRADY && model != NAPA_LENS_FISHEYE) || intrinsics == NULL || coefficients == NULL) return -1;
+    if (model == NAPA_LENS_FISHEYE ? count != 4 : count != 4 && count != 5 && count != 8 && count != 12 && count != 14) return -1;
+    for (int i = 0; i < 5; i++)
+        if (!isfinite(intrinsics[i])) return -1;
+    for (int i = 0; i < count; i++)
+        if (!isfinite(coefficients[i]) || fabs(coefficients[i]) > 1e6) return -1;
+    if (!(intrinsics[0] > 0) || !(intrinsics[1] > 0) || (count == 14 && (coefficients[12] != 0 || coefficients[13] != 0))) return -1;
+    napa_lens L;
+    memset(&L, 0, sizeof L);
+    L.model = model, L.fx = intrinsics[0], L.fy = intrinsics[1], L.cx = intrinsics[2], L.cy = intrinsics[3];
+    L.skew = model == NAPA_LENS_FISHEYE ? intrinsics[4] : 0; /* OpenCV's standard model ignores it */
+    for (int i = 0; i < count && i < 12; i++) L.k[i] = coefficients[i];
+    det->lens = L;
+    return 0;
+}
+
 int napa_border_bias_cells(napa_detector *det, const uint8_t *img, int width, int height, int stride, const napa_params *params,
                            const double corners[8], double *bias_cells, double *edge_cells) {
     if (det == NULL || img == NULL || params == NULL || corners == NULL || bias_cells == NULL) return -1;
-    const image_view view = {img, width, height, stride, det->fam.f->reversed};
+    const image_view view = {img, width, height, stride, det->fam.f->reversed, NULL}; /* measured in pixels, as given */
     vec2 q[4];
     double side = 0, delta = NAN, disagreement = 0;
     for (int k = 0; k < 4; k++) q[k].x = corners[2 * k], q[k].y = corners[2 * k + 1];
@@ -6009,7 +7328,7 @@ int napa_detect_options(napa_detector *det, const uint8_t *img, int width, int h
     if (n < 0) return n;
     if (det->soft_failed) return -2;
     if (!soft) return n;
-    const image_view view = {img, width, height, stride, 0};
+    const image_view view = {img, width, height, stride, 0, det->lens.model ? &det->lens : NULL};
     const int with_soft = soft_pass(det, &view, out, n, max_out);
     return with_soft < 0 ? with_soft : blocked_pass(det, &view, params, out, with_soft, max_out);
 }

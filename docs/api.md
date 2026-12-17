@@ -61,7 +61,7 @@ the first frame in the transform's name: the field for `field_to_camera`, the ca
 
 ```python
 NapaDetector(*, family="tag36h11", min_tag_px=32, max_hamming=None, min_contrast=20, min_border_cells=22,
-             sharpening=0.25, max_detections=64, split_touching=False)
+             sharpening=0.25, max_detections=64, split_touching=False, camera=None)
 ```
 
 The native detector for one tag family. [Detection](detection.md#tuning) explains each parameter. Invalid values
@@ -77,6 +77,7 @@ raise `ValueError`.
 | `sharpening` | 0–1 | Cell sharpening before decoding |
 | `max_detections` | ≥ 1 | Results returned per frame. A frame with more tags warns (`RuntimeWarning`) and drops the rest |
 | `split_touching` | `bool` | Also decode blobs split where they touch only at a corner, for tags in AprilGrid boards and checkerboards (see [Calibration boards](detection.md#calibration-boards-and-touching-tags)). Their tags come after the others, which are unchanged. Slower. |
+| `camera` | `None`, `CameraCalibration`, `(camera_matrix, distortion_coefficients)`, `(camera_matrix, distortion_coefficients, "fisheye")` | The camera's lens. Tag sides are then fitted as straight lines through it, so corners on distorted tags land where the lens put them. OpenCV conventions: the standard model takes 4, 5, 8, 12, or 14 coefficients (tilt terms 0); `"fisheye"` takes `cv2.fisheye`'s 4. Corners stay in the frame's pixels. See [Lens distortion](detection.md#lens-distortion). Read back from `camera`. |
 
 **`detect(image) -> list[FiducialImageObservation]`**: detects tags in a `uint8` grayscale (H×W), BGR (H×W×3), or BGRA
 (H×W×4) array. Strided views are accepted. Frames smaller than 16 px on a side return `[]`; frames larger than
@@ -172,7 +173,7 @@ starts no thread, and keeps no image.
 
 | Parameter | Meaning |
 | --- | --- |
-| `detector` | Any `FiducialDetector`. Defaults to a new `NapaDetector()`. |
+| `detector` | Any `FiducialDetector`. Defaults to a new `NapaDetector(camera=calibration)`; a detector you pass is used as is. |
 | `calibration` | A `CameraCalibration` that records its `image_size`. Without one, `process` returns detections only. |
 | `tag_size_m` | Black-square side in metres. Required with `calibration`, and only with it. |
 | `tag_layout` | `{tag_id: field_to_tag}`, 4×4 WPILib tag poses in your world frame. Enables `camera_pose`. Copied at construction. |

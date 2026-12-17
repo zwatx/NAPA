@@ -69,7 +69,7 @@ def test_rejects_invalid_images_and_parameters() -> None:
     with pytest.raises(ValueError, match="8-bit"):
         detector.detect(np.zeros((64, 64), np.float32))
     with pytest.raises(ValueError, match="grayscale"):
-        detector.detect(np.zeros((64, 64, 2), np.uint8))
+        detector.detect(np.zeros((64, 64, 5), np.uint8))  # two channels are YUYV, accepted
     assert detector.detect(np.zeros((8, 8), np.uint8)) == []
     with pytest.raises(ValueError, match="30000"):
         detector.detect(np.lib.stride_tricks.as_strided(np.zeros(1, np.uint8), (16, 30001), (0, 0)))
