@@ -7308,7 +7308,8 @@ static NAPA_NOINLINE double visible_rim_contrast(const image_view *im, const dou
 typedef enum {
     SAMPLE_CALLER_LIMIT,
     SAMPLE_PROVISIONAL_REPAIR,
-    SAMPLE_INTERNAL_ROUGH
+    SAMPLE_INTERNAL_ROUGH,
+    SAMPLE_REREAD /* the caller's limit, for sides read again after the refined sides did not decode */
 } sampled_allowance;
 
 /* Two adjacent light cells on any side interrupt the rough black outline. An
@@ -7349,16 +7350,46 @@ static NAPA_NOINLINE void sample_inner_cells(const image_view *im, const double 
 /* On a weak preliminary match, the final samples must establish their own
  * contrast. A split piece whose first fit resolves individual cells also
  * retains that sampling grid across subpixel refinements of its side length. */
+/* Whether the cells a read corrects are its uncertain ones: all but one in `share` of the cells
+ * that agree with the word must read further from the threshold than the surest corrected cell.
+ * Blur and a grid placed part of a cell off flip the cells nearest the threshold. A print of some
+ * other pattern that comes within reach of a word differs from it in cells unrelated to how surely
+ * they read, so its surest difference outranks most of them. */
+static int corrections_uncertain(const family_layout *L, const double *grid, double thr, uint64_t wrong, int share) {
+    double surest = 0;
+    for (int k = 0; k < L->nbits; k++)
+        if (wrong >> (L->nbits - 1 - k) & 1) surest = fmax(surest, fabs(grid[L->cell[k]] - thr));
+    int agreeing = 0, surer = 0;
+    for (int k = 0; k < L->nbits; k++)
+        if (!(wrong >> (L->nbits - 1 - k) & 1)) agreeing++, surer += fabs(grid[L->cell[k]] - thr) > surest;
+    return share * surer >= (share - 1) * agreeing;
+}
+
 typedef enum { SAMPLE_NORMAL, SAMPLE_WEAK, SAMPLE_WEAK_RESOLVED } sample_support;
+/* How a quad's cells are sampled: on the fitted quad alone, or through the compact models for
+ * tags of a few pixels per cell where they apply. */
+typedef enum { READ_COMPACT, READ_PLAIN } read_model;
+/* The plain read of a quad that the compact models also read. */
+typedef struct {
+    int compact; /* the compact models sampled this quad */
+    int tried, ok;
+    napa_detection d;
+    double side_level[4];
+    edge_levels levels;
+    uint64_t code;
+} plain_read;
+static int read_plain_quad(napa_detector *det, const image_view *im, vec2 q[4], const napa_params *params, int slack,
+                           const edge_levels *levels, sampled_allowance allowance, plain_read *plain);
 
 /* Decode the tag inside quad q (reordered in place to a consistent winding). `slack` loosens the
  * border and Hamming limits, for a cheap early decode on unrefined corners. Optionally reports each
  * side's border level (side_level), the tag's black and white levels, and its matched code in q's
  * observed orientation (code_out). A provisional read outside the correction
  * budget supplies its measured bits as the calibration labels. */
-static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[4],
-                               const napa_params *params, int slack, napa_detection *out, double side_level[4],
-                               edge_levels *levels, uint64_t *code_out, const uint64_t *prior, sample_support support, sampled_allowance allowance) {
+static int read_sampled_quad(napa_detector *det, const image_view *im, vec2 q[4],
+                             const napa_params *params, int slack, napa_detection *out, double side_level[4],
+                             edge_levels *levels, uint64_t *code_out, const uint64_t *prior, sample_support support,
+                             sampled_allowance allowance, read_model model, plain_read *plain) {
     const family_layout *L = &det->fam;
     const int W = L->width, o = L->outer, G = L->grid;
     const int weak = support != SAMPLE_NORMAL;
@@ -7372,7 +7403,9 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     double H[9];
     vec2 sample_quad[4];
     int oblique = 0;
-    int tiny = params->min_tag_px < 16 && W == 8 && G == 8 && tiny_sampling_quad(q, sample_quad, &oblique, slack, 1);
+    int tiny = model == READ_COMPACT && params->min_tag_px < 16 && W == 8 && G == 8 &&
+               tiny_sampling_quad(q, sample_quad, &oblique, slack, 1);
+    if (plain != NULL) plain->compact = tiny;
     if (oblique) {
         vec2 measured[4];
         if (measured_tiny_rim(im, q, measured, 0)) memcpy(sample_quad, measured, sizeof sample_quad);
@@ -7444,6 +7477,11 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
                        read_compact_raster(im, sample_quad, grid, thr, raster_bounds, params->min_contrast);
     const int calibrated = !raster && !weak && unresolved && !oblique && L->nbits == 36 && prior != NULL &&
                            params->sharpening_x100 > 0 && det->recovery_support == NULL;
+    /* The compact models reconstruct cells the pixels do not resolve. A codeword read
+     * directly on the fitted quad needs no reconstruction and stands as it is. */
+    if (plain != NULL && plain->compact && !raster &&
+        read_plain_quad(det, im, q, params, slack, levels, allowance, plain) && plain->d.hamming == 0)
+        return 0;
     if (unresolved && !calibrated && !raster) {
         double gain = params->sharpening_x100 / 100.0;
         for (int r = 1; r < 7; r++)
@@ -7471,7 +7509,8 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     if (side_level != NULL) border_side_levels(L, grid, black, white, side_level);
     if (det->soft_capturing) {
         /* Soft scoring uses sampled intensities even when the ordinary word
-         * came directly from a measured digital raster. */
+         * came directly from a measured digital raster. Where a quad is read
+         * both ways, the plain samples are captured first and are the ones scored. */
         double sampled[64];
         const double *soft_grid = grid;
         if (raster) {
@@ -7630,6 +7669,15 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         bi = agreed, best = agreed_bits;
     }
     if (bi < 0) return 0;
+    /* Cells of a few pixels are estimates, and a second look at sides whose refined read failed has
+     * already been refused once. Past one bit, either may correct only its uncertain cells: half of
+     * the agreeing cells must be surer than every correction, and two thirds on the second look. */
+    if (slack == 0 && best > 1) {
+        const int reread = allowance == SAMPLE_REREAD;
+        if ((reread || model == READ_PLAIN || (tiny && !raster)) &&
+            !corrections_uncertain(L, grid, thr, code ^ L->codes[bi], reread ? 3 : 2))
+            return 0;
+    }
     /* Three corrected bits are accepted only when the wrong cells touch (8-connected): real damage,
      * a finger, cable, or glare spot, is spatially coherent, while a random pattern that happens to
      * fall within three bits of a code has its errors scattered: for tag36h11, only 420 of the 7,140
@@ -7660,6 +7708,40 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         levels->model_family = L;
         levels->model_pending = 1;
     }
+    return 1;
+}
+
+static int read_plain_quad(napa_detector *det, const image_view *im, vec2 q[4], const napa_params *params, int slack,
+                           const edge_levels *levels, sampled_allowance allowance, plain_read *plain) {
+    plain->tried = 1;
+    if (levels != NULL) plain->levels = *levels;
+    plain->ok = read_sampled_quad(det, im, q, params, slack, &plain->d, plain->side_level, &plain->levels, &plain->code, NULL,
+                                  SAMPLE_NORMAL, allowance, READ_PLAIN, NULL);
+    return plain->ok;
+}
+
+/* Reads the quad's word. Where the compact models apply, a measured digital raster comes first,
+ * then a codeword read directly on the fitted quad, then the compact reconstruction, and last a
+ * corrected word from the fitted quad: one decode of one quad, each model given the same limits. */
+static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[4],
+                               const napa_params *params, int slack, napa_detection *out, double side_level[4],
+                               edge_levels *levels, uint64_t *code_out, const uint64_t *prior, sample_support support,
+                               sampled_allowance allowance) {
+    if (det->recovery_support != NULL || det->grid_probe != NULL)
+        return read_sampled_quad(det, im, q, params, slack, out, side_level, levels, code_out, prior, support, allowance,
+                                 READ_COMPACT, NULL);
+    plain_read plain;
+    plain.compact = plain.tried = plain.ok = 0;
+    if (read_sampled_quad(det, im, q, params, slack, out, side_level, levels, code_out, prior, support, allowance, READ_COMPACT,
+                          &plain))
+        return 1;
+    if (!plain.compact) return 0;
+    if (!plain.tried) read_plain_quad(det, im, q, params, slack, levels, allowance, &plain);
+    if (!plain.ok) return 0;
+    *out = plain.d;
+    if (side_level != NULL) memcpy(side_level, plain.side_level, sizeof plain.side_level);
+    if (levels != NULL) *levels = plain.levels;
+    if (code_out != NULL) *code_out = plain.code;
     return 1;
 }
 
@@ -11067,7 +11149,7 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
         vec2 rep[4];
         memcpy(rep, centred, sizeof rep);
         int cok = decode_sampled_quad(det, rview, rep, policy->decode_params, 0, &cd, cside, &clv,
-                                      &ccode, prior, support, SAMPLE_CALLER_LIMIT);
+                                      &ccode, prior, support, SAMPLE_REREAD);
         if (cok && (!within_bit_limit(policy, cd.hamming) ||
                     (!undersized && cd.id != att->fit.early.id) ||
                     (policy->bit_limit == 1 && (cd.hamming > 0 || att->fit.early.hamming == 0) &&
@@ -11640,9 +11722,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
         !view->lens && !det->has_camera_gamma && policy->bit_limit < 0 &&
         measure_clipped_rim(view, &det->fam, fit, measured_rim)
         ? clipped_rim_use(view, &det->fam, fit, policy->decode_params, measured_rim) : RIM_UNSUPPORTED;
-    if (rim == RIM_PAYLOAD) {
-        if (!decode_quad(det, view, measured_rim, policy->decode_params, 0, result, NULL, NULL, NULL))
-            return REFINE_DECODE_FAILED;
+    if (rim == RIM_PAYLOAD && decode_quad(det, view, measured_rim, policy->decode_params, 0, result, NULL, NULL, NULL)) {
         /* A provisional orientation can be wrong. Its visible crossings may
          * still determine the rim: require an exact final word to overturn it. */
         int same = result->id == fit->early.id && result->corners[0] == measured_rim[0].x &&
@@ -11652,6 +11732,9 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
         *result_view = *view;
         return REFINE_ACCEPTED;
     }
+    /* A measured rim that does not read cannot overrule a word already read within the
+     * caller's limit on the initial grid: that candidate is refined on its fitted sides. */
+    if (rim == RIM_PAYLOAD && fit->early.hamming > policy->decode_params->max_hamming) return REFINE_DECODE_FAILED;
     /* Confirm the word on the initial reading grid. Its canonical order identifies
      * which two measured ink borders meet at each reported vertex. */
     if (!view->lens && !det->has_camera_gamma && !fit->frame_sides &&
