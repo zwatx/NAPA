@@ -1100,6 +1100,20 @@ static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *
             __m128i ge = _mm_cmpeq_epi8(_mm_max_epu8(a, b), a); /* a >= b, unsigned */
             word |= (uint64_t)(uint16_t)~_mm_movemask_epi8(ge) << (16 * k);
         }
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD) && \
+      defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        /* Fold all four comparisons together: each final byte holds eight consecutive bits.
+         * Disjoint weights keep every pairwise sum exact in an unsigned byte. The lane-to-word
+         * cast is little-endian; other NEON targets use the path below. */
+        static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+        const uint8x16_t wv = vld1q_u8(weights);
+        uint8x16_t a = vandq_u8(vcltq_u8(vld1q_u8(r), vld1q_u8(t)), wv);
+        uint8x16_t b = vandq_u8(vcltq_u8(vld1q_u8(r + 16), vld1q_u8(t + 16)), wv);
+        uint8x16_t c = vandq_u8(vcltq_u8(vld1q_u8(r + 32), vld1q_u8(t + 32)), wv);
+        uint8x16_t d = vandq_u8(vcltq_u8(vld1q_u8(r + 48), vld1q_u8(t + 48)), wv);
+        uint8x16_t pairs = vpaddq_u8(vpaddq_u8(a, b), vpaddq_u8(c, d));
+        uint8x16_t octets = vpaddq_u8(pairs, pairs);
+        word = vget_lane_u64(vreinterpret_u64_u8(vget_low_u8(octets)), 0);
 #elif defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
         static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
         const uint8x16_t wv = vld1q_u8(weights);
@@ -1316,6 +1330,24 @@ static void tile_row_minmax(const uint8_t *L, size_t lstride, int lw, int lh, in
                          _mm_packus_epi16(_mm_packs_epi32(hi[0], hi[1]), _mm_packs_epi32(hi[2], hi[3])));
     }
     if (x >= lw) return;
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+    /* Whole 64-sample blocks: each sample's min and max over the band's rows (a short band repeats
+     * its first row), then three pairwise min/max steps leave each 4-sample tile in one byte, in order. */
+    const uint8_t *row[TILE];
+    for (int k = 0; k < TILE; k++) row[k] = L + (size_t)(y0 + (y0 + k < y1 ? k : 0)) * lstride;
+    for (; x + 64 <= lw; x += 64) {
+        uint8x16_t mn[4], mx[4];
+        for (int c = 0; c < 4; c++) {
+            const int at = x + 16 * c;
+            uint8x16_t a = vld1q_u8(row[0] + at), b = vld1q_u8(row[1] + at);
+            uint8x16_t d = vld1q_u8(row[2] + at), e = vld1q_u8(row[3] + at);
+            mn[c] = vminq_u8(vminq_u8(a, b), vminq_u8(d, e));
+            mx[c] = vmaxq_u8(vmaxq_u8(a, b), vmaxq_u8(d, e));
+        }
+        vst1q_u8(tmin + x / 4, vpminq_u8(vpminq_u8(mn[0], mn[1]), vpminq_u8(mn[2], mn[3])));
+        vst1q_u8(tmax + x / 4, vpmaxq_u8(vpmaxq_u8(mx[0], mx[1]), vpmaxq_u8(mx[2], mx[3])));
+    }
+    if (x >= lw) return;
 #endif
     /* The rest of the row: a vertical pass over the band's rows (contiguous, so it vectorises), then
      * a short horizontal pass over its TILE-wide groups. */
@@ -1443,6 +1475,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(napa_detector *det, int lw, in
     /* A tile spans 4 * factor samples of the grid where the floors were measured. */
     int rows = det->floor_rows, cols = det->floor_cols;
     if (det->floor_uniform) memset(fl, det->floors[0], (size_t)tw);
+    int floor_row = -1;
     const uint8_t *saved = det->level_extrema_in;
     const size_t tile_count = (size_t)tw * th;
     const uint8_t *tile_min = saved ? saved : det->tile_min;
@@ -1453,10 +1486,19 @@ static NAPA_FORCE_INLINE int threshold_index_impl(napa_detector *det, int lw, in
             tile_row_minmax(L, lw, lw, lh, ty + 1, tw, vmin, vmax,
                             det->tile_min + (size_t)(ty + 1) * tw, det->tile_max + (size_t)(ty + 1) * tw);
         int ry = ty * TILE * factor / NAPA_REGION;
-        const uint8_t *frow = det->floors + (size_t)(ry < rows ? ry : rows - 1) * cols;
-        for (int tx = 0; tx < tw && !det->floor_uniform; tx++) {
-            int rx = tx * TILE * factor / NAPA_REGION;
-            fl[tx] = frow[rx < cols ? rx : cols - 1];
+        ry = ry < rows ? ry : rows - 1;
+        if (!det->floor_uniform && ry != floor_row) {
+            /* Each floor region covers a run of whole tiles: fill the row's floors run by run,
+             * and only when the tile row enters a new region row. */
+            const uint8_t *frow = det->floors + (size_t)ry * cols;
+            floor_row = ry;
+            for (int tx = 0; tx < tw;) {
+                int rx = tx * TILE * factor / NAPA_REGION;
+                int end = ((rx + 1) * NAPA_REGION + TILE * factor - 1) / (TILE * factor);
+                if (end > tw || rx >= cols - 1) end = tw;
+                memset(fl + tx, frow[rx < cols ? rx : cols - 1], (size_t)(end - tx));
+                tx = end;
+            }
         }
         const uint8_t *lo_up = tile_min + (size_t)(ty > 0 ? ty - 1 : ty) * tw;
         const uint8_t *lo_mid = tile_min + (size_t)ty * tw;

@@ -69,6 +69,7 @@ def _shape_growth_input(tmp_path: Path, small: bool = False) -> Path:
         "native_borrowed_gray.c",
         "native_border_batch.c",
         "native_box_rake.c",
+        "native_band_kernels.c",
     ],
 )
 def test_native_speed_kernels(tmp_path: Path, scalar: bool, source_name: str) -> None:
@@ -119,6 +120,8 @@ def _run_native_kernels(tmp_path: Path, scalar: bool, source_name: str, small_st
         )
     elif source_name == "native_border_batch.c":
         assert "2560 sampler cases, 49408 scalar-oracle points, 152 family endpoint checks passed" in result.stdout
+    elif source_name == "native_band_kernels.c":
+        assert "20480 exact dark-bit cases, 13608 exact tile-extrema rows passed" in result.stdout
     elif source_name == "native_box_rake.c":
         assert "6000 box_rake cases match the block-mean definition" in result.stdout
     elif source_name == "native_borrowed_gray.c":
