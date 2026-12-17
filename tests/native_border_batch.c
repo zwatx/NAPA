@@ -83,8 +83,42 @@ static void invalid_border_measurements(void) {
     napa_destroy(det);
 }
 
+/* border_bias reads a cell's profile only when its payload probe is at least midway between black and white. A
+ * tag whose payload sits one level below, at and one level above the midpoint pins that cutoff from the caller. */
+static int probe_cutoff(void) {
+    enum { S = 160, CELL = 10, LO = 40 };
+    family_layout layout;
+    int8_t perm[64];
+    assert(init_layout(&layout, &napa_families[0], perm) == 0 && layout.is_tag36h11);
+    const int hi = LO + layout.width * CELL;
+    static uint8_t pixels[S * S];
+    const image_view im = {pixels, S, S, S, 0, NULL};
+    vec2 q[4] = {{LO - 0.5, LO - 0.5}, {hi - 0.5, LO - 0.5}, {hi - 0.5, hi - 0.5}, {LO - 0.5, hi - 0.5}};
+    wind_positive(q);
+    const double black = 0, white = 254, mid = 0.5 * (black + white); /* 254 puts the midpoint on a whole level */
+    int kept[3];
+    double delta[3];
+    for (int k = 0; k < 3; k++) {
+        const uint8_t payload = (uint8_t)(mid - 1 + k);
+        for (int y = 0; y < S; y++) for (int x = 0; x < S; x++) {
+            const int in_tag = x >= LO && x < hi && y >= LO && y < hi;
+            const int in_payload = x >= LO + CELL && x < hi - CELL && y >= LO + CELL && y < hi - CELL;
+            pixels[y * S + x] = in_payload ? payload : in_tag ? 0 : 255;
+        }
+        double disagreement = 0, thin_cell;
+        delta[k] = NAN;
+        kept[k] = border_bias(&layout, &im, q, black, white, &delta[k], &disagreement, &thin_cell);
+    }
+    assert(kept[0] == 0 && isnan(delta[0]));
+    assert(kept[1] == 4 * (layout.width - 2) && kept[2] == kept[1]);
+    /* The border is drawn exactly on the outline, so the kept cells measure no bias. */
+    assert(fabs(delta[1]) < 1e-9 && fabs(delta[2]) < 1e-9);
+    return kept[1];
+}
+
 int main(void) {
     invalid_border_measurements();
+    const int cutoff_cells = probe_cutoff();
     const int lengths[] = {0,1,2,3,7,16,31,32,33,68};
     const double special[] = {0.0,-0.0,-1000,1000,DBL_MIN,-DBL_MIN,DBL_MAX,-DBL_MAX,
                               INFINITY,-INFINITY,NAN,0x1p-1074,15.999,11.999};
@@ -143,7 +177,8 @@ int main(void) {
         for (int side = 0; side < 4; side++) for (int c = 1; c < layout.width - 1; c++) {
             double prof[33], cells = napa_families[f].width;
             vec2 pts[33];
-            assert(border_profile(&im,&M,&layout,side,c,-1,prof,pts) == 1);
+            const vec2 pc = border_probe_point(&M,&layout,side,c);
+            border_profile(&im,&M,&layout,side,c,pc,sample_bilinear(&im,pc.x,pc.y),prof,pts);
             for (int j = 0; j < 33; j++) {
                 double u,v;
                 unit(cells,side,c,-0.5+j/16.0,&u,&v);
@@ -152,16 +187,11 @@ int main(void) {
                 same(prof[j],sample_reference(&im,p.x,p.y));
                 profile_points++;
             }
-            /* A rejected payload must not publish a partial profile. */
-            memset(prof,0xa5,sizeof prof); memset(pts,0xa5,sizeof pts);
-            assert(border_profile(&im,&M,&layout,side,c,256,prof,pts) == 0);
-            const uint8_t *values = (const uint8_t *)prof, *coords = (const uint8_t *)pts;
-            for (size_t j = 0; j < sizeof prof; j++) assert(values[j] == 0xa5);
-            for (size_t j = 0; j < sizeof pts; j++) assert(coords[j] == 0xa5);
             profiles++;
         }
     }
     printf("%d sampler cases, %d scalar-oracle points, %d family profiles, %d profile points passed\n",
            cases,points,profiles,profile_points);
+    printf("%d border cells kept at the payload midpoint cutoff\n", cutoff_cells);
     return 0;
 }

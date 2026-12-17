@@ -437,21 +437,27 @@ static double median_of(const double *a, int n, double *scratch) {
     return n & 1 ? upper : 0.5 * (select_kth(a, n, n / 2 - 1, scratch) + upper);
 }
 
-static int border_profile(const image_view *im, const quad_map *M, const family_layout *L, int side, int c, double mid,
-                          double prof[BORDER_PROFILE_SAMPLES], vec2 pts[BORDER_PROFILE_SAMPLES]) {
+/* The centre of the payload cell next to border cell c. */
+static vec2 border_probe_point(const quad_map *M, const family_layout *L, int side, int c) {
+    const double *depth = L->border_depth[side == 1 || side == 2];
+    const double along = L->cell_center[L->outer + c + 1];
+    const int horizontal = side == 0 || side == 2;
+    return horizontal ? quad_point(M, along, depth[BORDER_PROFILE_SAMPLES - 1])
+                      : quad_point(M, depth[BORDER_PROFILE_SAMPLES - 1], along);
+}
+
+static void border_profile(const image_view *im, const quad_map *M, const family_layout *L, int side, int c,
+                           vec2 pc, double payload, double prof[BORDER_PROFILE_SAMPLES],
+                           vec2 pts[BORDER_PROFILE_SAMPLES]) {
     enum { N = BORDER_PROFILE_SAMPLES };
     const double *depth = L->border_depth[side == 1 || side == 2];
     const double along = L->cell_center[L->outer + c + 1];
     const int horizontal = side == 0 || side == 2;
-    vec2 pc = horizontal ? quad_point(M, along, depth[N - 1]) : quad_point(M, depth[N - 1], along);
-    double payload = sample_bilinear(im, pc.x, pc.y);
-    if (payload < mid) return 0;
     double fixed[N - 1];
     for (int j = 0; j < N - 1; j++) fixed[j] = along;
     quad_sample_line(im, M, horizontal ? fixed : depth, horizontal ? depth : fixed, N - 1, prof, pts);
     pts[N - 1] = pc;
     prof[N - 1] = payload;
-    return 1;
 }
 
 typedef char napa_border_cells_fit[NAPA_BORDER_CELLS_MAX >= 4 * (16 - 2) ? 1 : -1];
@@ -483,10 +489,18 @@ static int border_bias(const family_layout *L, const image_view *im, const vec2 
             const double cell_px = fabs((e1.x - e0.x) * nx + (e1.y - e0.y) * ny);
             if (cell_px < *thin_cell) *thin_cell = cell_px;
         }
+        /* The probes first: each is a short dependent chain, and only the light ones lead to a profile. */
+        vec2 probe[16];
+        double payload[16];
+        for (int c = 1; c < L->width - 1; c++) {
+            probe[c] = border_probe_point(&M, L, side, c);
+            payload[c] = sample_bilinear(im, probe[c].x, probe[c].y);
+        }
         for (int c = 1; c < L->width - 1; c++) {
             double prof[N];
             vec2 pts[N];
-            if (!border_profile(im, &M, L, side, c, mid, prof, pts)) continue;
+            if (payload[c] < mid) continue;
+            border_profile(im, &M, L, side, c, probe[c], payload[c], prof, pts);
             double jo = lobe_centroid(prof, 1, N / 2 - 1, 1), ji = lobe_centroid(prof, N / 2 + 1, N - 2, 0);
             if (jo < 0 || ji < 0) continue;
             vec2 a0 = pts[(int)jo], a1 = pts[(int)jo + 1], b0 = pts[(int)ji], b1 = pts[(int)ji + 1];
@@ -559,47 +573,50 @@ static int payload_bias(const family_layout *L, const image_view *im, const vec2
     quad_map_init(im, q, &M);
     const double mid = 0.5 * (black + white);
     const int cells = L->cells, steps = (cells - 3) * PER;
+    /* Scan positions along a line, in cells and in unit-square coordinates: the same for every line. */
+    double scan_x[MAXC * PER + 1], scan_t[MAXC * PER + 1];
+    for (int j = 0; j <= steps; j++) scan_x[j] = 1.5 + (double)j / PER, scan_t[j] = scan_x[j] / cells;
     for (int axis = 0; axis < 2; axis++)
         for (int line = 1; line < cells - 1; line++) {
-            double prev = 0, xprev = 0, xs[MAXC], px[MAXC];
+            double prev = 0, xprev = 0, xs[MAXC], xa[MAXC], xb[MAXC], va[MAXC], vb[MAXC];
             int dark_after[MAXC], count = 0;
             const double across = (line + 0.5) / cells;
             quad_line ln;
             quad_line_init(&ln, &M, axis, across, cells, 1.0, cells - 1.0);
             double scan[MAXC * PER + 1], su[MAXC * PER + 1], sv[MAXC * PER + 1];
             if (!M.lens) {
-                for (int j = 0; j <= steps; j++) {
-                    const double x = 1.5 + (double)j / PER;
-                    su[j] = axis ? across : x / cells, sv[j] = axis ? x / cells : across;
-                }
+                for (int j = 0; j <= steps; j++) su[j] = axis ? across : scan_t[j], sv[j] = axis ? scan_t[j] : across;
                 sample_points(im, M.H, su, sv, steps + 1, scan);
             }
             for (int j = 0; j <= steps && count < MAXC; j++) {
-                const double x = 1.5 + (double)j / PER;
+                const double x = scan_x[j];
                 double val;
                 if (M.lens) {
                     const vec2 p = quad_line_point(&ln, x);
                     val = sample_bilinear(im, p.x, p.y);
                 } else val = scan[j];
                 if (j > 0 && (prev < mid) != (val < mid)) {
-                    double xa = xprev, xb = x, va = prev, vb = val;
-                    for (int it = 0; it < 5; it++) {
-                        const double xm = 0.5 * (xa + xb);
-                        const vec2 pm = quad_line_point(&ln, xm);
-                        const double vm = sample_bilinear(im, pm.x, pm.y);
-                        if ((vm < mid) == (va < mid)) xa = xm, va = vm; else xb = xm, vb = vm;
-                    }
-                    xs[count] = vb != va ? xa + (mid - va) / (vb - va) * (xb - xa) : 0.5 * (xa + xb);
-                    const vec2 p0 = quad_line_point(&ln, xs[count] - 0.5);
-                    const vec2 p1 = quad_line_point(&ln, xs[count] + 0.5);
-                    px[count] = vec_length(p1.x - p0.x, p1.y - p0.y);
+                    xa[count] = xprev, xb[count] = x, va[count] = prev, vb[count] = val;
                     dark_after[count++] = val < mid;
                 }
                 prev = val, xprev = x;
             }
+            /* The crossings bisect independently: step them together so their samples overlap. */
+            for (int it = 0; it < 5; it++)
+                for (int k = 0; k < count; k++) {
+                    const double xm = 0.5 * (xa[k] + xb[k]);
+                    const vec2 pm = quad_line_point(&ln, xm);
+                    const double vm = sample_bilinear(im, pm.x, pm.y);
+                    if ((vm < mid) == (va[k] < mid)) xa[k] = xm, va[k] = vm; else xb[k] = xm, vb[k] = vm;
+                }
+            for (int k = 0; k < count; k++)
+                xs[k] = vb[k] != va[k] ? xa[k] + (mid - va[k]) / (vb[k] - va[k]) * (xb[k] - xa[k]) : 0.5 * (xa[k] + xb[k]);
             for (int k = 0; k < count; k++) {
-                const double g = floor(xs[k] + 0.5), off = (xs[k] - g) * px[k];
+                const double g = floor(xs[k] + 0.5);
                 if (fabs(xs[k] - g) >= 0.35) continue;
+                const vec2 p0 = quad_line_point(&ln, xs[k] - 0.5);
+                const vec2 p1 = quad_line_point(&ln, xs[k] + 0.5);
+                const double off = (xs[k] - g) * vec_length(p1.x - p0.x, p1.y - p0.y);
                 /* Fit off = a + b*(g - mid) + delta*(+1 entering black, -1 leaving) to isolate bias from grid shift/scale. */
                 const double row[3] = {1, g - 0.5 * cells, dark_after[k] ? 1 : -1};
                 for (int i = 0; i < 3; i++) {

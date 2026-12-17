@@ -374,6 +374,20 @@ static NAPA_FORCE_INLINE void prefer_strong_line(const double *px0, const double
     }
 }
 
+/* On a side running down the image each profile starts on rows not read yet, so the fit prefetches the end rows of
+ * the profile PROFILE_LOOKAHEAD ahead. Only views spanning more than SIDE_PREFETCH_MIN_BYTES (stride times height,
+ * twice a Pi 5 core's L2) do it: smaller ones stay cached and only pay for the hints. Hints stay inside the view. */
+enum { PROFILE_LOOKAHEAD = 4, SIDE_PREFETCH_MIN_BYTES = 1 << 20 };
+
+static NAPA_FORCE_INLINE void prefetch_profile(const uint8_t *img, int stride, vec2 a, vec2 b, double t, double nx,
+                                               double ny, double r_out, double r_in) {
+    const double bx = a.x + (b.x - a.x) * t, by = a.y + (b.y - a.y) * t;
+    const uint8_t *start = img + (size_t)(int)(by - ny * r_out) * stride + (int)(bx - nx * r_out);
+    const uint8_t *end = img + (size_t)(int)(by + ny * r_in) * stride + (int)(bx + nx * r_in);
+    NAPA_PREFETCH_KEEP(start), NAPA_PREFETCH_KEEP(start + stride);
+    NAPA_PREFETCH_KEEP(end), NAPA_PREFETCH_KEEP(end + stride);
+}
+
 enum { FIT_REFINE, FIT_INITIAL, FIT_INITIAL_COARSE };
 
 static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[4], vec2 out[4], double r_out, double r_in, int min_edge,
@@ -382,6 +396,7 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
                      int *frame_sides, vec2 centred[4], int clipped_seed) {
     const uint8_t *img = im->p;
     const int w = im->w, h = im->h, stride = im->stride;
+    const int large_frame = (size_t)h * stride > SIDE_PREFETCH_MIN_BYTES;
     double width_sum = 0;
     int width_n = 0;
     double reach = 0.5 * (r_out + r_in);
@@ -500,7 +515,13 @@ retake:
         side_crossed = 0;
         int late = 0, left_n = 0, right_n = 0;
         if (use_lens) lens_profiles(&lside, fit_a, plane[(k + 1) & 3], margin, dt, np, step, &lprof);
+        const int ahead = interior && large_frame;
+        if (ahead)
+            for (int i = 0; i < PROFILE_LOOKAHEAD && i < np; i++)
+                prefetch_profile(img, stride, a, b, margin + dt * (i + 0.5), nx, ny, r_out, r_in);
         for (int i = 0; i < np && good + (np - i) >= 3; i++) {
+            if (ahead && i + PROFILE_LOOKAHEAD < np)
+                prefetch_profile(img, stride, a, b, margin + dt * (i + PROFILE_LOOKAHEAD + 0.5), nx, ny, r_out, r_in);
             double t = margin + dt * (i + 0.5);
             double bx, by, pnx = nx, pny = ny, back_x = 0, back_y = 0;
             int32_t pixp = ixp, piyp = iyp;
