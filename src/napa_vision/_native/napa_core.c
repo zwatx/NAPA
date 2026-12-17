@@ -146,6 +146,10 @@ struct napa_detector {
     size_t linear_capacity;
     soft_tables *soft;
     int align_corners; /* during napa_detect_options: pull corners onto each blurred tag's own picture */
+    int second_chance; /* during napa_detect_options: refine and decode early-decode failures (NAPA_OPTION_SECOND_CHANCE) */
+    napa_detection *second_out; /* their detections, appended after every other result */
+    vec2 *second_centers;
+    size_t second_n, second_queued, second_out_capacity, second_center_capacity;
     soft_candidate *blocked_candidates, *grid_probe; /* probe: where a decode attempt copies its samples */
     size_t blocked_count, blocked_capacity;
     uint64_t *blocked_codes; /* every rotated code as a 6x6 bitboard, row by row */
@@ -503,6 +507,8 @@ void napa_destroy(napa_detector *det) {
     free(det->shape_out);
     free(det->shape_centers);
     free(det->fine_wholes);
+    free(det->second_out);
+    free(det->second_centers);
     free(det->out_centers);
     free(det->piece_centers);
     free(det->fates);
@@ -810,6 +816,11 @@ static inline double sample_bilinear(const image_view *im, double x, double y) {
 #define NAPA_BALANCE_MAX_MOVE 0.12
 /* Midpoint-crossing passes: the plateau levels are re-read around each new estimate. */
 #define NAPA_CROSS_ITERS 3
+/* second_chance: early-decode failures at least NAPA_SECOND_MIN_SIDE pixels a side (1.5 px cells in tag36h11) whose
+ * border passes the early decode's own check, so that the payload failed, get a second try. At most NAPA_SECOND_CAP a
+ * frame: busy clutter cannot run away with the time. */
+#define NAPA_SECOND_MIN_SIDE 12.0
+#define NAPA_SECOND_CAP 64
 /* Noise floors are measured per region on the current grid. Sparse grids cap the floor at
  * NAPA_FLOOR_CAP because texture can inflate the estimate. A noisy sparse grid re-rakes with
  * block averages, then re-measures. The dense grid keeps original pixels for tiny borders and
@@ -1100,6 +1111,20 @@ static void dark_bits(const uint8_t *row, const uint8_t *thr, int lw, uint64_t *
             __m128i ge = _mm_cmpeq_epi8(_mm_max_epu8(a, b), a); /* a >= b, unsigned */
             word |= (uint64_t)(uint16_t)~_mm_movemask_epi8(ge) << (16 * k);
         }
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD) && \
+      defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        /* Fold all four comparisons together: each final byte holds eight consecutive bits.
+         * Disjoint weights keep every pairwise sum exact in an unsigned byte. The lane-to-word
+         * cast is little-endian; other NEON targets use the path below. */
+        static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+        const uint8x16_t wv = vld1q_u8(weights);
+        uint8x16_t a = vandq_u8(vcltq_u8(vld1q_u8(r), vld1q_u8(t)), wv);
+        uint8x16_t b = vandq_u8(vcltq_u8(vld1q_u8(r + 16), vld1q_u8(t + 16)), wv);
+        uint8x16_t c = vandq_u8(vcltq_u8(vld1q_u8(r + 32), vld1q_u8(t + 32)), wv);
+        uint8x16_t d = vandq_u8(vcltq_u8(vld1q_u8(r + 48), vld1q_u8(t + 48)), wv);
+        uint8x16_t pairs = vpaddq_u8(vpaddq_u8(a, b), vpaddq_u8(c, d));
+        uint8x16_t octets = vpaddq_u8(pairs, pairs);
+        word = vget_lane_u64(vreinterpret_u64_u8(vget_low_u8(octets)), 0);
 #elif defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
         static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
         const uint8x16_t wv = vld1q_u8(weights);
@@ -1316,6 +1341,24 @@ static void tile_row_minmax(const uint8_t *L, size_t lstride, int lw, int lh, in
                          _mm_packus_epi16(_mm_packs_epi32(hi[0], hi[1]), _mm_packs_epi32(hi[2], hi[3])));
     }
     if (x >= lw) return;
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NAPA_NO_SIMD)
+    /* Whole 64-sample blocks: each sample's min and max over the band's rows (a short band repeats
+     * its first row), then three pairwise min/max steps leave each 4-sample tile in one byte, in order. */
+    const uint8_t *row[TILE];
+    for (int k = 0; k < TILE; k++) row[k] = L + (size_t)(y0 + (y0 + k < y1 ? k : 0)) * lstride;
+    for (; x + 64 <= lw; x += 64) {
+        uint8x16_t mn[4], mx[4];
+        for (int c = 0; c < 4; c++) {
+            const int at = x + 16 * c;
+            uint8x16_t a = vld1q_u8(row[0] + at), b = vld1q_u8(row[1] + at);
+            uint8x16_t d = vld1q_u8(row[2] + at), e = vld1q_u8(row[3] + at);
+            mn[c] = vminq_u8(vminq_u8(a, b), vminq_u8(d, e));
+            mx[c] = vmaxq_u8(vmaxq_u8(a, b), vmaxq_u8(d, e));
+        }
+        vst1q_u8(tmin + x / 4, vpminq_u8(vpminq_u8(mn[0], mn[1]), vpminq_u8(mn[2], mn[3])));
+        vst1q_u8(tmax + x / 4, vpmaxq_u8(vpmaxq_u8(mx[0], mx[1]), vpmaxq_u8(mx[2], mx[3])));
+    }
+    if (x >= lw) return;
 #endif
     /* The rest of the row: a vertical pass over the band's rows (contiguous, so it vectorises), then
      * a short horizontal pass over its TILE-wide groups. */
@@ -1443,6 +1486,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(napa_detector *det, int lw, in
     /* A tile spans 4 * factor samples of the grid where the floors were measured. */
     int rows = det->floor_rows, cols = det->floor_cols;
     if (det->floor_uniform) memset(fl, det->floors[0], (size_t)tw);
+    int floor_row = -1;
     const uint8_t *saved = det->level_extrema_in;
     const size_t tile_count = (size_t)tw * th;
     const uint8_t *tile_min = saved ? saved : det->tile_min;
@@ -1453,10 +1497,19 @@ static NAPA_FORCE_INLINE int threshold_index_impl(napa_detector *det, int lw, in
             tile_row_minmax(L, lw, lw, lh, ty + 1, tw, vmin, vmax,
                             det->tile_min + (size_t)(ty + 1) * tw, det->tile_max + (size_t)(ty + 1) * tw);
         int ry = ty * TILE * factor / NAPA_REGION;
-        const uint8_t *frow = det->floors + (size_t)(ry < rows ? ry : rows - 1) * cols;
-        for (int tx = 0; tx < tw && !det->floor_uniform; tx++) {
-            int rx = tx * TILE * factor / NAPA_REGION;
-            fl[tx] = frow[rx < cols ? rx : cols - 1];
+        ry = ry < rows ? ry : rows - 1;
+        if (!det->floor_uniform && ry != floor_row) {
+            /* Each floor region covers a run of whole tiles: fill the row's floors run by run,
+             * and only when the tile row enters a new region row. */
+            const uint8_t *frow = det->floors + (size_t)ry * cols;
+            floor_row = ry;
+            for (int tx = 0; tx < tw;) {
+                int rx = tx * TILE * factor / NAPA_REGION;
+                int end = ((rx + 1) * NAPA_REGION + TILE * factor - 1) / (TILE * factor);
+                if (end > tw || rx >= cols - 1) end = tw;
+                memset(fl + tx, frow[rx < cols ? rx : cols - 1], (size_t)(end - tx));
+                tx = end;
+            }
         }
         const uint8_t *lo_up = tile_min + (size_t)(ty > 0 ? ty - 1 : ty) * tw;
         const uint8_t *lo_mid = tile_min + (size_t)ty * tw;
@@ -1627,7 +1680,9 @@ enum {
     FINE_WHOLE_OUTLINE,
     FINE_WHOLE_CONFIDENCE_PENDING,
     FINE_WHOLE_CONFIDENCE_FINISHED,
-    FINE_WHOLE_CONFIDENCE_REJECTED
+    FINE_WHOLE_CONFIDENCE_REJECTED,
+    FINE_WHOLE_SECOND_PENDING, /* second_chance: an early-decode failure, refined and decoded after every proposal */
+    FINE_WHOLE_SECOND_DONE
 };
 
 /* Outlines and exact early alternatives share the existing deferred allocation.
@@ -1640,6 +1695,7 @@ struct fine_whole {
             double reach, edge_width;
             edge_levels lv;
             int early_id;
+            int exact; /* second_chance: the proposal required an exact code with a full border */
         } confidence;
         napa_detection completed;
     } data;
@@ -3447,6 +3503,15 @@ static int remember_confidence(napa_detector *det, size_t index, const vec2 fine
     return 1;
 }
 
+/* second_chance: an early-decode failure's first-fit quad, refined and decoded after every proposal. */
+static int remember_second(napa_detector *det, size_t index, const vec2 fine[4], double reach, double edge_width,
+                           const edge_levels *lv, int exact, int stride, int terminal) {
+    if (!remember_confidence(det, index, fine, reach, edge_width, lv, -1, stride, terminal)) return 0;
+    det->fine_wholes[index].kind = FINE_WHOLE_SECOND_PENDING;
+    det->fine_wholes[index].data.confidence.exact = exact;
+    return 1;
+}
+
 /* Propose component r as piece n if it passes the candidate size and shape test on its own, the first time it
  * is seen this stage. Returns the new piece count, or -1 when out of memory. */
 static int propose_piece(napa_detector *det, int32_t r, int n, int lo, int hi, int dense) {
@@ -4275,6 +4340,8 @@ static int detect_pass(napa_detector *det, const uint8_t *img, int width, int he
     int necks = 0, redone = 0, touching = 0;
     size_t fates_kept = 0; /* fates written before the restart */
     det->failed_n = 0;
+    const int capturing = det->soft_capturing;
+    if (!shadow) det->second_n = 0, det->second_queued = 0;
     /* Size band in level samples. Adjacent levels overlap (7-24 here is 14-48 one level finer),
      * because a blob's measured extent varies by a sample or two with phase, blur and rotation. */
     const int lo = (7 * W + 4) / 8, hi = NAPA_HI * W / 8;
@@ -4515,9 +4582,14 @@ start:;
         for (int ci = 0; ci < candidate_count; ci++) {
             const int delayed = ci >= ordinary_count;
             const size_t pending_index = delayed ? (size_t)(ci - ordinary_count) : 0;
-            const int confidence = delayed && det->fine_wholes[pending_index].kind != FINE_WHOLE_OUTLINE;
+            const int kind = delayed ? det->fine_wholes[pending_index].kind : FINE_WHOLE_OUTLINE;
+            const int second = kind == FINE_WHOLE_SECOND_PENDING || kind == FINE_WHOLE_SECOND_DONE;
+            const int confidence = delayed && kind != FINE_WHOLE_OUTLINE && !second;
             /* Process confidence entries once, even when neck splitting restarts the levels. */
-            if (confidence && det->fine_wholes[pending_index].kind != FINE_WHOLE_CONFIDENCE_PENDING) continue;
+            if (confidence && kind != FINE_WHOLE_CONFIDENCE_PENDING) continue;
+            if (second && kind != FINE_WHOLE_SECOND_PENDING) continue;
+            /* A second-chance decode must not add soft-decode candidates: soft results stay as without it. */
+            det->soft_capturing = second ? 0 : capturing;
             const int piece = !delayed && ci >= ncand;
             /* A saved outline retains its original coordinate grid and terminal fit policy. */
             const int s = delayed ? det->fine_wholes[pending_index].stride : level_stride;
@@ -4546,6 +4618,52 @@ start:;
             double reach, edge_w, cell;
             napa_detection early;
             edge_levels lv;
+            if (second) {
+                det->fine_wholes[pending_index].kind = FINE_WHOLE_SECOND_DONE;
+                if (found >= max_out) continue;
+                memcpy(fine, det->fine_wholes[pending_index].data.confidence.fine, sizeof fine);
+                reach = det->fine_wholes[pending_index].data.confidence.reach;
+                edge_w = det->fine_wholes[pending_index].data.confidence.edge_width;
+                lv = det->fine_wholes[pending_index].data.confidence.lv;
+                if (det->fine_wholes[pending_index].data.confidence.exact) {
+                    /* As the proposal itself required: an exact code (and, for short codes, a full border). */
+                    strict_border = *params;
+                    strict_border.max_hamming = 0;
+                    if (det->fam.piece_hamming < 0) strict_border.min_border_cells = 28;
+                    decode_params = &strict_border;
+                    require_exact = 1;
+                }
+                double qx = 0, qy = 0, side = 0;
+                for (int k = 0; k < 4; k++) {
+                    qx += 0.25 * fine[k].x, qy += 0.25 * fine[k].y;
+                    side += 0.25 * hypot(fine[(k + 1) & 3].x - fine[k].x, fine[(k + 1) & 3].y - fine[k].y);
+                }
+                /* Skip a blob that an established detection or an earlier second chance already covers. */
+                const int covered_n = found < max_out ? found : max_out;
+                if (covered_footprint(out, det->out_centers, covered_n, qx, qy, 0.3 * side + 2.0) ||
+                    covered_footprint(det->second_out, det->second_centers, (int)det->second_n, qx, qy, 0.3 * side + 2.0)) continue;
+                /* Nearly all of these are not tags (about 1 in 1,000 on real frames). Test cheaply first: the
+                 * refinement's first pass, a symmetric window re-centred on the edges the outermost first fit found,
+                 * then the early decode again. Only what passes is refined in full and decoded as usual. */
+                const double second_cell = side / W;
+                double next = 1.5 * (2.0 * reach / 14.0);
+                if (next < 1.5) next = 1.5;
+                if (next < 1.25 * edge_w) next = 1.25 * edge_w;
+                if (next > 0.45 * second_cell && 0.45 * second_cell >= 1.0) next = 0.45 * second_cell;
+                reach = next;
+                if (!fit_sides(&view, fine, finer, reach, reach, params->min_contrast, 0, 8, &edge_w, &lv, cells)) continue;
+                memcpy(fine, finer, sizeof fine);
+                vec2 probe[4];
+                memcpy(probe, fine, sizeof probe);
+                if (!decode_quad(det, &view, probe, decode_params, 2, &early, NULL, &lv)) continue;
+                confidence_self.row_y = -8;
+                self = &confidence_self;
+#ifdef NAPA_TRACE
+                t_minx = t_maxx = (int)floor(fine[0].x / s);
+                t_miny = t_maxy = (int)floor(fine[0].y / s);
+#endif
+                goto refine_candidate;
+            }
             if (confidence) {
                 /* Mark rejected before refinement: each failure continue keeps that state.
                  * No pointer into the deferred buffer survives an append/reallocation. */
@@ -4822,6 +4940,7 @@ start:;
                     /* Pieces only read the list. A stricter border failure also cannot prove
                      * that an ordinary proposal at another level will fail the caller's check. */
                     if (!piece && !extended_shape && decode_params == params) remember_failure(det, fine, s);
+                    int queued = 0;
                     if (confidence_eligible) {
                         vec2 confidence[4];
                         if (confidence_quad(&initial_samples,rough,reach,confidence)) {
@@ -4829,21 +4948,41 @@ start:;
                             for (int side = 0; side < 4; side++)
                                 movement += fabs(confidence[side].x - fine[side].x) +
                                             fabs(confidence[side].y - fine[side].y);
-                            if (movement <= 0.02) continue;
                             napa_detection trial;
                             edge_levels trial_lv = {0};
                             trial_lv.black = 255;
-                            if (decode_quad_impl(det,&view,confidence,decode_params,2,&trial,NULL,&trial_lv,1) &&
+                            if (movement > 0.02 &&
+                                decode_quad_impl(det,&view,confidence,decode_params,2,&trial,NULL,&trial_lv,1) &&
                                 trial.hamming==0) {
                                 if (!remember_confidence(det, fine_whole_count, confidence, reach,
                                         initial_width, &trial_lv, trial.id, s, last)) return -2;
                                 fine_whole_count++;
-                                if (terminal_level) {
-                                    if (fine_whole_count > (size_t)(INT32_MAX - ordinary_count)) return -2;
-                                    candidate_count = ordinary_count + (int)fine_whole_count;
-                                }
+                                queued = 1;
                             }
                         }
+                    }
+                    /* second_chance: the quad was good enough for the first fit and its border passed the early
+                     * decode's check, so the payload failed on a coarse fit. Refine it and decode it in full later. */
+                    if (!queued && det->second_chance && !shadow && !piece && det->fam.piece_hamming >= 0 &&
+                        det->second_queued < NAPA_SECOND_CAP && lv.black < lv.white) {
+                        double side = 0;
+                        for (int k = 0; k < 4; k++) side += 0.25 * hypot(fine[(k + 1) & 3].x - fine[k].x, fine[(k + 1) & 3].y - fine[k].y);
+                        /* The early decode's border check, which the payload then failed (slack 2, as above). */
+                        if (side >= NAPA_SECOND_MIN_SIDE &&
+                            border_plausible(&det->fam, &view, fine, decode_params->min_contrast,
+                                             min_border(&det->fam, decode_params->min_border_cells) - 2)) {
+                            edge_levels second_lv = lv;
+                            second_lv.model_family = &det->fam, second_lv.model_pending = 1, second_lv.has_model = 0;
+                            if (!remember_second(det, fine_whole_count, fine, reach, initial_width, &second_lv,
+                                                 require_exact || decode_params != params, s, last)) return -2;
+                            fine_whole_count++;
+                            det->second_queued++;
+                            queued = 1;
+                        }
+                    }
+                    if (queued && terminal_level) {
+                        if (fine_whole_count > (size_t)(INT32_MAX - ordinary_count)) return -2;
+                        candidate_count = ordinary_count + (int)fine_whole_count;
                     }
                     continue;
                 }
@@ -5202,6 +5341,20 @@ refine_candidate:
                 }
             }
             if ((shadow || require_exact) && d.hamming != 0) continue;
+            if (second) {
+                /* Kept apart: appended after every other result (append_second_chance). */
+                if (already_found_footprint(det->second_out, det->second_centers, (int)det->second_n, &d)) continue;
+                if (det->second_n == det->second_out_capacity) {
+                    size_t cap = det->second_out_capacity ? 2 * det->second_out_capacity : 16;
+                    napa_detection *p = (napa_detection *)realloc(det->second_out, cap * sizeof(napa_detection));
+                    if (p == NULL) return -2;
+                    det->second_out = p;
+                    det->second_out_capacity = cap;
+                }
+                if (!save_center(&det->second_centers, &det->second_center_capacity, (int)det->second_n, &d)) return -2;
+                det->second_out[det->second_n++] = d;
+                continue;
+            }
             if (confidence) {
                 if (d.id != early.id) continue;
                 det->fine_wholes[pending_index].data.completed = d;
@@ -5278,6 +5431,7 @@ refine_candidate:
         }
         if (last) break;
     }
+    det->soft_capturing = capturing;
     /* Retain the established whole detections and corners before adding new shapes.
      * These ordinary additions precede optional pieces to keep the unsplit prefix stable. */
     for (int k = 0; k < shape_found && found < max_out; k++) {
@@ -5995,23 +6149,43 @@ int napa_border_bias_cells(napa_detector *det, const uint8_t *img, int width, in
     return 0;
 }
 
+/* second_chance detections go after every other result, so those keep their order and corners. */
+static int append_second_chance(napa_detector *det, napa_detection *out, int n, int max_out) {
+    if (det->second_n == 0 || n >= max_out) return n;
+    for (int i = 0; i < n; i++)
+        if (!save_center(&det->out_centers, &det->out_center_capacity, i, &out[i])) return -2;
+    for (size_t k = 0; k < det->second_n && n < max_out; k++) {
+        if (already_found_footprint(out, det->out_centers, n, &det->second_out[k])) continue;
+        if (!save_center(&det->out_centers, &det->out_center_capacity, n, &det->second_out[k])) return -2;
+        out[n++] = det->second_out[k];
+    }
+    return n;
+}
+
 int napa_detect_options(napa_detector *det, const uint8_t *img, int width, int height, int stride,
                         const napa_params *params, napa_detection *out, int max_out, int recover_shadows,
                         int shadow_min_tag_px, unsigned options) {
-    if (det == NULL || (recover_shadows != 0 && recover_shadows != 1) || (options & ~(unsigned)(NAPA_OPTION_SOFT_DECODE | NAPA_OPTION_ALIGN_CORNERS)) != 0 ||
-        strcmp(det->fam.f->name, "tag36h11") != 0) return -1;
+    const unsigned tag36h11_only = NAPA_OPTION_SOFT_DECODE | NAPA_OPTION_ALIGN_CORNERS;
+    if (det == NULL || (recover_shadows != 0 && recover_shadows != 1) ||
+        (options & ~(tag36h11_only | NAPA_OPTION_SECOND_CHANCE)) != 0 ||
+        ((options & tag36h11_only) != 0 && strcmp(det->fam.f->name, "tag36h11") != 0)) return -1;
     const int soft = (options & NAPA_OPTION_SOFT_DECODE) != 0;
     det->align_corners = (options & NAPA_OPTION_ALIGN_CORNERS) != 0;
+    det->second_chance = (options & NAPA_OPTION_SECOND_CHANCE) != 0;
+    det->second_n = 0;
     det->soft_count = 0, det->blocked_count = 0, det->soft_failed = 0, det->soft_capturing = soft;
-    const int n = recover_shadows ? napa_detect_shadows_configured(det, img, width, height, stride, params, out, max_out, shadow_min_tag_px)
-                                  : napa_detect(det, img, width, height, stride, params, out, max_out);
-    det->soft_capturing = 0, det->align_corners = 0;
+    int n = recover_shadows ? napa_detect_shadows_configured(det, img, width, height, stride, params, out, max_out, shadow_min_tag_px)
+                            : napa_detect(det, img, width, height, stride, params, out, max_out);
+    det->soft_capturing = 0, det->align_corners = 0, det->second_chance = 0;
     if (n < 0) return n;
     if (det->soft_failed) return -2;
-    if (!soft) return n;
-    const image_view view = {img, width, height, stride, 0};
-    const int with_soft = soft_pass(det, &view, out, n, max_out);
-    return with_soft < 0 ? with_soft : blocked_pass(det, &view, params, out, with_soft, max_out);
+    if (soft) {
+        const image_view view = {img, width, height, stride, 0};
+        n = soft_pass(det, &view, out, n, max_out);
+        if (n >= 0) n = blocked_pass(det, &view, params, out, n, max_out);
+        if (n < 0) return n;
+    }
+    return append_second_chance(det, out, n, max_out);
 }
 
 int napa_detect_soft(napa_detector *det, const uint8_t *img, int width, int height, int stride,

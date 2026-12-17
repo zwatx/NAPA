@@ -22,6 +22,7 @@ _MAX_SIDE = 30000
 _TAG_SHAPES = {"tall": 1, "wide": 2}  # napa_core.h NAPA_TAG_SHAPE_*
 _OPTION_SOFT_DECODE = 1
 _OPTION_ALIGN_CORNERS = 2
+_OPTION_SECOND_CHANCE = 4
 
 
 class _Params(ctypes.Structure):
@@ -210,6 +211,12 @@ class NapaDetector:
     their own picture after decoding. It mainly helps motion blur, costs time on every blurred tag, and has no check
     on a real camera; see the detection guide.
 
+    ``second_chance=True`` (experimental, off by default) gives candidates that passed the first edge fit but failed
+    the first, coarse decode a second try: their outline is refitted, decoded again, and refined and decoded as usual
+    if that succeeds. It recovers a few marginal tags, mostly small tilted ones that come and go with the sampling
+    grid; on real FRC video it found well under 1% more tags. The extra tags come after all the others, which are
+    unchanged. It adds roughly 5-10% to busy frames.
+
     One instance holds reusable buffers: serialize calls on each instance, and use one instance
     per thread or camera stream. The native call releases the GIL.
     """
@@ -231,6 +238,7 @@ class NapaDetector:
         align_corners: bool = False,
         camera_gamma: float | None = None,
         tag_shape: str | None = None,
+        second_chance: bool = False,
     ) -> None:
         if isinstance(min_tag_px, bool) or not isinstance(min_tag_px, int) or not 8 <= min_tag_px <= _MAX_SIDE:
             raise ValueError(f"min_tag_px must be an integer from 8 to {_MAX_SIDE}")
@@ -282,6 +290,8 @@ class NapaDetector:
                 raise ValueError("camera_gamma is calibrated for tag36h11 only")
         if tag_shape not in (None, "tall", "wide"):
             raise ValueError('tag_shape must be None, "tall" or "wide"')
+        if not isinstance(second_chance, bool):
+            raise ValueError("second_chance must be True or False")
         library = _library()
         if recover_shadows and not hasattr(library, "napa_detect_shadows"):
             raise NativeLibraryError("recover_shadows requires an updated native library; rebuild napa-vision")
@@ -292,12 +302,16 @@ class NapaDetector:
                 raise NativeLibraryError("shadow_min_tag_px requires an updated native library; rebuild napa-vision")
             self._detect = library.napa_detect_shadows_configured
             self._shadow_args = (shadow_min_tag_px,)
-        if soft_decode or align_corners:
+        if soft_decode or align_corners or second_chance:
             if not hasattr(library, "napa_detect_options"):
                 raise NativeLibraryError(
-                    "soft_decode and align_corners require an updated native library; rebuild napa-vision"
+                    "soft_decode, align_corners and second_chance require an updated native library; rebuild napa-vision"
                 )
-            options = (_OPTION_SOFT_DECODE if soft_decode else 0) | (_OPTION_ALIGN_CORNERS if align_corners else 0)
+            options = (
+                (_OPTION_SOFT_DECODE if soft_decode else 0)
+                | (_OPTION_ALIGN_CORNERS if align_corners else 0)
+                | (_OPTION_SECOND_CHANCE if second_chance else 0)
+            )
             self._shadow_args = (int(recover_shadows), shadow_min_tag_px or 0, options)
             self._detect = library.napa_detect_options
         if not isinstance(family, str) or family not in families():
@@ -331,6 +345,15 @@ class NapaDetector:
             min_tag_px, max_hamming, min_contrast, min_border_cells, round(float(sharpening) * 100), split_touching
         )
         self._results = (_Detection * max_detections)()
+        if second_chance:
+            # Libraries built before second_chance reject the unknown option flag with -1.
+            probe = np.zeros((16, 16), np.uint8)
+            status = self._detect(
+                self._handle, probe.ctypes.data, 16, 16, 16, ctypes.byref(self._params), self._results, 1, *self._shadow_args
+            )
+            if status < 0:
+                self._finalizer()
+                raise NativeLibraryError("second_chance requires an updated native library; rebuild napa-vision")
         self._rows = np.ctypeslib.as_array(self._results)  # a numpy view of the same buffer
         self.min_tag_px = min_tag_px
         self.max_hamming = max_hamming
@@ -339,6 +362,7 @@ class NapaDetector:
         self.shadow_min_tag_px = shadow_min_tag_px
         self.soft_decode = soft_decode
         self.align_corners = align_corners
+        self.second_chance = second_chance
         self.camera_gamma = camera_gamma
         self.tag_shape = tag_shape
 

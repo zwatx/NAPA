@@ -77,6 +77,7 @@ raise `ValueError`.
 | `sharpening` | 0–1 | Cell sharpening before decoding |
 | `max_detections` | ≥ 1 | Results returned per frame. A frame with more tags warns (`RuntimeWarning`) and drops the rest |
 | `split_touching` | `bool` | Also decode blobs split where they touch only at a corner, for tags in AprilGrid boards and checkerboards (see [Calibration boards](detection.md#calibration-boards-and-touching-tags)). Their tags come after the others, which are unchanged. Slower. |
+| `second_chance` | `bool` | Experimental, off by default. Candidates that passed the first edge fit but failed the first, coarse decode are refitted and decoded again. Finds a few more marginal tags, mostly small tilted ones that flicker with the sampling grid (well under 1% more on real FRC video). Their tags come after all the others, which are unchanged. Roughly 5-10% slower on busy frames. |
 
 **`detect(image) -> list[FiducialImageObservation]`**: detects tags in a `uint8` grayscale (H×W), BGR (H×W×3), or BGRA
 (H×W×4) array. Strided views are accepted. Frames smaller than 16 px on a side return `[]`; frames larger than
