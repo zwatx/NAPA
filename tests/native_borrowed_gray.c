@@ -92,7 +92,11 @@ static int pitched_cases(napa_detector *detector, int *found) {
             napa_detection a[16], b[16];
             const int n = napa_detect(detector, packed, w, h, w, &params, a, 16);
             assert(n >= 0 && napa_detect(detector, input, w, h, stride, &params, b, 16) == n);
-            assert(memcmp(a, b, (size_t)n * sizeof a[0]) == 0);
+            for (int k = 0; k < n; k++) {
+                assert(a[k].id == b[k].id && a[k].hamming == b[k].hamming);
+                assert(memcmp(&a[k].decision_margin, &b[k].decision_margin, sizeof a[k].decision_margin) == 0);
+                assert(memcmp(a[k].corners, b[k].corners, sizeof a[k].corners) == 0);
+            }
             *found += n;
             cases++;
         }

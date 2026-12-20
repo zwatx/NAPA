@@ -58,7 +58,10 @@ def test_image_json_and_annotation(photo: Path, tmp_path: Path) -> None:
     # Corners follow the official artwork's bottom-right, bottom-left, top-left, top-right.
     expected = [[415.5, 335.5], [223.5, 335.5], [223.5, 143.5], [415.5, 143.5]]
     np.testing.assert_allclose(tags[0]["corners_px"], expected, atol=1e-3)  # measured 2e-4 px
-    assert not np.array_equal(cv2.imread(str(output)), cv2.imread(str(photo)))
+    assert output.is_file()
+    annotated = cv2.imread(str(output))
+    assert annotated is not None
+    assert not np.array_equal(annotated, cv2.imread(str(photo)))
 
 
 def test_image_no_tags_and_errors(tmp_path: Path, photo: Path) -> None:

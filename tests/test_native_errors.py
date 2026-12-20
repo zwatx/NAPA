@@ -5,7 +5,6 @@ import shutil
 import subprocess
 from pathlib import Path
 
-import cv2
 import numpy as np
 import pytest
 
@@ -178,7 +177,7 @@ def test_behavior_allocations_fail_explicitly_and_can_retry(fault_library, monke
         if case.startswith("fallback"):
             image, options = long_streak_tag("tag36h11", 0, 110, 55, 162, 1.7)[0], {"min_tag_px": 16, **entry_options}
         if case == "gamma-resize":
-            image = cv2.copyMakeBorder(image, 0, 32, 0, 64, cv2.BORDER_REPLICATE)
+            image = streaked_scene(110, 20, 0.9, 25, 2.2)[0]
         library.napa_test_fail_allocation(None, 0)
         fresh = NapaDetector(**options)
         try:
@@ -191,7 +190,7 @@ def test_behavior_allocations_fail_explicitly_and_can_retry(fault_library, monke
         detector = NapaDetector(**options)
         try:
             if case == "gamma-resize":
-                assert detector.detect(image[:480, :640])
+                assert detector.detect(streaked_scene(80, 20, 0.9, 25, 2.2)[0])
             if case == "fallback-list":
                 # The same tag read without the fallback grows every other table first.
                 assert detector.detect(long_streak_tag("tag36h11", 0, 110, 55, 162, 0.2)[0])
@@ -211,7 +210,7 @@ def test_behavior_allocations_fail_explicitly_and_can_retry(fault_library, monke
                 if case in ("placed-list", "fallback-list")
                 else b"regrow_small"
             )
-            library.napa_test_fail_allocation(stage, int(gamma or case == "regrow-marks"))
+            library.napa_test_fail_allocation(stage, int(case == "regrow-marks"))
             status = detector._detect(
                 detector._handle,
                 image.ctypes.data,

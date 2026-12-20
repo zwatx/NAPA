@@ -219,7 +219,6 @@ def test_multiple_tags_and_processor_default() -> None:
 def test_missing_native_library_is_a_clear_error(monkeypatch, tmp_path) -> None:
     napa_detector._library.cache_clear()
     monkeypatch.setenv("NAPA_CORE_LIBRARY", str(tmp_path / "missing.so"))
-    monkeypatch.setattr(napa_detector, "_LIBRARY_PATTERNS", ())
     try:
         assert not native_available()
         with pytest.raises(napa_detector.NativeLibraryError, match="NAPA_CORE_LIBRARY"):

@@ -92,7 +92,7 @@ static int probe_cutoff(void) {
     assert(init_layout(&layout, &napa_families[0], perm) == 0 && layout.is_tag36h11);
     const int hi = LO + layout.width * CELL;
     static uint8_t pixels[S * S];
-    const image_view im = {pixels, S, S, S, 0, NULL};
+    const image_view im = {pixels, S, S, S, 0, NULL, 0, 0, 0};
     vec2 q[4] = {{LO - 0.5, LO - 0.5}, {hi - 0.5, LO - 0.5}, {hi - 0.5, hi - 0.5}, {LO - 0.5, hi - 0.5}};
     wind_positive(q);
     const double black = 0, white = 254, mid = 0.5 * (black + white); /* 254 puts the midpoint on a whole level */
@@ -127,7 +127,7 @@ int main(void) {
         uint8_t pixels[24 * 13], saved_pixels[24 * 13];
         for (size_t i = 0; i < sizeof pixels; i++) pixels[i] = (uint8_t)(rnd() >> 24);
         memcpy(saved_pixels,pixels,sizeof pixels);
-        image_view im = {pixels,17,13,padded ? 24 : 17,invert,NULL};
+        image_view im = {pixels,17,13,padded ? 24 : 17,invert,NULL,0,0,0};
         for (int t = 0; t < 64; t++) for (unsigned k = 0; k < sizeof lengths / sizeof lengths[0]; k++) {
             int n = lengths[k];
             double H[9] = {1,0,0,0,1,0,0,0,1}, saved_H[9];
@@ -165,7 +165,7 @@ int main(void) {
     }
     uint8_t pixels[71 * 48];
     for (size_t i = 0; i < sizeof pixels; i++) pixels[i] = (uint8_t)(rnd() >> 24);
-    image_view im = {pixels,64,48,71,0,NULL};
+    image_view im = {pixels,64,48,71,0,NULL,0,0,0};
     quad_map M = {0};
     const double H[9] = {40,7,10,-3,30,8,0.2,-0.1,1};
     memcpy(M.H,H,sizeof H);

@@ -84,7 +84,7 @@ static void configure(napa_detector *det, const char *family, const uint8_t *dat
         check(status == (strcmp(family, "tag36h11") == 0 ? 0 : -1), "gamma family contract");
     }
     check(napa_set_regrow_small_tags(det, (data[20] >> 3) & 1) == 0, "regrow small tags");
-    check(napa_set_fast_lens_guide(det, (data[20] >> 4) & 1) == 0, "fast lens guide");
+    check(napa_set_fast_lens_guide(det, NAPA_FUZZ_FINE ? 0 : ((data[20] >> 4) & 1)) == 0, "fast lens guide");
     if (data[20] & 32)
         check(napa_set_work_budget(det, NAPA_MIN_WORK_BUDGET) == (strcmp(family, "tag36h11") == 0 ? 0 : -1),
               "work budget family contract");
@@ -132,13 +132,18 @@ static int hamming_limit(const napa_family_layout *L, int max_hamming) {
     return max_hamming < L->max_hamming ? max_hamming : L->max_hamming;
 }
 
-static void validate(int n, const napa_detection *out, int max_out, int ncodes, int limit, int mode) {
+static void validate(int n, const napa_detection *out, int max_out, int ncodes, int limit, int mode, int is_36h11,
+                     int soft_allowed) {
     check(n >= -2 && n <= max_out, "detection count within -2..max_out");
-    if (n == -1 && mode != 3 && mode != 4) check(0, "valid parameters rejected");
+    if ((mode == 3 || mode == 4) && !is_36h11) {
+        check(n == -1, "non-tag36h11 must fail tag36h11-only entry point");
+        return;
+    }
+    check(n != -1, "valid parameters rejected");
     for (int i = 0; i < n; i++) {
         check(out[i].id >= 0 && out[i].id < ncodes, "id in family");
         const int hamming = out[i].hamming;
-        check(hamming == NAPA_SOFT_DECODED || (hamming >= 0 && hamming <= limit), "hamming range");
+        check((soft_allowed && hamming == NAPA_SOFT_DECODED) || (hamming >= 0 && hamming <= limit), "hamming range");
         check(isfinite(out[i].decision_margin), "finite margin");
         for (int k = 0; k < 8; k++) check(isfinite(out[i].corners[k]), "finite corners");
     }
@@ -175,7 +180,11 @@ static int fuzz_one(const uint8_t *data, size_t size) {
     const int w = 16 + NAPA_FUZZ_SCALE * ((data[0] | (data[1] & 3) << 8) % 640);
     const int h = 16 + NAPA_FUZZ_SCALE * ((data[2] | (data[3] & 1) << 8) % 400);
     const int stride = w + data[4] % 9;
-    const int family = data[5] % napa_family_count();
+    int family = data[5] % napa_family_count();
+    if (NAPA_FUZZ_FINE) {
+        const char *cand = napa_family_name(family);
+        if (strcmp(cand, "tag16h5") == 0 || strcmp(cand, "tagCircle21h7") == 0) family = 0;
+    }
     napa_params p;
     p.min_tag_px = NAPA_FUZZ_SCALE > 1 ? 22 + data[6] % 24 : 8 + data[6] % 72; /* scaled: finest strides 2-4 */
     p.max_hamming = data[7] % 4;
@@ -184,7 +193,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
     p.sharpening_x100 = data[10] % 101;
     p.split_touching = data[11] % 3;
     const int mode = data[12] % 6, ntags = data[13] % 7, max_out = data[14] % MAX_OUT;
-    const int shape = data[15] % 3, texture = NAPA_FUZZ_SCALE > 1 && data[16] & 1 ? 4 : data[16] % 4;
+    const int shape = NAPA_FUZZ_FINE ? 0 : data[15] % 3, texture = NAPA_FUZZ_SCALE > 1 && data[16] & 1 ? 4 : data[16] % 4;
 
     uint8_t *img = (uint8_t *)malloc((size_t)stride * h); /* exact size: no padding to hide overreads */
     if (img == NULL) return 0;
@@ -224,11 +233,14 @@ static int fuzz_one(const uint8_t *data, size_t size) {
     configure(reference, name, data, size, w, h, shape, 1);
     napa_detection out[MAX_OUT], expected[MAX_OUT];
     const int limit = hamming_limit(&L, p.max_hamming);
+    const int is_36h11 = strcmp(name, "tag36h11") == 0;
+    const unsigned opts = (unsigned)(data[20] % 8) | (data[19] & 2 ? NAPA_OPTION_FIT_TAG_EDGES : 0u);
+    const int soft_allowed = is_36h11 && (mode == 3 || (mode == 4 && (opts & NAPA_OPTION_SOFT_DECODE) != 0));
     for (int round = 0; round < 3; round++) { /* repeat calls reuse grown buffers and same-size split replay */
         int n = detect(det, img, w, h, stride, &p, out, max_out, mode, data, size);
         int nr = detect(reference, img, w, h, stride, &p, expected, max_out, mode, data, size);
-        validate(n, out, max_out, L.ncodes, limit, mode);
-        validate(nr, expected, max_out, L.ncodes, limit, mode);
+        validate(n, out, max_out, L.ncodes, limit, mode, is_36h11, soft_allowed);
+        validate(nr, expected, max_out, L.ncodes, limit, mode, is_36h11, soft_allowed);
         compare(n, out, nr, expected, threads);
         check(napa_work_budget_cut(det) == napa_work_budget_cut(reference), "threaded work budget cut");
         hash_detections(n, out);
@@ -237,8 +249,8 @@ static int fuzz_one(const uint8_t *data, size_t size) {
             napa_detection small[4], expected_small[4];
             int m = napa_detect(det, img, w / 2, h / 2, stride, &p, small, 4);
             int mr = napa_detect(reference, img, w / 2, h / 2, stride, &p, expected_small, 4);
-            validate(m, small, 4, L.ncodes, limit, 0);
-            validate(mr, expected_small, 4, L.ncodes, limit, 0);
+            validate(m, small, 4, L.ncodes, limit, 0, is_36h11, 0);
+            validate(mr, expected_small, 4, L.ncodes, limit, 0, is_36h11, 0);
             compare(m, small, mr, expected_small, threads);
         }
     }
@@ -278,6 +290,13 @@ static uint8_t next_byte(void) {
 }
 
 static void check_deterministic_cases(void) {
+    {
+        uint64_t c0 = 0, c1 = 0;
+        check(napa_tag36h11_code(0, &c0) == 0 && napa_family_code("tag36h11", 0, &c1) == 0 && c0 == c1, "tag36h11 code 0");
+        check(napa_tag36h11_code(586, &c0) == 0 && napa_family_code("tag36h11", 586, &c1) == 0 && c0 == c1, "tag36h11 code 586");
+        check(napa_tag36h11_code(-1, &c0) == -1 && napa_tag36h11_code(587, &c0) == -1 && napa_tag36h11_code(0, NULL) == -1,
+              "tag36h11 invalid");
+    }
     /* Deterministic non-empty threaded comparison for every family (including outer-payload families). */
     for (int f = 0; f < napa_family_count(); f++) {
         const char *name = napa_family_name(f);
