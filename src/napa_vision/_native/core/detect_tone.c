@@ -458,9 +458,6 @@ static int tone_measure_tag(napa_detector *det, const image_view *view, const na
         if (round == 1) kept_u = u;
         tone_sweep(det, (const float (*)[10])m->cells, y, 2, !(round & 1), &u, &v, &best, tone);
     }
-    if (!aligning && min_edge_cells > 0 && u < 3 && v < 3 &&
-        !(fabs(tone[1] + tone[2]) > 1e-9 && tone[2] / (tone[1] + tone[2]) < -0.02))
-        return 0;
     if (!aligning && !tone_sides_visible(view, q, m)) return 0;
     tone_read_rest(view, q, raw);
     tone_fit_whole(det, raw, u, v, tone, y, m);
