@@ -88,15 +88,19 @@ static int run(uint64_t seed, int trials, double k, double smin, double smax, do
 
 static void test_fisheye_near_horizontal_axis(void) {
     const napa_lens lens = {.model = NAPA_LENS_FISHEYE, .fx = 200, .fy = 200};
-    const vec2 pixels[4] = {{305, -4}, {313, -4}, {313, 4}, {305, 4}};
-    lens_frame frame;
-    vec2 plane[4];
-    assert(lens_frame_build(&lens, pixels, &frame, plane));
-    assert(frame.e[2][0] >= 0.995);
-    for (int k = 0; k < 4; k++) {
-        vec2 projected;
-        assert(lens_from_plane(&frame, plane[k].x, plane[k].y, &projected));
-        assert(hypot(projected.x - pixels[k].x, projected.y - pixels[k].y) < 1e-8);
+    const double centers[] = {294.11, 309};
+    for (int i = 0; i < 2; i++) {
+        const double x = centers[i];
+        const vec2 pixels[4] = {{x - 4, -4}, {x + 4, -4}, {x + 4, 4}, {x - 4, 4}};
+        lens_frame frame;
+        vec2 plane[4];
+        assert(lens_frame_build(&lens, pixels, &frame, plane));
+        assert(frame.e[2][0] > sqrt(0.99));
+        for (int k = 0; k < 4; k++) {
+            vec2 projected;
+            assert(lens_from_plane(&frame, plane[k].x, plane[k].y, &projected));
+            assert(hypot(projected.x - pixels[k].x, projected.y - pixels[k].y) < 1e-8);
+        }
     }
 }
 

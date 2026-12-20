@@ -155,10 +155,12 @@ static int lens_frame_build(const napa_lens *L, const vec2 in[4], lens_frame *f,
     if (!(n > 0)) return 0;
     for (int i = 0; i < 3; i++) f->e[2][i] = m[i] / n;
     const double *z = f->e[2];
-    double x[3];
-    if (fabs(z[0]) < 0.995) x[0] = 1 - z[0] * z[0], x[1] = -z[0] * z[1], x[2] = -z[0] * z[2];
-    else x[0] = -z[1] * z[0], x[1] = 1 - z[1] * z[1], x[2] = -z[1] * z[2];
+    double x[3] = {1 - z[0] * z[0], -z[0] * z[1], -z[0] * z[2]};
     n = sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+    if (!(n > 0.1)) {
+        x[0] = -z[1] * z[0], x[1] = 1 - z[1] * z[1], x[2] = -z[1] * z[2];
+        n = sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+    }
     if (!(n > 0.1)) return 0;
     for (int i = 0; i < 3; i++) f->e[0][i] = x[i] / n;
     f->e[1][0] = z[1] * f->e[0][2] - z[2] * f->e[0][1];
