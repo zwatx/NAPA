@@ -379,6 +379,8 @@ static int make_gamma_crop(const image_view *view, const vec2 quad[4], double ma
     if (buf == NULL) return -2;
     map_box(view, box, lut, buf, cw);
     *out_view = *view;
+    out_view->frame_w = view->frame_w ? view->frame_w : view->w;
+    out_view->frame_h = view->frame_h ? view->frame_h : view->h;
     out_view->p = buf, out_view->w = cw, out_view->h = ch, out_view->stride = cw;
     out_view->frame_x += ix0, out_view->frame_y += iy0;
     if (view->lens != NULL) {
@@ -1566,6 +1568,8 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
             }
             lin_ix0 = box[0], lin_iy0 = box[1];
             map_box(view, box, det->linearize, det->linear_frame, cw);
+            lin_view.frame_w = view->frame_w ? view->frame_w : view->w;
+            lin_view.frame_h = view->frame_h ? view->frame_h : view->h;
             lin_view.p = det->linear_frame, lin_view.w = cw, lin_view.h = ch, lin_view.stride = cw;
             lin_view.frame_x += lin_ix0, lin_view.frame_y += lin_iy0;
             if (view->lens != NULL) {
@@ -1604,12 +1608,11 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     const int widened = wider_profile_read(det, rview, policy, rfit, &chosen, rview != &lin_view, placed);
     if (widened < 0) return REFINE_NO_MEMORY;
     refined_quad q = chosen.q;
-    *fit = chosen.fit;
     if (policy->bit_limit == 1 && q.d.hamming == 0) {
         one_bit.max_hamming = 0;
         one_bit_policy.bit_limit = 0;
     }
-    q.cut = fit->frame_sides;
+    q.cut = chosen.fit.frame_sides;
     /* Decoding can swap corners 1 and 3 (reversing winding), which reverses the side bitmask. */
     if (q.cut && (q.finer[1].x != chosen.second.x || q.finer[1].y != chosen.second.y))
         q.cut = (q.cut & 1) << 3 | (q.cut & 2) << 1 | (q.cut & 4) >> 1 | (q.cut & 8) >> 3;
@@ -1631,8 +1634,9 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
         return REFINE_NO_MEMORY;
     if (placed->id >= 0 && !same_tag_no_worse(&q.d, placed)) placed->id = -1;
     if (chosen.provisional &&
-        (q.d.hamming > policy->decode_params->max_hamming || q.d.id != fit->early.id))
+        (q.d.hamming > policy->decode_params->max_hamming || q.d.id != chosen.fit.early.id))
         return REFINE_DECODE_FAILED;
+    *fit = chosen.fit;
     *result_view = *view;
     *result = q.d;
     *weighed = q.weighed;

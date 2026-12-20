@@ -571,6 +571,7 @@ static void border_profile(const image_view *im, const quad_map *M, const family
 }
 
 typedef char napa_border_cells_fit[NAPA_BORDER_CELLS_MAX >= 4 * (16 - 2) ? 1 : -1];
+typedef char napa_border_profile_odd[(BORDER_PROFILE_SAMPLES & 1) ? 1 : -1];
 
 #ifdef NAPA_NEON64
 static NAPA_FORCE_INLINE int lobe_centroid_pair_neon64(const double bp[BORDER_PROFILE_SAMPLES], double *jo_out,

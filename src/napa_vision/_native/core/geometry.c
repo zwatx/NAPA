@@ -430,7 +430,9 @@ static int side_quadratic_residual(const double *x, const double *y, const doubl
 
 static int shared_lens_quad(const image_view *im, side_samples *s, const int side_clear[4], const vec2 in[4], double reach,
                             vec2 out[4]) {
-    const double cx = 0.5 * im->w, cy = 0.5 * im->h, scale = 0.5 * (im->w > im->h ? im->w : im->h);
+    const int fw = im->frame_w ? im->frame_w : im->w, fh = im->frame_h ? im->frame_h : im->h;
+    const double cx = 0.5 * fw - im->frame_x, cy = 0.5 * fh - im->frame_y;
+    const double scale = 0.5 * (fw > fh ? fw : fh);
     double sse_quadratic = 0;
     for (int k = 0; k < 4; k++) {
         double mx, my, dx, dy, e[NAPA_SIDE_SAMPLES], sorted[NAPA_SIDE_SAMPLES];
@@ -454,7 +456,7 @@ static int shared_lens_quad(const image_view *im, side_samples *s, const int sid
     }
     enum { STEPS = 41, STRAIGHT = 20 };
     static const double kappa_min = -0.4, kappa_step = 0.02;
-    const double corner2 = (cx * cx + cy * cy) / (scale * scale);
+    const double corner2 = (0.25 * fw * fw + 0.25 * fh * fh) / (scale * scale);
     double cost[STEPS];
     int best = 0;
     for (int g = 0; g < STEPS; g++) {

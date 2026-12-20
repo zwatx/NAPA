@@ -411,9 +411,12 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
         partial_possible |= in[k].x < profile_reach || in[k].y < profile_reach ||
             in[k].x > w - 1 - profile_reach || in[k].y > h - 1 - profile_reach;
     if (est_lens != NULL && !use_lens) {
+        const int fw = im->frame_w ? im->frame_w : w, fh = im->frame_h ? im->frame_h : h;
         double pad = 4 * reach + 4;
-        for (int k = 0; k < 4; k++)
-            track_lens |= !(in[k].x >= pad && in[k].y >= pad && in[k].x <= w - 1 - pad && in[k].y <= h - 1 - pad);
+        for (int k = 0; k < 4; k++) {
+            const double fx = in[k].x + im->frame_x, fy = in[k].y + im->frame_y;
+            track_lens |= !(fx >= pad && fy >= pad && fx <= fw - 1 - pad && fy <= fh - 1 - pad);
+        }
         *est_ok = 0;
     }
     edge_levels partial_levels = {.black = 255, .white = 0};
