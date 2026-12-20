@@ -321,11 +321,12 @@ static void recovery_geometry(const vec2 q[4], double *aspect, double *side, vec
     *side = (a + b) * .5;
 }
 
-static int recovery_supported(const napa_detector *det, const vec2 q[4]) {
+static int recovery_supported(const napa_detector *det, const image_view *im, const vec2 q[4]) {
     double aspect, side;
     vec2 center;
     recovery_geometry(q, &aspect, &side, &center);
     if (aspect <= 1.5) return 1;
+    center.x += im->frame_x, center.y += im->frame_y;
     int support = 0;
     for (int i = 0; i < det->recovery_support_count; i++) {
         const napa_detection *d = &det->recovery_support[i];

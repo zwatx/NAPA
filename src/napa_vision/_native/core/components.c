@@ -511,11 +511,12 @@ static int corners_touch(const image_view *view, const napa_detection *d, double
         int a = (k + 3) & 3, b = (k + 1) & 3, opposite = (k + 2) & 3;
         double ux = (c[2 * k] - c[2 * b]) / cells, uy = (c[2 * k + 1] - c[2 * b + 1]) / cells;
         double vx = (c[2 * k] - c[2 * a]) / cells, vy = (c[2 * k + 1] - c[2 * a + 1]) / cells;
-        double outside = sample_bilinear(view, c[2 * k] + 0.6 * (ux + vx), c[2 * k + 1] + 0.6 * (uy + vy));
-        double border = sample_bilinear(view, c[2 * k] - 0.5 * (ux + vx), c[2 * k + 1] - 0.5 * (uy + vy));
+        double x = c[2 * k] - view->frame_x, y = c[2 * k + 1] - view->frame_y;
+        double outside = sample_bilinear(view, x + 0.6 * (ux + vx), y + 0.6 * (uy + vy));
+        double border = sample_bilinear(view, x - 0.5 * (ux + vx), y - 0.5 * (uy + vy));
         double qx = 0.5 * (c[2 * k] + c[2 * b]) + 0.6 * 0.5 * (vx + (c[2 * b] - c[2 * opposite]) / cells);
         double qy = 0.5 * (c[2 * k + 1] + c[2 * b + 1]) + 0.6 * 0.5 * (vy + (c[2 * b + 1] - c[2 * opposite + 1]) / cells);
-        dark += outside < 0.5 * (border + sample_bilinear(view, qx, qy));
+        dark += outside < 0.5 * (border + sample_bilinear(view, qx - view->frame_x, qy - view->frame_y));
     }
     return dark >= 3;
 }

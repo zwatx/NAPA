@@ -7,6 +7,7 @@ typedef struct image_view {
     int w, h, stride, invert;
     const napa_lens *lens;
     int ssse3, sse41, avx2;
+    int frame_x, frame_y;
 } image_view;
 
 static inline double sample_bilinear(const image_view *im, double x, double y) {

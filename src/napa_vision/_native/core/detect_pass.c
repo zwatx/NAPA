@@ -229,7 +229,7 @@ static int sample_threshold_level(napa_detector *det, const pass_config *config,
         saved->base = base, saved->boxed = sampling->boxed, saved->valid = 0;
         det->level_extrema_out = saved->tiles;
     }
-    image_view boxed_source = {pimg, pw, ph, pstride, 0, NULL, det->ssse3, det->sse41, det->avx2};
+    image_view boxed_source = {pimg, pw, ph, pstride, 0, NULL, det->ssse3, det->sse41, det->avx2, 0, 0};
     det->boxed_source = sampling->boxed && det->level_half && sampling->contrast > det->rescue_floor ? &boxed_source : NULL;
     if (det->boxed_source && !det->floor_uniform) {
         for (int i = 0; i < det->floor_cols * det->floor_rows; i++)
@@ -1563,7 +1563,7 @@ static int detect_pass(napa_detector *det, const uint8_t *img, int width, int he
     const int watch = params->split_touching == 2 && !shadow && det->fam.piece_hamming >= 0;
     const int W = det->fam.width;
     const image_view view = {img, width, height, stride, det->fam.f->reversed, det->lens.model ? &det->lens : NULL,
-                             det->ssse3, det->sse41, det->avx2};
+                             det->ssse3, det->sse41, det->avx2, 0, 0};
     int base = params->min_tag_px * 3 / (4 * W);
     if (base < 1) base = 1;
     const int shaped = !shadow && det->tag_shape != 0;
@@ -1717,7 +1717,7 @@ int napa_detect(napa_detector *det, const uint8_t *img, int width, int height, i
     if (n >= 3 && n < max_out && eight_cell(&det->fam) && !det->tag_shape &&
         !det->has_camera_gamma && (compact_search(params) || generalized_lattice)) {
         const image_view view = {img, width, height, stride, det->fam.f->reversed, det->lens.model ? &det->lens : NULL,
-                                 det->ssse3, det->sse41, det->avx2};
+                                 det->ssse3, det->sse41, det->avx2, 0, 0};
         const int soft = det->soft_capturing;
         det->soft_capturing = 0;
         n = lattice_recover(det, &view, params, out, n, max_out, soft, generalized_lattice);
@@ -1726,7 +1726,7 @@ int napa_detect(napa_detector *det, const uint8_t *img, int width, int height, i
     if (det->recovery_capture && n >= 0) det->recovery_support_count = n;
     if (det->blurred_count) {
         const image_view view = {img, width, height, stride, det->fam.f->reversed, det->lens.model ? &det->lens : NULL,
-                                 det->ssse3, det->sse41, det->avx2};
+                                 det->ssse3, det->sse41, det->avx2, 0, 0};
         n = gamma_fallback_pass(det, &view, params, out, n, max_out);
     }
     return det->fine.defer ? n : finish_detect(det, img, width, height, stride, params, out, max_out, n);

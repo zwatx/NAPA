@@ -130,14 +130,14 @@ def test_blank_squares_are_not_soft_tags() -> None:
     assert NapaDetector(soft_decode=True, max_detections=64, **RECOVERY).detect(noisy) == []
 
 
-def test_a_trial_read_in_a_crop_is_not_captured_for_the_soft_pass() -> None:
-    # The streaked tag is also read in a linear-light crop. Captured, that read would send the soft pass to the crop's
-    # coordinates in the frame, near its corner, where this copy is under min_contrast and nothing else proposes it.
+@pytest.mark.parametrize("camera_gamma", [None, 2.2], ids=["automatic-gamma", "explicit-gamma"])
+def test_a_crop_read_does_not_send_the_soft_pass_to_the_wrong_location(camera_gamma: float | None) -> None:
+    # A faint copy at the crop-local coordinates exposes recovery using them as frame coordinates.
     tag, _ = long_streak_tag("tag36h11", 42, 17, 0, 0, 0.5)
     paper = int(tag[0, 0])
     marker = cv2.resize(cv2.aruco.generateImageMarker(DICTIONARY, 42, 136), (17, 17), interpolation=cv2.INTER_AREA)
     faint = np.rint(paper - 14 * (1 - marker / 255.0)).astype(np.uint8)
-    detector = NapaDetector(soft_decode=True, min_contrast=20)
+    detector = NapaDetector(soft_decode=True, min_contrast=20, camera_gamma=camera_gamma)
     for corner in range(8, 17):  # 12 is where the crop puts the tag; the rest allow for another crop margin
         image = np.full((140, 180), paper, np.uint8)
         image[30 : 30 + tag.shape[0], 70 : 70 + tag.shape[1]] = tag

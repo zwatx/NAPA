@@ -380,6 +380,7 @@ static int make_gamma_crop(const image_view *view, const vec2 quad[4], double ma
     map_box(view, box, lut, buf, cw);
     *out_view = *view;
     out_view->p = buf, out_view->w = cw, out_view->h = ch, out_view->stride = cw;
+    out_view->frame_x += ix0, out_view->frame_y += iy0;
     if (view->lens != NULL) {
         *lens_copy = *view->lens;
         lens_copy->cx -= ix0, lens_copy->cy -= iy0;
@@ -1566,6 +1567,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
             lin_ix0 = box[0], lin_iy0 = box[1];
             map_box(view, box, det->linearize, det->linear_frame, cw);
             lin_view.p = det->linear_frame, lin_view.w = cw, lin_view.h = ch, lin_view.stride = cw;
+            lin_view.frame_x += lin_ix0, lin_view.frame_y += lin_iy0;
             if (view->lens != NULL) {
                 lin_lens = *view->lens;
                 lin_lens.cx -= lin_ix0, lin_lens.cy -= lin_iy0;
@@ -1577,7 +1579,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
                 fit_lin.fine[k].x -= lin_ix0, fit_lin.fine[k].y -= lin_iy0;
                 fit_lin.early.corners[2 * k] -= lin_ix0, fit_lin.early.corners[2 * k + 1] -= lin_iy0;
             }
-            fit_lin.lv.cx -= lin_ix0, fit_lin.lv.cy -= lin_iy0;
+            if (fit_lin.lv.has_model) fit_lin.lv.cx -= lin_ix0, fit_lin.lv.cy -= lin_iy0;
             try_linear = 1;
         }
     }
@@ -1680,12 +1682,15 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
         end_trial(det, &trial);
     }
     if (rview == &lin_view) {
+        /* Gamma disables decode-ahead and memoization, so the caller samples this crop before reuse. */
+        *result_view = lin_view;
+        result_view->lens = NULL;
         for (int k = 0; k < 4; k++) {
             result->corners[2 * k] += lin_ix0, result->corners[2 * k + 1] += lin_iy0;
             fit->fine[k].x += lin_ix0, fit->fine[k].y += lin_iy0;
             fit->early.corners[2 * k] += lin_ix0, fit->early.corners[2 * k + 1] += lin_iy0;
         }
-        fit->lv.cx += lin_ix0, fit->lv.cy += lin_iy0;
+        if (fit->lv.has_model) fit->lv.cx += lin_ix0, fit->lv.cy += lin_iy0;
         if (placed->id >= 0) {
             for (int k = 0; k < 4; k++)
                 placed->corners[2 * k] += lin_ix0, placed->corners[2 * k + 1] += lin_iy0;

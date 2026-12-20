@@ -249,6 +249,12 @@ static void capture_soft_samples(napa_detector *det, const image_view *im, const
         sample_inner_cells(im, H, W, G, o, center, sampled);
         soft_grid = sampled;
     }
+    vec2 frame_quad[4];
+    if (im->frame_x || im->frame_y) {
+        for (int k = 0; k < 4; k++)
+            frame_quad[k] = (vec2){q[k].x + im->frame_x, q[k].y + im->frame_y};
+        q = frame_quad;
+    }
     soft_capture(det, q, soft_black, soft_white, soft_grid);
     const double *blocked_grid = raster ? soft_grid : grid;
     if (white - black >= NAPA_SOFT_MIN_CONTRAST && soft_border_dark(blocked_grid, black, white))
@@ -482,7 +488,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         best = hard_distance;
     }
     if (guarded && (bi < 0 || best > 0)) {
-        if (dark < 26 || !recovery_supported(det, q)) return 0;
+        if (dark < 26 || !recovery_supported(det, im, q)) return 0;
         const double gains[] = {.15,.40}, fractions[] = {.46,.34};
         int agreed = -1, agreed_bits = 3;
         for (int a = 0; a < 2; a++) {
