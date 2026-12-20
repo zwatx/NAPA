@@ -206,10 +206,11 @@ NAPA_API int napa_gray_from_pixels(napa_detector *det, const uint8_t *src, int w
  * threads or their per-thread state can't be allocated (the previous setting stays). */
 NAPA_API int napa_set_threads(napa_detector *det, int threads);
 /* A tag's mean border-width bias, in cells, at the given corners: positive when the black border reads narrow.
- * Operates directly on the raw image (ignoring any configured lens model or camera gamma). If edge_cells is not NULL
- * it receives the width of the blurred outer edges in cells, or NaN if they could not be fitted. 0 on success; 1 if
- * nothing could be measured or -1 on invalid input, both leaving bias_cells and edge_cells as they were. Width/height
- * must be 2 to NAPA_MAX_SIDE, stride at least width, corners finite, and parameters within napa_params ranges. */
+ * Samples raw pixels in frame coordinates. A configured camera gamma can affect the sampling path. If edge_cells is
+ * not NULL it receives the width of the blurred outer edges in cells, or NaN if they could not be fitted.
+ * 0 on success; 1 if nothing could be measured or -1 on invalid input, both leaving bias_cells and edge_cells as they
+ * were. Width/height must be 2 to NAPA_MAX_SIDE, stride at least width, corners finite, and parameters within napa_params
+ * ranges. */
 NAPA_API int napa_border_bias_cells(napa_detector *det, const uint8_t *img, int width, int height, int stride,
                                     const napa_params *params, const double corners[8], double *bias_cells,
                                     double *edge_cells);

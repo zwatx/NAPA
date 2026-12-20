@@ -548,6 +548,7 @@ static void walk_report(budget_walk *w, cand_memo *done) {
         walk_extend(w);
         const cand_memo *next = w->scan < w->n && w->scan < w->stop ? &w->memo[w->order[w->scan]] : NULL;
         __atomic_store_n(&w->busy, 0, __ATOMIC_SEQ_CST);
+        /* A worker that finished next while the walk was busy left it for this one to advance. */
         if (next == NULL || __atomic_load_n(&next->budget, __ATOMIC_SEQ_CST) != BUDGET_VERIFIED) break;
     }
 #else

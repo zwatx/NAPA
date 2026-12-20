@@ -244,7 +244,8 @@ exceptions propagate.
 
 ### `RollingShutter(readout_s, direction="top_to_bottom", max_frame_gap_s=0.1)`
 
-A frozen dataclass. `readout_s` is the time from reading the first line to the last, for the frame as delivered.
+A frozen dataclass. `readout_s` is the time between consecutive lines multiplied by the number of lines in the
+delivered frame.
 `direction` is `"top_to_bottom"`, `"bottom_to_top"`, `"left_to_right"`, or `"right_to_left"`, in the delivered image.
 `max_frame_gap_s` is the longest gap between sightings of a tag that still gives a usable speed.
 
