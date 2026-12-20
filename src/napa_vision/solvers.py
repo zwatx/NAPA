@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -433,12 +434,15 @@ class CameraPoseSolver:
         _check_tag_size(tag_size_m)
         diagnostics = PoseSolveDiagnostics(attempted_tag_ids=[observation.tag_id for observation in observations])
         self.last_diagnostics = diagnostics
+        id_counts = Counter(observation.tag_id for observation in observations)
+        duplicate_ids = {tag_id for tag_id, count in id_counts.items() if count > 1 and tag_id in tag_layout}
         known: list[FiducialImageObservation] = []
-        seen_ids: set[int] = set()
-        duplicate_ids: set[int] = set()
         for observation in observations:
             if observation.tag_id not in tag_layout:
                 diagnostics.rejected_tag_reasons[observation.tag_id] = "tag is not present in the field layout"
+                continue
+            if observation.tag_id in duplicate_ids:
+                diagnostics.rejected_tag_reasons[observation.tag_id] = "ambiguous duplicate tag ID"
                 continue
             try:
                 corners = np.asarray(observation.corners, dtype=np.float64)
@@ -448,16 +452,7 @@ class CameraPoseSolver:
             if corners.shape != (4, 2) or not np.all(np.isfinite(corners)):
                 diagnostics.rejected_tag_reasons[observation.tag_id] = "corners must be a finite 4x2 array"
                 continue
-            if observation.tag_id in seen_ids:
-                duplicate_ids.add(observation.tag_id)
-                diagnostics.rejected_tag_reasons[observation.tag_id] = "duplicate observation ignored"
-                continue
             known.append(observation)
-            seen_ids.add(observation.tag_id)
-        if duplicate_ids:
-            known = [obs for obs in known if obs.tag_id not in duplicate_ids]
-            for tag_id in duplicate_ids:
-                diagnostics.rejected_tag_reasons[tag_id] = "ambiguous duplicate tag ID"
         if not known:
             diagnostics.rejection_reason = (
                 "ambiguous duplicate tag ID in observations"

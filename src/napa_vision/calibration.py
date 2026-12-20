@@ -306,20 +306,20 @@ def load_calibration_data(path: str | Path) -> CameraCalibration:
 
 
 def _write_json_atomic(destination: Path, payload: dict[str, object], label: str) -> None:
+    text = json.dumps(payload, indent=2, allow_nan=False) + "\n"
     temp_path: Path | None = None
     try:
+        target = destination
         if destination.is_symlink():
             try:
                 target = Path(os.path.realpath(destination, strict=True))
-            except FileNotFoundError as exc:
-                raw_link = Path(os.readlink(destination))
-                link_path = raw_link if raw_link.is_absolute() else destination.parent / raw_link
-                if link_path.name in ("", ".", ".."):
-                    raise CalibrationError(f"could not write {label} {destination}: invalid symlink target") from exc
-                parent = Path(os.path.realpath(link_path.parent, strict=True))
-                target = parent / link_path.name
-        else:
-            target = destination
+            except FileNotFoundError:
+                fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666)
+                with os.fdopen(fd, "w", encoding="utf-8") as file:
+                    file.write(text)
+                return
+            if not os.path.samestat(os.stat(destination), os.stat(target)):
+                raise OSError("symlink target changed while resolving it")
         existing_mode: int | None = None
         try:
             st = os.lstat(target)
@@ -334,7 +334,6 @@ def _write_json_atomic(destination: Path, payload: dict[str, object], label: str
             existing_mode = stat.S_IMODE(st.st_mode)
         target.parent.mkdir(parents=True, exist_ok=True)
         create_mode = existing_mode if existing_mode is not None else 0o666
-        fd = -1
         for _ in range(16):
             candidate = target.parent / f".napa-{secrets.token_hex(8)}.tmp"
             try:
@@ -345,16 +344,8 @@ def _write_json_atomic(destination: Path, payload: dict[str, object], label: str
                 continue
         else:
             raise OSError("could not allocate temporary file")
-        try:
-            stream = os.fdopen(fd, "w", encoding="utf-8")
-            fd = -1
-        except BaseException:
-            if fd >= 0:
-                os.close(fd)
-            raise
-        with stream as file:
-            json.dump(payload, file, indent=2, allow_nan=False)
-            file.write("\n")
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            file.write(text)
             file.flush()
             os.fsync(file.fileno())
             actual_mode = stat.S_IMODE(os.fstat(file.fileno()).st_mode)

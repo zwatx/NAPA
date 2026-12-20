@@ -342,7 +342,7 @@ Why the camera pose came out as it did. Also reported when no pose was accepted.
 | --- | --- |
 | `attempted_tag_ids` | Every detected tag |
 | `accepted_tag_ids` | Tags in the final pose |
-| `rejected_tag_reasons` | `{tag_id: reason}` for tags left out: not in the layout, duplicate, bad corners, or outlier |
+| `rejected_tag_reasons` | `{tag_id: reason}` for tags left out: not in the layout, an ID seen more than once (every copy is dropped), bad corners, or outlier |
 | `per_tag_rms_reprojection_error_px` | Each tag's RMS reprojection error under the last solve |
 | `overall_rms_reprojection_error_px` | All corners' RMS error under the last solve |
 | `iterations` | Solve attempts, including outlier rounds |
@@ -580,7 +580,8 @@ why a monocular result could not use stereo.
 
 ### `CheckerboardSpec(columns, rows, square_size_m)`
 
-A checkerboard's inner-corner `columns` and `rows`, and its square size in metres.
+A checkerboard's inner-corner `columns` and `rows`, and its square size in metres. Measuring from images needs at least
+3 inner corners along each axis; saved calibrations may record 2.
 
 ### `CameraCalibration`
 
@@ -607,7 +608,7 @@ A frozen dataclass. Arrays are copied and made read-only. Invalid values raise `
 | `load_calibration_data(path) -> CameraCalibration` | Reads a calibration JSON file. A file without a `provenance` block is marked `imported`. |
 | `save_calibration_data(path, calibration)` | Writes one |
 | `discover_checkerboard_images(directory) -> tuple[Path, ...]` | Lists a directory's BMP, JPEG, PNG, and TIFF files, sorted. Raises `CalibrationError` if the directory does not exist. |
-| `calibrate_checkerboard_images(image_paths, checkerboard, *, minimum_views=8, calibration_flags=0) -> CameraCalibration` | Calibrates with OpenCV and marks the result `measured`. Raises `CalibrationError` with fewer than `minimum_views` (at least 3) complete views, or with images of mixed sizes. |
+| `calibrate_checkerboard_images(image_paths, checkerboard, *, minimum_views=8, calibration_flags=0) -> CameraCalibration` | Calibrates with OpenCV and marks the result `measured`. Raises `CalibrationError` with fewer than `minimum_views` (at least 3) complete views, a board under 3x3 inner corners, or images of mixed sizes. |
 
 The file format is JSON with `schema_version` (1), `camera_matrix`, `distortion_coefficients`, and
 `image_size: {width, height}`. Optional fields are `rms_reprojection_error_px`, `mean_reprojection_error_px`, `views_used`,

@@ -12,6 +12,7 @@
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "napa_core.h"
 
@@ -53,16 +54,17 @@ static unsigned char *read_pgm(const char *path, int *width, int *height) {
             } while (sep != EOF && sep != '\n');
             if (sep == '\n') break;
         }
-        if (sep == '\r') {
-            int lf = fgetc(f);
-            if (lf != '\n' && lf != EOF) ungetc(lf, f);
-        }
         if (sep != EOF && isspace(sep)) {
             size_t size = (size_t)*width * (size_t)*height;
-            pixels = (unsigned char *)malloc(size);
-            if (pixels != NULL && fread(pixels, 1, size, f) != size) {
-                free(pixels);
-                pixels = NULL;
+            pixels = (unsigned char *)malloc(size + 1);
+            if (pixels != NULL) {
+                size_t got = fread(pixels, 1, size + 1, f);
+                if (sep == '\r' && got == size + 1 && pixels[0] == '\n') {
+                    memmove(pixels, pixels + 1, size);
+                } else if (got < size) {
+                    free(pixels);
+                    pixels = NULL;
+                }
             }
         }
     }

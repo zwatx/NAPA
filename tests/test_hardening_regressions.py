@@ -85,6 +85,12 @@ def test_camera_pose_solver_rejects_duplicate_tag_ids_consistently() -> None:
     assert solver.last_diagnostics is not None
     assert 1 not in solver.last_diagnostics.accepted_tag_ids
     assert "duplicate" in solver.last_diagnostics.rejected_tag_reasons[1]
+    # A duplicate with bad corners still makes the ID ambiguous.
+    bad_copy = FiducialImageObservation(1, np.full((4, 2), np.nan))
+    result = solver.solve([bad_copy, obs_b, obs_c], [single, single_c], cal, 0.1651, layout)
+    assert result is not None
+    assert result.tag_ids == [2]
+    assert "duplicate" in solver.last_diagnostics.rejected_tag_reasons[1]
 
 
 @pytest.mark.parametrize(
@@ -384,18 +390,19 @@ def test_atomic_calibration_write_preserves_symlink_permissions_and_cleans_temp(
         assert json.loads(real_target.read_text(encoding="utf-8"))["provenance"]["source"]
 
     if os.name != "nt":
-        # Overwriting a 0600 file must never create a broader temp file during serialization.
+        # Overwriting a 0600 file must never create a broader temp file.
         secret_cal = tmp_path / "secret.json"
         secret_cal.write_text("{}", encoding="utf-8")
         os.chmod(secret_cal, 0o600)
         observed_modes: list[int] = []
-        orig_dump = json.dump
+        orig_open = os.open
 
-        def spy_dump(obj_in, fp, **kwargs):
-            observed_modes.append(stat.S_IMODE(os.fstat(fp.fileno()).st_mode))
-            return orig_dump(obj_in, fp, **kwargs)
+        def spy_open(path, flags, mode=0o777, *args, **kwargs):
+            if ".napa-" in str(path):
+                observed_modes.append(mode)
+            return orig_open(path, flags, mode, *args, **kwargs)
 
-        monkeypatch.setattr(json, "dump", spy_dump)
+        monkeypatch.setattr(os, "open", spy_open)
         save_calibration_data(secret_cal, cal)
         monkeypatch.undo()
         assert observed_modes == [0o600]
@@ -422,6 +429,28 @@ def test_atomic_calibration_write_preserves_symlink_permissions_and_cleans_temp(
         with pytest.raises(CalibrationError):
             save_calibration_data(tricky_link, cal)
         assert unrelated.read_text(encoding="utf-8") == "KEEP"
+
+        # A live-looking path through a regular file must follow the kernel, not lexical "..".
+        present = tmp_path / "present.json"
+        present.write_text("{}", encoding="utf-8")
+        through_file = tmp_path / "through_file.json"
+        through_file.symlink_to("present.json/../unrelated.json")
+        with pytest.raises(CalibrationError):
+            save_calibration_data(through_file, cal)
+        assert unrelated.read_text(encoding="utf-8") == "KEEP"
+
+        for suffix in ("/", "/."):
+            slash_link = tmp_path / f"slash{len(suffix)}.json"
+            slash_link.symlink_to(f"missing_dir{suffix}")
+            with pytest.raises(CalibrationError):
+                save_calibration_data(slash_link, cal)
+            assert not (tmp_path / "missing_dir").exists()
+
+        dangling = tmp_path / "dangling.json"
+        dangling.symlink_to("created.json")
+        save_calibration_data(dangling, cal)
+        assert dangling.is_symlink()
+        assert json.loads((tmp_path / "created.json").read_text(encoding="utf-8"))["provenance"]["source"]
 
         readonly = tmp_path / "readonly.json"
         readonly.write_text("{}", encoding="utf-8")

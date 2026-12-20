@@ -44,7 +44,7 @@ On a Raspberry Pi 5, one core, that takes 1.05 ms per 1280x960 robot-camera fram
 | --- | --- |
 | Most cameras | `NapaDetector()` |
 | More small and distant tags for a quarter to a third more time | `NapaDetector(fine_search=True)` |
-| Faster scan when every tag is large (raise further if tags are larger) | `NapaDetector(min_tag_px=32)` |
+| Faster scan when every tag is large, about NAPA 0.5.1's speed (raise further if tags are larger) | `NapaDetector(min_tag_px=32)` |
 | Tags in shade or against a bright window | `NapaDetector(recover_shadows=True, shadow_min_tag_px=64)` |
 | Calibration boards, tags touching other tags | `NapaDetector(min_tag_px=16, split_touching=True, max_detections=256)` |
 | The most tags per frame | The preset below |
