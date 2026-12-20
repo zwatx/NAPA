@@ -306,27 +306,55 @@ def load_calibration_data(path: str | Path) -> CameraCalibration:
 
 
 def _write_json_atomic(destination: Path, payload: dict[str, object], label: str) -> None:
-    target = Path(os.path.realpath(destination)) if destination.is_symlink() else destination
     temp_path: Path | None = None
     try:
+        if destination.is_symlink():
+            try:
+                os.stat(destination)
+            except FileNotFoundError:
+                pass
+            target = Path(os.path.realpath(destination))
+        else:
+            target = destination
+        existing_mode: int | None = None
+        try:
+            st = os.lstat(target)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if not stat.S_ISREG(st.st_mode):
+                raise CalibrationError(f"cannot write {label} to non-regular file {destination}")
+            writable = os.access(target, os.W_OK) if os.name != "nt" else bool(st.st_mode & stat.S_IWRITE)
+            if not writable:
+                raise CalibrationError(f"could not write {label} {destination}: permission denied")
+            existing_mode = stat.S_IMODE(st.st_mode)
         target.parent.mkdir(parents=True, exist_ok=True)
-        existing_mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
+        create_mode = existing_mode if existing_mode is not None else 0o666
+        fd = -1
         for _ in range(16):
             candidate = target.parent / f".{target.name}.{secrets.token_hex(6)}.tmp"
             try:
-                fd = os.open(str(candidate), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+                fd = os.open(str(candidate), os.O_WRONLY | os.O_CREAT | os.O_EXCL, create_mode)
                 temp_path = candidate
                 break
             except FileExistsError:
                 continue
         else:
             raise OSError("could not allocate temporary file")
-        with os.fdopen(fd, "w", encoding="utf-8") as file:
+        try:
+            stream = os.fdopen(fd, "w", encoding="utf-8")
+            fd = -1
+        except BaseException:
+            if fd >= 0:
+                os.close(fd)
+            raise
+        with stream as file:
             json.dump(payload, file, indent=2, allow_nan=False)
             file.write("\n")
             file.flush()
             os.fsync(file.fileno())
-        if existing_mode is not None:
+            actual_mode = stat.S_IMODE(os.fstat(file.fileno()).st_mode)
+        if existing_mode is not None and actual_mode != existing_mode:
             os.chmod(temp_path, existing_mode)
         os.replace(temp_path, target)
         temp_path = None

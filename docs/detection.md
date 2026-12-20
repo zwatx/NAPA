@@ -130,8 +130,9 @@ detector = NapaDetector(min_tag_px=16, split_touching=True, max_detections=256)
 Split tags come after ordinary ones. tag16h5 and tagCircle21h7 never split (their codes match random pieces too
 often). With `True`, cost is +15-30% on frames with no touching tags and 2.5-3x on boards at `min_tag_px=16`.
 Auto keeps the ordinary results when no splitting cue is found, and both `"auto"` and `True` also run board-lattice
-recovery (predicting and reading missing tags up to 256 px whenever at least three decoded tags form a regular pitch).
-`False` turns splitting off, and board-lattice recovery off from `min_tag_px=16` up; below 16 it always runs. With `True` and a `min_tag_px` of 22 or more, split pieces
+recovery on eligible eight-cell families without `tag_shape` or `camera_gamma` (predicting and reading missing tags up
+to 256 px whenever at least three decoded tags form a regular pitch). `False` turns splitting off, and board-lattice
+recovery off from `min_tag_px=16` up; below 16 it still runs for eligible configurations up to a 24 px tag side. With `True` and a `min_tag_px` of 22 or more, split pieces
 are tried down to the size of the smallest ordinary candidate, so merged board tags below the default's band (11-13 px)
 are read too (adding 857 labelled tags on ICRA forward boards in isolation, before board-lattice recovery).
 

@@ -5,6 +5,7 @@
 #
 # Then, in your project: find_package(napa) and target_link_libraries(app PRIVATE napa::napa).
 cmake_minimum_required(VERSION 3.15)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/napa_vision/_version.py")
 file(STRINGS src/napa_vision/_version.py NAPA_VERSION_LINE REGEX "^__version__")
 string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" NAPA_VERSION "${NAPA_VERSION_LINE}")
 project(napa VERSION ${NAPA_VERSION} LANGUAGES C)

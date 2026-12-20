@@ -217,7 +217,7 @@ def _library() -> ctypes.CDLL:
         if hasattr(library, "napa_set_regrow_small_tags"):
             library.napa_set_regrow_small_tags.restype = ctypes.c_int
             library.napa_set_regrow_small_tags.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        if hasattr(library, "napa_set_work_budget"):
+        if hasattr(library, "napa_set_work_budget") and hasattr(library, "napa_work_budget_cut"):
             library.napa_set_work_budget.restype = ctypes.c_int
             library.napa_set_work_budget.argtypes = [ctypes.c_void_p, ctypes.c_int]
             library.napa_work_budget_cut.restype = ctypes.c_int
@@ -568,7 +568,7 @@ class NapaDetector:
                     )
                 _accepted(library.napa_set_regrow_small_tags(self._handle, 1), "regrow_small_tags")
             if work_budget is not None:
-                if not hasattr(library, "napa_set_work_budget"):
+                if not (hasattr(library, "napa_set_work_budget") and hasattr(library, "napa_work_budget_cut")):
                     raise NativeLibraryError("work_budget requires an updated native library; rebuild napa-vision")
                 _accepted(library.napa_set_work_budget(self._handle, work_budget), "work_budget")
             if fine_search:

@@ -114,11 +114,12 @@ jobs:
         run: |
           set -euo pipefail
           prefix=$(python -c 'import os; print(os.path.abspath("install").replace("\\", "/"))')
+          version=$(python -c 'import re, pathlib; print(re.search(r"\"([^\"]+)\"", pathlib.Path("src/napa_vision/_version.py").read_text()).group(1))')
           mkdir -p consumer
-          cat > consumer/CMakeLists.txt <<'EOF'
+          cat > consumer/CMakeLists.txt <<EOF
           cmake_minimum_required(VERSION 3.15)
           project(consumer LANGUAGES C)
-          find_package(napa REQUIRED)
+          find_package(napa ${version} REQUIRED)
           add_executable(consumer main.c)
           target_link_libraries(consumer PRIVATE napa::napa)
           EOF
@@ -135,7 +136,7 @@ jobs:
           cmake --build consumer-build --config Release
           consumer_bin=$(find consumer-build -name 'consumer*' -type f | grep -E '/consumer(\.exe)?$' | head -1)
           test -n "$consumer_bin"
-          PATH="$prefix/bin:$PATH" "$consumer_bin"
+          PATH="$PWD/install/bin:$PATH" "$consumer_bin"
       - run: python -m pip install -e .
       - name: The C example finds a drawn tag
         shell: bash

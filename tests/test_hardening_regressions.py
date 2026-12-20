@@ -6,6 +6,7 @@ import ctypes
 import json
 import math
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -256,25 +257,76 @@ def test_border_bias_cells_rejects_degenerate_zero_side_quad() -> None:
         assert bias.value == 42.0 and edge.value == 42.0
 
 
-def test_lattice_recover_runs_with_large_max_out_without_oversized_allocation() -> None:
-    # 2x2 grid of 16 px tags at 24 px pitch (normalized gap 1.5 < 1.8) with a corner blob
-    # merging tag 3 so ordinary detection finds {0, 1, 2} and lattice recovery must run for 3.
-    frame = np.full((240, 320), 255, dtype=np.uint8)
+def test_lattice_recover_runs_with_large_max_out_without_oversized_allocation(tmp_path: Path) -> None:
+    # 6x6 grid of 16 px tags at 24 px pitch (normalized gap 1.5 < 1.8) with a corner blob
+    # merging tag 35 so ordinary detection finds 35 tags and lattice recovery must grow past 32 sites.
+    frame = np.full((240, 240), 255, dtype=np.uint8)
     pitch = 24
-    for r in range(2):
-        for c in range(2):
-            tag = tag_image(r * 2 + c, cell_px=2, quiet_zone_cells=0)
+    for r in range(6):
+        for c in range(6):
+            tag = tag_image(r * 6 + c, cell_px=2, quiet_zone_cells=0)
             y0, x0 = 40 + r * pitch, 40 + c * pitch
             frame[y0 : y0 + tag.shape[0], x0 : x0 + tag.shape[1]] = tag
-    frame[40 + pitch + 14 : 40 + pitch + 20, 40 + pitch + 14 : 40 + pitch + 22] = 0
+    frame[40 + 5 * pitch + 14 : 40 + 5 * pitch + 20, 40 + 5 * pitch + 14 : 40 + 5 * pitch + 22] = 0
     with NapaDetector(min_tag_px=16, split_touching=False) as no_lattice:
-        assert {t.tag_id for t in no_lattice.detect(frame)} == {0, 1, 2}
+        assert 35 not in {t.tag_id for t in no_lattice.detect(frame)}
     with NapaDetector(min_tag_px=12, split_touching=False, max_detections=500_000) as detector:
         found = detector.detect(frame)
-        assert {t.tag_id for t in found} == {0, 1, 2, 3}
+        assert {t.tag_id for t in found} == set(range(36))
+
+    compiler = shutil.which("cc")
+    core_c = Path(__file__).resolve().parents[1] / "src/napa_vision/_native/napa_core.c"
+    if compiler is not None and core_c.is_file():
+        raw_path = tmp_path / "lattice36.raw"
+        frame.tofile(raw_path)
+        probe_c = tmp_path / "lattice_alloc_probe.c"
+        probe_bin = tmp_path / "lattice_alloc_probe"
+        probe_c.write_text(
+            f"""
+#include <stdio.h>
+#include <stdlib.h>
+static int cap_active = 0;
+static size_t max_seen = 0;
+static void *capped_malloc(size_t n) {{
+    if (cap_active && n > max_seen) max_seen = n;
+    if (cap_active && n > (4u << 20)) return NULL;
+    return malloc(n);
+}}
+static void *capped_realloc(void *p, size_t n) {{
+    if (cap_active && n > max_seen) max_seen = n;
+    if (cap_active && n > (4u << 20)) return NULL;
+    return realloc(p, n);
+}}
+#define malloc capped_malloc
+#define realloc capped_realloc
+#include "{core_c.as_posix()}"
+#undef malloc
+#undef realloc
+int main(void) {{
+    uint8_t img[240 * 240];
+    FILE *f = fopen("{raw_path.as_posix()}", "rb");
+    if (!f || fread(img, 1, sizeof img, f) != sizeof img) return 2;
+    fclose(f);
+    napa_detector *det = napa_create();
+    if (!det) return 3;
+    napa_params p = {{12, 3, 20, 22, 25, 0}};
+    napa_detection *out = (napa_detection *)calloc(64, sizeof *out);
+    if (!out) return 4;
+    cap_active = 1;
+    int n = napa_detect(det, img, 240, 240, 240, &p, out, 500000);
+    cap_active = 0;
+    free(out);
+    napa_destroy(det);
+    return (n == 36 && max_seen < (4u << 20)) ? 0 : 5;
+}}
+""",
+            encoding="utf-8",
+        )
+        subprocess.run([compiler, "-std=c99", "-O2", str(probe_c), "-lm", "-o", str(probe_bin)], check=True)
+        subprocess.run([str(probe_bin)], check=True)
 
 
-def test_atomic_calibration_write_preserves_symlink_permissions_and_cleans_temp(tmp_path: Path) -> None:
+def test_atomic_calibration_write_preserves_symlink_permissions_and_cleans_temp(tmp_path: Path, monkeypatch) -> None:
     cal = _calibration()
     stereo = StereoCalibration(
         left=cal,
@@ -301,6 +353,47 @@ def test_atomic_calibration_write_preserves_symlink_permissions_and_cleans_temp(
             saver(real_target, obj)
         assert json.loads(real_target.read_text(encoding="utf-8"))["provenance"]["source"]
 
+    if os.name != "nt":
+        # Overwriting a 0600 file must never create a broader temp file during serialization.
+        secret_cal = tmp_path / "secret.json"
+        secret_cal.write_text("{}", encoding="utf-8")
+        os.chmod(secret_cal, 0o600)
+        observed_modes: list[int] = []
+        orig_dump = json.dump
+
+        def spy_dump(obj_in, fp, **kwargs):
+            observed_modes.append(stat.S_IMODE(os.fstat(fp.fileno()).st_mode))
+            return orig_dump(obj_in, fp, **kwargs)
+
+        monkeypatch.setattr(json, "dump", spy_dump)
+        save_calibration_data(secret_cal, cal)
+        monkeypatch.undo()
+        assert observed_modes == [0o600]
+        assert stat.S_IMODE(secret_cal.stat().st_mode) == 0o600
+
+        # Non-regular destinations (FIFO), symlink loops, and read-only files must fail with CalibrationError.
+        fifo = tmp_path / "pipe.json"
+        os.mkfifo(fifo)
+        with pytest.raises(CalibrationError):
+            save_calibration_data(fifo, cal)
+        assert stat.S_ISFIFO(os.lstat(fifo).st_mode)
+
+        loop_link = tmp_path / "loop.json"
+        loop_link.symlink_to(loop_link)
+        with pytest.raises(CalibrationError):
+            save_calibration_data(loop_link, cal)
+        assert loop_link.is_symlink()
+
+        readonly = tmp_path / "readonly.json"
+        readonly.write_text("{}", encoding="utf-8")
+        os.chmod(readonly, 0o444)
+        try:
+            if os.geteuid() != 0:
+                with pytest.raises(CalibrationError):
+                    save_calibration_data(readonly, cal)
+        finally:
+            os.chmod(readonly, 0o644)
+
     # Non-OSError serialization failure (NaN) removes temporary file.
     bad_target = tmp_path / "nan.json"
     with pytest.raises(ValueError):
@@ -320,31 +413,45 @@ def test_camera_pose_solver_rejects_negative_depth_and_overflow_single_tag_pose(
     obs = FiducialImageObservation(1, np.array([[290.0, 270.0], [350.0, 270.0], [350.0, 210.0], [290.0, 210.0]]))
     solver = CameraPoseSolver()
 
-    neg_depth = SingleTagPoseObservation(
-        tag_id=1,
-        pose_0_rvec=np.zeros(3),
-        pose_0_tvec=np.array([0.0, 0.0, -1.5]),
-        error_0=0.1,
-        pose_1_rvec=np.zeros(3),
-        pose_1_tvec=np.array([0.0, 0.0, 1.5]),
-        error_1=0.2,
-        distance=1.5,
-    )
-    assert solver.solve([obs], [neg_depth], cal, 0.1651, layout) is None
-    assert solver.last_diagnostics is not None and solver.last_diagnostics.rejection_reason
+    for bad_rvec, bad_tvec in (
+        (np.zeros(3), np.array([0.0, 0.0, -1.5])),
+        (np.array([1e200, 0.0, 0.0]), np.array([0.0, 0.0, 1.5])),
+        (np.array([math.pi / 3.0, 0.0, 0.0]), np.array([0.0, 0.0, 0.02])),
+    ):
+        bad_single = SingleTagPoseObservation(
+            tag_id=1,
+            pose_0_rvec=bad_rvec,
+            pose_0_tvec=bad_tvec,
+            error_0=0.1,
+            pose_1_rvec=np.zeros(3),
+            pose_1_tvec=np.array([0.0, 0.0, 1.5]),
+            error_1=0.2,
+            distance=1.5,
+        )
+        assert solver.solve([obs], [bad_single], cal, 0.1651, layout) is None
+        assert solver.last_diagnostics is not None and solver.last_diagnostics.rejection_reason
 
-    huge_rvec = SingleTagPoseObservation(
-        tag_id=1,
-        pose_0_rvec=np.array([1e200, 0.0, 0.0]),
-        pose_0_tvec=np.array([0.0, 0.0, 1.5]),
-        error_0=0.1,
-        pose_1_rvec=np.zeros(3),
-        pose_1_tvec=np.array([0.0, 0.0, 1.5]),
-        error_1=0.2,
-        distance=1.5,
-    )
-    assert solver.solve([obs], [huge_rvec], cal, 0.1651, layout) is None
-    assert solver.last_diagnostics is not None and solver.last_diagnostics.rejection_reason
+
+def test_partial_work_budget_library_does_not_leak_attribute_error(monkeypatch) -> None:
+    real_lib = napa_detector._library()
+
+    class PartialBudgetLib:
+        def __getattr__(self, name: str):
+            if name == "napa_work_budget_cut":
+                raise AttributeError(name)
+            return getattr(real_lib, name)
+
+    monkeypatch.setattr(napa_detector._library, "__wrapped__", napa_detector._library.__wrapped__)
+    monkeypatch.setattr(ctypes, "CDLL", lambda _path: PartialBudgetLib())
+    napa_detector._library.cache_clear()
+    try:
+        lib = napa_detector._library()
+        assert hasattr(lib, "napa_set_work_budget")
+        assert not hasattr(lib, "napa_work_budget_cut")
+        with pytest.raises(NativeLibraryError, match="work_budget"):
+            NapaDetector(work_budget=128)
+    finally:
+        napa_detector._library.cache_clear()
 
 
 def test_single_tag_solution_accepts_numpy_integral_indices() -> None:

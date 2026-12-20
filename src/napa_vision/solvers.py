@@ -363,7 +363,11 @@ class SingleTagPoseSolver:
         solutions: list[tuple[np.ndarray, np.ndarray, float]] = []
         for index, (rvec, tvec) in enumerate(zip(rvecs, tvecs, strict=False)):
             error = _solution_error(errors, index, object_points, corners, rvec, tvec, camera)
-            if _valid_solution(rvec, tvec, error, float("inf")) and float(tvec[2][0]) > 0.0:
+            if (
+                _valid_solution(rvec, tvec, error, float("inf"))
+                and float(tvec[2][0]) > 0.0
+                and CameraPoseSolver._points_in_front(object_points, rvec, tvec)
+            ):
                 solutions.append((rvec, tvec, error))
         solutions.sort(key=lambda item: item[2])
         if not solutions or solutions[0][2] > self.max_reprojection_error_px:
@@ -495,6 +499,7 @@ class CameraPoseSolver:
         except (TypeError, ValueError):
             diagnostics.rejection_reason = "single-tag pose contains invalid vectors"
             return None
+        object_points = tag_object_points(tag_size_m)
         if not (
             np.all(np.isfinite(rvec_0))
             and np.all(np.isfinite(tvec_0))
@@ -508,6 +513,8 @@ class CameraPoseSolver:
             and single.error_1 >= 0.0
             and math.isfinite(single.distance)
             and single.distance >= 0.0
+            and self._points_in_front(object_points, rvec_0, tvec_0)
+            and self._points_in_front(object_points, rvec_1, tvec_1)
         ):
             diagnostics.rejection_reason = "single-tag pose contains non-finite or invalid metrics"
             return None
