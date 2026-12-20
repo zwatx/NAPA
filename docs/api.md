@@ -80,7 +80,7 @@ feature the loaded native library does not have raises `NativeLibraryError`.
 | Parameter | Range | Meaning |
 | --- | --- | --- |
 | `family` | `families()` | The tag family. The default, tag36h11, is the FRC family. One detector per family. |
-| `min_tag_px` | 8 to 30000 | Smallest tag-size square side, in pixels, that the ordinary scan is guaranteed to sample. The guarantee does not apply with `fast_lens_guide=True`. Default 22; pass 32 (or larger, matched to the smallest tag you need) when every tag is large for a faster scan. |
+| `min_tag_px` | 8 to 30000 | Smallest tag-size square side, in pixels, that the ordinary scan is guaranteed to sample. The guarantee does not apply with `fast_lens_guide=True`. Default 22. Raise it toward the smallest tag side you need, such as 32, for a faster scan. |
 | `max_hamming` | `None`, 0 to 3 | Payload bits that may be corrected. Families with close codes correct some of them only when they read nearest the threshold. At 3, tag36h11 may also correct up to 3 scattered bits on a tag whose border reads all dark, when the wrong cells read near the threshold. `None` uses the family's default (see [Tag families](#tag-families)). Larger values are capped at what the family's code distance allows. Read the value in use from `detector.max_hamming`. |
 | `min_contrast` | 1 to 255 | Smallest grey-level gap between tag black and its white quiet zone |
 | `min_border_cells` | 0 to 28 | Border cells that must read dark before decoding, out of tag36h11's 28. Scaled for other families. |
@@ -109,7 +109,8 @@ installed. Frames smaller than 16 px on a side return `[]`. A side larger than 3
 frame whose size differs from the `image_size` of a `CameraCalibration` passed as `camera`. A failed native allocation
 raises `MemoryError`.
 
-**`close()`** frees the native buffers now. Later `detect` calls raise `RuntimeError`. `NapaDetector` also works as a context manager (`with NapaDetector() as detector:`).
+**`close()`** frees the native buffers now. Later `detect` calls raise `RuntimeError`. `NapaDetector` also works as a
+context manager (`with NapaDetector() as detector:`).
 
 One instance reuses buffers between calls. Use one instance per camera stream, and do not call it from two threads
 at once. The native call releases the GIL, so separate instances run in parallel. The settings in force are readable
