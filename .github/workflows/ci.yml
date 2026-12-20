@@ -114,7 +114,7 @@ jobs:
         run: |
           set -euo pipefail
           prefix=$(python -c 'import os; print(os.path.abspath("install").replace("\\", "/"))')
-          version=$(python -c 'import re, pathlib; print(re.search(r"\"([^\"]+)\"", pathlib.Path("src/napa_vision/_version.py").read_text()).group(1))')
+          version=$(python -c 'import re, runpy; print(re.match(r"[0-9]+\.[0-9]+\.[0-9]+", runpy.run_path("src/napa_vision/_version.py")["__version__"]).group(0))')
           mkdir -p consumer
           cat > consumer/CMakeLists.txt <<EOF
           cmake_minimum_required(VERSION 3.15)

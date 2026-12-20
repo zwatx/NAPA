@@ -19,7 +19,7 @@ from .types import FiducialImageObservation
 
 _LIBRARY_ENV = "NAPA_CORE_LIBRARY"
 _LIBRARY_PATTERNS = ("_napa_core*.so", "_napa_core*.pyd")
-_MAX_STRIDE = (1 << 31) - 1  # Signed C int stride limit; verified by tests/test_native_constants.py.
+_MAX_STRIDE = (1 << 31) - 1  # Signed C int stride limit.
 _MAX_SIDE = 30000
 _MAX_THREADS = 16
 _BORDER_CELLS = 28
@@ -286,10 +286,11 @@ class NapaDetector:
     boards and tags set in a checkerboard: such a tag and its neighbours form one blob, which isn't tag-shaped. The
     extra tags come after the others, which are unchanged. The default, ``"auto"``, splits only frames where a tag
     it finds has dark squares off its corners, and runs board-lattice recovery (for missing tags up to 256 px on regular
-    grids) whenever at least three decoded tags form a regular pitch. A board whose tags all merge, so that none is
-    found, isn't split. ``True`` splits every frame, finding those boards and tags touching other dark shapes too, at a
-    cost on every frame; see the detection guide. ``False`` turns splitting off, and board-lattice recovery off from
-    ``min_tag_px=16`` up; below 16 the lattice recovery always runs.
+    grids, on eligible eight-cell families without ``tag_shape`` or ``camera_gamma``) whenever at least three decoded
+    tags form a regular pitch. A board whose tags all merge, so that none is found, isn't split. ``True`` splits every
+    frame, finding those boards and tags touching other dark shapes too, at a cost on every frame; see the detection
+    guide. ``False`` turns splitting off, and board-lattice recovery off from ``min_tag_px=16`` up; below 16 it still
+    runs for eligible configurations up to a 24 px tag side.
 
     ``recover_shadows=True`` (experimental, off by default) adds a lower-threshold proposal pass for tags whose
     border merges into a dim background, as in shade or against a bright window. Ordinary results stay first,

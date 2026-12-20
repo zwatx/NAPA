@@ -180,6 +180,54 @@ static void neon64_profile_edge_cases(void) {
     assert(neon64_profile_agrees(tied, 32, x0, y0, x1, y1, dx, dy, 11, 1, p0, p1));
 }
 #endif
+#ifdef NAPA_NEON64
+static void neon64_quad_sampling_oracle(void) {
+    uint32_t s = 0x73c91a45u;
+    for (int t = 0; t < 2000; t++) {
+        double bp[BORDER_PROFILE_SAMPLES];
+        for (int j = 0; j < BORDER_PROFILE_SAMPLES; j++) {
+            s = s * 1664525u + 1013904223u;
+            if (t == 0) bp[j] = 100.0;
+            else if (t == 1) bp[j] = j < 16 ? 200.0 - 10.0 * (j / 3) : 50.0 + 10.0 * ((j - 16) / 3);
+            else if (t == 2) bp[j] = j < 16 ? (double)j : (double)(32 - j);
+            else bp[j] = (double)(s >> 24);
+        }
+        const double jo_w = lobe_centroid(bp, 1, BORDER_PROFILE_SAMPLES / 2 - 1, 1);
+        const double ji_w = lobe_centroid(bp, BORDER_PROFILE_SAMPLES / 2 + 1, BORDER_PROFILE_SAMPLES - 2, 0);
+        const int ok_w = jo_w >= 0.0 && ji_w >= 0.0;
+        double jo_n = 0, ji_n = 0;
+        const int ok_n = lobe_centroid_pair_neon64(bp, &jo_n, &ji_n);
+        assert(ok_n == ok_w);
+        if (ok_w) assert(memcmp(&jo_n, &jo_w, sizeof jo_n) == 0 && memcmp(&ji_n, &ji_w, sizeof ji_n) == 0);
+    }
+    uint8_t img[64 * 71];
+    for (size_t i = 0; i < sizeof img; i++) {
+        s = s * 1664525u + 1013904223u;
+        img[i] = (uint8_t)(s >> 24);
+    }
+    const double H[9] = {38.0, 5.5, 11.25, -2.5, 31.0, 9.75, 0.08, -0.05, 1.0};
+    float64x2_t vh[9];
+    for (int i = 0; i < 9; i++) vh[i] = vdupq_n_f64(H[i]);
+    const float64x2_t vone = vdupq_n_f64(1.0);
+    const int lengths[] = {1, 2, 3, 7, 15, 32, 33, 41};
+    for (int inv = 0; inv < 2; inv++) {
+        const image_view im = {img, 64, 64, 71, inv, NULL, 0, 0, 0, 0, 0, 0, 0};
+        for (int cu = 0; cu < 2; cu++) for (int pf = 0; pf < 2; pf++)
+            for (unsigned li = 0; li < sizeof lengths / sizeof lengths[0]; li++) {
+                const int n = lengths[li];
+                double fixed_arr[41], var_arr[41], ref_out[41], neon_out[41];
+                const double fixed = 0.25 + 0.1 * (double)li;
+                for (int i = 0; i < n; i++) {
+                    fixed_arr[i] = fixed;
+                    var_arr[i] = -0.3 + 1.6 * (double)i / (double)(n > 1 ? n - 1 : 1);
+                }
+                sample_points(&im, H, cu ? fixed_arr : var_arr, cu ? var_arr : fixed_arr, n, ref_out);
+                sample_const_axis_line_neon64(&im, vh, vone, cu, fixed, var_arr, n, neon_out, pf);
+                for (int i = 0; i < n; i++) assert(memcmp(&neon_out[i], &ref_out[i], sizeof ref_out[i]) == 0);
+            }
+    }
+}
+#endif
 static int light_plane_reference(double points[][3], int n, int white, double out[3]) {
     out[0] = out[1] = out[2] = 0;
     for (int pass = 0; pass < 4; pass++) {
@@ -638,6 +686,9 @@ int main(void) {
     light_plane_offdiag_parity();
 #ifdef NAPA_NEON64_LE
     neon64_profile_edge_cases();
+#endif
+#ifdef NAPA_NEON64
+    neon64_quad_sampling_oracle();
 #endif
     puts("40000 median network cases match the quickselect; 60000 expanded-index reads match a full scan");
     puts("600 connectivity cases, generic/hardware paths; 10000 profile/median/paired sampling cases passed");

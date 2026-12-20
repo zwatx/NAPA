@@ -496,7 +496,7 @@ class CameraPoseSolver:
             tvec_0 = np.asarray(single.pose_0_tvec, dtype=np.float64).reshape(3)
             rvec_1 = np.asarray(single.pose_1_rvec, dtype=np.float64).reshape(3)
             tvec_1 = np.asarray(single.pose_1_tvec, dtype=np.float64).reshape(3)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             diagnostics.rejection_reason = "single-tag pose contains invalid vectors"
             return None
         object_points = tag_object_points(tag_size_m)

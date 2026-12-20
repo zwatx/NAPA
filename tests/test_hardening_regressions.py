@@ -234,6 +234,9 @@ def test_napa_tag_rejects_huge_range_immediately(tmp_path, capsys) -> None:
     assert status == 2
     err = capsys.readouterr().err
     assert "got 999" in err and "999-999" not in err
+    status = tag_main([*(["0-500"] * 20), "999", "--output", str(tmp_path)])
+    assert status == 2
+    assert "got 999" in capsys.readouterr().err
 
 
 def test_border_bias_cells_rejects_degenerate_zero_side_quad() -> None:
@@ -258,26 +261,26 @@ def test_border_bias_cells_rejects_degenerate_zero_side_quad() -> None:
 
 
 def test_lattice_recover_runs_with_large_max_out_without_oversized_allocation(tmp_path: Path) -> None:
-    # 6x6 grid of 16 px tags at 24 px pitch (normalized gap 1.5 < 1.8) with a corner blob
-    # merging tag 35 so ordinary detection finds 35 tags and lattice recovery must grow past 32 sites.
-    frame = np.full((240, 240), 255, dtype=np.uint8)
+    # 9x9 grid of 16 px tags at 24 px pitch (normalized gap 1.5 < 1.8) with a corner blob
+    # merging tag 80 so ordinary detection finds 80 tags and lattice recovery must grow past 64 sites.
+    frame = np.full((300, 300), 255, dtype=np.uint8)
     pitch = 24
-    for r in range(6):
-        for c in range(6):
-            tag = tag_image(r * 6 + c, cell_px=2, quiet_zone_cells=0)
+    for r in range(9):
+        for c in range(9):
+            tag = tag_image(r * 9 + c, cell_px=2, quiet_zone_cells=0)
             y0, x0 = 40 + r * pitch, 40 + c * pitch
             frame[y0 : y0 + tag.shape[0], x0 : x0 + tag.shape[1]] = tag
-    frame[40 + 5 * pitch + 14 : 40 + 5 * pitch + 20, 40 + 5 * pitch + 14 : 40 + 5 * pitch + 22] = 0
-    with NapaDetector(min_tag_px=16, split_touching=False) as no_lattice:
-        assert 35 not in {t.tag_id for t in no_lattice.detect(frame)}
+    frame[40 + 8 * pitch + 14 : 40 + 8 * pitch + 20, 40 + 8 * pitch + 14 : 40 + 8 * pitch + 22] = 0
+    with NapaDetector(min_tag_px=16, split_touching=False, max_detections=128) as no_lattice:
+        assert {t.tag_id for t in no_lattice.detect(frame)} == set(range(80))
     with NapaDetector(min_tag_px=12, split_touching=False, max_detections=500_000) as detector:
         found = detector.detect(frame)
-        assert {t.tag_id for t in found} == set(range(36))
+        assert {t.tag_id for t in found} == set(range(81))
 
     compiler = shutil.which("cc")
     core_c = Path(__file__).resolve().parents[1] / "src/napa_vision/_native/napa_core.c"
     if compiler is not None and core_c.is_file():
-        raw_path = tmp_path / "lattice36.raw"
+        raw_path = tmp_path / "lattice81.raw"
         frame.tofile(raw_path)
         probe_c = tmp_path / "lattice_alloc_probe.c"
         probe_bin = tmp_path / "lattice_alloc_probe"
@@ -303,21 +306,21 @@ static void *capped_realloc(void *p, size_t n) {{
 #undef malloc
 #undef realloc
 int main(void) {{
-    uint8_t img[240 * 240];
+    uint8_t img[300 * 300];
     FILE *f = fopen("{raw_path.as_posix()}", "rb");
     if (!f || fread(img, 1, sizeof img, f) != sizeof img) return 2;
     fclose(f);
     napa_detector *det = napa_create();
     if (!det) return 3;
     napa_params p = {{12, 3, 20, 22, 25, 0}};
-    napa_detection *out = (napa_detection *)calloc(64, sizeof *out);
+    napa_detection *out = (napa_detection *)calloc(500000, sizeof *out);
     if (!out) return 4;
     cap_active = 1;
-    int n = napa_detect(det, img, 240, 240, 240, &p, out, 500000);
+    int n = napa_detect(det, img, 300, 300, 300, &p, out, 500000);
     cap_active = 0;
     free(out);
     napa_destroy(det);
-    return (n == 36 && max_seen < (4u << 20)) ? 0 : 5;
+    return (n == 81 && max_seen < (4u << 20)) ? 0 : 5;
 }}
 """,
             encoding="utf-8",
@@ -398,7 +401,13 @@ def test_atomic_calibration_write_preserves_symlink_permissions_and_cleans_temp(
     bad_target = tmp_path / "nan.json"
     with pytest.raises(ValueError):
         _write_json_atomic(bad_target, {"x": float("nan")}, "calibration")
-    assert list(tmp_path.glob(".nan.json.*.tmp")) == []
+    assert list(tmp_path.glob(".napa-*.tmp")) == []
+
+    # Long valid filenames (240 bytes) must not fail with ENAMETOOLONG.
+    if os.name != "nt":
+        long_path = tmp_path / ("a" * 235 + ".json")
+        save_calibration_data(long_path, cal)
+        assert long_path.is_file()
 
     # Unwritable parent (file where directory expected) raises CalibrationError.
     blocker = tmp_path / "blocker"
@@ -416,6 +425,7 @@ def test_camera_pose_solver_rejects_negative_depth_and_overflow_single_tag_pose(
     for bad_rvec, bad_tvec in (
         (np.zeros(3), np.array([0.0, 0.0, -1.5])),
         (np.array([1e200, 0.0, 0.0]), np.array([0.0, 0.0, 1.5])),
+        (np.array([10**400, 0, 0], dtype=object), np.array([0.0, 0.0, 1.5])),
         (np.array([math.pi / 3.0, 0.0, 0.0]), np.array([0.0, 0.0, 0.02])),
     ):
         bad_single = SingleTagPoseObservation(
@@ -441,7 +451,6 @@ def test_partial_work_budget_library_does_not_leak_attribute_error(monkeypatch) 
                 raise AttributeError(name)
             return getattr(real_lib, name)
 
-    monkeypatch.setattr(napa_detector._library, "__wrapped__", napa_detector._library.__wrapped__)
     monkeypatch.setattr(ctypes, "CDLL", lambda _path: PartialBudgetLib())
     napa_detector._library.cache_clear()
     try:

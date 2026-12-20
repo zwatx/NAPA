@@ -332,7 +332,7 @@ def _write_json_atomic(destination: Path, payload: dict[str, object], label: str
         create_mode = existing_mode if existing_mode is not None else 0o666
         fd = -1
         for _ in range(16):
-            candidate = target.parent / f".{target.name}.{secrets.token_hex(6)}.tmp"
+            candidate = target.parent / f".napa-{secrets.token_hex(8)}.tmp"
             try:
                 fd = os.open(str(candidate), os.O_WRONLY | os.O_CREAT | os.O_EXCL, create_mode)
                 temp_path = candidate
