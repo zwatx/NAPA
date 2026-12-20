@@ -19,6 +19,11 @@ set(NAPA_NATIVE ${CMAKE_CURRENT_SOURCE_DIR}/src/napa_vision/_native)
 add_library(napa ${NAPA_NATIVE}/napa_core.c)
 add_library(napa::napa ALIAS napa)
 target_include_directories(napa PUBLIC $<BUILD_INTERFACE:${NAPA_NATIVE}> $<INSTALL_INTERFACE:include>)
+if(BUILD_SHARED_LIBS)
+  target_compile_definitions(napa INTERFACE NAPA_SHARED)
+else()
+  target_compile_definitions(napa PUBLIC NAPA_STATIC)
+endif()
 set_target_properties(napa PROPERTIES
   C_STANDARD 99
   C_STANDARD_REQUIRED ON
@@ -39,6 +44,11 @@ else()
 endif()
 
 include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+write_basic_package_version_file(
+  ${CMAKE_CURRENT_BINARY_DIR}/napaConfigVersion.cmake
+  VERSION ${PROJECT_VERSION}
+  COMPATIBILITY SameMajorVersion)
 install(TARGETS napa EXPORT napaTargets
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
@@ -46,6 +56,7 @@ install(TARGETS napa EXPORT napaTargets
   PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(FILES LICENSE LICENSE-QUESTNAV NOTICE THIRD_PARTY_NOTICES DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/napa)
 install(EXPORT napaTargets NAMESPACE napa:: FILE napaConfig.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/napa)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/napaConfigVersion.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/napa)
 
 if(NAPA_BUILD_EXAMPLES)
   add_executable(napa_detect_pgm examples/c/detect_pgm.c)
