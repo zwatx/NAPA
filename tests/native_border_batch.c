@@ -116,8 +116,24 @@ static int probe_cutoff(void) {
     return kept[1];
 }
 
+static void singular_payload_bias_returns_zero(void) {
+    uint8_t img[100 * 100];
+    for (int y = 0; y < 100; y++)
+        for (int x = 0; x < 100; x++)
+            img[y * 100 + x] = (uint8_t)(((x < 50) == (y < 50)) ? 20 : 230);
+    const image_view im = {img, 100, 100, 100, 0, NULL, 0, 0, 0, 0, 0, 0, 0};
+    const vec2 q[4] = {{10, 10}, {90, 10}, {90, 90}, {10, 90}};
+    napa_detector *det = napa_create_family("tag36h11");
+    assert(det != NULL);
+    double delta = 42.0;
+    const int n = payload_bias(&det->fam, &im, q, 20.0, 230.0, &delta);
+    assert(n == 0 && delta == 42.0);
+    napa_destroy(det);
+}
+
 int main(void) {
     invalid_border_measurements();
+    singular_payload_bias_returns_zero();
     const int cutoff_cells = probe_cutoff();
     const int lengths[] = {0,1,2,3,7,16,31,32,33,68};
     const double special[] = {0.0,-0.0,-1000,1000,DBL_MIN,-DBL_MIN,DBL_MAX,-DBL_MAX,

@@ -310,10 +310,14 @@ def _write_json_atomic(destination: Path, payload: dict[str, object], label: str
     try:
         if destination.is_symlink():
             try:
-                os.stat(destination)
-            except FileNotFoundError:
-                pass
-            target = Path(os.path.realpath(destination))
+                target = Path(os.path.realpath(destination, strict=True))
+            except FileNotFoundError as exc:
+                raw_link = Path(os.readlink(destination))
+                link_path = raw_link if raw_link.is_absolute() else destination.parent / raw_link
+                if link_path.name in ("", ".", ".."):
+                    raise CalibrationError(f"could not write {label} {destination}: invalid symlink target") from exc
+                parent = Path(os.path.realpath(link_path.parent, strict=True))
+                target = parent / link_path.name
         else:
             target = destination
         existing_mode: int | None = None

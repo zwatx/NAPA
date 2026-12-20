@@ -135,6 +135,8 @@ class Detector:
         distortion is not modelled; undistort the image first for a wide-angle lens.
         """
 
+        if self._closed:
+            raise RuntimeError("Detector.detect() called after close()")
         img = np.asarray(img)
         if img.ndim != 2 or img.dtype != np.uint8:
             raise ValueError("img must be a uint8 grayscale image")

@@ -78,7 +78,19 @@ jobs:
       - name: NEON kernel checks
         # The only arm64 runner here; Linux and Windows run these on x86.
         if: matrix.os == 'macos-latest'
-        run: python -m pytest tests/test_native_speed_kernels.py
+        run: |
+          python -m pytest tests/test_native_speed_kernels.py
+          cc -std=c99 -O2 -ffp-contract=off -Isrc/napa_vision/_native tests/fuzz/napa_fuzz.c src/napa_vision/_native/napa_core.c -lm -lpthread -o fuzz_neon
+          cc -std=c99 -O2 -ffp-contract=off -DNAPA_NO_SIMD -Isrc/napa_vision/_native tests/fuzz/napa_fuzz.c src/napa_vision/_native/napa_core.c -lm -lpthread -o fuzz_scalar
+          cc -std=c99 -O2 -ffp-contract=off -DNAPA_LINUX_AARCH64=1 -Isrc/napa_vision/_native tests/fuzz/napa_fuzz.c src/napa_vision/_native/napa_core.c -lm -lpthread -o fuzz_linux_arm64
+          out_neon=$(./fuzz_neon 200)
+          out_scalar=$(./fuzz_scalar 200)
+          out_linux=$(./fuzz_linux_arm64 200)
+          echo "NEON:        $out_neon"
+          echo "SCALAR:      $out_scalar"
+          echo "LINUX_ARM64: $out_linux"
+          test "$out_neon" = "$out_scalar"
+          test "$out_neon" = "$out_linux"
 
   c-library:
     # The core on its own, as C and C++ programs build it: CMake, no Python in the library.

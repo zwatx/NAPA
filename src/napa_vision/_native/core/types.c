@@ -37,7 +37,7 @@ typedef struct {
     int has_extrema;
     union {
         struct {
-            int y, x0, x1;
+            int y, x0, x1; /* x0 == -1 marks empty; x1 < 0 is an unresolved union end encoded as -x1 - 1. */
             int top_x0, top_x1, bot_x0, bot_x1;
             int16_t pair_y;
             int16_t aspect;
@@ -193,7 +193,7 @@ typedef struct {
     uint8_t *contour_tiles;
     uint8_t *level_extrema_out;
     napa_run *runs;
-    int32_t *parent;
+    int32_t *parent; /* >= 0 is a union-find link; < 0 is -component_index - 1 after aggregation. */
     const label_scratch *scratch;
     uint64_t *level_bits;
     int popcnt, avx2;
@@ -214,7 +214,7 @@ typedef struct soft_tables soft_tables;
 
 typedef struct {
     napa_run *runs;
-    int32_t *parent;
+    int32_t *parent; /* >= 0 is a union-find link; < 0 is -component_index - 1 after aggregation. */
     size_t run_capacity, used;
     label_scratch scratch;
 } band_arena;
@@ -331,7 +331,7 @@ struct napa_detector {
     uint8_t limit_half_cap;
     label_scratch scratch;
     napa_run *runs;
-    int32_t *parent;
+    int32_t *parent; /* >= 0 is a union-find link; < 0 is -component_index - 1 after aggregation. */
     blob_box *boxes;
     int32_t *slot;
     component *cands;

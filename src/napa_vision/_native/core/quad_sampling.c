@@ -1346,12 +1346,12 @@ static int payload_bias(const family_layout *L, const image_view *im, const vec2
         double (*mat)[3] = A[axis], *r = B[axis];
         const double det = mat[0][0] * (mat[1][1] * mat[2][2] - mat[1][2] * mat[2][1]) - mat[0][1] * (mat[1][0] * mat[2][2] - mat[1][2] * mat[2][0]) +
                            mat[0][2] * (mat[1][0] * mat[2][1] - mat[1][1] * mat[2][0]);
-        if (!(fabs(det) >= 1e-6 * mat[0][0] * mat[1][1] * mat[2][2]) || mat[0][0] < 6) continue;
+        if (!(fabs(det) > 0.0 && fabs(det) >= 1e-6 * mat[0][0] * mat[1][1] * mat[2][2]) || mat[0][0] < 6) continue;
         const double d2 = mat[0][0] * (mat[1][1] * r[2] - r[1] * mat[2][1]) - mat[0][1] * (mat[1][0] * r[2] - r[1] * mat[2][0]) +
                           r[0] * (mat[1][0] * mat[2][1] - mat[1][1] * mat[2][0]);
         total += mat[0][0] * d2 / det, weight += mat[0][0];
     }
-    if (weight <= 0) return 0;
+    if (weight <= 0 || !isfinite(total / weight)) return 0;
     *delta = total / weight;
     return n[0] + n[1];
 }

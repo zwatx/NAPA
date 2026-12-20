@@ -582,6 +582,7 @@ int main(void) {
         d->floors=malloc(1); d->floors[0]=caseid%32; d->floor_cols=d->floor_rows=d->floor_uniform=1;
         for (int i=0;i<w*h;i++) d->level[i]=(caseid%3==0)?(rnd()>>24):((rnd()>>(caseid%17))&1)*255;
         int n=threshold_legacy(d,w,h,1,0,caseid&1);
+        if(n<0) return 10;
         napa_run *runs=malloc((n+1)*sizeof(napa_run)); int32_t *roots=malloc((n+1)*sizeof(int32_t));
         memcpy(runs,d->runs,n*sizeof(napa_run));
         for (int i=0;i<n;i++) roots[i]=find_root(d->parent,i);

@@ -53,7 +53,7 @@ enum {
 };
 
 typedef struct {
-    signed char line, a0, a1, sigma;
+    signed char line, a0, a1, sigma; /* sigma == +1 means dark lies at the larger coordinate. */
 } edge_segment;
 
 typedef struct {
@@ -63,7 +63,7 @@ typedef struct {
 
 typedef struct {
     double c0x, c0y, s, inv_s, G[9], H[9];
-    signed char colour[10][10];
+    signed char colour[10][10]; /* Indexed as colour[v + 1][u + 1] including the 1-cell white quiet zone. */
     const lens_frame *lens;
 } edge_frame;
 

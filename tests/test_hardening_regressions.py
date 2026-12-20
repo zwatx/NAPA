@@ -51,23 +51,40 @@ def _calibration() -> CameraCalibration:
     )
 
 
-def test_tag_homography_rejects_three_collinear_corners() -> None:
-    collinear = np.array([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [0.0, 1.0]])
-    with pytest.raises(ValueError, match="quadrilateral"):
-        tag_homography(collinear)
+def test_tag_homography_rejects_degenerate_and_nonconvex_corners() -> None:
+    for bad in (
+        np.array([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [0.0, 1.0]]),
+        np.array([[0.0, 0.0], [4.0, 4.0], [0.0, 4.0], [3.0, 0.0]]),
+        np.array([[0.0, 0.0], [4.0, 0.0], [1.0, 1.0], [0.0, 4.0]]),
+    ):
+        with pytest.raises(ValueError, match="quadrilateral"):
+            tag_homography(bad)
 
 
-def test_camera_pose_solver_rejects_duplicate_single_tag_ids() -> None:
+def test_camera_pose_solver_rejects_duplicate_tag_ids_consistently() -> None:
     cal = _calibration()
-    layout = {1: transform_matrix([2.0, 0.0, 1.0], [0.0, 0.0, math.pi])}
+    layout = {
+        1: transform_matrix([2.0, 0.0, 1.0], [0.0, 0.0, math.pi]),
+        2: transform_matrix([2.0, 0.5, 1.0], [0.0, 0.0, math.pi]),
+    }
     obs_a = FiducialImageObservation(1, np.array([[100.0, 100.0], [160.0, 100.0], [160.0, 160.0], [100.0, 160.0]]))
     obs_b = FiducialImageObservation(1, np.array([[400.0, 200.0], [460.0, 200.0], [460.0, 260.0], [400.0, 260.0]]))
+    obs_c = FiducialImageObservation(2, np.array([[380.0, 220.0], [440.0, 220.0], [440.0, 280.0], [380.0, 280.0]]))
     single = SingleTagPoseSolver().solve(obs_b, cal, 0.1651)
     assert single is not None
     solver = CameraPoseSolver()
     assert solver.solve([obs_a, obs_b], [single], cal, 0.1651, layout) is None
     assert solver.last_diagnostics is not None
     assert "duplicate" in (solver.last_diagnostics.rejection_reason or "")
+    # Multi-tag path also excludes duplicated tag ID 1 rather than accepting and rejecting it simultaneously.
+    single_c = SingleTagPoseSolver().solve(obs_c, cal, 0.1651)
+    assert single_c is not None
+    result = solver.solve([obs_a, obs_b, obs_c], [single, single_c], cal, 0.1651, layout)
+    assert result is not None
+    assert result.tag_ids == [2]
+    assert solver.last_diagnostics is not None
+    assert 1 not in solver.last_diagnostics.accepted_tag_ids
+    assert "duplicate" in solver.last_diagnostics.rejected_tag_reasons[1]
 
 
 @pytest.mark.parametrize(
@@ -260,9 +277,7 @@ def test_border_bias_cells_rejects_degenerate_zero_side_quad() -> None:
         assert bias.value == 42.0 and edge.value == 42.0
 
 
-def test_lattice_recover_runs_with_large_max_out_without_oversized_allocation(tmp_path: Path) -> None:
-    # 9x9 grid of 16 px tags at 24 px pitch (normalized gap 1.5 < 1.8) with a corner blob
-    # merging tag 80 so ordinary detection finds 80 tags and lattice recovery must grow past 64 sites.
+def _lattice_81_frame() -> np.ndarray:
     frame = np.full((300, 300), 255, dtype=np.uint8)
     pitch = 24
     for r in range(9):
@@ -271,21 +286,30 @@ def test_lattice_recover_runs_with_large_max_out_without_oversized_allocation(tm
             y0, x0 = 40 + r * pitch, 40 + c * pitch
             frame[y0 : y0 + tag.shape[0], x0 : x0 + tag.shape[1]] = tag
     frame[40 + 8 * pitch + 14 : 40 + 8 * pitch + 20, 40 + 8 * pitch + 14 : 40 + 8 * pitch + 22] = 0
+    return frame
+
+
+def test_lattice_recover_runs_with_large_max_out() -> None:
+    frame = _lattice_81_frame()
     with NapaDetector(min_tag_px=16, split_touching=False, max_detections=128) as no_lattice:
         assert {t.tag_id for t in no_lattice.detect(frame)} == set(range(80))
     with NapaDetector(min_tag_px=12, split_touching=False, max_detections=500_000) as detector:
         found = detector.detect(frame)
         assert {t.tag_id for t in found} == set(range(81))
 
+
+def test_lattice_recover_allocation_is_bounded_for_large_max_out(tmp_path: Path) -> None:
     compiler = shutil.which("cc")
     core_c = Path(__file__).resolve().parents[1] / "src/napa_vision/_native/napa_core.c"
-    if compiler is not None and core_c.is_file():
-        raw_path = tmp_path / "lattice81.raw"
-        frame.tofile(raw_path)
-        probe_c = tmp_path / "lattice_alloc_probe.c"
-        probe_bin = tmp_path / "lattice_alloc_probe"
-        probe_c.write_text(
-            f"""
+    if compiler is None or not core_c.is_file():
+        pytest.skip("native C allocation probe requires cc and a source checkout")
+    frame = _lattice_81_frame()
+    raw_path = tmp_path / "lattice81.raw"
+    frame.tofile(raw_path)
+    probe_c = tmp_path / "lattice_alloc_probe.c"
+    probe_bin = tmp_path / "lattice_alloc_probe"
+    probe_c.write_text(
+        f"""
 #include <stdio.h>
 #include <stdlib.h>
 static int cap_active = 0;
@@ -323,10 +347,13 @@ int main(void) {{
     return (n == 81 && max_seen < (4u << 20)) ? 0 : 5;
 }}
 """,
-            encoding="utf-8",
-        )
-        subprocess.run([compiler, "-std=c99", "-O2", str(probe_c), "-lm", "-o", str(probe_bin)], check=True)
-        subprocess.run([str(probe_bin)], check=True)
+        encoding="utf-8",
+    )
+    cmd = [compiler, "-std=c99", "-O2", str(probe_c), "-lm", "-o", str(probe_bin)]
+    if os.name != "nt":
+        cmd.insert(-2, "-pthread")
+    subprocess.run(cmd, check=True)
+    subprocess.run([str(probe_bin)], check=True)
 
 
 def test_atomic_calibration_write_preserves_symlink_permissions_and_cleans_temp(tmp_path: Path, monkeypatch) -> None:
@@ -387,6 +414,15 @@ def test_atomic_calibration_write_preserves_symlink_permissions_and_cleans_temp(
             save_calibration_data(loop_link, cal)
         assert loop_link.is_symlink()
 
+        # Dangling symlink traversing a nonexistent directory must not collapse ".." onto an existing file.
+        unrelated = tmp_path / "unrelated.json"
+        unrelated.write_text("KEEP", encoding="utf-8")
+        tricky_link = tmp_path / "tricky.json"
+        tricky_link.symlink_to("missing/../unrelated.json")
+        with pytest.raises(CalibrationError):
+            save_calibration_data(tricky_link, cal)
+        assert unrelated.read_text(encoding="utf-8") == "KEEP"
+
         readonly = tmp_path / "readonly.json"
         readonly.write_text("{}", encoding="utf-8")
         os.chmod(readonly, 0o444)
@@ -441,6 +477,24 @@ def test_camera_pose_solver_rejects_negative_depth_and_overflow_single_tag_pose(
         assert solver.solve([obs], [bad_single], cal, 0.1651, layout) is None
         assert solver.last_diagnostics is not None and solver.last_diagnostics.rejection_reason
 
+    for kwargs in (
+        {"error_0": 10**400},
+        {"error_1": 10**400},
+        {"distance": 10**400},
+    ):
+        bad_metric = SingleTagPoseObservation(
+            tag_id=1,
+            pose_0_rvec=np.zeros(3),
+            pose_0_tvec=np.array([0.0, 0.0, 1.5]),
+            error_0=kwargs.get("error_0", 0.1),
+            pose_1_rvec=np.zeros(3),
+            pose_1_tvec=np.array([0.0, 0.0, 1.5]),
+            error_1=kwargs.get("error_1", 0.2),
+            distance=kwargs.get("distance", 1.5),
+        )
+        assert solver.solve([obs], [bad_metric], cal, 0.1651, layout) is None
+        assert solver.last_diagnostics is not None and solver.last_diagnostics.rejection_reason
+
 
 def test_partial_work_budget_library_does_not_leak_attribute_error(monkeypatch) -> None:
     real_lib = napa_detector._library()
@@ -484,6 +538,8 @@ def test_compat_detector_rejects_reentry_after_close() -> None:
     with pytest.raises(RuntimeError, match="closed|close"):
         with detector:
             pass
+    with pytest.raises(RuntimeError, match="closed|close"):
+        detector.detect(np.zeros((4, 4, 3), dtype=np.uint8))
 
 
 def test_estimate_pose_example_marks_covariance_less_tags_unsolved(tmp_path: Path) -> None:

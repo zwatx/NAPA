@@ -149,10 +149,17 @@ def tag_homography(corners: np.ndarray) -> np.ndarray:
     scale2 = float(np.max(np.sum(centred * centred, axis=1)))
     if scale2 == 0.0:
         raise ValueError("corners do not form a quadrilateral")
+    sign = 0
     for index in range(4):
-        a, b, c = centred[(index + 1) % 4], centred[(index + 2) % 4], centred[(index + 3) % 4]
-        if abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) <= 1e-12 * scale2:
+        a, b, c = centred[index], centred[(index + 1) % 4], centred[(index + 2) % 4]
+        cross = float((b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]))
+        if abs(cross) <= 1e-12 * scale2:
             raise ValueError("corners do not form a quadrilateral")
+        step_sign = 1 if cross > 0.0 else -1
+        if sign == 0:
+            sign = step_sign
+        elif step_sign != sign:
+            raise ValueError("corners do not form a convex quadrilateral")
     u, v = _HOMOGRAPHY_TAG_POINTS[:, 0], _HOMOGRAPHY_TAG_POINTS[:, 1]
     x, y = points[:, 0], points[:, 1]
     zeros, ones = np.zeros(4), np.ones(4)

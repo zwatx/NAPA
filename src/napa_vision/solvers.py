@@ -454,14 +454,19 @@ class CameraPoseSolver:
                 continue
             known.append(observation)
             seen_ids.add(observation.tag_id)
+        if duplicate_ids:
+            known = [obs for obs in known if obs.tag_id not in duplicate_ids]
+            for tag_id in duplicate_ids:
+                diagnostics.rejected_tag_reasons[tag_id] = "ambiguous duplicate tag ID"
         if not known:
-            diagnostics.rejection_reason = "no unique observed tags are present in the field layout"
+            diagnostics.rejection_reason = (
+                "ambiguous duplicate tag ID in observations"
+                if duplicate_ids
+                else "no unique observed tags are present in the field layout"
+            )
             return None
         if len(known) == 1:
             tag_id = known[0].tag_id
-            if tag_id in duplicate_ids:
-                diagnostics.rejection_reason = "ambiguous duplicate tag ID in observations"
-                return None
             matching = [pose for pose in single_tag_poses if pose.tag_id == tag_id]
             if len(matching) > 1:
                 diagnostics.rejection_reason = "ambiguous duplicate single-tag pose"
@@ -496,8 +501,11 @@ class CameraPoseSolver:
             tvec_0 = np.asarray(single.pose_0_tvec, dtype=np.float64).reshape(3)
             rvec_1 = np.asarray(single.pose_1_rvec, dtype=np.float64).reshape(3)
             tvec_1 = np.asarray(single.pose_1_tvec, dtype=np.float64).reshape(3)
+            error_0 = float(single.error_0)
+            error_1 = float(single.error_1)
+            distance = float(single.distance)
         except (TypeError, ValueError, OverflowError):
-            diagnostics.rejection_reason = "single-tag pose contains invalid vectors"
+            diagnostics.rejection_reason = "single-tag pose contains invalid vectors or metrics"
             return None
         object_points = tag_object_points(tag_size_m)
         if not (
@@ -507,22 +515,22 @@ class CameraPoseSolver:
             and np.all(np.isfinite(rvec_1))
             and np.all(np.isfinite(tvec_1))
             and tvec_1[2] > 0.0
-            and math.isfinite(single.error_0)
-            and single.error_0 >= 0.0
-            and math.isfinite(single.error_1)
-            and single.error_1 >= 0.0
-            and math.isfinite(single.distance)
-            and single.distance >= 0.0
+            and math.isfinite(error_0)
+            and error_0 >= 0.0
+            and math.isfinite(error_1)
+            and error_1 >= 0.0
+            and math.isfinite(distance)
+            and distance >= 0.0
             and self._points_in_front(object_points, rvec_0, tvec_0)
             and self._points_in_front(object_points, rvec_1, tvec_1)
         ):
             diagnostics.rejection_reason = "single-tag pose contains non-finite or invalid metrics"
             return None
-        diagnostics.per_tag_rms_reprojection_error_px[observation.tag_id] = single.error_0
-        diagnostics.overall_rms_reprojection_error_px = single.error_0
-        if not (single.error_0 <= self.max_reprojection_error_px):
+        diagnostics.per_tag_rms_reprojection_error_px[observation.tag_id] = error_0
+        diagnostics.overall_rms_reprojection_error_px = error_0
+        if not (error_0 <= self.max_reprojection_error_px):
             diagnostics.rejection_reason = (
-                f"single-tag reprojection error {single.error_0:.3f}px exceeds the "
+                f"single-tag reprojection error {error_0:.3f}px exceeds the "
                 f"{self.max_reprojection_error_px:.3f}px reprojection limit"
             )
             return None
@@ -541,14 +549,14 @@ class CameraPoseSolver:
                 return None
         diagnostics.accepted_tag_ids = [observation.tag_id]
         diagnostics.iterations = 1
-        confidence = 1.0 / (1.0 + single.error_0 + 0.1 * single.distance)
+        confidence = 1.0 / (1.0 + error_0 + 0.1 * distance)
         result = CameraPoseObservation(
             tag_ids=[observation.tag_id],
             field_to_camera_0=field_to_camera_0,
-            error_0=single.error_0,
+            error_0=error_0,
             field_to_camera_1=field_to_camera_1,
-            error_1=single.error_1,
-            average_tag_distance=single.distance,
+            error_1=error_1,
+            average_tag_distance=distance,
             confidence=confidence,
             diagnostics=diagnostics,
         )

@@ -73,6 +73,7 @@ static NAPA_FORCE_INLINE int nearest_code_impl(napa_detector *det, uint64_t code
                 (void)hw_popcnt;
                 int d = napa_popcount64(diff);
 #endif
+                /* Codes are at least 2 * max_hamming + 1 apart, so the first match within max_hamming is unique. */
                 if (d <= L->max_hamming && d <= max_bits) {
                     *distance = d;
                     return (int)i;

@@ -47,6 +47,16 @@ static unsigned char *read_pgm(const char *path, int *width, int *height) {
         read_pgm_int(f, &maxval) && maxval == 255 && *width > 0 && *height > 0 &&
         *width <= NAPA_MAX_SIDE && *height <= NAPA_MAX_SIDE) {
         int sep = fgetc(f);
+        while (sep == '#') {
+            do {
+                sep = fgetc(f);
+            } while (sep != EOF && sep != '\n');
+            if (sep == '\n') break;
+        }
+        if (sep == '\r') {
+            int lf = fgetc(f);
+            if (lf != '\n' && lf != EOF) ungetc(lf, f);
+        }
         if (sep != EOF && isspace(sep)) {
             size_t size = (size_t)*width * (size_t)*height;
             pixels = (unsigned char *)malloc(size);
