@@ -78,7 +78,7 @@ static inline int compact_search(const napa_params *p) { return p->min_tag_px < 
 #define NAPA_TONE_STRAIGHT_MAX_CURVATURE 0.5
 #define NAPA_TONE_GAMMA_MIN 1.30
 #define NAPA_TONE_GAMMA_MAX 2.8
-#define NAPA_TONE_GAMMA_SOLVER_MAX 3.0
+#define NAPA_TONE_GAMMA_SOLVER_MAX 3.0 /* Must satisfy val(hi) > 0 in the bisection solver. */
 #define NAPA_TONE_GAMMA_ANISO_EDGE_CELLS 0.35
 #define NAPA_TONE_GAMMA_MAX_REACH_CELLS 0.60
 #define NAPA_TONE_GAMMA_RETRY_MOVE_PX 0.5

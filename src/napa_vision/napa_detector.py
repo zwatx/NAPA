@@ -19,7 +19,7 @@ from .types import FiducialImageObservation
 
 _LIBRARY_ENV = "NAPA_CORE_LIBRARY"
 _LIBRARY_PATTERNS = ("_napa_core*.so", "_napa_core*.pyd")
-_MAX_STRIDE = (1 << 31) - 1
+_MAX_STRIDE = (1 << 31) - 1  # Signed C int stride limit; verified by tests/test_native_constants.py.
 _MAX_SIDE = 30000
 _MAX_THREADS = 16
 _BORDER_CELLS = 28

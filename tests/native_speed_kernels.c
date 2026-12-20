@@ -180,6 +180,38 @@ static void neon64_profile_edge_cases(void) {
     assert(neon64_profile_agrees(tied, 32, x0, y0, x1, y1, dx, dy, 11, 1, p0, p1));
 }
 #endif
+static int light_plane_reference(double points[][3], int n, int white, double out[3]) {
+    out[0] = out[1] = out[2] = 0;
+    for (int pass = 0; pass < 4; pass++) {
+        double a[3][4] = {{0}};
+        for (int i = 0; i < n; i++) {
+            double x[3] = {1.0, points[i][0], points[i][1]}, value = points[i][2], w = 1.0;
+            if (pass > 0) {
+                double residual = value - (out[0] + out[1] * x[1] + out[2] * x[2]);
+                w = (white ? residual < 0 : residual > 0) ? 0.1 : 0.9;
+            }
+            for (int r = 0; r < 3; r++) {
+                for (int c = 0; c < 3; c++) a[r][c] += w * x[r] * x[c];
+                a[r][3] += w * x[r] * value;
+            }
+        }
+        for (int c = 0; c < 3; c++) {
+            int pivot = c;
+            for (int r = c + 1; r < 3; r++) if (fabs(a[r][c]) > fabs(a[pivot][c])) pivot = r;
+            if (!(fabs(a[pivot][c]) >= 1e-9)) return 0;
+            for (int k = c; k < 4; k++) { double t = a[c][k]; a[c][k] = a[pivot][k]; a[pivot][k] = t; }
+            double scale = a[c][c];
+            for (int k = c; k < 4; k++) a[c][k] /= scale;
+            for (int r = 0; r < 3; r++) if (r != c) {
+                double factor = a[r][c];
+                for (int k = c; k < 4; k++) a[r][k] -= factor * a[c][k];
+            }
+        }
+        for (int k = 0; k < 3; k++) out[k] = a[k][3];
+    }
+    return 1;
+}
+
 static void light_plane_offdiag_parity(void) {
     const family_layout *L = NULL;
     napa_detector *det = napa_create_family("tag36h11");
@@ -196,6 +228,20 @@ static void light_plane_offdiag_parity(void) {
     edge_levels levels = {0};
     edge_light_model(L, H, q, ring, border, &levels, NULL);
     assert(levels.has_model == 0);
+    uint32_t s = 0x51a7c3d1u;
+    for (int t = 0; t < 1000; t++) {
+        double pts[36][3], got[3] = {0}, want[3] = {0};
+        const int n = 8 + (t % 29);
+        for (int i = 0; i < n; i++) {
+            s = s * 1664525u + 1013904223u; pts[i][0] = ((int32_t)s) * 1e-9;
+            s = s * 1664525u + 1013904223u; pts[i][1] = ((int32_t)s) * 1e-9;
+            s = s * 1664525u + 1013904223u; pts[i][2] = (double)(s >> 24);
+        }
+        const int ok_got = light_plane(pts, n, t & 1, got);
+        const int ok_want = light_plane_reference(pts, n, t & 1, want);
+        assert(ok_got == ok_want);
+        if (ok_got) assert(memcmp(got, want, sizeof got) == 0);
+    }
     napa_destroy(det);
 }
 static int threshold_legacy(napa_detector *det, int lw, int lh, int factor, const int split, int shadow) {
@@ -362,10 +408,10 @@ static double sample_literal(const image_view *im, double x, double y) {
 static void sample_equal(double actual, double expected) {
     assert(memcmp(&actual, &expected, sizeof actual) == 0);
 }
-static void independent_samples(void) {
+static void independent_samples(int has_avx2) {
     uint8_t bytes[10], before[10];
     memset(bytes, 0xa7, sizeof bytes);
-    image_view im = {bytes + 1, 2, 2, 3, 0};
+    image_view im = {bytes + 1, 2, 2, 3, 0, NULL, 0, 0, 0};
     const double phases[] = {-0.0, 0.0, .125, .5, .875, .999};
     unsigned count = 0, points = 0;
     for (int a = 0; a < 256; a++) for (int b = 0; b < 256; b++) {
@@ -384,10 +430,14 @@ static void independent_samples(void) {
     double v[] = {0, -0.0, 2, 1, .999, -1, INFINITY, -INFINITY, NAN};
     double H[9] = {1.1, .3, -.1, .7, 1.2, .6, .001, .002, 1}, out[9];
     for (im.invert = 0; im.invert < 2; im.invert++) for (int n = 0; n <= 9; n++) {
-        sample_points(&im, H, u, v, n, out);
-        for (int i = 0; i < n; i++) {
-            vec2 p = project(H, u[i], v[i]);
-            sample_equal(out[i], sample_literal(&im, p.x, p.y)); points++;
+        for (int avx2 = 0; avx2 <= has_avx2; avx2++) {
+            im.avx2 = avx2;
+            sample_points(&im, H, u, v, n, out);
+            for (int i = 0; i < n; i++) {
+                vec2 p = project(H, u[i], v[i]);
+                sample_equal(out[i], sample_literal(&im, p.x, p.y));
+                if (avx2 == 0) points++;
+            }
         }
         for (int i = 0; i < 9; i++) {
             sample_equal(sample_bilinear(&im, u[i], v[i]), sample_literal(&im, u[i], v[i])); count++;
@@ -522,6 +572,7 @@ int main(void) {
     napa_detector *probe=napa_create();
     if(probe==NULL) return 1;
     const int fused=FUSED_USABLE(probe);
+    const int has_avx2=probe->avx2;
     napa_destroy(probe);
     uint8_t im[71*64]; for(int i=0;i<71*64;i++) im[i]=rnd()>>24;
     for(int t=0;t<10000;t++) {
@@ -548,13 +599,16 @@ int main(void) {
         int n=2+2*(rnd()%34); double a[68],b[68];
         for(int i=0;i<n;i++) a[i]=b[i]=(rnd()%1024)*.25;
         if(median_even(a,n)!=median_legacy(b,n)) return 13;
-        image_view view={im,64,64,71,t&1};
+        image_view view={im,64,64,71,t&1,NULL,0,0,0};
         double H[9]={1.1,.3,-10.0,.7,1.2,6.0,.001,.002,1},u[68],v[68],out[68];
         for(int i=0;i<n;i++) u[i]=(int)(rnd()%200)-100,v[i]=(int)(rnd()%200)-100;
         if (t % 5 == 0) u[0] = NAN;
         if (t % 7 == 0) v[1] = INFINITY;
-        sample_points(&view,H,u,v,n,out);
-        for(int i=0;i<n;i++) {vec2 p=project(H,u[i],v[i]);if(out[i]!=sample_bilinear(&view,p.x,p.y)) return 14;}
+        for (int avx2 = 0; avx2 <= has_avx2; avx2++) {
+            view.avx2 = avx2;
+            sample_points(&view,H,u,v,n,out);
+            for(int i=0;i<n;i++) {vec2 p=project(H,u[i],v[i]);if(out[i]!=sample_bilinear(&view,p.x,p.y)) return 14;}
+        }
     }
     /* The 28- and 36-value networks: few distinct levels force ties at the middle ranks, wide ones force order. */
     for (int t = 0; t < 40000; t++) {
@@ -579,7 +633,7 @@ int main(void) {
         if (nearest_code(nd, c, max_bits, &d) != want || (want >= 0 && d != want_d)) return 17;
     }
     napa_destroy(nd);
-    independent_samples();
+    independent_samples(has_avx2);
     independent_floors();
     light_plane_offdiag_parity();
 #ifdef NAPA_NEON64_LE

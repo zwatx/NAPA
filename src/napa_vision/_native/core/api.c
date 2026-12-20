@@ -310,6 +310,7 @@ static int unit_coords(const double H[9], vec2 p, double *u, double *v) {
     return 1;
 }
 
+/* 19*dx + 3*dy stays non-zero and distinct mod 512 for |dx|,|dy| <= 2. */
 static inline unsigned lattice_cell_hash(int gx, int gy) {
     return ((unsigned)gx * 19u + (unsigned)gy * 3u) & LATTICE_GRID_MASK;
 }

@@ -92,6 +92,9 @@ jobs:
             os: ubuntu-latest
           - name: windows-msvc
             os: windows-latest
+          - name: windows-msvc-shared
+            os: windows-latest
+            cmake-flags: -DBUILD_SHARED_LIBS=ON
           # clang-cl compiles the SIMD dispatch the way clang does but links MSVC's runtime. Ninja builds one
           # configuration, and CMake's own default for it with an MSVC-style compiler is Debug.
           - name: windows-clang-cl
@@ -132,7 +135,7 @@ jobs:
           cmake --build consumer-build --config Release
           consumer_bin=$(find consumer-build -name 'consumer*' -type f | grep -E '/consumer(\.exe)?$' | head -1)
           test -n "$consumer_bin"
-          "$consumer_bin"
+          PATH="$prefix/bin:$PATH" "$consumer_bin"
       - run: python -m pip install -e .
       - name: The C example finds a drawn tag
         shell: bash
