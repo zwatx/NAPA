@@ -491,8 +491,14 @@ static int soft_pass(napa_detector *det, const image_view *view, napa_detection 
         if (!(soft_disagreement(B, &P, T->payload[code]) <= NAPA_SOFT_MAX_DISAGREEMENT)) continue;
         double H[9], white_sum = 0, black_sum = 0;
         int white_cells = 0;
-        const double threshold = 0.5 * (a->black + a->white);
         square_to_quad(q, H);
+        double threshold = 0.5 * (a->black + a->white);
+        if (det->has_camera_gamma) {
+            /* A candidate may come from linear light. The decision margin uses raw pixels. */
+            double levels[64];
+            sample_points(view, H, grid8_border_u, grid8_border_v, 64, levels);
+            threshold = 0.5 * (median_even(levels, 28) + median_even(levels + 28, 36));
+        }
         for (int i = 0; i < 6; i++) {
             for (int j = 0; j < 6; j++) {
                 const vec2 p = project(H, (j + 1.5) / 8, (i + 1.5) / 8);

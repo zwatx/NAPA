@@ -145,6 +145,15 @@ def test_a_crop_read_does_not_send_the_soft_pass_to_the_wrong_location(camera_ga
         assert [(o.tag_id, o.hamming) for o in detector.detect(image)] == [(42, 0)], corner
 
 
+def test_soft_decision_margin_uses_raw_intensities_with_camera_gamma() -> None:
+    image, _ = _tiny_tags(100, 0, 12)
+    image = np.rint(100 + image.astype(float) * (100 / 255)).astype(np.uint8)
+    with NapaDetector(min_tag_px=8, soft_decode=True, camera_gamma=2.2) as detector:
+        found = next(o for o in detector.detect(image) if o.tag_id == 369)
+    assert found.soft_decoded
+    assert found.decision_margin > 0
+
+
 def _random_pattern_squares(seed: int) -> np.ndarray:
     rng = np.random.default_rng(seed)
     image = np.full((480, 640), int(rng.integers(150, 230)), np.float32)
