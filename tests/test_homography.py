@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from napa_vision import FiducialImageObservation, NapaDetector
+from napa_vision.geometry import tag_homography
 
 
 def test_homography_maps_upstream_tag_coordinates_to_corners() -> None:
@@ -43,3 +44,13 @@ def test_homography_of_an_upright_official_tag_is_upstreams() -> None:
 def test_homography_rejects_degenerate_corners() -> None:
     with pytest.raises(ValueError, match="quadrilateral"):
         _ = FiducialImageObservation(1, np.array([[0.0, 0.0], [1.0, 1.0], [2.0, 2.0], [3.0, 3.0]])).homography
+
+
+def test_tag_homography_rejects_degenerate_and_nonconvex_corners() -> None:
+    for bad in (
+        np.array([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [0.0, 1.0]]),
+        np.array([[0.0, 0.0], [4.0, 4.0], [0.0, 4.0], [3.0, 0.0]]),
+        np.array([[0.0, 0.0], [4.0, 0.0], [1.0, 1.0], [0.0, 4.0]]),
+    ):
+        with pytest.raises(ValueError, match="quadrilateral"):
+            tag_homography(bad)

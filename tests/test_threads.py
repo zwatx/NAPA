@@ -98,17 +98,14 @@ def test_threads_across_detectors_running_at_once() -> None:
     frames = [_busy_frame(seed=seed) for seed in range(3)]
     expected = [_results(NapaDetector(min_tag_px=16), frame) for frame in frames]
 
-    def run(index: int) -> int:
-        completed = 0
+    def run(index: int) -> None:
         with NapaDetector(min_tag_px=16, threads=3) as detector:
             for _ in range(3):
                 assert _results(detector, frames[index]) == expected[index]
-                completed += 1
-        return completed
 
     with ThreadPoolExecutor(max_workers=3) as pool:
-        futures = [pool.submit(run, index) for index in range(3)]
-        assert [future.result() for future in futures] == [3, 3, 3]
+        for future in [pool.submit(run, index) for index in range(3)]:
+            future.result()
 
 
 @pytest.mark.parametrize("threads", [0, -1, 17, 2.0, True, "4"])

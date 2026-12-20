@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from napa_vision import NapaDetector, napa_detector
-from tests._helpers import encode_gamma, long_streak_tag, scene, streaked_scene
+from tests._helpers import encode_gamma, lattice_81_frame, long_streak_tag, scene, streaked_scene
 from tests.conftest import NATIVE_CFLAGS
 from tests.test_small_tag_regrowth import _blurred_small_tag
 
@@ -288,5 +288,28 @@ def test_sharp_small_tag_skips_tone_table(fault_library, monkeypatch):
         finally:
             library.napa_test_fail_allocation(None, 0)
             detector.close()
+    finally:
+        napa_detector._library.cache_clear()
+
+
+def test_lattice_recovery_allocations_stay_bounded_at_large_capacity(fault_library, monkeypatch):
+    monkeypatch.setenv("NAPA_CORE_LIBRARY", str(fault_library))
+    napa_detector._library.cache_clear()
+    try:
+        library = napa_detector._library()
+        library.napa_test_cap_allocation.argtypes = [ctypes.c_size_t]
+        library.napa_test_cap_allocation.restype = None
+        library.napa_test_largest_allocation.restype = ctypes.c_size_t
+        cap = 4 << 20
+        detector = NapaDetector(min_tag_px=12, split_touching=False, max_detections=500_000)
+        try:
+            library.napa_test_cap_allocation(cap)
+            found = detector.detect(lattice_81_frame())
+            largest = library.napa_test_largest_allocation()
+        finally:
+            library.napa_test_cap_allocation(0)
+            detector.close()
+        assert {t.tag_id for t in found} == set(range(81))
+        assert 0 < largest <= cap
     finally:
         napa_detector._library.cache_clear()

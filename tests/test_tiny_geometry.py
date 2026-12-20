@@ -6,7 +6,7 @@ import pytest
 
 from napa_vision import NapaDetector
 from napa_vision.tags import tag_cells
-from tests._helpers import rot90_corners, worst_corner_error
+from tests._helpers import lattice_81_frame, rot90_corners, worst_corner_error
 
 FIXTURES = Path(__file__).with_name("fixtures")
 
@@ -794,3 +794,12 @@ def test_board_lattice_skips_edge_clipped_default_sized_tag() -> None:
     for hit in hits:
         assert np.all(hit.corners[:, 0] >= 0) and np.all(hit.corners[:, 0] <= w - 1)
         assert np.all(hit.corners[:, 1] >= 0) and np.all(hit.corners[:, 1] <= h - 1)
+
+
+def test_lattice_recover_runs_with_large_max_out() -> None:
+    frame = lattice_81_frame()
+    with NapaDetector(min_tag_px=16, split_touching=False, max_detections=128) as no_lattice:
+        assert {t.tag_id for t in no_lattice.detect(frame)} == set(range(80))
+    with NapaDetector(min_tag_px=12, split_touching=False, max_detections=500_000) as detector:
+        found = detector.detect(frame)
+        assert {t.tag_id for t in found} == set(range(81))
