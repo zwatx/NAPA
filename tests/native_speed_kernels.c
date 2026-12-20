@@ -40,6 +40,164 @@ static int fused_profile_agrees(const uint8_t *img, int stride, int32_t x, int32
 #endif
     return 1;
 }
+#ifdef NAPA_NEON64_LE
+static uint32_t scalar_refine15_oracle(const uint32_t *plain, int invert, uint32_t min_g_ceil,
+                                       uint32_t *p_out, int *jl_out, int *jr_out, double *cj_out) {
+    uint32_t g[15] = {0}, best = 0;
+    for (int i = 0; i < 15; i++) p_out[i] = invert ? (255u << 24) - plain[i] : plain[i];
+    for (int i = 1; i < 14; i++) {
+        g[i] = p_out[i - 1] > p_out[i + 1] ? p_out[i - 1] - p_out[i + 1] : 0;
+        if (g[i] > best) best = g[i];
+    }
+    if (best < min_g_ceil) return 0;
+    int peak = 1;
+    while (peak < 13 && g[peak] != best) peak++;
+    const uint32_t floor_w = best / 20u;
+    int jl = peak, jr = peak;
+    while (jl > 1 && g[jl - 1] > floor_w) jl--;
+    while (jr < 13 && g[jr + 1] > floor_w) jr++;
+    uint64_t sum = 0, moment = 0;
+    for (int j = jl; j <= jr; j++) sum += g[j], moment += (uint64_t)g[j] * (uint64_t)j;
+    *jl_out = jl, *jr_out = jr, *cj_out = (double)(int64_t)moment / (double)(int64_t)sum;
+    return best;
+}
+
+static uint32_t scalar_init11_oracle(const uint32_t *plain, int invert, double min_g, uint32_t min_g_ceil,
+                                     uint32_t *p_out, int *jl_out, int *jr_out, double *cj_out) {
+    uint32_t g[11] = {0}, best = 0;
+    int64_t total = 0;
+    for (int i = 0; i < 11; i++) p_out[i] = invert ? (255u << 24) - plain[i] : plain[i], total += p_out[i];
+    for (int i = 1; i < 10; i++) {
+        g[i] = p_out[i - 1] > p_out[i + 1] ? p_out[i - 1] - p_out[i + 1] : 0;
+        if (g[i] > best) best = g[i];
+    }
+    if (best < min_g_ceil) return 0;
+    double best_score = 0;
+    int split = -1;
+    int64_t left = 0;
+    for (int j = 1; j < 11; j++) {
+        left += p_out[j - 1];
+        const double prod = (double)(j * (11 - j));
+        const double drop = (double)(left * 11 - total * j);
+        if (drop <= 0 || drop < min_g * prod) continue;
+        const double score = drop * drop / prod;
+        if (score > best_score) best_score = score, split = j;
+    }
+    if (split < 0) return 0;
+    int peak = split - 1;
+    if (peak < 1) peak = 1;
+    if (split > 1 && peak < 9 &&
+        (int64_t)p_out[peak] - (int64_t)p_out[peak + 2] > (int64_t)p_out[peak - 1] - (int64_t)p_out[peak + 1])
+        peak++;
+    const uint32_t pk_g = g[peak];
+    if (pk_g < min_g_ceil) return 0;
+    const uint32_t floor_w = pk_g / 20u;
+    int jl = peak, jr = peak;
+    while (jl > 1 && g[jl - 1] > floor_w) jl--;
+    while (jr < 9 && g[jr + 1] > floor_w) jr++;
+    uint64_t sum = 0, moment = 0;
+    for (int j = jl; j <= jr; j++) sum += g[j], moment += (uint64_t)g[j] * (uint64_t)j;
+    *jl_out = jl, *jr_out = jr, *cj_out = (double)(int64_t)moment / (double)(int64_t)sum;
+    return pk_g;
+}
+
+static int neon64_profile_agrees(const uint8_t *img, int stride, int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+                                 int32_t dx, int32_t dy, int points, int invert,
+                                 const uint32_t *plain0, const uint32_t *plain1) {
+    uint32_t p0[16], p1[16], w0 = 0, w1 = 0;
+    for (int i = 0; i < points; i++) {
+        p0[i] = invert ? (255u << 24) - plain0[i] : plain0[i];
+        p1[i] = invert ? (255u << 24) - plain1[i] : plain1[i];
+    }
+    for (int i = 1; i < points - 1; i++) {
+        uint32_t g0 = p0[i - 1] > p0[i + 1] ? p0[i - 1] - p0[i + 1] : 0;
+        uint32_t g1 = p1[i - 1] > p1[i + 1] ? p1[i - 1] - p1[i + 1] : 0;
+        if (g0 > w0) w0 = g0;
+        if (g1 > w1) w1 = g1;
+    }
+    const uint32_t floors[6] = {1u, w0 > 1u ? w0 / 2u : 1u, w0 ? w0 : 1u, w0 + 1u, w1 ? w1 : 1u, w1 + 1u};
+    for (int f = 0; f < 6; f++) {
+        const uint32_t mc = floors[f];
+        const double mg = (double)mc;
+        int wjl0 = 0, wjr0 = 0, wjl1 = 0, wjr1 = 0;
+        double wcj0 = 0, wcj1 = 0;
+        uint32_t wp0[16], wp1[16], got_p[16] = {0};
+        if (points == 15) {
+            const uint32_t wb0 = scalar_refine15_oracle(plain0, invert, mc, wp0, &wjl0, &wjr0, &wcj0);
+            const uint32_t wb1 = scalar_refine15_oracle(plain1, invert, mc, wp1, &wjl1, &wjr1, &wcj1);
+            int gjl0 = -1, gjr0 = -1, gjl1 = -1, gjr1 = -1;
+            double gcj0 = 0, gcj1 = 0;
+            const uint32_t gb0 = profile_fixed_refine_neon64(img, stride, x0, y0, dx, dy, invert, mc, 1, 1.0, 99.0,
+                                                             got_p, &gjl0, &gjr0, &gcj0);
+            if (gb0 != wb0) return 0;
+            if (wb0 && (gjl0 != wjl0 || gjr0 != wjr0 || gcj0 != wcj0 || memcmp(got_p, wp0, 15 * sizeof(uint32_t)) != 0))
+                return 0;
+            uint32_t p2b0 = 0, p2b1 = 0;
+            gjl0 = gjr0 = gjl1 = gjr1 = -1, gcj0 = gcj1 = 0;
+            profile_fixed_refine2_neon64(img, stride, x0, y0, x1, y1, dx, dy, invert, mc,
+                                         &p2b0, &gjl0, &gjr0, &gcj0, &p2b1, &gjl1, &gjr1, &gcj1);
+            if (p2b0 != wb0 || p2b1 != wb1) return 0;
+            if (wb0 && (gjl0 != wjl0 || gjr0 != wjr0 || gcj0 != wcj0)) return 0;
+            if (wb1 && (gjl1 != wjl1 || gjr1 != wjr1 || gcj1 != wcj1)) return 0;
+            profile_fixed_store15_neon64(img, stride, x1, y1, dx, dy, invert, got_p);
+            if (memcmp(got_p, wp1, 15 * sizeof(uint32_t)) != 0) return 0;
+        } else {
+            const uint32_t wb0 = scalar_init11_oracle(plain0, invert, mg, mc, wp0, &wjl0, &wjr0, &wcj0);
+            const uint32_t wb1 = scalar_init11_oracle(plain1, invert, mg, mc, wp1, &wjl1, &wjr1, &wcj1);
+            int gjl0 = -1, gjr0 = -1, gjl1 = -1, gjr1 = -1;
+            double gcj0 = 0, gcj1 = 0;
+            const uint32_t gb0 = profile_fixed_init_neon64(img, stride, x0, y0, dx, dy, invert, mg, mc, 1, 1.0, 99.0,
+                                                           got_p, &gjl0, &gjr0, &gcj0);
+            if (gb0 != wb0) return 0;
+            if (wb0 && (gjl0 != wjl0 || gjr0 != wjr0 || gcj0 != wcj0 || memcmp(got_p, wp0, 11 * sizeof(uint32_t)) != 0))
+                return 0;
+            uint32_t p2b0 = 0, p2b1 = 0;
+            gjl0 = gjr0 = gjl1 = gjr1 = -1, gcj0 = gcj1 = 0;
+            profile_fixed_init2_neon64(img, stride, x0, y0, x1, y1, dx, dy, invert, mg, mc,
+                                       &p2b0, &gjl0, &gjr0, &gcj0, &p2b1, &gjl1, &gjr1, &gcj1);
+            if (p2b0 != wb0 || p2b1 != wb1) return 0;
+            if (wb0 && (gjl0 != wjl0 || gjr0 != wjr0 || gcj0 != wcj0)) return 0;
+            if (wb1 && (gjl1 != wjl1 || gjr1 != wjr1 || gcj1 != wcj1)) return 0;
+        }
+    }
+    return 1;
+}
+
+static void neon64_profile_edge_cases(void) {
+    uint8_t tied[32 * 32];
+    memset(tied, 0, sizeof tied);
+    const uint8_t pat15[15] = {200, 200, 100, 100, 100, 200, 200, 100, 100, 200, 200, 100, 100, 100, 100};
+    for (int r = 0; r < 32; r++) memcpy(tied + r * 32 + 4, pat15, 15);
+    uint32_t p0[16], p1[16];
+    const int32_t x0 = 4 << 16, y0 = 4 << 16, x1 = 6 << 16, y1 = 8 << 16, dx = 1 << 16, dy = 0;
+    profile_fixed(tied, 32, x0, y0, dx, dy, 15, p0);
+    profile_fixed(tied, 32, x1, y1, dx, dy, 15, p1);
+    assert(neon64_profile_agrees(tied, 32, x0, y0, x1, y1, dx, dy, 15, 0, p0, p1));
+    assert(neon64_profile_agrees(tied, 32, x0, y0, x1, y1, dx, dy, 15, 1, p0, p1));
+    profile_fixed(tied, 32, x0, y0, dx, dy, 11, p0);
+    profile_fixed(tied, 32, x1, y1, dx, dy, 11, p1);
+    assert(neon64_profile_agrees(tied, 32, x0, y0, x1, y1, dx, dy, 11, 0, p0, p1));
+    assert(neon64_profile_agrees(tied, 32, x0, y0, x1, y1, dx, dy, 11, 1, p0, p1));
+}
+#endif
+static void light_plane_offdiag_parity(void) {
+    const family_layout *L = NULL;
+    napa_detector *det = napa_create_family("tag36h11");
+    assert(det != NULL);
+    L = &det->fam;
+    const vec2 q[4] = {{32.0, 32.0}, {96.0, 32.0}, {96.0, 112.0}, {32.0, 112.0}};
+    double H[9], ring[68], border[64];
+    square_to_quad(q, H);
+    for (int i = 0; i < 68; i++) ring[i] = 200.0;
+    int bi = 0;
+    for (int r = 0; r < L->width; r++)
+        for (int c = 0; c < L->width; c += (r == 0 || r == L->width - 1) ? 1 : L->width - 1)
+            border[bi++] = 5.0 * (c + r + 1);
+    edge_levels levels = {0};
+    edge_light_model(L, H, q, ring, border, &levels, NULL);
+    assert(levels.has_model == 0);
+    napa_destroy(det);
+}
 static int threshold_legacy(napa_detector *det, int lw, int lh, int factor, const int split, int shadow) {
     label_context ctx = label_context_for(det);
     label_contacts contacts = label_contacts_for(det);
@@ -379,6 +537,14 @@ int main(void) {
             if(p[j]!=((int64_t)a<<12)+(int64_t)(b-a)*fy) return 12;
         }
         if(fused&&(!fused_profile_agrees(im,71,x0,y0,dx,dy,k,0,p)||!fused_profile_agrees(im,71,x0,y0,dx,dy,k,1,p))) return 18;
+#ifdef NAPA_NEON64_LE
+        {
+            const int32_t x1=(20<<16)+(rnd()&65535), y1=(20<<16)+(rnd()&65535);
+            uint32_t p1[16]; profile_fixed(im,71,x1,y1,dx,dy,k,p1);
+            if(!neon64_profile_agrees(im,71,x0,y0,x1,y1,dx,dy,k,0,p,p1)||
+               !neon64_profile_agrees(im,71,x0,y0,x1,y1,dx,dy,k,1,p,p1)) return 19;
+        }
+#endif
         int n=2+2*(rnd()%34); double a[68],b[68];
         for(int i=0;i<n;i++) a[i]=b[i]=(rnd()%1024)*.25;
         if(median_even(a,n)!=median_legacy(b,n)) return 13;
@@ -415,6 +581,10 @@ int main(void) {
     napa_destroy(nd);
     independent_samples();
     independent_floors();
+    light_plane_offdiag_parity();
+#ifdef NAPA_NEON64_LE
+    neon64_profile_edge_cases();
+#endif
     puts("40000 median network cases match the quickselect; 60000 expanded-index reads match a full scan");
     puts("600 connectivity cases, generic/hardware paths; 10000 profile/median/paired sampling cases passed");
     return 0;

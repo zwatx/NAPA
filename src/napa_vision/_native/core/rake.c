@@ -70,6 +70,15 @@ static void gather2(uint8_t *dst, const uint8_t *src, int n, int avx2) {
         __m128i b = _mm_and_si128(_mm_loadu_si128((const __m128i *)(src + 2 * x + 16)), even);
         _mm_storeu_si128((__m128i *)(dst + x), _mm_packus_epi16(a, b));
     }
+#elif defined(NAPA_NEON64)
+    for (; x + 32 <= n; x += 32) {
+        const uint8_t *p = src + 2 * x;
+        uint8x16_t a0 = vld1q_u8(p), a1 = vld1q_u8(p + 16);
+        uint8x16_t b0 = vld1q_u8(p + 32), b1 = vld1q_u8(p + 48);
+        vst1q_u8(dst + x, vuzp1q_u8(a0, a1));
+        vst1q_u8(dst + x + 16, vuzp1q_u8(b0, b1));
+    }
+    for (; x + 16 <= n; x += 16) vst1q_u8(dst + x, vuzp1q_u8(vld1q_u8(src + 2 * x), vld1q_u8(src + 2 * x + 16)));
 #elif defined(NAPA_NEON)
     for (; x + 16 <= n; x += 16) vst1q_u8(dst + x, vld2q_u8(src + 2 * x).val[0]);
 #endif

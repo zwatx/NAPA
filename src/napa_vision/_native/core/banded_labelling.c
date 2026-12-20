@@ -230,7 +230,7 @@ static int threshold_level(napa_detector *det, int lw, int lh, int factor, int s
 
 enum { INITIAL_PROFILE_POINTS = 11, REFINEMENT_PROFILE_POINTS = 15 };
 
-#if defined(NAPA_SSE2) || defined(NAPA_LINUX_AARCH64)
+#if defined(NAPA_SSE2) || defined(NAPA_NEON64_LE)
 #define NAPA_PROFILE_INLINE NAPA_FORCE_INLINE
 #else
 #define NAPA_PROFILE_INLINE
@@ -332,7 +332,7 @@ static NAPA_PROFILE_INLINE void profile_fixed(const uint8_t *img, int stride, in
 #endif
 }
 
-#if defined(NAPA_SSE2) || defined(NAPA_LINUX_AARCH64)
+#if defined(NAPA_SSE2) || defined(NAPA_NEON64_LE)
 #ifdef NAPA_SSE41_DISPATCH
 NAPA_TARGET("sse4.1")
 static NAPA_FORCE_INLINE void profile_fixed_sse41_impl(const uint8_t *img, int stride, int32_t fxp, int32_t fyp,
@@ -519,11 +519,380 @@ static NAPA_NOINLINE uint32_t profile_fixed_and_grad_avx2(const uint8_t *img, in
     return profile_fixed_and_grad_avx2_impl(img, stride, x, y, dx, dy, invert, REFINEMENT_PROFILE_POINTS, min_g, prof, g);
 }
 #endif
+#ifndef NAPA_NEON64_LE
 static NAPA_NOINLINE void profile_fixed_at_edge(const uint8_t *img, int stride, int32_t x, int32_t y,
                                                 int32_t dx, int32_t dy, int count, uint32_t *prof) {
     if (count == INITIAL_PROFILE_POINTS) profile_fixed(img, stride, x, y, dx, dy, INITIAL_PROFILE_POINTS, prof);
     else profile_fixed(img, stride, x, y, dx, dy, REFINEMENT_PROFILE_POINTS, prof);
 }
+#else
+static NAPA_FORCE_INLINE uint32x4_t profile4_neon64(uint16_t a0, uint16_t a1, uint16_t a2, uint16_t a3,
+                                                    uint16_t b0, uint16_t b1, uint16_t b2, uint16_t b3,
+                                                    uint32x4_t px, uint32x4_t py) {
+    const uint32x4_t frac = vdupq_n_u32(4095);
+    const uint64_t u = ((uint64_t)a0 | ((uint64_t)a1 << 16)) | (((uint64_t)a2 | ((uint64_t)a3 << 16)) << 32);
+    const uint64_t d = ((uint64_t)b0 | ((uint64_t)b1 << 16)) | (((uint64_t)b2 | ((uint64_t)b3 << 16)) << 32);
+    const uint8x8_t uv = vreinterpret_u8_u64(vcreate_u64(u));
+    const uint8x8_t dv = vreinterpret_u8_u64(vcreate_u64(d));
+    const uint8x8_t lo = vuzp1_u8(uv, dv), hi = vuzp2_u8(uv, dv);
+    const int16x8_t base = vreinterpretq_s16_u16(vmovl_u8(lo));
+    const int16x8_t dx = vreinterpretq_s16_u16(vsubl_u8(hi, lo));
+    const int16x4_t fx = vreinterpret_s16_u16(vshr_n_u16(vmovn_u32(px), 4));
+    const int32x4_t fy = vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(py, 4), frac));
+    const int32x4_t top = vmlal_s16(vshll_n_s16(vget_low_s16(base), 12), vget_low_s16(dx), fx);
+    const int32x4_t bot = vmlal_s16(vshll_n_s16(vget_high_s16(base), 12), vget_high_s16(dx), fx);
+    return vreinterpretq_u32_s32(vmlaq_s32(vshlq_n_s32(top, 12), vsubq_s32(bot, top), fy));
+}
+
+static NAPA_FORCE_INLINE uint32_t profile_grad11_neon64(
+    const uint8_t *img, int stride, int32_t fxp, int32_t fyp, int32_t ixp, int32_t iyp, int invert,
+    uint32x4_t *p0_out, uint32x4_t *p1_out, uint32x4_t *p2_out,
+    uint32x4_t *g0_out, uint32x4_t *g1_out, uint32_t *g9_out) {
+    static const uint32_t lanes[4] = {0, 1, 2, 3};
+    const uint32_t uix = (uint32_t)ixp, uiy = (uint32_t)iyp;
+    const uint32_t uix4 = 4u * uix, uiy4 = 4u * uiy;
+    uint32_t x0 = (uint32_t)fxp, x1 = x0 + uix, x2 = x0 + 2u * uix, x3 = x0 + 3u * uix;
+    uint32_t y0 = (uint32_t)fyp, y1 = y0 + uiy, y2 = y0 + 2u * uiy, y3 = y0 + 3u * uiy;
+    const uint32x4_t px4 = vdupq_n_u32(uix4), py4 = vdupq_n_u32(uiy4);
+    const uint32x4_t px0 = vaddq_u32(vdupq_n_u32(x0), vmulq_u32(vdupq_n_u32(uix), vld1q_u32(lanes)));
+    const uint32x4_t py0 = vaddq_u32(vdupq_n_u32(y0), vmulq_u32(vdupq_n_u32(uiy), vld1q_u32(lanes)));
+    const uint32x4_t px1 = vaddq_u32(px0, px4), py1 = vaddq_u32(py0, py4);
+    const uint32x4_t px2 = vaddq_u32(px1, px4), py2 = vaddq_u32(py1, py4);
+    const uint8_t *q0 = img + (size_t)(y0 >> 16) * stride + (x0 >> 16);
+    const uint8_t *q1 = img + (size_t)(y1 >> 16) * stride + (x1 >> 16);
+    const uint8_t *q2 = img + (size_t)(y2 >> 16) * stride + (x2 >> 16);
+    const uint8_t *q3 = img + (size_t)(y3 >> 16) * stride + (x3 >> 16);
+    x0 += uix4, x1 += uix4, x2 += uix4, x3 += uix4;
+    y0 += uiy4, y1 += uiy4, y2 += uiy4, y3 += uiy4;
+    uint16_t a0, a1, a2, a3, b0v, b1v, b2v, b3v;
+    memcpy(&a0, q0, 2), memcpy(&b0v, q0 + stride, 2);
+    memcpy(&a1, q1, 2), memcpy(&b1v, q1 + stride, 2);
+    memcpy(&a2, q2, 2), memcpy(&b2v, q2 + stride, 2);
+    memcpy(&a3, q3, 2), memcpy(&b3v, q3 + stride, 2);
+    uint32x4_t p0 = profile4_neon64(a0, a1, a2, a3, b0v, b1v, b2v, b3v, px0, py0);
+    q0 = img + (size_t)(y0 >> 16) * stride + (x0 >> 16);
+    q1 = img + (size_t)(y1 >> 16) * stride + (x1 >> 16);
+    q2 = img + (size_t)(y2 >> 16) * stride + (x2 >> 16);
+    q3 = img + (size_t)(y3 >> 16) * stride + (x3 >> 16);
+    x0 += uix4, x1 += uix4, x2 += uix4;
+    y0 += uiy4, y1 += uiy4, y2 += uiy4;
+    memcpy(&a0, q0, 2), memcpy(&b0v, q0 + stride, 2);
+    memcpy(&a1, q1, 2), memcpy(&b1v, q1 + stride, 2);
+    memcpy(&a2, q2, 2), memcpy(&b2v, q2 + stride, 2);
+    memcpy(&a3, q3, 2), memcpy(&b3v, q3 + stride, 2);
+    uint32x4_t p1 = profile4_neon64(a0, a1, a2, a3, b0v, b1v, b2v, b3v, px1, py1);
+    q0 = img + (size_t)(y0 >> 16) * stride + (x0 >> 16);
+    q1 = img + (size_t)(y1 >> 16) * stride + (x1 >> 16);
+    q2 = img + (size_t)(y2 >> 16) * stride + (x2 >> 16);
+    memcpy(&a0, q0, 2), memcpy(&b0v, q0 + stride, 2);
+    memcpy(&a1, q1, 2), memcpy(&b1v, q1 + stride, 2);
+    memcpy(&a2, q2, 2), memcpy(&b2v, q2 + stride, 2);
+    uint32x4_t p2 = profile4_neon64(a0, a1, a2, 0, b0v, b1v, b2v, 0, px2, py2);
+    if (invert) {
+        const uint32x4_t c255 = vdupq_n_u32(255u << 24);
+        p0 = vsubq_u32(c255, p0), p1 = vsubq_u32(c255, p1), p2 = vsetq_lane_u32(0, vsubq_u32(c255, p2), 3);
+    }
+    const uint32x4_t g0 = vqsubq_u32(p0, vextq_u32(p0, p1, 2));
+    const uint32x4_t g1 = vqsubq_u32(p1, vextq_u32(p1, p2, 2));
+    const uint32_t v8 = vgetq_lane_u32(p2, 0), v10 = vgetq_lane_u32(p2, 2);
+    const uint32_t g9 = v8 > v10 ? v8 - v10 : 0;
+    *p0_out = p0, *p1_out = p1, *p2_out = p2;
+    *g0_out = g0, *g1_out = g1, *g9_out = g9;
+    const uint32_t best = vmaxvq_u32(vmaxq_u32(g0, g1));
+    return g9 > best ? g9 : best;
+}
+
+static NAPA_FORCE_INLINE uint32_t finish_init11_neon64(
+    uint32x4_t p0, uint32x4_t p1, uint32x4_t p2, uint32x4_t g0, uint32x4_t g1, uint32_t g9,
+    double min_g, uint32_t min_g_ceil, int *jl_out, int *jr_out, uint64_t *sum_out, uint64_t *mom_out) {
+    static const uint32_t b0[4] = {1u << 1, 1u << 2, 1u << 3, 1u << 4};
+    static const uint32_t b1[4] = {1u << 5, 1u << 6, 1u << 7, 1u << 8};
+    static const uint32_t idx0[4] = {1, 2, 3, 4};
+    static const uint32_t idx1[4] = {5, 6, 7, 8};
+    static const double prods[5] = {10.0, 18.0, 24.0, 28.0, 30.0};
+    const int64_t total = (int64_t)(vaddlvq_u32(p0) + vaddlvq_u32(p1) + vaddlvq_u32(p2));
+    uint32_t pv[12];
+    vst1q_u32(pv, p0), vst1q_u32(pv + 4, p1), vst1q_u32(pv + 8, p2);
+    int64_t left = 0, right = 0, dr[5];
+    int at[5];
+    for (int j = 1; j <= 5; j++) {
+        left += pv[j - 1], right += pv[11 - j];
+        const int64_t a = left * 11 - total * j, b = total * j - right * 11;
+        at[j - 1] = a >= b ? j : 11 - j;
+        dr[j - 1] = a >= b ? a : b;
+    }
+    const float64x2_t vd01 = vcvtq_f64_s64(vld1q_s64(dr));
+    const float64x2_t vd23 = vcvtq_f64_s64(vld1q_s64(dr + 2));
+    const float64x2_t vs01 = vdivq_f64(vmulq_f64(vd01, vd01), vld1q_f64(prods));
+    const float64x2_t vs23 = vdivq_f64(vmulq_f64(vd23, vd23), vld1q_f64(prods + 2));
+    const double d4 = (double)dr[4];
+    const double sc[5] = {vgetq_lane_f64(vs01, 0), vgetq_lane_f64(vs01, 1),
+                          vgetq_lane_f64(vs23, 0), vgetq_lane_f64(vs23, 1), d4 * d4 / 30.0};
+    double best_score = 0;
+    int split = -1;
+    for (int idx = 0; idx < 5; idx++) {
+        const double drop = (double)dr[idx];
+        if (drop <= 0 || drop < min_g * prods[idx]) continue;
+        if (sc[idx] > best_score || (sc[idx] == best_score && at[idx] < split)) {
+            best_score = sc[idx];
+            split = at[idx];
+        }
+    }
+    if (split < 0) return 0;
+    int peak = split - 1;
+    if (peak < 1) peak = 1;
+    if (split > 1 && peak < 9 &&
+        (int64_t)pv[peak] - (int64_t)pv[peak + 2] > (int64_t)pv[peak - 1] - (int64_t)pv[peak + 1])
+        peak++;
+    const uint32_t pk_g = pv[peak - 1] > pv[peak + 1] ? pv[peak - 1] - pv[peak + 1] : 0;
+    if (pk_g < min_g_ceil) return 0;
+    const uint32_t floor_w = pk_g / 20u;
+    const uint32x4_t fl = vdupq_n_u32(floor_w);
+    const uint32x4_t mb0 = vld1q_u32(b0), mb1 = vld1q_u32(b1);
+    const uint32x4_t m = vorrq_u32(vandq_u32(vcgtq_u32(g0, fl), mb0), vandq_u32(vcgtq_u32(g1, fl), mb1));
+    const uint64_t above = (uint64_t)vaddvq_u32(m) | ((uint64_t)(g9 > floor_w) << 9);
+    const uint64_t zeros = ~above;
+    const int jl = 64 - napa_clz64(zeros & ((UINT64_C(1) << peak) - 1));
+    const int jr = peak + napa_ctz64(zeros >> (peak + 1));
+    const uint32x4_t vlobe = vdupq_n_u32((2u << jr) - (1u << jl));
+    const uint32x4_t i0 = vld1q_u32(idx0), i1 = vld1q_u32(idx1);
+    const uint32x4_t s0 = vandq_u32(g0, vtstq_u32(mb0, vlobe));
+    const uint32x4_t s1 = vandq_u32(g1, vtstq_u32(mb1, vlobe));
+    *sum_out = vaddlvq_u32(s0) + vaddlvq_u32(s1) + (jr == 9 ? (uint64_t)g9 : 0);
+    const uint64x2_t m0 = vmlal_u32(vmull_u32(vget_low_u32(s0), vget_low_u32(i0)), vget_high_u32(s0), vget_high_u32(i0));
+    const uint64x2_t m1 = vmlal_u32(vmull_u32(vget_low_u32(s1), vget_low_u32(i1)), vget_high_u32(s1), vget_high_u32(i1));
+    *mom_out = vaddvq_u64(vaddq_u64(m0, m1)) + (jr == 9 ? (uint64_t)g9 * 9u : 0);
+    *jl_out = jl, *jr_out = jr;
+    return pk_g;
+}
+
+static NAPA_FORCE_INLINE uint32_t profile_fixed_init_neon64(const uint8_t *img, int stride, int32_t fxp, int32_t fyp,
+                                                            int32_t ixp, int32_t iyp, int invert, double min_g,
+                                                            uint32_t min_g_ceil, int want_prof_always, double step,
+                                                            double cross_limit, uint32_t *prof, int *jl_out,
+                                                            int *jr_out, double *cj_out) {
+    uint32x4_t p0, p1, p2, g0, g1;
+    uint32_t g9;
+    if (profile_grad11_neon64(img, stride, fxp, fyp, ixp, iyp, invert, &p0, &p1, &p2, &g0, &g1, &g9) < min_g_ceil)
+        return 0;
+    int jl, jr;
+    uint64_t sum, moment;
+    const uint32_t pk_g = finish_init11_neon64(p0, p1, p2, g0, g1, g9, min_g, min_g_ceil, &jl, &jr, &sum, &moment);
+    if (pk_g == 0) return 0;
+    *jl_out = jl, *jr_out = jr;
+    *cj_out = (double)(int64_t)moment / (double)(int64_t)sum;
+    if (want_prof_always || (jr - jl + 1) * step > cross_limit)
+        vst1q_u32(prof, p0), vst1q_u32(prof + 4, p1), vst1q_u32(prof + 8, p2);
+    return pk_g;
+}
+
+static NAPA_FORCE_INLINE void profile_fixed_init2_neon64(
+    const uint8_t *img, int stride, int32_t fxp0, int32_t fyp0, int32_t fxp1, int32_t fyp1,
+    int32_t ixp, int32_t iyp, int invert, double min_g, uint32_t min_g_ceil,
+    uint32_t *best0_out, int *jl0_out, int *jr0_out, double *cj0_out,
+    uint32_t *best1_out, int *jl1_out, int *jr1_out, double *cj1_out) {
+    uint32x4_t pA0, pA1, pA2, gA0, gA1, pB0, pB1, pB2, gB0, gB1;
+    uint32_t gA9, gB9;
+    const uint32_t bA = profile_grad11_neon64(img, stride, fxp0, fyp0, ixp, iyp, invert, &pA0, &pA1, &pA2, &gA0, &gA1, &gA9);
+    const uint32_t bB = profile_grad11_neon64(img, stride, fxp1, fyp1, ixp, iyp, invert, &pB0, &pB1, &pB2, &gB0, &gB1, &gB9);
+    uint64_t sumA = 1, momA = 0, sumB = 1, momB = 0;
+    const uint32_t pkA = bA >= min_g_ceil
+        ? finish_init11_neon64(pA0, pA1, pA2, gA0, gA1, gA9, min_g, min_g_ceil, jl0_out, jr0_out, &sumA, &momA) : 0;
+    const uint32_t pkB = bB >= min_g_ceil
+        ? finish_init11_neon64(pB0, pB1, pB2, gB0, gB1, gB9, min_g, min_g_ceil, jl1_out, jr1_out, &sumB, &momB) : 0;
+    *best0_out = pkA, *best1_out = pkB;
+    if (pkA && pkB) {
+        const int64x2_t vm = vcombine_s64(vdup_n_s64((int64_t)momA), vdup_n_s64((int64_t)momB));
+        const int64x2_t vs = vcombine_s64(vdup_n_s64((int64_t)sumA), vdup_n_s64((int64_t)sumB));
+        const float64x2_t vcj = vdivq_f64(vcvtq_f64_s64(vm), vcvtq_f64_s64(vs));
+        *cj0_out = vgetq_lane_f64(vcj, 0), *cj1_out = vgetq_lane_f64(vcj, 1);
+    } else if (pkA) {
+        *cj0_out = (double)(int64_t)momA / (double)(int64_t)sumA;
+    } else if (pkB) {
+        *cj1_out = (double)(int64_t)momB / (double)(int64_t)sumB;
+    }
+}
+
+static NAPA_FORCE_INLINE void profile_sample15_neon64(const uint8_t *img, int stride, int32_t fxp, int32_t fyp,
+                                                      int32_t ixp, int32_t iyp, int invert,
+                                                      uint32x4_t *p0_out, uint32x4_t *p1_out,
+                                                      uint32x4_t *p2_out, uint32x4_t *p3_out) {
+    static const uint32_t lanes[4] = {0, 1, 2, 3};
+    const uint32_t uix = (uint32_t)ixp, uiy = (uint32_t)iyp;
+    const uint32_t uix4 = 4u * uix, uiy4 = 4u * uiy;
+    uint32_t x0 = (uint32_t)fxp, x1 = x0 + uix, x2 = x0 + 2u * uix, x3 = x0 + 3u * uix;
+    uint32_t y0 = (uint32_t)fyp, y1 = y0 + uiy, y2 = y0 + 2u * uiy, y3 = y0 + 3u * uiy;
+    const uint32x4_t px4 = vdupq_n_u32(uix4), py4 = vdupq_n_u32(uiy4);
+    const uint32x4_t px0 = vaddq_u32(vdupq_n_u32(x0), vmulq_u32(vdupq_n_u32(uix), vld1q_u32(lanes)));
+    const uint32x4_t py0 = vaddq_u32(vdupq_n_u32(y0), vmulq_u32(vdupq_n_u32(uiy), vld1q_u32(lanes)));
+    const uint32x4_t px1 = vaddq_u32(px0, px4), py1 = vaddq_u32(py0, py4);
+    const uint32x4_t px2 = vaddq_u32(px1, px4), py2 = vaddq_u32(py1, py4);
+    const uint32x4_t px3 = vaddq_u32(px2, px4), py3 = vaddq_u32(py2, py4);
+    const uint8_t *q0 = img + (size_t)(y0 >> 16) * stride + (x0 >> 16);
+    const uint8_t *q1 = img + (size_t)(y1 >> 16) * stride + (x1 >> 16);
+    const uint8_t *q2 = img + (size_t)(y2 >> 16) * stride + (x2 >> 16);
+    const uint8_t *q3 = img + (size_t)(y3 >> 16) * stride + (x3 >> 16);
+    x0 += uix4, x1 += uix4, x2 += uix4, x3 += uix4;
+    y0 += uiy4, y1 += uiy4, y2 += uiy4, y3 += uiy4;
+    uint16_t a0, a1, a2, a3, b0v, b1v, b2v, b3v;
+    memcpy(&a0, q0, 2), memcpy(&b0v, q0 + stride, 2);
+    memcpy(&a1, q1, 2), memcpy(&b1v, q1 + stride, 2);
+    memcpy(&a2, q2, 2), memcpy(&b2v, q2 + stride, 2);
+    memcpy(&a3, q3, 2), memcpy(&b3v, q3 + stride, 2);
+    uint32x4_t p0 = profile4_neon64(a0, a1, a2, a3, b0v, b1v, b2v, b3v, px0, py0);
+    q0 = img + (size_t)(y0 >> 16) * stride + (x0 >> 16);
+    q1 = img + (size_t)(y1 >> 16) * stride + (x1 >> 16);
+    q2 = img + (size_t)(y2 >> 16) * stride + (x2 >> 16);
+    q3 = img + (size_t)(y3 >> 16) * stride + (x3 >> 16);
+    x0 += uix4, x1 += uix4, x2 += uix4, x3 += uix4;
+    y0 += uiy4, y1 += uiy4, y2 += uiy4, y3 += uiy4;
+    memcpy(&a0, q0, 2), memcpy(&b0v, q0 + stride, 2);
+    memcpy(&a1, q1, 2), memcpy(&b1v, q1 + stride, 2);
+    memcpy(&a2, q2, 2), memcpy(&b2v, q2 + stride, 2);
+    memcpy(&a3, q3, 2), memcpy(&b3v, q3 + stride, 2);
+    uint32x4_t p1 = profile4_neon64(a0, a1, a2, a3, b0v, b1v, b2v, b3v, px1, py1);
+    q0 = img + (size_t)(y0 >> 16) * stride + (x0 >> 16);
+    q1 = img + (size_t)(y1 >> 16) * stride + (x1 >> 16);
+    q2 = img + (size_t)(y2 >> 16) * stride + (x2 >> 16);
+    q3 = img + (size_t)(y3 >> 16) * stride + (x3 >> 16);
+    x0 += uix4, x1 += uix4, x2 += uix4;
+    y0 += uiy4, y1 += uiy4, y2 += uiy4;
+    memcpy(&a0, q0, 2), memcpy(&b0v, q0 + stride, 2);
+    memcpy(&a1, q1, 2), memcpy(&b1v, q1 + stride, 2);
+    memcpy(&a2, q2, 2), memcpy(&b2v, q2 + stride, 2);
+    memcpy(&a3, q3, 2), memcpy(&b3v, q3 + stride, 2);
+    uint32x4_t p2 = profile4_neon64(a0, a1, a2, a3, b0v, b1v, b2v, b3v, px2, py2);
+    q0 = img + (size_t)(y0 >> 16) * stride + (x0 >> 16);
+    q1 = img + (size_t)(y1 >> 16) * stride + (x1 >> 16);
+    q2 = img + (size_t)(y2 >> 16) * stride + (x2 >> 16);
+    memcpy(&a0, q0, 2), memcpy(&b0v, q0 + stride, 2);
+    memcpy(&a1, q1, 2), memcpy(&b1v, q1 + stride, 2);
+    memcpy(&a2, q2, 2), memcpy(&b2v, q2 + stride, 2);
+    uint32x4_t p3 = profile4_neon64(a0, a1, a2, 0, b0v, b1v, b2v, 0, px3, py3);
+    if (invert) {
+        const uint32x4_t c255 = vdupq_n_u32(255u << 24);
+        p0 = vsubq_u32(c255, p0), p1 = vsubq_u32(c255, p1), p2 = vsubq_u32(c255, p2), p3 = vsubq_u32(c255, p3);
+    }
+    *p0_out = p0, *p1_out = p1, *p2_out = p2, *p3_out = p3;
+}
+
+static NAPA_FORCE_INLINE void profile_fixed_store15_neon64(const uint8_t *img, int stride, int32_t fxp, int32_t fyp,
+                                                           int32_t ixp, int32_t iyp, int invert, uint32_t *prof) {
+    uint32x4_t p0, p1, p2, p3;
+    profile_sample15_neon64(img, stride, fxp, fyp, ixp, iyp, invert, &p0, &p1, &p2, &p3);
+    vst1q_u32(prof, p0), vst1q_u32(prof + 4, p1), vst1q_u32(prof + 8, p2), vst1q_u32(prof + 12, p3);
+}
+
+static NAPA_FORCE_INLINE uint32_t profile_grad15_neon64(const uint8_t *img, int stride, int32_t fxp, int32_t fyp,
+                                                        int32_t ixp, int32_t iyp, int invert,
+                                                        uint32x4_t *g0_out, uint32x4_t *g1_out, uint32x4_t *g2_out,
+                                                        uint32_t *g13_out) {
+    uint32x4_t p0, p1, p2, p3;
+    profile_sample15_neon64(img, stride, fxp, fyp, ixp, iyp, invert, &p0, &p1, &p2, &p3);
+    const uint32x4_t g0 = vqsubq_u32(p0, vextq_u32(p0, p1, 2));
+    const uint32x4_t g1 = vqsubq_u32(p1, vextq_u32(p1, p2, 2));
+    const uint32x4_t g2 = vqsubq_u32(p2, vextq_u32(p2, p3, 2));
+    const uint32_t v12 = vgetq_lane_u32(p3, 0), v14 = vgetq_lane_u32(p3, 2);
+    const uint32_t g13 = v12 > v14 ? v12 - v14 : 0;
+    *g0_out = g0, *g1_out = g1, *g2_out = g2, *g13_out = g13;
+    uint32_t best = vmaxvq_u32(vmaxq_u32(vmaxq_u32(g0, g1), g2));
+    return g13 > best ? g13 : best;
+}
+
+static NAPA_FORCE_INLINE void finish_lobe15_neon64(uint32x4_t g0, uint32x4_t g1, uint32x4_t g2, uint32_t g13,
+                                                   uint32_t best, int *jl_out, int *jr_out,
+                                                   uint64_t *sum_out, uint64_t *mom_out) {
+    static const uint32_t b0[4] = {1u << 1, 1u << 2, 1u << 3, 1u << 4};
+    static const uint32_t b1[4] = {1u << 5, 1u << 6, 1u << 7, 1u << 8};
+    static const uint32_t b2[4] = {1u << 9, 1u << 10, 1u << 11, 1u << 12};
+    static const uint32_t idx0[4] = {1, 2, 3, 4};
+    static const uint32_t idx1[4] = {5, 6, 7, 8};
+    static const uint32_t idx2[4] = {9, 10, 11, 12};
+    const uint32_t floor_w = best / 20u;
+    const uint32x4_t fl = vdupq_n_u32(floor_w);
+    const uint32x4_t mb0 = vld1q_u32(b0), mb1 = vld1q_u32(b1), mb2 = vld1q_u32(b2);
+    const uint32x4_t m = vorrq_u32(vorrq_u32(vandq_u32(vcgtq_u32(g0, fl), mb0),
+                                             vandq_u32(vcgtq_u32(g1, fl), mb1)),
+                                   vandq_u32(vcgtq_u32(g2, fl), mb2));
+    const uint64_t above = (uint64_t)vaddvq_u32(m) | ((uint64_t)(g13 > floor_w) << 13);
+    const uint64_t ends = above & ~(above >> 1);
+    int jl, jr;
+    if (!(ends & (ends - 1))) {
+        jl = napa_ctz64(above);
+        jr = 63 - napa_clz64(above);
+    } else {
+        const uint32x4_t pm = vdupq_n_u32(best - 1u);
+        const uint32x4_t mp = vorrq_u32(vorrq_u32(vandq_u32(vcgtq_u32(g0, pm), mb0),
+                                                  vandq_u32(vcgtq_u32(g1, pm), mb1)),
+                                        vandq_u32(vcgtq_u32(g2, pm), mb2));
+        const uint64_t peaks = (uint64_t)vaddvq_u32(mp) | ((uint64_t)(g13 > best - 1u) << 13);
+        const int peak = napa_ctz64(peaks);
+        jl = 64 - napa_clz64(~above & ((UINT64_C(1) << peak) - 1));
+        jr = peak + napa_ctz64(~above >> (peak + 1));
+    }
+    const uint32x4_t vlobe = vdupq_n_u32((2u << jr) - (1u << jl));
+    const uint32x4_t i0 = vld1q_u32(idx0), i1 = vld1q_u32(idx1), i2 = vld1q_u32(idx2);
+    const uint32x4_t s0 = vandq_u32(g0, vtstq_u32(mb0, vlobe));
+    const uint32x4_t s1 = vandq_u32(g1, vtstq_u32(mb1, vlobe));
+    const uint32x4_t s2 = vandq_u32(g2, vtstq_u32(mb2, vlobe));
+    *sum_out = (vaddlvq_u32(s0) + vaddlvq_u32(s1)) + (vaddlvq_u32(s2) + (jr == 13 ? (uint64_t)g13 : 0));
+    const uint64x2_t m0 = vmlal_u32(vmull_u32(vget_low_u32(s0), vget_low_u32(i0)), vget_high_u32(s0), vget_high_u32(i0));
+    const uint64x2_t m1 = vmlal_u32(vmull_u32(vget_low_u32(s1), vget_low_u32(i1)), vget_high_u32(s1), vget_high_u32(i1));
+    const uint64x2_t m2 = vmlal_u32(vmull_u32(vget_low_u32(s2), vget_low_u32(i2)), vget_high_u32(s2), vget_high_u32(i2));
+    *mom_out = vaddvq_u64(vaddq_u64(vaddq_u64(m0, m1), m2)) + (jr == 13 ? (uint64_t)g13 * 13u : 0);
+    *jl_out = jl, *jr_out = jr;
+}
+
+static NAPA_FORCE_INLINE uint32_t profile_fixed_refine_neon64(const uint8_t *img, int stride, int32_t fxp, int32_t fyp,
+                                                              int32_t ixp, int32_t iyp, int invert, uint32_t min_g_ceil,
+                                                              int want_prof_always, double step, double cross_limit,
+                                                              uint32_t *prof, int *jl_out, int *jr_out, double *cj_out) {
+    uint32x4_t g0, g1, g2;
+    uint32_t g13;
+    const uint32_t best = profile_grad15_neon64(img, stride, fxp, fyp, ixp, iyp, invert, &g0, &g1, &g2, &g13);
+    if (best < min_g_ceil) return 0;
+    int jl, jr;
+    uint64_t sum, moment;
+    finish_lobe15_neon64(g0, g1, g2, g13, best, &jl, &jr, &sum, &moment);
+    *jl_out = jl, *jr_out = jr;
+    *cj_out = (double)(int64_t)moment / (double)(int64_t)sum;
+    if (want_prof_always || (jr - jl + 1) * step > cross_limit)
+        profile_fixed_store15_neon64(img, stride, fxp, fyp, ixp, iyp, invert, prof);
+    return best;
+}
+
+static NAPA_FORCE_INLINE void profile_fixed_refine2_neon64(
+    const uint8_t *img, int stride, int32_t fxp0, int32_t fyp0, int32_t fxp1, int32_t fyp1,
+    int32_t ixp, int32_t iyp, int invert, uint32_t min_g_ceil,
+    uint32_t *best0_out, int *jl0_out, int *jr0_out, double *cj0_out,
+    uint32_t *best1_out, int *jl1_out, int *jr1_out, double *cj1_out) {
+    uint32x4_t gA0, gA1, gA2, gB0, gB1, gB2;
+    uint32_t gA13, gB13;
+    const uint32_t bA = profile_grad15_neon64(img, stride, fxp0, fyp0, ixp, iyp, invert, &gA0, &gA1, &gA2, &gA13);
+    const uint32_t bB = profile_grad15_neon64(img, stride, fxp1, fyp1, ixp, iyp, invert, &gB0, &gB1, &gB2, &gB13);
+    const int okA = bA >= min_g_ceil, okB = bB >= min_g_ceil;
+    *best0_out = okA ? bA : 0;
+    *best1_out = okB ? bB : 0;
+    if (okA && okB) {
+        uint64_t sumA, momA, sumB, momB;
+        finish_lobe15_neon64(gA0, gA1, gA2, gA13, bA, jl0_out, jr0_out, &sumA, &momA);
+        finish_lobe15_neon64(gB0, gB1, gB2, gB13, bB, jl1_out, jr1_out, &sumB, &momB);
+        const int64x2_t vm = vcombine_s64(vdup_n_s64((int64_t)momA), vdup_n_s64((int64_t)momB));
+        const int64x2_t vs = vcombine_s64(vdup_n_s64((int64_t)sumA), vdup_n_s64((int64_t)sumB));
+        const float64x2_t vcj = vdivq_f64(vcvtq_f64_s64(vm), vcvtq_f64_s64(vs));
+        *cj0_out = vgetq_lane_f64(vcj, 0);
+        *cj1_out = vgetq_lane_f64(vcj, 1);
+    } else if (okA) {
+        uint64_t sumA, momA;
+        finish_lobe15_neon64(gA0, gA1, gA2, gA13, bA, jl0_out, jr0_out, &sumA, &momA);
+        *cj0_out = (double)(int64_t)momA / (double)(int64_t)sumA;
+    } else if (okB) {
+        uint64_t sumB, momB;
+        finish_lobe15_neon64(gB0, gB1, gB2, gB13, bB, jl1_out, jr1_out, &sumB, &momB);
+        *cj1_out = (double)(int64_t)momB / (double)(int64_t)sumB;
+    }
+}
+#endif
 #else
 #define profile_fixed_at_edge profile_fixed
 #endif

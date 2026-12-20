@@ -181,14 +181,14 @@ static inline bilinear_pair prepare_bilinear_pair(const image_view *im, float64x
     const uint8_t *pb = im->p + vgetq_lane_s64(offset, 1);
     bilinear_pair pair = {
         pa, pb,
-        vsubq_f64(x, vcvtq_f64_s64(xi)),
-        vsubq_f64(y, vcvtq_f64_s64(yi))
+        vsubq_f64(x, vrndq_f64(x)),
+        vsubq_f64(y, vrndq_f64(y))
     };
     return pair;
 }
 
 #if defined(NAPA_LINUX_AARCH64) && (defined(__GNUC__) || defined(__clang__))
-#define NAPA_SAMPLE_PREFETCH(p) __builtin_prefetch((p), 0, 1)
+#define NAPA_SAMPLE_PREFETCH(p) __builtin_prefetch((p), 0, 2)
 #else
 #define NAPA_SAMPLE_PREFETCH(p) ((void)(p))
 #endif
@@ -250,7 +250,20 @@ static void sample_at(const image_view *im, const double *x, const double *y, in
             bilinear_pair samples[NEON_SAT_BATCH];
             int pairs = (n - i) / 2;
             if (pairs > NEON_SAT_BATCH) pairs = NEON_SAT_BATCH;
-            for (int j = 0; j < pairs; j++) {
+            int j = 0;
+            for (; j + 1 < pairs; j += 2) {
+                samples[j] = prepare_bilinear_pair(im, vld1q_f64(x + i + 2 * j), vld1q_f64(y + i + 2 * j));
+                NAPA_SAMPLE_PREFETCH(samples[j].pa);
+                NAPA_SAMPLE_PREFETCH(samples[j].pb);
+                NAPA_SAMPLE_PREFETCH(samples[j].pa + stride);
+                NAPA_SAMPLE_PREFETCH(samples[j].pb + stride);
+                samples[j + 1] = prepare_bilinear_pair(im, vld1q_f64(x + i + 2 * j + 2), vld1q_f64(y + i + 2 * j + 2));
+                NAPA_SAMPLE_PREFETCH(samples[j + 1].pa);
+                NAPA_SAMPLE_PREFETCH(samples[j + 1].pb);
+                NAPA_SAMPLE_PREFETCH(samples[j + 1].pa + stride);
+                NAPA_SAMPLE_PREFETCH(samples[j + 1].pb + stride);
+            }
+            for (; j < pairs; j++) {
                 samples[j] = prepare_bilinear_pair(im, vld1q_f64(x + i + 2 * j), vld1q_f64(y + i + 2 * j));
                 NAPA_SAMPLE_PREFETCH(samples[j].pa);
                 NAPA_SAMPLE_PREFETCH(samples[j].pb);
@@ -258,12 +271,18 @@ static void sample_at(const image_view *im, const double *x, const double *y, in
                 NAPA_SAMPLE_PREFETCH(samples[j].pb + stride);
             }
             if (!invert) {
-                for (int j = 0; j < pairs; j++)
-                    vst1q_f64(out + i + 2 * j, read_bilinear_pair_raw(stride, samples[j]));
+                int p = 0;
+                for (; p + 1 < pairs; p += 2) {
+                    const float64x2_t r0 = read_bilinear_pair_raw(stride, samples[p]);
+                    const float64x2_t r1 = read_bilinear_pair_raw(stride, samples[p + 1]);
+                    vst1q_f64(out + i + 2 * p, r0);
+                    vst1q_f64(out + i + 2 * p + 2, r1);
+                }
+                if (p < pairs) vst1q_f64(out + i + 2 * p, read_bilinear_pair_raw(stride, samples[p]));
             } else {
                 const float64x2_t c255 = vdupq_n_f64(255.0);
-                for (int j = 0; j < pairs; j++)
-                    vst1q_f64(out + i + 2 * j, vsubq_f64(c255, read_bilinear_pair_raw(stride, samples[j])));
+                for (int p = 0; p < pairs; p++)
+                    vst1q_f64(out + i + 2 * p, vsubq_f64(c255, read_bilinear_pair_raw(stride, samples[p])));
             }
             i += 2 * pairs;
         }

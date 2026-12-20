@@ -125,16 +125,32 @@ static int min_border(const family_layout *L, int min_border_cells) {
 static int light_plane(double points[][3], int n, int white, double out[3]) {
     out[0] = out[1] = out[2] = 0;
     for (int pass = 0; pass < 4; pass++) {
-        double a[3][4] = {{0}};
-        for (int i = 0; i < n; i++) {
-            double x[3] = {1, points[i][0], points[i][1]}, value = points[i][2];
-            double residual = value - (out[0] + out[1] * x[1] + out[2] * x[2]);
-            double weight = pass == 0 ? 1.0 : ((white ? residual < 0 : residual > 0) ? 0.1 : 0.9);
-            for (int r = 0; r < 3; r++) {
-                for (int c = 0; c < 3; c++) a[r][c] += weight * x[r] * x[c];
-                a[r][3] += weight * x[r] * value;
+        double s00 = 0, s01 = 0, s02 = 0, s11 = 0, s12 = 0, s21 = 0, s22 = 0, b0 = 0, b1 = 0, b2 = 0;
+        if (pass == 0) {
+            for (int i = 0; i < n; i++) {
+                const double x1 = points[i][0], x2 = points[i][1], value = points[i][2];
+                s00 += 1.0, s01 += x1, s02 += x2;
+                s11 += x1 * x1, s12 += x1 * x2, s22 += x2 * x2;
+                b0 += value, b1 += x1 * value, b2 += x2 * value;
+            }
+            s21 = s12;
+        } else {
+            const double o0 = out[0], o1 = out[1], o2 = out[2];
+            for (int i = 0; i < n; i++) {
+                const double x1 = points[i][0], x2 = points[i][1], value = points[i][2];
+                const double residual = value - (o0 + o1 * x1 + o2 * x2);
+                const double w = (white ? residual < 0 : residual > 0) ? 0.1 : 0.9;
+                const double wx1 = w * x1, wx2 = w * x2;
+                s00 += w, s01 += wx1, s02 += wx2;
+                s11 += wx1 * x1, s12 += wx1 * x2, s21 += wx2 * x1, s22 += wx2 * x2;
+                b0 += w * value, b1 += wx1 * value, b2 += wx2 * value;
             }
         }
+        double a[3][4] = {
+            {s00, s01, s02, b0},
+            {s01, s11, s12, b1},
+            {s02, s21, s22, b2},
+        };
         for (int c = 0; c < 3; c++) {
             int pivot = c;
             for (int r = c + 1; r < 3; r++) if (fabs(a[r][c]) > fabs(a[pivot][c])) pivot = r;

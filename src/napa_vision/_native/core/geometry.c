@@ -195,20 +195,22 @@ static void fit_curve_side(curve_side *s, vec2 a, vec2 b, const double *px, cons
     s->nx = -s->ey;
     s->ny = s->ex;
     const double uex = s->ex * inv_len, uey = s->ey * inv_len;
+    const double ax = a.x, ay = a.y, snx = s->nx, sny = s->ny;
     double m[5] = {0}, v[3] = {0}, half[2] = {0}, syy = 0;
-    double us[NAPA_SIDE_SAMPLES], ys[NAPA_SIDE_SAMPLES];
+    int bad = 0;
     for (int i = 0; i < n; i++) {
-        const double dx = px[i] - a.x, dy = py[i] - a.y;
+        const double dx = px[i] - ax, dy = py[i] - ay;
         const double u = dx * uex + dy * uey - 0.5;
-        const double y = dx * s->nx + dy * s->ny;
-        if (!isfinite(u) || !isfinite(y) || !(wt[i] > 0) || !isfinite(wt[i])) return;
-        us[i] = u, ys[i] = y;
-        half[u >= 0] += wt[i];
-        const double w = wt[i], wy = w * y, u2 = u * u, u3 = u2 * u, u4 = u3 * u;
-        m[0] += w, m[1] += w * u, m[2] += w * u2, m[3] += w * u3, m[4] += w * u4;
-        v[0] += wy, v[1] += wy * u, v[2] += wy * u2;
+        const double y = dx * snx + dy * sny;
+        const double w = wt[i];
+        bad |= !(w > 0);
+        half[u >= 0] += w;
+        const double wu = w * u, wy = w * y;
+        m[0] += w, m[1] += wu, m[2] += w * (u * u);
+        v[0] += wy, v[1] += wy * u;
         syy += wy * y;
     }
+    if (bad || !isfinite(m[0]) || !isfinite(m[2]) || !isfinite(syy)) return;
     if (!(m[0] > 0) || half[0] < 0.15 * m[0] || half[1] < 0.15 * m[0]) return;
     double variance = m[2] / m[0] - (m[1] / m[0]) * (m[1] / m[0]);
     if (!(variance >= 0.02)) return;
@@ -217,13 +219,19 @@ static void fit_curve_side(curve_side *s, vec2 a, vec2 b, const double *px, cons
                       (v[1] * m[0] - v[0] * m[1]) / det};
     double sse1_fast = syy - line[0] * v[0] - line[1] * v[1];
     if (isfinite(sse1_fast) && sse1_fast < 0.005 * m[0]) return;
+    double us[NAPA_SIDE_SAMPLES], ys[NAPA_SIDE_SAMPLES];
     double sse1 = 0;
     for (int i = 0; i < n; i++) {
-        const double u = us[i], y = ys[i];
+        const double dx = px[i] - ax, dy = py[i] - ay;
+        const double u = dx * uex + dy * uey - 0.5;
+        const double y = dx * snx + dy * sny;
+        us[i] = u, ys[i] = y;
+        const double w = wt[i], u2 = u * u, u3 = u2 * u, u4 = u3 * u;
+        m[3] += w * u3, m[4] += w * u4, v[2] += (w * y) * u2;
         const double r1 = y - line[0] - line[1] * u;
-        sse1 += wt[i] * r1 * r1;
+        sse1 += w * r1 * r1;
     }
-    if (!isfinite(sse1) || sse1 < 0.01 * m[0]) return;
+    if (!isfinite(sse1) || !isfinite(m[4]) || sse1 < 0.01 * m[0]) return;
 
     double A[3][4];
     for (int j = 0; j < 3; j++) {
