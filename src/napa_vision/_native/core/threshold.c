@@ -9,8 +9,6 @@
 
 #define NAPA_FINEST_CONTRAST_NUM 12
 #define NAPA_FINEST_CONTRAST_DEN 5
-/* Finest-level multiplier on underexposed frames (at most NAPA_DIM_BRIGHT of an NAPA_DIM_GRID square grid of
- * samples above NAPA_DIM_LEVEL), whose tags can have only 36-47 grey levels of contrast. */
 #define NAPA_DIM_CONTRAST_NUM 9
 #define NAPA_DIM_GRID 16
 #define NAPA_DIM_LEVEL 72
@@ -53,7 +51,6 @@ static inline int compact_search(const napa_params *p) { return p->min_tag_px < 
 #define NAPA_LENS_MIN_GAIN 0.3
 #define NAPA_LENS_MAX_EXCESS 1.5
 #define NAPA_LENS_MIN_SIDE_POINTS 6
-/* 2x asymptotic white-noise F (~24); adjacent edge samples share blur. */
 #define NAPA_LENS_MIN_F 48.0
 
 #define NAPA_LENS_STRAIGHT_PX 0.02
@@ -64,12 +61,10 @@ static inline int compact_search(const napa_params *p) { return p->min_tag_px < 
 
 #define NAPA_TONE_MIN_SIDE 16.0
 #define NAPA_TONE_MIN_FIT 0.94719
-/* Motion blur under a gamma curve stretches one axis more than the other, lowering the separable Gaussian fit. */
 #define NAPA_TONE_ANISO_MIN_FIT 0.85
 #define NAPA_TONE_ANISO_MAX_CURVATURE (-0.25)
 #define NAPA_TONE_ANISO_MIN_RATIO 1.4
 #define NAPA_TONE_ANISO_MIN_BLUR 0.24
-/* Only promote the widest side past the edge-width gate when sides are genuinely anisotropic and multi-pixel wide. */
 #define NAPA_TONE_WIDE_MIN_PX 3.0
 #define NAPA_TONE_MAX_CURVATURE (-0.1)
 #define NAPA_TONE_SCREEN_CURVATURE 0.1
@@ -81,16 +76,14 @@ static inline int compact_search(const napa_params *p) { return p->min_tag_px < 
 #define NAPA_TONE_STRAIGHT_EDGE_CELLS 0.8
 #define NAPA_TONE_STRAIGHT_MIN_CURVATURE 0.0
 #define NAPA_TONE_STRAIGHT_MAX_CURVATURE 0.5
-/* Self-calibrated per-tag gamma linearization (default mode, tag36h11). */
-#define NAPA_TONE_GAMMA_MIN 1.30               /* reject near-linear curves (avoid moving linear images) */
-#define NAPA_TONE_GAMMA_MAX 2.8                /* reject extreme non-physical power curves instead of clamping */
-#define NAPA_TONE_GAMMA_SOLVER_MAX 3.0         /* upper bisection bracket; must satisfy val(hi) > 0 */
-#define NAPA_TONE_GAMMA_ANISO_EDGE_CELLS 0.35  /* relaxed cell-width floor for anisotropic motion blur */
-#define NAPA_TONE_GAMMA_MAX_REACH_CELLS 0.60   /* maximum linearized refit search reach in cells */
-#define NAPA_TONE_GAMMA_RETRY_MOVE_PX 0.5      /* re-measure and refine a second time after large shift */
-/* Fixed gamma=2.2 crop retry when raw refinement fails on an already-decoded strong-code candidate. */
-#define NAPA_GAMMA_FALLBACK_MIN_NBITS 25       /* exclude low-distance families (e.g. tag16h5) */
-#define NAPA_GAMMA_FALLBACK_MIN_CELL_PX 2.5    /* exclude tiny unresolved tags */
+#define NAPA_TONE_GAMMA_MIN 1.30
+#define NAPA_TONE_GAMMA_MAX 2.8
+#define NAPA_TONE_GAMMA_SOLVER_MAX 3.0
+#define NAPA_TONE_GAMMA_ANISO_EDGE_CELLS 0.35
+#define NAPA_TONE_GAMMA_MAX_REACH_CELLS 0.60
+#define NAPA_TONE_GAMMA_RETRY_MOVE_PX 0.5
+#define NAPA_GAMMA_FALLBACK_MIN_NBITS 25
+#define NAPA_GAMMA_FALLBACK_MIN_CELL_PX 2.5
 
 #define NAPA_ALIGN_MAX_RING_ERROR 0.35
 #define NAPA_ALIGN_MIN_FIT 0.93
@@ -126,14 +119,10 @@ static inline int compact_search(const napa_params *p) { return p->min_tag_px < 
 #define NAPA_BLOCKED_MIN_WRONG 4
 #define NAPA_BLOCKED_MAX_WRONG 16
 
-#define NAPA_SOFT_FIT 38 /* constant + base + 36 payload cells */
+#define NAPA_SOFT_FIT 38
 #define NAPA_SOFT_MAX_DISAGREEMENT 0.0406
 
 #define NAPA_HI 192
-/* Fine search: stride-2 blobs from NAPA_FINE_MIN_SAMPLES samples to NAPA_FINE_MAX_PX pixels across that did not read
-   get a second look at stride 1, with NAPA_FINE_MARGIN_PX around them, under the rules of min_tag_px
-   NAPA_FINE_TAG_PX and for blobs up to NAPA_FINE_BAND_PX. Skipped when the windows pass 1/NAPA_FINE_BUDGET of the
-   frame. Three-sample blobs were 29% of the blobs looked at and 4% of the tags found: left out. */
 #define NAPA_FINE_MIN_SAMPLES 4
 #define NAPA_FINE_MAX_PX 64
 #define NAPA_FINE_MARGIN_PX 4
@@ -164,11 +153,9 @@ static inline int compact_search(const napa_params *p) { return p->min_tag_px < 
 #define NAPA_NOISY_FLOOR 42
 #define NAPA_BOXED_FLOOR_CAP 128
 #define NAPA_BOX_SIGMAS 7.0
-/* P(|d| < 1.5) * median = 3 * 0.6745 / sqrt(2 * pi) for Gaussian diffs. */
 #define NAPA_NEAR_EQUAL 0.807
 #define NAPA_NOISE_EXCESS 6.0
 
-/* x != 0. */
 #if defined(NAPA_MSVC) && (defined(_M_X64) || defined(_M_ARM64))
 static inline int napa_ctz64(uint64_t x) {
     unsigned long i;

@@ -72,14 +72,11 @@ static NAPA_FORCE_INLINE double gradient_center(const uint32_t *g, int left, int
         sum += g[j];
         moment += (int64_t)g[j] * j;
     }
-    /* Only a supplied plateau peak can have zero mass. Refinement
-     * lobes always contain a positive gradient, even when peak is -1. */
     return sum > 0 ? (double)moment / (double)sum : peak;
 }
 
 static double nearest_midpoint_crossing(const uint32_t *prof, int K, int jl, int jr, double mid, double center) {
     double best_c = -1, best_d = 1e9;
-    /* prof is 8.24 fixed-point; compare against integer ceil(mid) after guarding int64 range/NaN. */
     if (!(mid >= -9223372036854775808.0 && mid < 9223372036854775808.0)) return -1;
     int64_t level = (int64_t)mid;
     if ((double)level < mid) level++;
@@ -92,10 +89,6 @@ static double nearest_midpoint_crossing(const uint32_t *prof, int K, int jl, int
     return best_c;
 }
 
-/* The lobe satisfies 1 <= jl <= jr <= K-2 and prof[i-1] > prof[i+1]
- * throughout, so even and odd samples each decrease. Two consecutive
- * samples on the same side of mid rule out crossings in one direction.
- * Walk the other way to the first falling edge, or scan if ambiguous. */
 static double lobe_crossing(const uint32_t *prof, int K, int jl, int jr, double mid, double center) {
     if (!(center >= jl - 1 && center < jr + 1))
         return nearest_midpoint_crossing(prof, K, jl, jr, mid, center);
@@ -146,8 +139,6 @@ static NAPA_FORCE_INLINE int initial_plateau_peak(const uint32_t *prof, int K, d
     for (int j = 0; j < K; j++) total += prof[j];
     double best_score = 0;
     int split = -1;
-    /* Symmetric splits j and K-j share divisor j*(K-j); maximize (mean_left - mean_right)^2 * j*(K-j). Keep the
-     * division: multiplying by scaled reciprocals rounds near-equal scores differently and can pick another edge. */
     for (int j = 1; j <= K / 2; j++) {
         left += prof[j - 1];
         right += prof[K - j];
@@ -225,8 +216,6 @@ enum { NAPA_LOBE_FLOOR_DIV = 20 };
 typedef char napa_gradient_groups_fit[(INITIAL_PROFILE_POINTS - 3) % 4 == 0 &&
                                       (REFINEMENT_PROFILE_POINTS - 3) % 4 == 0 ? 1 : -1];
 
-/* Bit j selects gradients above the floor. Both windows (11 and 15)
- * have four-lane groups starting at 1 and one final interior sample. */
 static NAPA_FORCE_INLINE uint64_t gradient_mask(const uint32_t *g, int K, uint32_t floor_weight) {
     const unsigned tail = (unsigned)(g[K - 2] > floor_weight) << (K - 2);
 #if defined(NAPA_NEON64)
@@ -256,9 +245,6 @@ static NAPA_FORCE_INLINE uint64_t gradient_mask(const uint32_t *g, int K, uint32
 #endif
 }
 
-/* Initial fits supply a plateau peak. Refinements pass -1 and a positive
- * maximum, so at least one bit is set. If there is only one run above
- * the floor it must contain the maximum. Otherwise use the first maximum. */
 static NAPA_FORCE_INLINE void gradient_lobe(const uint32_t *g, int K, uint32_t best, int peak,
                                            int *left, int *right) {
     const uint64_t above = gradient_mask(g, K, best / NAPA_LOBE_FLOOR_DIV);
@@ -275,9 +261,6 @@ static NAPA_FORCE_INLINE void gradient_lobe(const uint32_t *g, int K, uint32_t b
     *right = peak + napa_ctz64(~above >> (peak + 1));
 }
 
-/* Ordered samples give a prefix and suffix inside the two margins. Check
- * the next scheduled position past each retained count. Round to double
- * just as in the sampling loop, including on extended-precision targets. */
 static NAPA_FORCE_INLINE int missed_end_sample(int np, double margin, double dt, int left_n, int right_n) {
     const double left = margin + dt * (left_n + 0.5);
     if (left < NAPA_SIDE_MARGIN) return 1;
@@ -299,7 +282,6 @@ static NAPA_FORCE_INLINE int side_ends_broken(const double *px, const double *py
     const double slope = (sw * suv - su * sv) / den, offset = (sv - slope * su) / sw;
     double reach_px = NAPA_SIDE_END_REACH_CELLS * len / cells;
     if (reach_px < 0.5) reach_px = 0.5;
-    /* Skip the contiguous middle used to fit the reference line. */
     for (int j = 0; j < good - middle; j++) {
         const int i = j < first ? j : j + middle;
         const double u = (px[i] - o.x) * ex + (py[i] - o.y) * ey, v = (px[i] - o.x) * nx + (py[i] - o.y) * ny;
@@ -374,9 +356,6 @@ static NAPA_FORCE_INLINE void prefer_strong_line(const double *px0, const double
     }
 }
 
-/* On a side running down the image each profile starts on rows not read yet, so the fit prefetches the end rows of
- * the profile PROFILE_LOOKAHEAD ahead. Only views spanning more than SIDE_PREFETCH_MIN_BYTES (stride times height,
- * twice a Pi 5 core's L2) do it: smaller ones stay cached and only pay for the hints. Hints stay inside the view. */
 enum { PROFILE_LOOKAHEAD = 4, SIDE_PREFETCH_MIN_BYTES = 1 << 20 };
 
 static NAPA_FORCE_INLINE void prefetch_profile(const uint8_t *img, int stride, vec2 a, vec2 b, double t, double nx,
@@ -491,7 +470,6 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
              a.x > w - .5 || b.x > w - .5 || a.y > h - .5 || b.y > h - .5))
             space_visible_profiles(im, a, b, nx, ny, r_out, r_in, len, initial, np, &margin, &dt);
         const double cell_len = len / cells, cross_limit = NAPA_CROSSING_CELLS * len / cells, half_cell = len / (2.0 * cells);
-        /* 16.16 fixed-point step: step < 16384 keeps step * 65536 < 2^30 so int32 casts stay defined. */
         if (!(step > 0.0 && step < 16384.0)) return 0;
         const double balance_h = 1.0 / step;
         double ixd = nx * step * 65536.0, iyd = ny * step * 65536.0;
@@ -500,8 +478,6 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
         const int interior = !use_lens && a.x >= guard && b.x >= guard && a.y >= guard && b.y >= guard &&
                              a.x <= w - guard && b.x <= w - guard && a.y <= h - guard && b.y <= h - guard;
         unsigned char observed_at[MAXP];
-        /* Profiles whose lobe is wide enough for the local-level crossing wait until the side is sampled: their
-         * iterations then run round by round across profiles, so independent profiles overlap. */
         uint32_t late_prof[MAXP][KPAD];
         int late_at[MAXP], late_index[MAXP], late_left[MAXP], late_right[MAXP];
         double late_cj[MAXP], late_mass[MAXP], late_mid[MAXP], late_x[MAXP], late_y[MAXP], late_nx[MAXP], late_ny[MAXP];
@@ -546,7 +522,6 @@ retake:
                 inside = complete && sx0 < w - 1 && sx1 < w - 1 && sy0 < h - 1 && sy1 < h - 1;
                 if (inside) {
                     fxp = (int32_t)(sx0 * 65536.0); fyp = (int32_t)(sy0 * 65536.0);
-                    /* Re-check fixed-point endpoint: rounded 16.16 step can drift past [0, w-1) / [0, h-1). */
                     int64_t endx = fxp + (int64_t)(K - 1) * pixp, endy = fyp + (int64_t)(K - 1) * piyp;
                     inside = endx >= 0 && endy >= 0 && endx < ((int64_t)(w - 1) << 16) && endy < ((int64_t)(h - 1) << 16);
                 }
@@ -635,8 +610,7 @@ retake:
                     best = g[peak];
                 }
                 gradient_lobe(g, K, best, peak, &jl, &jr);
-                if (jr > K - 2) jr = K - 2; /* never true: the mask ends there, which GCC cannot see */
-                /* Long streaks often fill the window. Give that sum a fixed trip count. */
+                if (jr > K - 2) jr = K - 2;
                 cj = jl == 1 && jr == K - 2 ? gradient_center(g, 1, K - 2, peak) : gradient_center(g, jl, jr, peak);
                 cached_left = jl, cached_right = jr, cached_center = cj, cached_peak = best;
                 previous ^= 1;
@@ -689,7 +663,6 @@ retake:
             right_n += t > 1 - NAPA_SIDE_MARGIN;
             good++;
         }
-        /* All wide profiles on this side share the same light model. */
         if (alternate != NULL && late > 0 && levels->model_pending) {
             refresh_edge_light(im, in, levels, 0);
             levels->model_pending = 0;
@@ -772,9 +745,6 @@ retake:
                 goto retake;
             }
         }
-        /* Only fit the alternative once the side survives the margin check.
-         * Keep the local result where the light model has no crossing, and
-         * share the weights before fit_side_line compacts them in place. */
         int alternate_ok = 0;
         if (alternate != NULL && late > 0 && levels->has_model) {
             double apx[MAXP], apy[MAXP];
@@ -802,7 +772,6 @@ retake:
             if (crossed > 0)
                 alternate_ok = fit_side_line_soft(apx, apy, wt, good, reach, &alx[k], &aly[k], &adx[k], &ady[k]);
         }
-        /* Must run before fit_side_line, which mutates px/py/wt in place. */
         if (curved != NULL) fit_curve_side(&curves[k], fit_a, use_lens ? plane[(k + 1) & 3] : b, px, py, wt, good);
         if (track_lens) {
             samples.n[k] = crossing_samples.n[k] = good;
@@ -818,7 +787,6 @@ retake:
         double wlo = 0, whi = 0, px0[INITIAL_SIDE_POINTS], py0[INITIAL_SIDE_POINTS], wt0[INITIAL_SIDE_POINTS];
         const int check_strong = initial && good >= 4 && good <= INITIAL_SIDE_POINTS;
         if (check_strong || coarse) {
-            /* Whole-array copies stay inline (a good-length loop becomes three memcpy calls); the tail is unused. */
             memcpy(px0, px, sizeof px0), memcpy(py0, py, sizeof py0), memcpy(wt0, wt, sizeof wt0);
             wlo = whi = wt[0];
             for (int i = 0; i < good; i++) {

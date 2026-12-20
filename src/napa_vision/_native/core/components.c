@@ -198,7 +198,6 @@ static int bits_count_both(const uint64_t *a, const uint64_t *b, int x0, int x1)
 #define PAIR_COUNT_BOTH(hw, a, b, x0, x1) ((void)(hw), bits_count_both(a, b, x0, x1))
 #endif
 
-/* pair_y == -2 marks a solid full-width rectangle; negative top_x1/bot_x1 defer last_bit(-x - 1). */
 static void comp_flush_pair(component *c, const uint64_t *bits, int stride) {
     if (c->work.rows.pair_y == -2) {
         const int bottom = c->work.rows.y;
@@ -229,8 +228,6 @@ static void comp_flush_pair(component *c, const uint64_t *bits, int stride) {
 }
 
 #if defined(NAPA_SSE2) || defined(NAPA_NEON64_LE)
-/* A pair of rows whose run fits one 64-bit load; returns 0 for longer runs. The unaligned loads rely on each row's
- * trailing zero word. */
 static NAPA_FORCE_INLINE int comp_add_short_pair(component *c, const napa_run *r, const uint64_t *t, const uint64_t *b,
                                                  const int hw) {
     const int base = r->x0 & ~7, high = r->x1 - base;
@@ -503,7 +500,6 @@ static int split_pieces(napa_detector *det, int lo, int hi, int dense, int *fine
     int n = join_pairs(det, det->neck, &det->neck_n, 0, lo, hi, dense);
     if (n < 0) return -1;
     *fine = n;
-    /* Snapshot neck-stage roots before diagonal joins merge past them. */
     for (size_t e = 0; e < det->neck_n; e++) det->neck_root[e] = joined_root(det->boxes, det->neck[e]);
     return join_pairs(det, det->diag, &det->diag_n, n, lo, hi, dense);
 }

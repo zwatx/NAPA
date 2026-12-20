@@ -2,14 +2,8 @@
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
 
-/* In-tree exp, log, erf, atan2 and sincos so detections never depend on the platform libm (glibc, Apple and MSVC
- * round transcendentals differently, and glibc 2.43 changed erf). Each is a fixed sequence of C99 double operations
- * with literal coefficients; uses only correctly rounded or exact libm calls (sqrt, floor, frexp, ldexp, copysign).
- * Assumes -ffp-contract=off. Accuracy within about 3 ulp; tests/native_portable_math.c pins the bits. */
-
 static const double LN2_HI = 6.93147180369123816490e-01, LN2_LO = 1.90821492927058770002e-10;
 
-/* exp(x + tail) for |tail| far below 1: tail joins the reduced argument, so a split x keeps full precision. */
 static double exp_tail(double x, double tail) {
     static const double c[14] = {1.0, 1.0, 0.5, 0.16666666666666666, 0.041666666666666664, 0.008333333333333333,
                                  0.001388888888888889, 0.0001984126984126984, 2.48015873015873e-05,
@@ -25,7 +19,6 @@ static double exp_tail(double x, double tail) {
 
 static double portable_exp(double x) { return exp_tail(x, 0); }
 
-/* x > 0 finite; log(0) = -inf. */
 static double portable_log(double x) {
     static const double c[12] = {0.6666666666666666, 0.4, 0.2857142857142857, 0.2222222222222222,
                                  0.18181818181818182, 0.15384615384615385, 0.13333333333333333,
@@ -35,7 +28,6 @@ static double portable_log(double x) {
     int e;
     double m = frexp(x, &e);
     if (m < 0.70710678118654752440) m *= 2, e--;
-    /* log(1+f) = f - f*f/2 + s*(f*f/2 + R(s*s)) with s = f/(2+f). */
     const double f = m - 1, s = f / (2 + f), z = s * s, hfsq = 0.5 * f * f, k = e;
     double R = c[11];
     for (int n = 10; n >= 0; n--) R = R * z + c[n];
@@ -45,14 +37,12 @@ static double portable_log(double x) {
 
 static const double TWO_OVER_SQRTPI = 1.12837916709551257390;
 
-/* exp(-a*a) with the square split exactly (Veltkamp), so its rounding does not scale with a*a. */
 static double exp_minus_square(double a) {
     const double c = 134217729.0 * a, hi = c - (c - a), lo = a - hi;
     return exp_tail(-(hi * hi), -((2 * hi) * lo + lo * lo));
 }
 
 static double portable_erf(double x) {
-    /* 2/sqrt(pi) * (-1)^n / (n! (2n+1)), n = 1..26. */
     static const double t[26] = {
         -0.37612638903183754, 0.11283791670955126, -0.026866170645131252, 0.005223977625442188,
         -0.0008548327023450852, 0.00012055332981789664, -1.492565035840625e-05, 1.6462114365889246e-06,
@@ -69,8 +59,6 @@ static double portable_erf(double x) {
         for (int n = 24; n >= 0; n--) q = q * z + t[n];
         r = a * (TWO_OVER_SQRTPI + z * q);
     } else if (a < 6) {
-        /* erfc(a) = exp(-a^2)/sqrt(pi) / (a + (1/2)/(a + 1/(a + (3/2)/(a + ...)))); the depth covers the ~200/a^2
-         * terms the fraction needs to converge to double precision. */
         double f = a;
         for (int k = (int)(240 / (a * a)) + 8; k > 0; k--) f = a + (0.5 * k) / f;
         r = 1 - exp_minus_square(a) * (0.5 * TWO_OVER_SQRTPI) / f;
@@ -83,7 +71,6 @@ static double portable_erf(double x) {
 static const double PI_HI = 3.14159265358979311600e+00, PI_LO = 1.22464679914735317720e-16;
 static const double PIO2_HI = 1.57079632679489655800e+00, PIO2_LO = 6.12323399573676603587e-17;
 
-/* atan(u) for 0 <= u <= 1: above tan(pi/8), atan(u) = pi/4 + atan((u-1)/(u+1)); then the Taylor series. */
 static double atan_unit(double u) {
     static const double c[23] = {
         -0.3333333333333333, 0.2, -0.14285714285714285, 0.1111111111111111, -0.09090909090909091,
@@ -100,7 +87,6 @@ static double atan_unit(double u) {
     return hi + (t + (t * (z * p) + lo));
 }
 
-/* Finite arguments; atan2(+-0, +-0) = +-0. */
 static double portable_atan2(double y, double x) {
     const double ax = fabs(x), ay = fabs(y);
     double t;
@@ -110,7 +96,6 @@ static double portable_atan2(double y, double x) {
     return copysign(t, y);
 }
 
-/* |x| < 1e6: Cody-Waite reduction by pi/2 (33-bit high part, so k * high is exact), then Taylor series. */
 static void portable_sincos(double x, double *sine, double *cosine) {
     static const double sc[10] = {-0.16666666666666666, 0.008333333333333333, -0.0001984126984126984,
                                   2.7557319223985893e-06, -2.505210838544172e-08, 1.6059043836821613e-10,

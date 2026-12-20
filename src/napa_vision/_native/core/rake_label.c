@@ -138,7 +138,6 @@ static NAPA_FORCE_INLINE void join_rows(const label_context *ctx, const label_co
 }
 
 #ifdef NAPA_AVX2_DISPATCH
-/* The SSE2 loop below at twice the width; requires lw >= 128 and returns where the scalar tail starts. */
 NAPA_TARGET("avx2") static NAPA_NOINLINE int tile_row_minmax_avx2(const uint8_t *const *row, int lw, uint8_t *tmin,
                                                                  uint8_t *tmax) {
     const __m256i low = _mm256_set1_epi32(0xff), order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
@@ -201,8 +200,6 @@ static void tile_row_minmax(const uint8_t *L, size_t lstride, int lw, int lh, in
     }
     if (x >= lw) return;
 #elif defined(NAPA_NEON64)
-    /* Each image row's first touch at stride 1: fetch the next tile row into L1 (thresholding re-reads it) while this
-       one is reduced. */
     const uint8_t *row[TILE], *ahead[TILE];
     for (int k = 0; k < TILE; k++) {
         row[k] = L + (size_t)(y0 + (y0 + k < y1 ? k : 0)) * lstride;
@@ -261,7 +258,6 @@ static void min3_max3(uint8_t *NAPA_RESTRICT lo, uint8_t *NAPA_RESTRICT hi, cons
 #else
 #define INDEX_POPCOUNT(hw, x) ((void)(hw), napa_popcount64(x))
 #endif
-/* +2: word for q = lw + 1 in edges_before, plus sentinel word. */
 enum { INDEX_WORDS = (NAPA_MAX_SIDE + 63) / 64 + 2 };
 
 static NAPA_FORCE_INLINE void index_edges(const uint64_t *a, const uint64_t *b, int words, uint64_t *mask,
@@ -279,7 +275,6 @@ static NAPA_FORCE_INLINE void index_edges(const uint64_t *a, const uint64_t *b, 
     prefix[words] = count;
 }
 
-/* Alternating start/end+1 edges before q: >> 1 gives runs ending < q-1, (+1)>>1 gives runs starting < q. */
 static NAPA_FORCE_INLINE int edges_before(const uint64_t *mask, const int32_t *prefix, int q, const int hw) {
     return prefix[q >> 6] - INDEX_POPCOUNT(hw, mask[q >> 6] >> (q & 63));
 }
@@ -327,7 +322,6 @@ static NAPA_FORCE_INLINE int extract_labeled_runs(const label_context *ctx, cons
     return n;
 }
 
-/* Borrowed input ends at the last row's lw bytes, without the owned level's 64-byte tail padding. */
 static NAPA_FORCE_INLINE void level_row_bits(const label_context *ctx, const uint8_t *L, int lw, int lh, int y,
                                              const uint8_t *trow, uint64_t *bits) {
     const size_t pitch = level_pitch(ctx, lw);
@@ -342,7 +336,6 @@ static NAPA_FORCE_INLINE void level_row_bits(const label_context *ctx, const uin
 }
 
 #if defined(NAPA_NEON64_LE) || defined(NAPA_SSE2)
-/* Rows y and y + 1 in one pass; 0 when the borrowed input's tail needs level_row_bits. */
 static NAPA_FORCE_INLINE int level_pair_row_bits(const label_context *ctx, const uint8_t *L, int lw, int lh, int y,
                                                  const uint8_t *trow, uint64_t *top, uint64_t *bot) {
     const size_t pitch = level_pitch(ctx, lw);
@@ -381,7 +374,6 @@ static NAPA_NOINLINE void filter_boxed_bridges(const label_context *ctx, int lw,
     }
 }
 
-/* Half levels are owned (see det->level_half), so rows are lw apart. */
 static NAPA_FORCE_INLINE void level_pair_bits_half(const label_context *ctx, const uint8_t *L, int lw, int lh, int y,
                                                    int has_bottom, const uint8_t *hthr, uint64_t *top, int stride) {
     assert(!ctx->borrowed);
@@ -474,7 +466,6 @@ static void half_column_extrema(const uint8_t *NAPA_RESTRICT lu, const uint8_t *
 #endif
 
 #ifdef NAPA_AVX2_DISPATCH
-/* Byte i - 1 of the 64-byte pair (prev, cur), and byte i + 1 of (cur, next). */
 NAPA_TARGET("avx2") static inline __m256i avx2_left(__m256i prev, __m256i cur) {
     return _mm256_alignr_epi8(cur, _mm256_permute2x128_si256(prev, cur, 0x21), 15);
 }
@@ -491,7 +482,6 @@ NAPA_TARGET("avx2") static NAPA_FORCE_INLINE void avx2_column_extrema(
                           _mm256_loadu_si256((const __m256i *)(f + x)));
 }
 
-/* One 32-tile block of the SSE2 path below; prev/next supply the outside neighbours (byte 31 / byte 0). */
 NAPA_TARGET("avx2") static NAPA_FORCE_INLINE __m256i avx2_tile_block(
     __m256i prev_l, __m256i cl, __m256i next_l, __m256i prev_h, __m256i ch, __m256i next_h, __m256i fv, __m256i vcmin) {
     const __m256i l = _mm256_min_epu8(_mm256_min_epu8(avx2_left(prev_l, cl), cl), avx2_right(cl, next_l));

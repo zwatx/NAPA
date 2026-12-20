@@ -255,7 +255,6 @@ static NAPA_NOINLINE void unmix_tiny_payload(const image_view *im, const double 
             }
         }
     }
-    /* Bilinear weights sum to 1, so row sum equals pixel support; pad undersampled rim cells with black. */
     if (compact) {
         for (int cell = 0; cell < 64; cell++) {
             if (cell >= 8 && cell < 56 && cell % 8 != 0 && cell % 8 != 7) continue;
@@ -314,7 +313,6 @@ static NAPA_NOINLINE void unmix_tiny_payload(const image_view *im, const double 
             }
             if (!changed) break;
         }
-        /* Return continuous pre-quantization margins while keeping binary neighbours during sweeps. */
         memcpy(grid, measured, sizeof measured);
     }
 }
@@ -340,7 +338,6 @@ static NAPA_NOINLINE double compact_threshold(const family_layout *family, uint6
             for (int c = 0; c < 4; c++) normal[r][c] += row[r] * row[c];
     }
     double center = 0.5 * (black + white);
-    /* Physical 3-tap blur bounds: spill <= gain/2, dark/white in [-2, 265], MSE <= half squared bit margin. */
     if (!(solve_linear((double *)normal, 3, coeff) && coeff[0] >= -2 && coeff[1] > min_contrast &&
           coeff[0] + coeff[1] <= 265 && coeff[2] >= 0 && 2 * coeff[2] <= coeff[1]))
         return center;
@@ -601,7 +598,6 @@ static int measure_compact_step(const image_view *im, int vertical, int center, 
 
     int peak = -1;
     double best = 2;
-    /* 3-tap blur [a, 1-2a, a] (2a <= 9/16) with coverage p gives (1-a(1-p), a+(1-2a)p, ap); clipped solves p+a, ap. */
     for (int k = 2; k <= 4; k++) {
         const double outside = middle[k - 1], edge = low[k], inside = low[k + 1];
         if (fmax(outside - inside, low[k - 1] - edge) < 1.0 / 3) continue;
@@ -784,7 +780,6 @@ static int measure_compact_rim(const image_view *im, const compact_frame *frame,
     double exterior = 0;
     for (int k = 0; k < 4; k++) {
         const double pitch = k < 2 ? pitch_x : pitch_y;
-        /* Max edge-bin payload leakage via inward blur tap (portion of adjacent pixel past the 1-cell border). */
         const double leakage = blur * fmin(1, fmax(0, 2 - rim[k].coverage - pitch));
         const double noise = 2 / span + blur * fmax(blur, 1 - rim[k].exterior);
         if (rim[k].variation > leakage + noise) return 0;
@@ -850,7 +845,6 @@ static NAPA_NOINLINE void measure_compact_cells(const image_view *im, compact_ce
         }
     }
     const int vertical = frame->order >> 1 & 1, reverse_x = frame->order >> 2 & 1, reverse_y = frame->order >> 3 & 1;
-    /* Diagonal of inverse is noise variance gain; damp high-gain cells toward local cubic sample. */
     double col_gain[6], row_gain[6];
     for (int k = 0; k < 6; k++) {
         col_gain[k] = 1 / sqrt(cols->inverse[k][k]);
@@ -907,7 +901,6 @@ static NAPA_NOINLINE int read_integrated_cells(const image_view *im, const vec2 
     const compact_cells *m = early;
     compact_step rim[4];
     double exterior = 0;
-    /* Fields before centre identify image/order/params; matching them plus on_compact_rim allows reuse. */
     const int reused = early != NULL && early->rim && (early->cells || !cells) &&
                        memcmp(&early->frame, &frame, offsetof(compact_frame, centre)) == 0 &&
                        (memcmp(&early->frame, &frame, sizeof frame) == 0 || (!rough && on_compact_rim(early, q)));

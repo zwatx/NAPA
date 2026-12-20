@@ -46,7 +46,6 @@ typedef struct blurred_fit {
     int piece;
 } blurred_fit;
 
-/* Keeps a fit that decoded but could not be refined for gamma_fallback_pass. 0: no memory. */
 static int remember_blurred_fit(napa_detector *det, const recovery_fit *fit, int piece) {
     if (fit->frame_sides || det->has_camera_gamma || det->fine.pass ||
         det->fam.nbits < NAPA_GAMMA_FALLBACK_MIN_NBITS) return 1;
@@ -68,9 +67,6 @@ typedef struct {
 
 static int within_bit_limit(const decode_policy *p, int hamming) { return p->bit_limit < 0 || hamming <= p->bit_limit; }
 
-/* Only tag36h11 reads outside the small-tag replay can weigh. Pieces and shadow reads keep the plain bit count: a
- * weighed read they then drop would still block the finer pieces of a board. The caller's max_hamming must allow the
- * family's recommended corrections. */
 static int weighs_final_reads(const napa_detector *det, const decode_policy *p) {
     return det->fam.is_tag36h11 && det->recovery_support == NULL && !p->piece && !p->shadow &&
         p->params->max_hamming >= det->fam.recommended_hamming;
@@ -98,20 +94,18 @@ typedef enum {
 
 typedef struct {
     int confirmed_one_bit;
-    int weighed; /* accepted by the weighed read ladder, whether or not a cell was weighed: its own count bounds it,
-                  * not an undersized read's bit limit */
+    int weighed;
     int decoded;
-    int kept_early; /* d is the first fit's read, kept when refinement lost it */
+    int kept_early;
     refinement_result refined;
     napa_detection d;
-    napa_detection placed; /* d at better corners, redecoded, for the caller only (note_placed); id -1: none */
+    napa_detection placed;
     image_view view;
 } candidate_outcome;
 
 static int decode_and_refine(napa_detector *det, const image_view *view, const decode_policy *policy, candidate_fit *fit,
                              const vec2 rough[4], double regrow_extent, candidate_outcome *out);
 
-/* Outcomes of decode_and_refine for the split re-pass, keyed by every input it reads (as the first-fit memo). */
 typedef struct decode_entry {
     int whole[18];
     double value[19];
@@ -176,7 +170,6 @@ static size_t decode_claim(first_fit_memo *memo) {
 #endif
 }
 
-/* Same purity conditions as can_decode_ahead: no decode/refine path reads or writes order-dependent det state. */
 static int decode_and_refine_memo(first_fit_memo *memo, napa_detector *det, const image_view *view,
                                   const decode_policy *policy, candidate_fit *fit, const vec2 rough[4],
                                   double regrow_extent, candidate_outcome *out) {
@@ -203,7 +196,6 @@ static int decode_and_refine_memo(first_fit_memo *memo, napa_detector *det, cons
         return decode_and_refine(det, view, policy, fit, rough, regrow_extent, out);
     }
     const int status = decode_and_refine(det, view, policy, fit, rough, regrow_extent, out);
-    /* A failed allocation aborts the pass; never replay it. */
     if (status < 0) e->whole[0] = -1;
     e->outcome = *out;
     return status;
@@ -217,7 +209,6 @@ static int whole_is_extended(int base, int s, int last, int undersized_whole, co
 
 static int extended_shape_rejected(const component *comp, int pick[4][2], double best_area, double perim_q, int slender) {
     if (perim_q < 0) perim_q = rough_perimeter(pick);
-    /* Rectangle area/perim^2 bounds: 4/289 (aspect 16) and 2/81 (aspect 8). */
     double compactness = slender ? 289.0 * best_area - 4.0 * perim_q * perim_q
                                  : 81.0 * best_area - 2.0 * perim_q * perim_q;
     return compactness < 0 || comp->count < 0.2 * best_area;
@@ -238,7 +229,6 @@ static double regrow_extent_for(int regrown, int shadow, int piece, int base, in
         big_px + s : 0;
 }
 
-/* cand_memo.budget: a candidate that reached the first fit, verified in score order, or left out by the budget. */
 enum { BUDGET_ENTRANT = 1, BUDGET_VERIFIED, BUDGET_CUT };
 
 typedef struct cand_memo {
@@ -262,10 +252,6 @@ typedef struct delayed_memo {
 
 enum { MEMO_CHUNK = 4 };
 
-/* Tag-likeness of a tag36h11 candidate from what is known before its first fit: the quiet zone's contrast (all four
- * sides and the weakest), dark samples over the rough quad's area, and the quad's perimeter squared over its area
- * (16 for a square). Each table holds one integer weight per interval between its edges: log2 likelihood ratios of
- * decoded tags against other first-fit entrants, made monotone. */
 enum { SCORE_MIN = -38, SCORE_MAX = 14 };
 
 static int score_bin(double x, const double *edges, int n) {
@@ -294,10 +280,6 @@ static int tag_score(const double sides[4], int count, double area, double perim
         compact_w[score_bin(perimeter * perimeter / inside, compact_edges, 9)];
 }
 
-/* A level's first-fit entrants in descending score, ties in candidate order, verified until the failed units (one
- * per first fit, one per decode) since the last decoded tag reach the limit plus NAPA_BUDGET_REFILL per decoded
- * tag. The stop is a function of the frame alone: workers may verify past it, and those results are dropped.
- * Jobs: `chunks` of MEMO_CHUNK candidates up to the first fit, then one per rank, which wait for the ranking. */
 #define NAPA_BUDGET_REFILL 16
 
 typedef struct budget_walk {
@@ -307,10 +289,10 @@ typedef struct budget_walk {
     int ncand, limit;
     int chunks, slots;
     int prefit_left, ready;
-    int n; /* entrants ranked in order, once ready */
+    int n;
     int scan, fails, accepted, busy;
-    int failed; /* a ranked decode ran out of memory: the walk cuts nothing and the commit loop returns -2 */
-    int stop; /* ranks from here on are left out */
+    int failed;
+    int stop;
 } budget_walk;
 
 typedef struct memo_job {
@@ -341,8 +323,8 @@ typedef struct memo_job {
     contour_level contour;
     int fit_only;
     first_fit_memo *fits;
-    int scored; /* score every candidate that reaches the first fit */
-    budget_walk *walk; /* the candidate jobs stop before the first fit: fits and decodes go by rank */
+    int scored;
+    budget_walk *walk;
 } memo_job;
 
 struct next_level_job;
@@ -405,7 +387,6 @@ static int decode_lens_ahead(napa_detector *det, napa_detector *wd, first_fit_me
     return result;
 }
 
-/* Commit worker's lens_cache update, or return 0 if serial cache already collides. */
 static int take_lens_replay(napa_detector *det, uint32_t handle, int whole) {
     if (!handle) return 1;
     const napa_detector *wd = thread_detector(det, handle % NAPA_MAX_THREADS);
@@ -437,7 +418,7 @@ static void decode_ahead(const memo_job *j, napa_detector *wd, cand_memo *m, con
     const double regrow_extent = regrow_extent_for(0, j->shadow, 0, j->base, j->shaped, s, big_px);
     const int status = decode_lens_ahead(j->det, wd, j->fits, j->view, &policy, &fit, rough, regrow_extent,
                                          &m->outcome, &wd->lens_candidates, &m->replay);
-    m->ahead = status < 0 ? -1 : status == 0; /* -1: out of memory, never replayed */
+    m->ahead = status < 0 ? -1 : status == 0;
 }
 
 static void memo_fit(const memo_job *j, cand_memo *m, const vec2 rough[4], int piece) {
@@ -460,7 +441,6 @@ static void memo_first_fit(const memo_job *j, cand_memo *m, const vec2 rough[4],
     memo_fit(j, m, rough, piece);
 }
 
-/* The whole candidate's screen as memo_first_fit runs it, from side contrasts that also give its score. */
 static int memo_scored_screen(const memo_job *j, cand_memo *m, const component *comp, const vec2 rough[4],
                               int undersized_whole) {
     const int screen = rough_screen_mode(j->s, j->last, j->shadow, 0, undersized_whole, j->params->min_border_cells);
@@ -479,7 +459,6 @@ static int memo_scored_screen(const memo_job *j, cand_memo *m, const component *
     return 1;
 }
 
-/* Entrants by rank into order; returns how many. */
 static int rank_entrants(const cand_memo *memo, int ncand, int32_t *order) {
     int at[SCORE_MAX - SCORE_MIN + 2] = {0}, n = 0;
     for (int ci = 0; ci < ncand; ci++)
@@ -497,7 +476,6 @@ static budget_walk walk_for(napa_detector *det, int ncand, int limit) {
     return w;
 }
 
-/* The walk's shared fields: atomic where the pool claims jobs that way, otherwise under the pool's lock. */
 static int walk_stop(budget_walk *w) {
 #ifdef NAPA_ATOMIC_POOL
     return __atomic_load_n(&w->stop, __ATOMIC_RELAXED);
@@ -510,8 +488,6 @@ static int walk_stop(budget_walk *w) {
 #endif
 }
 
-/* Ends a prefit job; the last one ranks the entrants and releases the rank jobs. Without workers a level too
- * small to stop keeps its fits and decodes for the commit loop, which skips what its own outputs cover. */
 static void walk_prefit_done(budget_walk *w) {
 #ifdef NAPA_ATOMIC_POOL
     if (__atomic_sub_fetch(&w->prefit_left, 1, __ATOMIC_SEQ_CST) != 0) return;
@@ -537,15 +513,12 @@ static void walk_prefit_done(budget_walk *w) {
 
 static void walk_await(budget_walk *w) {
 #ifdef NAPA_ATOMIC_POOL
-    /* The prefit jobs still running are a few microseconds from done: cheaper to watch than to sleep. */
     for (int spin = 0; spin < 4096; spin++)
         if (__atomic_load_n(&w->ready, __ATOMIC_ACQUIRE)) return;
 #endif
     pool_await(w->pool, &w->ready, 0, 1);
 }
 
-/* Extends the walk over the verified prefix, in rank order whatever order the workers finish in. The caller
- * holds the walk. */
 static void walk_extend(budget_walk *w) {
     while (w->scan < w->n && w->scan < w->stop) {
         const cand_memo *m = &w->memo[w->order[w->scan]];
@@ -575,7 +548,6 @@ static void walk_report(budget_walk *w, cand_memo *done) {
         walk_extend(w);
         const cand_memo *next = w->scan < w->n && w->scan < w->stop ? &w->memo[w->order[w->scan]] : NULL;
         __atomic_store_n(&w->busy, 0, __ATOMIC_SEQ_CST);
-        /* A worker that finished `next` meanwhile found the walk busy and left it to this one. */
         if (next == NULL || __atomic_load_n(&next->budget, __ATOMIC_SEQ_CST) != BUDGET_VERIFIED) break;
     }
 #else
@@ -586,7 +558,6 @@ static void walk_report(budget_walk *w, cand_memo *done) {
 #endif
 }
 
-/* After the jobs: completes the walk and marks what it leaves out. */
 static void walk_cut(budget_walk *w) {
     walk_extend(w);
     for (int k = w->stop; k < w->n; k++) w->memo[w->order[k]].budget = BUDGET_CUT;
@@ -671,7 +642,6 @@ static void memo_candidates(void *ctx, int index, int worker) {
         m->budget = 0;
         m->frame_sides = 0;
         const int bw = comp->maxx - comp->minx + 1, bh = comp->maxy - comp->miny + 1;
-        /* Wholes under the size band are set aside here, so none past this point is undersized. */
         if (whole_set_aside(j->base, j->lo, j->s, j->last, bw, bh)) {
             if (j->wholes_now)
                 decode_shape_ahead(j, thread_detector(det, worker), comp, j->s, j->last, &det->dmemo[det->whole_index[ci]]);
@@ -697,7 +667,6 @@ static void memo_candidates(void *ctx, int index, int worker) {
     if (j->walk != NULL) walk_prefit_done(j->walk);
 }
 
-/* Require no decode/refine path to mutate shared det state across workers. */
 static int can_decode_ahead(napa_detector *det) {
     return det->worker_count == det->threads - 1 && !det->has_camera_gamma && det->regrow_left <= 0 &&
         !det->soft_capturing && det->grid_probe == NULL && tone_prepare(det);
@@ -721,7 +690,6 @@ static int memo_reserve(napa_detector *det, int ncand) {
     return (size_t)ncand <= det->memo_capacity;
 }
 
-/* 31 - floor(log2(box area)): smaller rank means larger candidate. */
 static int area_rank(const component *c) {
     unsigned a = (unsigned)(c->maxx - c->minx + 1) * (unsigned)(c->maxy - c->miny + 1);
     return napa_clz64((uint64_t)a | 1) - 32;
