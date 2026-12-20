@@ -525,7 +525,8 @@ static NAPA_NOINLINE void profile_fixed_at_edge(const uint8_t *img, int stride, 
     if (count == INITIAL_PROFILE_POINTS) profile_fixed(img, stride, x, y, dx, dy, INITIAL_PROFILE_POINTS, prof);
     else profile_fixed(img, stride, x, y, dx, dy, REFINEMENT_PROFILE_POINTS, prof);
 }
-#else
+#endif
+#ifdef NAPA_NEON64_LE
 static NAPA_FORCE_INLINE uint32x4_t profile4_neon64(uint16_t a0, uint16_t a1, uint16_t a2, uint16_t a3,
                                                     uint16_t b0, uint16_t b1, uint16_t b2, uint16_t b3,
                                                     uint32x4_t px, uint32x4_t py) {

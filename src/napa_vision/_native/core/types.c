@@ -185,7 +185,7 @@ typedef struct {
 
 typedef struct {
     const uint8_t *level, *floors, *level_extrema_in;
-    size_t borrowed;
+    size_t borrowed; /* a borrowed level's row pitch; 0: the owned level, pitch lw */
     int floor_cols, floor_rows, floor_uniform;
     uint8_t level_contrast_min, rescue_floor, rescue_delta, quiet_budget;
     const struct image_view *boxed_source;
@@ -197,7 +197,7 @@ typedef struct {
     const label_scratch *scratch;
     uint64_t *level_bits;
     int popcnt, avx2;
-    const uint8_t *tile_mask;
+    const uint8_t *tile_mask; /* for threshold_masked: 0xff keeps a tile's threshold, 0 clears it */
 } label_context;
 
 typedef struct {

@@ -16,6 +16,8 @@
 
 #include "napa_core.h"
 
+#define MAX_TAGS 64
+
 static int read_pgm_int(FILE *f, int *out) {
     int c;
     do {
@@ -87,16 +89,16 @@ int main(int argc, char **argv) {
      * "auto" default sends 2; this example leaves it off. */
     napa_params params = {.min_tag_px = 22, .max_hamming = 3, .min_contrast = 20, .min_border_cells = 22,
                           .sharpening_x100 = 25, .split_touching = 0};
-    napa_detection found[64];
+    napa_detection found[MAX_TAGS];
     napa_detector *detector = napa_create();
-    int count = detector ? napa_detect(detector, image, width, height, width, &params, found, 64) : -2;
+    int count = detector ? napa_detect(detector, image, width, height, width, &params, found, MAX_TAGS) : -2;
     for (int i = 0; i < count; i++) {
         const double *c = found[i].corners;
         printf("id %d hamming %d margin %.1f corners %.2f,%.2f %.2f,%.2f %.2f,%.2f %.2f,%.2f\n", found[i].id,
                found[i].hamming, found[i].decision_margin, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
     }
-    if (count == 64) {
-        fprintf(stderr, "warning: detection buffer full (64 tags); additional tags may have been dropped\n");
+    if (count == MAX_TAGS) {
+        fprintf(stderr, "warning: detection buffer full (%d tags); additional tags may have been dropped\n", MAX_TAGS);
     }
     napa_destroy(detector);
     free(image);

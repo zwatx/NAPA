@@ -4,32 +4,32 @@
 
 #define NAPA_EDGE_MIN_CELL_PX 3.0
 #define NAPA_EDGE_LENS_STRAIGHT_PX 0.001
-#define NAPA_EDGE_STEP 0.5
+#define NAPA_EDGE_STEP 0.5 /* px */
 #define NAPA_EDGE_TWIN_WIDTH_PX 2.5
 #define NAPA_EDGE_TWIN_SKEW 0.25
 #define NAPA_EDGE_PROBE_CELLS 0.9
 #define NAPA_EDGE_PROBE_PX 16.0
 #define NAPA_EDGE_MIN_PROBES 6
-#define NAPA_EDGE_PROBE_WIDTHS 3
-#define NAPA_EDGE_WIDTH_FLOOR 0.01
-#define NAPA_EDGE_MIN_WIDTH 0.5
+#define NAPA_EDGE_PROBE_WIDTHS 3 /* probe half-lengths */
+#define NAPA_EDGE_WIDTH_FLOOR 0.01 /* px^2 */
+#define NAPA_EDGE_MIN_WIDTH 0.5 /* px */
 #define NAPA_EDGE_SPACING_PX 1.0
 #define NAPA_EDGE_OUTER_CAP 64
 #define NAPA_EDGE_INNER_CAP 3
 #define NAPA_EDGE_END_CELLS 0.25
 #define NAPA_EDGE_END_PX 1.0
-#define NAPA_EDGE_INTERIOR_WIDTH 0.5
+#define NAPA_EDGE_INTERIOR_WIDTH 0.5 /* cells */
 #define NAPA_EDGE_MIN_HALF_PX 3.0
-#define NAPA_EDGE_MIN_DELTA 10.0
+#define NAPA_EDGE_MIN_DELTA 10.0 /* grey levels */
 #define NAPA_EDGE_MAX_OFFSET_PX 1.0
-#define NAPA_EDGE_WEIGHT_CAP 3.0
+#define NAPA_EDGE_WEIGHT_CAP 3.0 /* median weights */
 #define NAPA_EDGE_PRIOR_ROOT 0.5
 #define NAPA_EDGE_SIGMA_FLOOR 0.03
-#define NAPA_EDGE_HUBER 1.5
-#define NAPA_EDGE_TUKEY 4.685
+#define NAPA_EDGE_HUBER 1.5 /* robust scales */
+#define NAPA_EDGE_TUKEY 4.685 /* robust scales */
 #define NAPA_EDGE_MOVE_PX 0.5
 #define NAPA_EDGE_LOCATE_PX 0.5
-#define NAPA_EDGE_MAX_INSET 0.5
+#define NAPA_EDGE_MAX_INSET 0.5 /* edge widths */
 #define NAPA_EDGE_OUTER_MISFIT_PX 0.04
 #define NAPA_EDGE_INNER_MISFIT_PX 0.10
 #define NAPA_EDGE_MISFIT_SE 3.0
@@ -53,7 +53,7 @@ enum {
 };
 
 typedef struct {
-    signed char line, a0, a1, sigma; /* sigma == +1 means dark lies at the larger coordinate. */
+    signed char line, a0, a1, sigma; /* cells [a0, a1] along line; sigma +1: dark at the larger coordinate */
 } edge_segment;
 
 typedef struct {
@@ -63,7 +63,7 @@ typedef struct {
 
 typedef struct {
     double c0x, c0y, s, inv_s, G[9], H[9];
-    signed char colour[10][10]; /* Indexed as colour[v + 1][u + 1] including the 1-cell white quiet zone. */
+    signed char colour[10][10]; /* [v + 1][u + 1] for cells -1..8: 1 light, 0 dark */
     const lens_frame *lens;
 } edge_frame;
 

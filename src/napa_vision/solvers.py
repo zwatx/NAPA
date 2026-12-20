@@ -264,6 +264,13 @@ def _valid_solution(rvec: np.ndarray, tvec: np.ndarray, error: float, max_error:
     )
 
 
+def _points_in_front(object_points: np.ndarray, rvec: np.ndarray, tvec: np.ndarray) -> bool:
+    cv2 = _import_cv2()
+    rotation, _ = cv2.Rodrigues(rvec)
+    camera_points = (rotation @ object_points.T).T + np.asarray(tvec).reshape(1, 3)
+    return bool(np.all(camera_points[:, 2] > 0.0))
+
+
 class SingleTagPoseSolver:
     """Solve each tag's two planar (IPPE) poses, with covariances for ``corner_noise_px`` of corner noise.
 
@@ -367,7 +374,7 @@ class SingleTagPoseSolver:
             if (
                 _valid_solution(rvec, tvec, error, float("inf"))
                 and float(tvec[2][0]) > 0.0
-                and CameraPoseSolver._points_in_front(object_points, rvec, tvec)
+                and _points_in_front(object_points, rvec, tvec)
             ):
                 solutions.append((rvec, tvec, error))
         solutions.sort(key=lambda item: item[2])
@@ -516,14 +523,14 @@ class CameraPoseSolver:
             and error_1 >= 0.0
             and math.isfinite(distance)
             and distance >= 0.0
-            and self._points_in_front(object_points, rvec_0, tvec_0)
-            and self._points_in_front(object_points, rvec_1, tvec_1)
+            and _points_in_front(object_points, rvec_0, tvec_0)
+            and _points_in_front(object_points, rvec_1, tvec_1)
         ):
             diagnostics.rejection_reason = "single-tag pose contains non-finite or invalid metrics"
             return None
         diagnostics.per_tag_rms_reprojection_error_px[observation.tag_id] = error_0
         diagnostics.overall_rms_reprojection_error_px = error_0
-        if not (error_0 <= self.max_reprojection_error_px):
+        if error_0 > self.max_reprojection_error_px:
             diagnostics.rejection_reason = (
                 f"single-tag reprojection error {error_0:.3f}px exceeds the "
                 f"{self.max_reprojection_error_px:.3f}px reprojection limit"
@@ -608,7 +615,7 @@ class CameraPoseSolver:
             candidate_tvec = (plane_tvec.reshape(3) - candidate_rotation @ centroid).reshape(3, 1)
             if not _valid_solution(candidate_rvec, candidate_tvec, 0.0, 0.0):
                 continue
-            if not CameraPoseSolver._points_in_front(object_points, candidate_rvec, candidate_tvec):
+            if not _points_in_front(object_points, candidate_rvec, candidate_tvec):
                 continue
             relative = candidate_rotation @ rotation.T
             angle = float(np.arccos(np.clip((np.trace(relative) - 1.0) / 2.0, -1.0, 1.0)))
@@ -642,15 +649,8 @@ class CameraPoseSolver:
             return cached[2]
         transform = _rigid_transform(raw, f"tag_layout[{tag_id}]")
         corners = wpilib_points_to_opencv(tag_field_corners(transform, tag_size_m))
-        self._field_corner_cache[tag_id] = (tag_size_m, transform.copy(), corners)
+        self._field_corner_cache[tag_id] = (tag_size_m, transform, corners)
         return corners
-
-    @staticmethod
-    def _points_in_front(object_points: np.ndarray, rvec: np.ndarray, tvec: np.ndarray) -> bool:
-        cv2 = _import_cv2()
-        rotation, _ = cv2.Rodrigues(rvec)
-        camera_points = (rotation @ object_points.T).T + np.asarray(tvec).reshape(1, 3)
-        return bool(np.all(camera_points[:, 2] > 0.0))
 
     @staticmethod
     def _residuals(
@@ -707,7 +707,7 @@ class CameraPoseSolver:
                 candidate_tvec,
                 camera,
             )
-            if _valid_solution(candidate_rvec, candidate_tvec, error, float("inf")) and self._points_in_front(
+            if _valid_solution(candidate_rvec, candidate_tvec, error, float("inf")) and _points_in_front(
                 object_points, candidate_rvec, candidate_tvec
             ):
                 candidates.append((error, candidate_rvec, candidate_tvec))
@@ -747,7 +747,7 @@ class CameraPoseSolver:
         if sum(count >= 3 for count in inlier_counts) < 2:
             return None
         inlier_points = object_points[np.asarray(inliers).reshape(-1)]
-        if not _valid_solution(rvec, tvec, 0.0, float("inf")) or not self._points_in_front(inlier_points, rvec, tvec):
+        if not _valid_solution(rvec, tvec, 0.0, float("inf")) or not _points_in_front(inlier_points, rvec, tvec):
             return None
         return rvec, tvec
 
