@@ -49,7 +49,6 @@ static NAPA_NOINLINE void tile_row_calm(const uint8_t *L, size_t pitch, int lw, 
             __m128i b = _mm_loadu_si128((const __m128i *)(row + 4 * tx + pitch));
             __m128i c = _mm_loadu_si128((const __m128i *)(row + 4 * tx + 2 * pitch));
             __m128i d = _mm_loadu_si128((const __m128i *)(row + 4 * tx + 3 * pitch));
-            /* Matches are -1; mask horizontal matches to even bytes, then negate to sum. */
             __m128i ab = _mm_add_epi8(sse2_close_bytes(a, _mm_srli_epi16(a, 8), limit),
                                       sse2_close_bytes(b, _mm_srli_epi16(b, 8), limit));
             __m128i cd = _mm_add_epi8(sse2_close_bytes(c, _mm_srli_epi16(c, 8), limit),
@@ -137,7 +136,6 @@ static NAPA_NOINLINE int rescue_calm_tiles(const uint8_t *L, size_t pitch, int l
     return rescued;
 }
 
-/* 2x2 mixed diff has E[|d|] = sqrt(8/pi)*sigma: 11 (~sigma 7) to 36 (~sigma 23). */
 enum { QUIET_BASE_BUDGET = 11, QUIET_MAX_BUDGET = 36 };
 enum { QUIET_TILE = 1, QUIET_HALF = 2 };
 
@@ -410,7 +408,6 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
         int fl_dirty = 0;
         const uint8_t *tile_floors = fl, *half_floors = fl;
         if (ctx->boxed_source && native_quiet_floors(ctx, ty, tw, th, rfloor, fl, nlo, nhi, calm_valid, occupied)) {
-            /* Reuse nlo/nhi for quiet floors: boxed levels skip both shadow and rescue_calm_tiles. */
             tile_floors = nlo;
             half_floors = nhi;
         }
@@ -465,6 +462,9 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
         } else if (any) {
             expand4(trow, tt, tw);
             memset(trow + lw, 0, (size_t)(4 * tw + 64 - lw));
+        } else if (half && ctx->contour_tiles && !paired) {
+            const int r0 = 2 * ty;
+            memset(hthr, 0, (size_t)(r0 + 1 < hh2 ? 2 * hs : hs));
         }
         if (fl_dirty) {
             if (ctx->floor_uniform) memset(fl, ctx->floors[0], (size_t)tw);
@@ -575,8 +575,6 @@ static int threshold_context(const label_context *ctx, const label_contacts *con
     return threshold_index_generic(ctx, contacts, lw, lh, factor, split, shadow, ty0, ty1, base);
 }
 
-/* A whole ordinary level whose tiles keep a threshold only where ctx->tile_mask marks them: its own copy of the
-   kernel, so the unmasked one carries no test for it. */
 static int threshold_masked_generic(const label_context *ctx, int lw, int lh, int ty0, int ty1, int base) {
     return threshold_index_impl(ctx, NULL, lw, lh, 1, 0, 0, 0, ty0, ty1, base, 1);
 }

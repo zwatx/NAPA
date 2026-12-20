@@ -28,7 +28,6 @@ static NAPA_FORCE_INLINE int lens_project_d(const napa_lens *L, const double r[3
         const double rho = sqrt(r[0] * r[0] + r[1] * r[1]);
         double g, dg[3];
         if (D != NULL && r[2] > 0 && rho < 1e-4 * r[2]) {
-            /* Small-angle expansion of atan2(rho, z)/rho avoids 0/0 in derivatives near the optical axis. */
             const double iz = 1 / r[2], c1 = k[0] - 1.0 / 3, u = rho * rho * iz * iz;
             g = iz * (1 + c1 * u);
             dg[0] = 2 * c1 * r[0] * iz * iz * iz, dg[1] = 2 * c1 * r[1] * iz * iz * iz, dg[2] = -iz * iz * (1 + 3 * c1 * u);
@@ -68,6 +67,11 @@ static NAPA_FORCE_INLINE int lens_project_d(const napa_lens *L, const double r[3
     }
     const double px = L->fx * x + L->skew * y + L->cx, py = L->fy * y + L->cy;
     if (!(isfinite(px) && isfinite(py))) return 0;
+    if (D != NULL) {
+        for (int i = 0; i < 2; i++)
+            for (int j = 0; j < 3; j++)
+                if (!isfinite(D[i][j])) return 0;
+    }
     p->x = px, p->y = py;
     return 1;
 }
@@ -151,7 +155,9 @@ static int lens_frame_build(const napa_lens *L, const vec2 in[4], lens_frame *f,
     if (!(n > 0)) return 0;
     for (int i = 0; i < 3; i++) f->e[2][i] = m[i] / n;
     const double *z = f->e[2];
-    double x[3] = {1 - z[0] * z[0], -z[0] * z[1], -z[0] * z[2]};
+    double x[3];
+    if (fabs(z[0]) < 0.995) x[0] = 1 - z[0] * z[0], x[1] = -z[0] * z[1], x[2] = -z[0] * z[2];
+    else x[0] = -z[1] * z[0], x[1] = 1 - z[1] * z[1], x[2] = -z[1] * z[2];
     n = sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
     if (!(n > 0.1)) return 0;
     for (int i = 0; i < 3; i++) f->e[0][i] = x[i] / n;
