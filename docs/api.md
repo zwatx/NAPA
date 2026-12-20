@@ -80,7 +80,7 @@ feature the loaded native library does not have raises `NativeLibraryError`.
 | Parameter | Range | Meaning |
 | --- | --- | --- |
 | `family` | `families()` | The tag family. The default, tag36h11, is the FRC family. One detector per family. |
-| `min_tag_px` | 8 to 30000 | Smallest tag-size square side, in pixels, that the ordinary scan is guaranteed to sample. The guarantee does not apply with `fast_lens_guide=True`. Default 22. The value 32 with `recover_shadows=False` runs at about NAPA 0.5.1's speed. |
+| `min_tag_px` | 8 to 30000 | Smallest tag-size square side, in pixels, that the ordinary scan is guaranteed to sample. The guarantee does not apply with `fast_lens_guide=True`. Default 22; pass 32 when every tag is large and you want the fastest scan. |
 | `max_hamming` | `None`, 0 to 3 | Payload bits that may be corrected. Families with close codes correct some of them only when they read nearest the threshold. At 3, tag36h11 may also correct up to 3 scattered bits on a tag whose border reads all dark, when the wrong cells read near the threshold. `None` uses the family's default (see [Tag families](#tag-families)). Larger values are capped at what the family's code distance allows. Read the value in use from `detector.max_hamming`. |
 | `min_contrast` | 1 to 255 | Smallest grey-level gap between tag black and its white quiet zone |
 | `min_border_cells` | 0 to 28 | Border cells that must read dark before decoding, out of tag36h11's 28. Scaled for other families. |
@@ -109,7 +109,7 @@ installed. Frames smaller than 16 px on a side return `[]`. A side larger than 3
 frame whose size differs from the `image_size` of a `CameraCalibration` passed as `camera`. A failed native allocation
 raises `MemoryError`.
 
-**`close()`** frees the native buffers now. Later `detect` calls raise `RuntimeError`.
+**`close()`** frees the native buffers now. Later `detect` calls raise `RuntimeError`. `NapaDetector` also works as a context manager (`with NapaDetector() as detector:`).
 
 One instance reuses buffers between calls. Use one instance per camera stream, and do not call it from two threads
 at once. The native call releases the GIL, so separate instances run in parallel. The settings in force are readable
@@ -462,18 +462,8 @@ per-frame covariance captures.
 ## Solvers
 
 `VisionProcessor` composes these. Use them directly to solve corners from another source. Each takes a `camera` with
-`calibration_matrix` (3x3) and `distortion_coefficients` attributes. That is the `CameraGeometry` protocol, which any
-object with those two attributes satisfies. Note the name: `CameraCalibration` calls its matrix `camera_matrix`, so it
-does not satisfy the protocol on its own. Adapt it like this:
-
-```python
-from types import SimpleNamespace
-
-camera = SimpleNamespace(
-    calibration_matrix=calibration.camera_matrix,
-    distortion_coefficients=calibration.distortion_coefficients,
-)
-```
+`calibration_matrix` (3x3) and `distortion_coefficients` attributes (`CameraGeometry`). `CameraCalibration` exposes
+`calibration_matrix` as a read-only alias for `camera_matrix`, so it can be passed directly.
 
 ### `SingleTagPoseSolver`
 
@@ -695,6 +685,8 @@ The other upstream parameters are kept in `params` but have no effect. `napa_opt
 **`detect(img, estimate_tag_pose=False, camera_params=None, tag_size=None) -> list[Detection]`** detects tags in a `uint8`
 greyscale image. With `estimate_tag_pose=True`, `camera_params` is `(fx, fy, cx, cy)` and `tag_size` is the side of the
 tag-size square in metres (see [Tag families](#tag-families)). Leaving either out raises `ValueError`. Poses need OpenCV.
+
+**`close()`** frees the underlying detectors' native buffers early. `Detector` also works as a context manager.
 
 ### `Detection`
 

@@ -18,8 +18,7 @@ Add `tag_layout={tag_id: field_to_tag}` for `result.camera_pose`, the camera's p
 candidate poses. Several are solved together, with RANSAC fallback and outlier dropping when they disagree.
 `result.pose_diagnostics` says why any tag was rejected. `camera_pose_bounds` rejects physically impossible poses.
 
-Pose errors and limits are RMS per-corner distances in pixels, everywhere. Older builds underreported single-tag
-errors by sqrt(2); the [API reference](api.md#cameraposeobservation) has the conversion.
+Pose errors and limits are RMS per-corner distances in pixels, everywhere.
 
 Use one processor per camera stream.
 

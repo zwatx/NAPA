@@ -44,7 +44,7 @@ On a Raspberry Pi 5, one core, that takes 1.05 ms per 1280x960 robot-camera fram
 | --- | --- |
 | Most cameras | `NapaDetector()` |
 | More small and distant tags for a quarter to a third more time | `NapaDetector(fine_search=True)` |
-| The speed of NAPA 0.5.1 | `NapaDetector(min_tag_px=32, recover_shadows=False)` |
+| Fastest scan when every tag is large | `NapaDetector(min_tag_px=32)` |
 | Tags in shade or against a bright window | `NapaDetector(recover_shadows=True, shadow_min_tag_px=64)` |
 | Calibration boards, tags touching other tags | `NapaDetector(min_tag_px=16, split_touching=True, max_detections=256)` |
 | The most tags per frame | The preset below |
@@ -56,9 +56,6 @@ merges into a dim background. That is what the shadow pass in the table is for.
 Every setting corrects blurred and motion-streaked tag36h11 tags by itself, which takes 0.25 to 0.7 ms per streaked tag
 on a Raspberry Pi 5. It also reads a few more blurred tags, whose corners can be several pixels off; see [Camera
 gamma](#camera-gamma).
-
-The 0.5.1 settings above run faster than 0.5.1 (0.85x its mean time on those Pi 5 frames) with the newer corner
-fitting, and found at least as many tags as 0.5.1 everywhere.
 
 ### High-accuracy preset
 
