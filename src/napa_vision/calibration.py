@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,10 +32,10 @@ class CheckerboardSpec:
             or isinstance(self.rows, bool)
             or not isinstance(self.columns, int)
             or not isinstance(self.rows, int)
-            or self.columns < 2
-            or self.rows < 2
+            or self.columns < 3
+            or self.rows < 3
         ):
-            raise CalibrationError("checkerboard must have at least 2x2 inner corners")
+            raise CalibrationError("checkerboard must have at least 3x3 inner corners")
         if (
             isinstance(self.square_size_m, bool)
             or not isinstance(self.square_size_m, (int, float))
@@ -116,6 +118,12 @@ class CameraCalibration:
         object.__setattr__(self, "rejected_images", tuple(self.rejected_images))
         if self.image_size is not None:
             object.__setattr__(self, "image_size", tuple(self.image_size))
+
+    @property
+    def calibration_matrix(self) -> np.ndarray:
+        """Read-only alias for ``camera_matrix``, satisfying ``CameraGeometry`` directly."""
+
+        return self.camera_matrix
 
     def validate_for_image_size(self, width: int, height: int) -> None:
         if self.image_size is None:
@@ -296,18 +304,38 @@ def load_calibration_data(path: str | Path) -> CameraCalibration:
     return _camera_calibration_from_dict(data, default_source=str(source))
 
 
+def _write_json_atomic(destination: Path, payload: dict[str, object], label: str) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=destination.parent,
+            prefix=f".{destination.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as file:
+            temp_path = Path(file.name)
+            json.dump(payload, file, indent=2, allow_nan=False)
+            file.write("\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temp_path, destination)
+    except OSError as exc:
+        if temp_path is not None:
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+        raise CalibrationError(f"could not write {label} {destination}: {exc}") from exc
+
+
 def save_calibration_data(path: str | Path, calibration: CameraCalibration) -> None:
     """Write a validated, self-describing calibration artifact."""
 
     payload = _camera_calibration_to_dict(calibration)
-    destination = Path(path).expanduser()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        with destination.open("w", encoding="utf-8") as file:
-            json.dump(payload, file, indent=2, allow_nan=False)
-            file.write("\n")
-    except OSError as exc:
-        raise CalibrationError(f"could not write calibration {destination}: {exc}") from exc
+    _write_json_atomic(Path(path).expanduser(), payload, "calibration")
 
 
 def discover_checkerboard_images(directory: str | Path) -> tuple[Path, ...]:
@@ -364,21 +392,24 @@ def calibrate_checkerboard_images(
                 f"checkerboard images mix resolutions {image_size[0]}x{image_size[1]} and "
                 f"{current_size[0]}x{current_size[1]} ({path})"
             )
-        found, corners = cv2.findChessboardCorners(
-            image,
-            (checkerboard.columns, checkerboard.rows),
-            flags=detection_flags,
-        )
-        if not found or corners is None:
-            rejected_paths.append(f"{path}: complete checkerboard not found")
-            continue
-        refined = cv2.cornerSubPix(
-            image,
-            np.asarray(corners, dtype=np.float32),
-            (11, 11),
-            (-1, -1),
-            (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 30, 1e-3),
-        )
+        try:
+            found, corners = cv2.findChessboardCorners(
+                image,
+                (checkerboard.columns, checkerboard.rows),
+                flags=detection_flags,
+            )
+            if not found or corners is None:
+                rejected_paths.append(f"{path}: complete checkerboard not found")
+                continue
+            refined = cv2.cornerSubPix(
+                image,
+                np.asarray(corners, dtype=np.float32),
+                (11, 11),
+                (-1, -1),
+                (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 30, 1e-3),
+            )
+        except cv2.error as exc:
+            raise CalibrationError(f"OpenCV checkerboard detection failed on {path}: {exc}") from exc
         object_points.append(template.copy())
         image_points.append(refined)
 

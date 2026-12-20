@@ -19,8 +19,7 @@ from .types import FiducialImageObservation
 
 _LIBRARY_ENV = "NAPA_CORE_LIBRARY"
 _LIBRARY_PATTERNS = ("_napa_core*.so", "_napa_core*.pyd")
-_MAX_STRIDE = (1 << 31) - 1  # native row strides are signed C ints
-# Copies of the C core's constants. tests/test_native_constants.py compares them with the C definitions.
+_MAX_STRIDE = (1 << 31) - 1
 _MAX_SIDE = 30000
 _MAX_THREADS = 16
 _BORDER_CELLS = 28
@@ -32,7 +31,7 @@ _OPTION_FIT_TAG_EDGES = 8
 _LENS_MODELS = {"brown_conrady": 1, "fisheye": 2}
 _MIN_WORK_BUDGET = 16
 _MAX_WORK_BUDGET = 65535
-_GRAY_BGR_WEIGHTS = (3735, 19235, 9798)  # BT.601 luma in 1/32768ths: (B, G, R)
+_GRAY_BGR_WEIGHTS = (3735, 19235, 9798)
 
 
 def _search_stride(min_tag_px: int, width: int) -> int:
@@ -77,7 +76,7 @@ def _lens_arguments(camera: Any) -> tuple[int, Any, Any, int]:
         raise ValueError(f"camera {model} distortion must be {' or '.join(map(str, counts))} finite values")
     if len(distortion) == 14 and np.any(distortion[12:] != 0.0):
         raise ValueError("camera tilted-sensor terms (tau_x, tau_y) are not supported; they must be 0")
-    if np.any(np.abs(distortion) > 1e6):  # napa_set_lens's limit
+    if np.any(np.abs(distortion) > 1e6):
         raise ValueError("camera distortion coefficients must be at most 1e6 in magnitude")
     intrinsics = (ctypes.c_double * 5)(matrix[0, 0], matrix[1, 1], matrix[0, 2], matrix[1, 2], matrix[0, 1])
     coefficients = (ctypes.c_double * len(distortion))(*distortion.tolist())
@@ -143,35 +142,35 @@ def _library() -> ctypes.CDLL:
     for candidate in candidates:
         try:
             library = ctypes.CDLL(str(candidate))
-        except OSError as exc:
+            if hasattr(library, "napa_params_size"):
+                library.napa_params_size.restype = ctypes.c_int
+                library.napa_params_size.argtypes = []
+            library.napa_destroy.restype = None
+            library.napa_destroy.argtypes = [ctypes.c_void_p]
+            library.napa_create_family.restype = ctypes.c_void_p
+            library.napa_create_family.argtypes = [ctypes.c_char_p]
+            library.napa_family_count.restype = ctypes.c_int
+            library.napa_family_count.argtypes = []
+            library.napa_family_name.restype = ctypes.c_char_p
+            library.napa_family_name.argtypes = [ctypes.c_int]
+            library.napa_family_info.restype = ctypes.c_int
+            library.napa_family_info.argtypes = [ctypes.c_char_p, ctypes.POINTER(_FamilyLayout)]
+            library.napa_family_code.restype = ctypes.c_int
+            library.napa_family_code.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(ctypes.c_uint64)]
+            library.napa_detect.restype = ctypes.c_int
+            library.napa_detect.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.POINTER(_Params),
+                ctypes.POINTER(_Detection),
+                ctypes.c_int,
+            ]
+        except (OSError, AttributeError) as exc:
             errors.append(f"{candidate}: {exc}")
             continue
-        if hasattr(library, "napa_params_size"):
-            library.napa_params_size.restype = ctypes.c_int
-            library.napa_params_size.argtypes = []
-        library.napa_destroy.restype = None
-        library.napa_destroy.argtypes = [ctypes.c_void_p]
-        library.napa_create_family.restype = ctypes.c_void_p
-        library.napa_create_family.argtypes = [ctypes.c_char_p]
-        library.napa_family_count.restype = ctypes.c_int
-        library.napa_family_count.argtypes = []
-        library.napa_family_name.restype = ctypes.c_char_p
-        library.napa_family_name.argtypes = [ctypes.c_int]
-        library.napa_family_info.restype = ctypes.c_int
-        library.napa_family_info.argtypes = [ctypes.c_char_p, ctypes.POINTER(_FamilyLayout)]
-        library.napa_family_code.restype = ctypes.c_int
-        library.napa_family_code.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(ctypes.c_uint64)]
-        library.napa_detect.restype = ctypes.c_int
-        library.napa_detect.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.POINTER(_Params),
-            ctypes.POINTER(_Detection),
-            ctypes.c_int,
-        ]
         if hasattr(library, "napa_detect_shadows"):
             library.napa_detect_shadows.restype = ctypes.c_int
             library.napa_detect_shadows.argtypes = library.napa_detect.argtypes
@@ -525,7 +524,6 @@ class NapaDetector:
         layout = _FamilyLayout()
         _accepted(library.napa_family_info(family.encode(), ctypes.byref(layout)), "family")
         if tag_shape is not None and _search_stride(min_tag_px, layout.width) > 2:
-            # Sampling every pixel or every other one across: coarser loses more than it saves.
             limit = _min_tag_px_band(2, layout.width)[1]
             raise ValueError(f"tag_shape needs fine sampling: min_tag_px from 8 to {limit} for {family}")
         if fine_search and _search_stride(min_tag_px, layout.width) != 2:
@@ -545,8 +543,7 @@ class NapaDetector:
             ):
                 if not wanted:
                     continue
-                # Older cores may export napa_detect_options without a newer flag, which they refuse. Probe each flag
-                # alone, with known-good parameters and no shadow threshold.
+                # Probe newer napa_detect_options flags: older cores reject unknown flags.
                 pixel = ctypes.c_uint8()
                 probe_params = _Params(22, 0, 20, 22, 25, 2)
                 status = self._detect(self._handle, ctypes.byref(pixel), 1, 1, 1, probe_params, None, 0, 0, 0, flag)
@@ -601,7 +598,7 @@ class NapaDetector:
             2 if split_touching == "auto" else int(split_touching),
         )
         self._results = (_Detection * max_detections)()
-        self._rows = np.ctypeslib.as_array(self._results)  # a numpy view of the same buffer
+        self._rows = np.ctypeslib.as_array(self._results)
         self.min_tag_px = min_tag_px
         self.max_hamming = max_hamming
         self.split_touching = split_touching
@@ -617,7 +614,6 @@ class NapaDetector:
         self.regrow_small_tags = regrow_small_tags
         self.fine_search = fine_search
         self.camera = camera
-        # A calibration that records its resolution only holds at that resolution: check every frame against it.
         self._camera_size = getattr(camera, "image_size", None)
         self.threads = threads
         self.work_budget = work_budget
@@ -689,6 +685,14 @@ class NapaDetector:
 
         self._finalizer()
 
+    def __enter__(self) -> NapaDetector:
+        if not self._finalizer.alive:
+            raise RuntimeError("NapaDetector entered after close()")
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
 
 @dataclass(frozen=True)
 class CameraGammaEstimate:
@@ -712,7 +716,7 @@ class CameraGammaEstimate:
 
 _GAMMA_GRID = (1.0, 1.3, 1.6, 1.9, 2.2, 2.5, 2.8, 3.1)
 _LINEAR_BELOW = 1.15
-_MAX_EDGE_CELLS = 1.0  # blur wider than this makes the border read narrow at any gamma
+_MAX_EDGE_CELLS = 1.0
 
 
 def _bias_crossing(means: dict[float, float]) -> float | None:
@@ -751,7 +755,7 @@ def estimate_camera_gamma(
     detector = NapaDetector(family="tag36h11", **detector_options)
     grid = _GAMMA_GRID
     tables = [np.rint(255.0 * (np.arange(256) / 255.0) ** g).astype(np.uint8) for g in grid]
-    sums, counts = [], []  # per frame with a usable tag: bias sum and tag count at each gamma
+    sums, counts = [], []
     corners = (ctypes.c_double * 8)()
     bias, edge = ctypes.c_double(), ctypes.c_double()
     try:
@@ -863,8 +867,6 @@ def _bgr_to_gray(image: np.ndarray) -> np.ndarray:
         gray = np.empty(image.shape[:2], dtype=np.uint8)
         if gray.size == 0:
             return gray
-        # Keep the two uint32 scratch blocks within 256 KiB for ordinary frame widths,
-        # instead of allocating full-resolution channel arrays and arithmetic temporaries.
         rows = min(image.shape[0], max(1, 32768 // image.shape[1]))
         total = np.empty((rows, image.shape[1]), dtype=np.uint32)
         scratch = np.empty_like(total)

@@ -9,23 +9,48 @@
  * Corners are in Napa's order: on the official tag artwork, its bottom-right, bottom-left, top-left, and
  * top-right corners (OpenCV's order for its own tag drawings, which are turned 180 degrees). Coordinates
  * put (0, 0) at the centre of the top-left pixel. */
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 
 #include "napa_core.h"
+
+static int read_pgm_int(FILE *f, int *out) {
+    int c;
+    do {
+        c = fgetc(f);
+        if (c == '#') {
+            while ((c = fgetc(f)) != EOF && c != '\n') {}
+        }
+    } while (c != EOF && isspace(c));
+    if (c == EOF || !isdigit(c)) return 0;
+    long value = 0;
+    while (c != EOF && isdigit(c)) {
+        value = value * 10 + (c - '0');
+        if (value > NAPA_MAX_SIDE) return 0;
+        c = fgetc(f);
+    }
+    if (c != EOF) ungetc(c, f);
+    *out = (int)value;
+    return 1;
+}
 
 static unsigned char *read_pgm(const char *path, int *width, int *height) {
     FILE *f = fopen(path, "rb");
     if (f == NULL) return NULL;
     int maxval = 0;
     unsigned char *pixels = NULL;
-    if (fscanf(f, "P5 %d %d %d", width, height, &maxval) == 3 && maxval == 255 && *width > 0 && *height > 0 &&
-        fgetc(f) != EOF) {
-        size_t size = (size_t)*width * (size_t)*height;
-        pixels = (unsigned char *)malloc(size);
-        if (pixels != NULL && fread(pixels, 1, size, f) != size) {
-            free(pixels);
-            pixels = NULL;
+    if (fgetc(f) == 'P' && fgetc(f) == '5' && read_pgm_int(f, width) && read_pgm_int(f, height) &&
+        read_pgm_int(f, &maxval) && maxval == 255 && *width > 0 && *height > 0 &&
+        *width <= NAPA_MAX_SIDE && *height <= NAPA_MAX_SIDE) {
+        int sep = fgetc(f);
+        if (sep != EOF && isspace(sep)) {
+            size_t size = (size_t)*width * (size_t)*height;
+            pixels = (unsigned char *)malloc(size);
+            if (pixels != NULL && fread(pixels, 1, size, f) != size) {
+                free(pixels);
+                pixels = NULL;
+            }
         }
     }
     fclose(f);
@@ -54,6 +79,9 @@ int main(int argc, char **argv) {
         const double *c = found[i].corners;
         printf("id %d hamming %d margin %.1f corners %.2f,%.2f %.2f,%.2f %.2f,%.2f %.2f,%.2f\n", found[i].id,
                found[i].hamming, found[i].decision_margin, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
+    }
+    if (count == 64) {
+        fprintf(stderr, "warning: detection buffer full (64 tags); additional tags may have been dropped\n");
     }
     napa_destroy(detector);
     free(image);
