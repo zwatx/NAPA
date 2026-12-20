@@ -118,7 +118,8 @@ def tag_main(argv: Sequence[str] | None = None) -> int:
         for group in args.ids:
             for start, stop in group:
                 if start < 0 or stop >= ncodes:
-                    raise ValueError(f"tag IDs for {args.family} must be in 0..{ncodes - 1}, got {start}-{stop}")
+                    bad = str(start) if start == stop else f"{start}-{stop}"
+                    raise ValueError(f"tag IDs for {args.family} must be in 0..{ncodes - 1}, got {bad}")
                 expanded.extend(range(start, stop + 1))
         files: dict[Path, str | bytes] = {}
         for tag_id in dict.fromkeys(expanded):

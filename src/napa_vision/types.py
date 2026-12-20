@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from numbers import Real
+from numbers import Integral, Real
 from typing import Any, Protocol
 
 import numpy as np
@@ -65,9 +65,12 @@ Distributions = tuple[PoseWithCovariance | None, PoseWithCovariance | None]
 
 
 def _solution(solution: int) -> int:
-    if isinstance(solution, bool) or not isinstance(solution, int) or solution not in (0, 1):
+    if isinstance(solution, bool) or not isinstance(solution, Integral):
         raise ValueError("solution must be 0 or 1")
-    return solution
+    index = int(solution)
+    if index not in (0, 1):
+        raise ValueError("solution must be 0 or 1")
+    return index
 
 
 Fingerprint = tuple[tuple[bytes, ...] | None, tuple[bytes, ...] | None]

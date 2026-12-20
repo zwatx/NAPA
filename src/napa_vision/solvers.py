@@ -498,8 +498,10 @@ class CameraPoseSolver:
         if not (
             np.all(np.isfinite(rvec_0))
             and np.all(np.isfinite(tvec_0))
+            and tvec_0[2] > 0.0
             and np.all(np.isfinite(rvec_1))
             and np.all(np.isfinite(tvec_1))
+            and tvec_1[2] > 0.0
             and math.isfinite(single.error_0)
             and single.error_0 >= 0.0
             and math.isfinite(single.error_1)
@@ -507,7 +509,7 @@ class CameraPoseSolver:
             and math.isfinite(single.distance)
             and single.distance >= 0.0
         ):
-            diagnostics.rejection_reason = "single-tag pose contains non-finite or negative metrics"
+            diagnostics.rejection_reason = "single-tag pose contains non-finite or invalid metrics"
             return None
         diagnostics.per_tag_rms_reprojection_error_px[observation.tag_id] = single.error_0
         diagnostics.overall_rms_reprojection_error_px = single.error_0
@@ -522,6 +524,9 @@ class CameraPoseSolver:
         camera_to_tag_1 = opencv_pose_to_wpilib_transform(rvec_1, tvec_1)
         field_to_camera_0 = field_to_tag @ invert_transform(camera_to_tag_0)
         field_to_camera_1 = field_to_tag @ invert_transform(camera_to_tag_1)
+        if not (np.all(np.isfinite(field_to_camera_0)) and np.all(np.isfinite(field_to_camera_1))):
+            diagnostics.rejection_reason = "single-tag pose produced non-finite camera transform"
+            return None
         if self.bounds is not None:
             rejection_reason = self.bounds.rejection_reason(field_to_camera_0[:3, 3])
             if rejection_reason is not None:
@@ -621,11 +626,11 @@ class CameraPoseSolver:
         tag_size_m: float,
         tag_layout: dict[int, np.ndarray],
     ) -> np.ndarray:
-        transform = np.asarray(tag_layout[tag_id], dtype=np.float64)
-        transform = _rigid_transform(transform, f"tag_layout[{tag_id}]")
+        raw = np.asarray(tag_layout[tag_id], dtype=np.float64)
         cached = self._field_corner_cache.get(tag_id)
-        if cached is not None and cached[0] == tag_size_m and np.array_equal(cached[1], transform):
+        if cached is not None and cached[0] == tag_size_m and np.array_equal(cached[1], raw):
             return cached[2]
+        transform = _rigid_transform(raw, f"tag_layout[{tag_id}]")
         corners = wpilib_points_to_opencv(tag_field_corners(transform, tag_size_m))
         self._field_corner_cache[tag_id] = (tag_size_m, transform.copy(), corners)
         return corners

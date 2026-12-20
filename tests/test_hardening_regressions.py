@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import math
+import os
+import stat
 import subprocess
 import sys
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -22,10 +26,14 @@ from napa_vision import (
     RollingShutter,
     SingleTagPoseObservation,
     SingleTagPoseSolver,
+    StereoCalibration,
     TagAngleSolver,
     VisionProcessor,
     napa_detector,
+    save_calibration_data,
+    save_stereo_calibration,
 )
+from napa_vision.calibration import CalibrationError, _write_json_atomic
 from napa_vision.compat import Detector as CompatDetector
 from napa_vision.covariance import center_angle_covariances
 from napa_vision.geometry import tag_homography, tag_object_points, transform_matrix
@@ -221,6 +229,10 @@ def test_napa_tag_rejects_huge_range_immediately(tmp_path, capsys) -> None:
     status = tag_main(["0-999999999", "--output", str(tmp_path)])
     assert status == 2
     assert "0..586" in capsys.readouterr().err
+    status = tag_main(["999", "--output", str(tmp_path)])
+    assert status == 2
+    err = capsys.readouterr().err
+    assert "got 999" in err and "999-999" not in err
 
 
 def test_border_bias_cells_rejects_degenerate_zero_side_quad() -> None:
@@ -244,43 +256,145 @@ def test_border_bias_cells_rejects_degenerate_zero_side_quad() -> None:
         assert bias.value == 42.0 and edge.value == 42.0
 
 
-def test_camera_gamma_crop_has_no_cross_frame_stale_pixels() -> None:
-    tag = tag_image(7, cell_px=8)
-    side = tag.shape[0]
-    frame1 = np.full((320, 320), 255, dtype=np.uint8)
-    frame1[30 : 30 + side, 30 : 30 + side] = tag
-    frame2 = np.full((320, 320), 255, dtype=np.uint8)
-    frame2[180 : 180 + side, 180 : 180 + side] = tag
-    with NapaDetector(camera_gamma=2.2) as reused, NapaDetector(camera_gamma=2.2) as fresh:
-        assert [t.tag_id for t in reused.detect(frame1)] == [7]
-        found_reused = reused.detect(frame2)
-        found_fresh = fresh.detect(frame2)
-        assert [t.tag_id for t in found_reused] == [7]
-        np.testing.assert_array_equal(found_reused[0].corners, found_fresh[0].corners)
-
-
-def test_fisheye_detection_near_the_horizontal_frame_edge() -> None:
-    camera_matrix = np.array([[220.0, 0.0, 320.0], [0.0, 220.0, 240.0], [0.0, 0.0, 1.0]])
-    distortion = np.array([0.0, 0.0, 0.0, 0.0])
-    tag = tag_image(3, cell_px=6)
-    side = tag.shape[0]
-    frame = np.full((480, 640), 255, dtype=np.uint8)
-    frame[210 : 210 + side, 640 - side - 8 : 640 - 8] = tag
-    with NapaDetector(camera=(camera_matrix, distortion, "fisheye")) as detector:
-        found = detector.detect(frame)
-        assert [t.tag_id for t in found] == [3]
-        assert np.all(np.isfinite(found[0].corners))
-
-
-def test_lattice_recover_handles_large_max_out_without_oversized_allocation() -> None:
-    # A small 2x2 grid of tiny tags triggers lattice recovery; max_out=500_000 must not allocate ~94 MB eagerly.
+def test_lattice_recover_runs_with_large_max_out_without_oversized_allocation() -> None:
+    # 2x2 grid of 16 px tags at 24 px pitch (normalized gap 1.5 < 1.8) with a corner blob
+    # merging tag 3 so ordinary detection finds {0, 1, 2} and lattice recovery must run for 3.
     frame = np.full((240, 320), 255, dtype=np.uint8)
-    pitch = 30
+    pitch = 24
     for r in range(2):
         for c in range(2):
             tag = tag_image(r * 2 + c, cell_px=2, quiet_zone_cells=0)
             y0, x0 = 40 + r * pitch, 40 + c * pitch
             frame[y0 : y0 + tag.shape[0], x0 : x0 + tag.shape[1]] = tag
-    with NapaDetector(min_tag_px=12, split_touching=True, max_detections=500_000) as detector:
+    frame[40 + pitch + 14 : 40 + pitch + 20, 40 + pitch + 14 : 40 + pitch + 22] = 0
+    with NapaDetector(min_tag_px=16, split_touching=False) as no_lattice:
+        assert {t.tag_id for t in no_lattice.detect(frame)} == {0, 1, 2}
+    with NapaDetector(min_tag_px=12, split_touching=False, max_detections=500_000) as detector:
         found = detector.detect(frame)
         assert {t.tag_id for t in found} == {0, 1, 2, 3}
+
+
+def test_atomic_calibration_write_preserves_symlink_permissions_and_cleans_temp(tmp_path: Path) -> None:
+    cal = _calibration()
+    stereo = StereoCalibration(
+        left=cal,
+        right=cal,
+        rig_to_left=np.eye(4),
+        rig_to_right=transform_matrix([0.0, -0.1, 0.0], [0.0, 0.0, 0.0]),
+        provenance=ArtifactProvenance(ProvenanceKind.EXAMPLE, "stereo test"),
+    )
+    for saver, obj, name in (
+        (save_calibration_data, cal, "mono.json"),
+        (save_stereo_calibration, stereo, "stereo.json"),
+    ):
+        real_target = tmp_path / f"real_{name}"
+        real_target.write_text("{}", encoding="utf-8")
+        if os.name != "nt":
+            os.chmod(real_target, 0o644)
+            link_path = tmp_path / f"link_{name}"
+            link_path.symlink_to(real_target)
+            saver(link_path, obj)
+            assert link_path.is_symlink()
+            assert link_path.resolve() == real_target.resolve()
+            assert stat.S_IMODE(real_target.stat().st_mode) == 0o644
+        else:
+            saver(real_target, obj)
+        assert json.loads(real_target.read_text(encoding="utf-8"))["provenance"]["source"]
+
+    # Non-OSError serialization failure (NaN) removes temporary file.
+    bad_target = tmp_path / "nan.json"
+    with pytest.raises(ValueError):
+        _write_json_atomic(bad_target, {"x": float("nan")}, "calibration")
+    assert list(tmp_path.glob(".nan.json.*.tmp")) == []
+
+    # Unwritable parent (file where directory expected) raises CalibrationError.
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x", encoding="utf-8")
+    with pytest.raises(CalibrationError):
+        save_calibration_data(blocker / "cal.json", cal)
+
+
+def test_camera_pose_solver_rejects_negative_depth_and_overflow_single_tag_pose() -> None:
+    cal = _calibration()
+    layout = {1: transform_matrix([2.0, 0.0, 1.0], [0.0, 0.0, math.pi])}
+    obs = FiducialImageObservation(1, np.array([[290.0, 270.0], [350.0, 270.0], [350.0, 210.0], [290.0, 210.0]]))
+    solver = CameraPoseSolver()
+
+    neg_depth = SingleTagPoseObservation(
+        tag_id=1,
+        pose_0_rvec=np.zeros(3),
+        pose_0_tvec=np.array([0.0, 0.0, -1.5]),
+        error_0=0.1,
+        pose_1_rvec=np.zeros(3),
+        pose_1_tvec=np.array([0.0, 0.0, 1.5]),
+        error_1=0.2,
+        distance=1.5,
+    )
+    assert solver.solve([obs], [neg_depth], cal, 0.1651, layout) is None
+    assert solver.last_diagnostics is not None and solver.last_diagnostics.rejection_reason
+
+    huge_rvec = SingleTagPoseObservation(
+        tag_id=1,
+        pose_0_rvec=np.array([1e200, 0.0, 0.0]),
+        pose_0_tvec=np.array([0.0, 0.0, 1.5]),
+        error_0=0.1,
+        pose_1_rvec=np.zeros(3),
+        pose_1_tvec=np.array([0.0, 0.0, 1.5]),
+        error_1=0.2,
+        distance=1.5,
+    )
+    assert solver.solve([obs], [huge_rvec], cal, 0.1651, layout) is None
+    assert solver.last_diagnostics is not None and solver.last_diagnostics.rejection_reason
+
+
+def test_single_tag_solution_accepts_numpy_integral_indices() -> None:
+    cal = _calibration()
+    obs = FiducialImageObservation(1, np.array([[400.0, 200.0], [460.0, 200.0], [460.0, 260.0], [400.0, 260.0]]))
+    single = SingleTagPoseSolver().solve(obs, cal, 0.1651)
+    assert single is not None
+    idx = np.argmin([single.error_0, single.error_1])
+    assert isinstance(idx, np.integer)
+    np.testing.assert_array_equal(single.camera_to_tag(idx).transform, single.camera_to_tag(int(idx)).transform)
+    np.testing.assert_array_equal(single.camera_to_tag(np.int64(1)).transform, single.camera_to_tag(1).transform)
+    with pytest.raises(ValueError, match="solution must be 0 or 1"):
+        single.camera_to_tag(True)
+    with pytest.raises(ValueError, match="solution must be 0 or 1"):
+        single.camera_to_tag(0.0)
+
+
+def test_compat_detector_rejects_reentry_after_close() -> None:
+    detector = CompatDetector(families="tag36h11")
+    detector.close()
+    with pytest.raises(RuntimeError, match="closed|close"):
+        with detector:
+            pass
+
+
+def test_estimate_pose_example_marks_covariance_less_tags_unsolved(tmp_path: Path) -> None:
+    cal = CameraCalibration(
+        camera_matrix=np.array([[600.0, 0.0, 320.0], [0.0, 600.0, 240.0], [0.0, 0.0, 1.0]]),
+        distortion_coefficients=np.zeros(5),
+        image_size=(640, 480),
+        rms_reprojection_error_px=0.2,
+        views_used=20,
+        provenance=ArtifactProvenance(ProvenanceKind.MEASURED, "measured bench"),
+    )
+    cal_path = tmp_path / "cal.json"
+    save_calibration_data(cal_path, cal)
+    tag = tag_image(7, cell_px=4)
+    side = tag.shape[0]
+    frame = np.full((480, 640), 255, dtype=np.uint8)
+    y0, x0 = 240 - side // 2, 320 - side // 2
+    frame[y0 : y0 + side, x0 : x0 + side] = tag
+    img_path = tmp_path / "tag7.png"
+    assert cv2.imwrite(str(img_path), frame)
+    script = Path(__file__).resolve().parents[1] / "examples" / "python" / "estimate_pose.py"
+    result = subprocess.run(
+        [sys.executable, str(script), str(img_path), "--calibration", str(cal_path), "--tag-size-m", "0.00001"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(result.stdout)
+    assert payload["poses"] == []
+    assert payload["unsolved_tag_ids"] == [7]

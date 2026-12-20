@@ -54,8 +54,9 @@ def main() -> None:
                     "reprojection_error_px": error,
                 }
             )
-        poses.append({"tag_id": single.tag_id, "ambiguity": single.ambiguity, "solutions": solutions})
-    solved_ids = {single.tag_id for single in result.single_tag_poses}
+        if solutions:
+            poses.append({"tag_id": single.tag_id, "ambiguity": single.ambiguity, "solutions": solutions})
+    solved_ids = {entry["tag_id"] for entry in poses}
     print(
         json.dumps(
             {

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
+import secrets
+import stat
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -305,30 +306,38 @@ def load_calibration_data(path: str | Path) -> CameraCalibration:
 
 
 def _write_json_atomic(destination: Path, payload: dict[str, object], label: str) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    target = Path(os.path.realpath(destination)) if destination.is_symlink() else destination
     temp_path: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=destination.parent,
-            prefix=f".{destination.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as file:
-            temp_path = Path(file.name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        existing_mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
+        for _ in range(16):
+            candidate = target.parent / f".{target.name}.{secrets.token_hex(6)}.tmp"
+            try:
+                fd = os.open(str(candidate), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+                temp_path = candidate
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise OSError("could not allocate temporary file")
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
             json.dump(payload, file, indent=2, allow_nan=False)
             file.write("\n")
             file.flush()
             os.fsync(file.fileno())
-        os.replace(temp_path, destination)
+        if existing_mode is not None:
+            os.chmod(temp_path, existing_mode)
+        os.replace(temp_path, target)
+        temp_path = None
     except OSError as exc:
+        raise CalibrationError(f"could not write {label} {destination}: {exc}") from exc
+    finally:
         if temp_path is not None:
             try:
                 temp_path.unlink()
             except OSError:
                 pass
-        raise CalibrationError(f"could not write {label} {destination}: {exc}") from exc
 
 
 def save_calibration_data(path: str | Path, calibration: CameraCalibration) -> None:

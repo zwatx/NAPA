@@ -40,7 +40,10 @@ static unsigned char *read_pgm(const char *path, int *width, int *height) {
     if (f == NULL) return NULL;
     int maxval = 0;
     unsigned char *pixels = NULL;
-    if (fgetc(f) == 'P' && fgetc(f) == '5' && read_pgm_int(f, width) && read_pgm_int(f, height) &&
+    int magic0 = fgetc(f), magic1 = fgetc(f), magic_sep = fgetc(f);
+    if (magic_sep != EOF) ungetc(magic_sep, f);
+    if (magic0 == 'P' && magic1 == '5' && magic_sep != EOF && (isspace(magic_sep) || magic_sep == '#') &&
+        read_pgm_int(f, width) && read_pgm_int(f, height) &&
         read_pgm_int(f, &maxval) && maxval == 255 && *width > 0 && *height > 0 &&
         *width <= NAPA_MAX_SIDE && *height <= NAPA_MAX_SIDE) {
         int sep = fgetc(f);

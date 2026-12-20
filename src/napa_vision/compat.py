@@ -100,14 +100,18 @@ class Detector:
                 detector.close()
             raise
         self._detectors = detectors
+        self._closed = False
 
     def close(self) -> None:
         """Release native buffers held by the underlying detectors."""
 
+        self._closed = True
         for detector in self._detectors:
             detector.close()
 
     def __enter__(self) -> Detector:
+        if self._closed:
+            raise RuntimeError("Detector entered after close()")
         return self
 
     def __exit__(self, *_exc: object) -> None:
