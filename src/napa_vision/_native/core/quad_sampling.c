@@ -102,11 +102,12 @@ static NAPA_NOINLINE int sample_points_avx2(const image_view *im, const double H
 }
 #endif
 
-static void sample_points_impl(const image_view *im, const double H[9], const double *u, const double *v, int n,
-                               double *out, vec2 *rawcoords) {
+static NAPA_FORCE_INLINE void sample_points_core(const image_view *im, const double H[9], const double *u, const double *v,
+                                                 int n, double *out, vec2 *rawcoords, int want_coords, int want_prefetch) {
     int i = 0;
+    (void)want_prefetch;
 #ifdef NAPA_AVX2_DISPATCH
-    if (im->avx2 && n >= 4) i = sample_points_avx2(im, H, u, v, n, out, rawcoords);
+    if (im->avx2 && n >= 4) i = sample_points_avx2(im, H, u, v, n, out, want_coords ? rawcoords : NULL);
 #endif
 #ifdef NAPA_SSE2
     const __m128d h0 = _mm_set1_pd(H[0]), h1 = _mm_set1_pd(H[1]), h2 = _mm_set1_pd(H[2]), h3 = _mm_set1_pd(H[3]);
@@ -124,7 +125,7 @@ static void sample_points_impl(const image_view *im, const double H[9], const do
             __m128d iz = _mm_div_pd(one, _mm_add_pd(_mm_add_pd(_mm_mul_pd(h6, U), _mm_mul_pd(h7, V)), h8));
             __m128d x = _mm_mul_pd(_mm_add_pd(_mm_add_pd(_mm_mul_pd(h0, U), _mm_mul_pd(h1, V)), h2), iz);
             __m128d y = _mm_mul_pd(_mm_add_pd(_mm_add_pd(_mm_mul_pd(h3, U), _mm_mul_pd(h4, V)), h5), iz);
-            if (rawcoords) {
+            if (want_coords) {
                 rawcoords[k].x = _mm_cvtsd_f64(x);
                 rawcoords[k].y = _mm_cvtsd_f64(y);
                 rawcoords[k + 1].x = _mm_cvtsd_f64(_mm_unpackhi_pd(x, x));
@@ -147,53 +148,155 @@ static void sample_points_impl(const image_view *im, const double H[9], const do
     const float64x2_t h4 = vdupq_n_f64(H[4]), h5 = vdupq_n_f64(H[5]), h6 = vdupq_n_f64(H[6]), h7 = vdupq_n_f64(H[7]);
     const float64x2_t h8 = vdupq_n_f64(H[8]), one = vdupq_n_f64(1.0);
     const int stride = im->stride, invert = im->invert;
-#ifdef NAPA_LINUX_AARCH64
-    enum { BATCH_PAIRS = 16 };
-#else
-    enum { BATCH_PAIRS = 1 };
-#endif
-    while (n - i >= 2) {
-        bilinear_pair samples[BATCH_PAIRS];
-        int pairs = (n - i) / 2;
-        if (pairs > BATCH_PAIRS) pairs = BATCH_PAIRS;
-        for (int j = 0; j < pairs; j++) {
-            int k = i + 2 * j;
-            const float64x2_t U = vld1q_f64(u + k), V = vld1q_f64(v + k);
+    if (!want_prefetch) {
+        const float64x2_t c255 = vdupq_n_f64(255.0);
+        for (; i + 4 <= n; i += 4) {
+            const float64x2_t U0 = vld1q_f64(u + i), V0 = vld1q_f64(v + i);
+            const float64x2_t U1 = vld1q_f64(u + i + 2), V1 = vld1q_f64(v + i + 2);
+            const float64x2_t iz0 = vdivq_f64(one, vaddq_f64(vaddq_f64(vmulq_f64(h6, U0), vmulq_f64(h7, V0)), h8));
+            const float64x2_t iz1 = vdivq_f64(one, vaddq_f64(vaddq_f64(vmulq_f64(h6, U1), vmulq_f64(h7, V1)), h8));
+            const float64x2_t x0 = vmulq_f64(vaddq_f64(vaddq_f64(vmulq_f64(h0, U0), vmulq_f64(h1, V0)), h2), iz0);
+            const float64x2_t y0 = vmulq_f64(vaddq_f64(vaddq_f64(vmulq_f64(h3, U0), vmulq_f64(h4, V0)), h5), iz0);
+            const float64x2_t x1 = vmulq_f64(vaddq_f64(vaddq_f64(vmulq_f64(h0, U1), vmulq_f64(h1, V1)), h2), iz1);
+            const float64x2_t y1 = vmulq_f64(vaddq_f64(vaddq_f64(vmulq_f64(h3, U1), vmulq_f64(h4, V1)), h5), iz1);
+            if (want_coords) {
+                const float64x2x2_t xy0 = {{x0, y0}}, xy1 = {{x1, y1}};
+                vst2q_f64(&rawcoords[i].x, xy0);
+                vst2q_f64(&rawcoords[i + 2].x, xy1);
+            }
+            float64x2_t r0 = read_bilinear_pair_raw(stride, prepare_bilinear_pair(im, x0, y0));
+            float64x2_t r1 = read_bilinear_pair_raw(stride, prepare_bilinear_pair(im, x1, y1));
+            if (invert) r0 = vsubq_f64(c255, r0), r1 = vsubq_f64(c255, r1);
+            vst1q_f64(out + i, r0);
+            vst1q_f64(out + i + 2, r1);
+        }
+        for (; i + 2 <= n; i += 2) {
+            const float64x2_t U = vld1q_f64(u + i), V = vld1q_f64(v + i);
             const float64x2_t iz = vdivq_f64(one, vaddq_f64(vaddq_f64(vmulq_f64(h6, U), vmulq_f64(h7, V)), h8));
             const float64x2_t x = vmulq_f64(vaddq_f64(vaddq_f64(vmulq_f64(h0, U), vmulq_f64(h1, V)), h2), iz);
             const float64x2_t y = vmulq_f64(vaddq_f64(vaddq_f64(vmulq_f64(h3, U), vmulq_f64(h4, V)), h5), iz);
-            if (rawcoords) {
-                rawcoords[k].x = vgetq_lane_f64(x, 0);
-                rawcoords[k].y = vgetq_lane_f64(y, 0);
-                rawcoords[k + 1].x = vgetq_lane_f64(x, 1);
-                rawcoords[k + 1].y = vgetq_lane_f64(y, 1);
+            if (want_coords) {
+                const float64x2x2_t xy = {{x, y}};
+                vst2q_f64(&rawcoords[i].x, xy);
             }
-            samples[j] = prepare_bilinear_pair(im, x, y);
-            NAPA_SAMPLE_PREFETCH(samples[j].pa);
-            NAPA_SAMPLE_PREFETCH(samples[j].pb);
-            NAPA_SAMPLE_PREFETCH(samples[j].pa + stride);
-            NAPA_SAMPLE_PREFETCH(samples[j].pb + stride);
+            float64x2_t r = read_bilinear_pair_raw(stride, prepare_bilinear_pair(im, x, y));
+            if (invert) r = vsubq_f64(c255, r);
+            vst1q_f64(out + i, r);
         }
-        if (!invert) {
-            for (int j = 0; j < pairs; j++)
-                vst1q_f64(out + i + 2 * j, read_bilinear_pair_raw(stride, samples[j]));
-        } else {
-            const float64x2_t c255 = vdupq_n_f64(255.0);
-            for (int j = 0; j < pairs; j++)
-                vst1q_f64(out + i + 2 * j, vsubq_f64(c255, read_bilinear_pair_raw(stride, samples[j])));
+    } else {
+        enum { BATCH_PAIRS = 16 };
+        while (n - i >= 2) {
+            bilinear_pair samples[BATCH_PAIRS];
+            int pairs = (n - i) / 2;
+            if (pairs > BATCH_PAIRS) pairs = BATCH_PAIRS;
+            int j = 0;
+            for (; j + 1 < pairs; j += 2) {
+                const int k0 = i + 2 * j, k1 = k0 + 2;
+                const float64x2_t U0 = vld1q_f64(u + k0), V0 = vld1q_f64(v + k0);
+                const float64x2_t U1 = vld1q_f64(u + k1), V1 = vld1q_f64(v + k1);
+                const float64x2_t iz0 = vdivq_f64(one, vaddq_f64(vaddq_f64(vmulq_f64(h6, U0), vmulq_f64(h7, V0)), h8));
+                const float64x2_t iz1 = vdivq_f64(one, vaddq_f64(vaddq_f64(vmulq_f64(h6, U1), vmulq_f64(h7, V1)), h8));
+                const float64x2_t x0 = vmulq_f64(vaddq_f64(vaddq_f64(vmulq_f64(h0, U0), vmulq_f64(h1, V0)), h2), iz0);
+                const float64x2_t y0 = vmulq_f64(vaddq_f64(vaddq_f64(vmulq_f64(h3, U0), vmulq_f64(h4, V0)), h5), iz0);
+                const float64x2_t x1 = vmulq_f64(vaddq_f64(vaddq_f64(vmulq_f64(h0, U1), vmulq_f64(h1, V1)), h2), iz1);
+                const float64x2_t y1 = vmulq_f64(vaddq_f64(vaddq_f64(vmulq_f64(h3, U1), vmulq_f64(h4, V1)), h5), iz1);
+                if (want_coords) {
+                    const float64x2x2_t xy0 = {{x0, y0}}, xy1 = {{x1, y1}};
+                    vst2q_f64(&rawcoords[k0].x, xy0);
+                    vst2q_f64(&rawcoords[k1].x, xy1);
+                }
+                samples[j] = prepare_bilinear_pair(im, x0, y0);
+                NAPA_SAMPLE_PREFETCH(samples[j].pa);
+                NAPA_SAMPLE_PREFETCH(samples[j].pb);
+                NAPA_SAMPLE_PREFETCH(samples[j].pa + stride);
+                NAPA_SAMPLE_PREFETCH(samples[j].pb + stride);
+                samples[j + 1] = prepare_bilinear_pair(im, x1, y1);
+                NAPA_SAMPLE_PREFETCH(samples[j + 1].pa);
+                NAPA_SAMPLE_PREFETCH(samples[j + 1].pb);
+                NAPA_SAMPLE_PREFETCH(samples[j + 1].pa + stride);
+                NAPA_SAMPLE_PREFETCH(samples[j + 1].pb + stride);
+            }
+            for (; j < pairs; j++) {
+                const int k = i + 2 * j;
+                const float64x2_t U = vld1q_f64(u + k), V = vld1q_f64(v + k);
+                const float64x2_t iz = vdivq_f64(one, vaddq_f64(vaddq_f64(vmulq_f64(h6, U), vmulq_f64(h7, V)), h8));
+                const float64x2_t x = vmulq_f64(vaddq_f64(vaddq_f64(vmulq_f64(h0, U), vmulq_f64(h1, V)), h2), iz);
+                const float64x2_t y = vmulq_f64(vaddq_f64(vaddq_f64(vmulq_f64(h3, U), vmulq_f64(h4, V)), h5), iz);
+                if (want_coords) {
+                    const float64x2x2_t xy = {{x, y}};
+                    vst2q_f64(&rawcoords[k].x, xy);
+                }
+                samples[j] = prepare_bilinear_pair(im, x, y);
+                NAPA_SAMPLE_PREFETCH(samples[j].pa);
+                NAPA_SAMPLE_PREFETCH(samples[j].pb);
+                NAPA_SAMPLE_PREFETCH(samples[j].pa + stride);
+                NAPA_SAMPLE_PREFETCH(samples[j].pb + stride);
+            }
+            if (!invert) {
+                for (int p = 0; p < pairs; p++)
+                    vst1q_f64(out + i + 2 * p, read_bilinear_pair_raw(stride, samples[p]));
+            } else {
+                const float64x2_t c255 = vdupq_n_f64(255.0);
+                for (int p = 0; p < pairs; p++)
+                    vst1q_f64(out + i + 2 * p, vsubq_f64(c255, read_bilinear_pair_raw(stride, samples[p])));
+            }
+            i += 2 * pairs;
         }
-        i += 2 * pairs;
     }
 #endif
     for (; i < n; i++) {
         vec2 q = project(H, u[i], v[i]);
-        if (rawcoords) rawcoords[i] = q;
+        if (want_coords) rawcoords[i] = q;
         out[i] = sample_bilinear(im, q.x, q.y);
     }
 }
 
+static void sample_points_impl(const image_view *im, const double H[9], const double *u, const double *v, int n,
+                               double *out, vec2 *rawcoords) {
+#if defined(NAPA_NEON64) && defined(NAPA_LINUX_AARCH64)
+    const int pf = (size_t)im->h * im->stride > SIDE_PREFETCH_MIN_BYTES;
+    if (rawcoords) {
+        if (pf) sample_points_core(im, H, u, v, n, out, rawcoords, 1, 1);
+        else sample_points_core(im, H, u, v, n, out, rawcoords, 1, 0);
+    } else {
+        if (pf) sample_points_core(im, H, u, v, n, out, NULL, 0, 1);
+        else sample_points_core(im, H, u, v, n, out, NULL, 0, 0);
+    }
+#else
+    if (rawcoords) sample_points_core(im, H, u, v, n, out, rawcoords, 1, 0);
+    else sample_points_core(im, H, u, v, n, out, NULL, 0, 0);
+#endif
+}
+
 static void sample_points(const image_view *im, const double H[9], const double *u, const double *v, int n, double *out) {
-    sample_points_impl(im, H, u, v, n, out, NULL);
+#if defined(NAPA_NEON64) && defined(NAPA_LINUX_AARCH64)
+    if ((size_t)im->h * im->stride > SIDE_PREFETCH_MIN_BYTES)
+        sample_points_core(im, H, u, v, n, out, NULL, 0, 1);
+    else
+        sample_points_core(im, H, u, v, n, out, NULL, 0, 0);
+#else
+    sample_points_core(im, H, u, v, n, out, NULL, 0, 0);
+#endif
+}
+
+static NAPA_FORCE_INLINE void project_pair_quad(const double H[9], double u0, double v0, double u1, double v1,
+                                                vec2 *p0, vec2 *p1) {
+#ifdef NAPA_NEON64
+    const float64x2_t U = vcombine_f64(vdup_n_f64(u0), vdup_n_f64(u1));
+    const float64x2_t V = vcombine_f64(vdup_n_f64(v0), vdup_n_f64(v1));
+    const float64x2_t w = vaddq_f64(vaddq_f64(vmulq_f64(vdupq_n_f64(H[6]), U), vmulq_f64(vdupq_n_f64(H[7]), V)),
+                                    vdupq_n_f64(H[8]));
+    const float64x2_t iz = vdivq_f64(vdupq_n_f64(1.0), w);
+    const float64x2_t x = vmulq_f64(vaddq_f64(vaddq_f64(vmulq_f64(vdupq_n_f64(H[0]), U), vmulq_f64(vdupq_n_f64(H[1]), V)),
+                                              vdupq_n_f64(H[2])), iz);
+    const float64x2_t y = vmulq_f64(vaddq_f64(vaddq_f64(vmulq_f64(vdupq_n_f64(H[3]), U), vmulq_f64(vdupq_n_f64(H[4]), V)),
+                                              vdupq_n_f64(H[5])), iz);
+    p0->x = vgetq_lane_f64(x, 0), p0->y = vgetq_lane_f64(y, 0);
+    p1->x = vgetq_lane_f64(x, 1), p1->y = vgetq_lane_f64(y, 1);
+#else
+    *p0 = project(H, u0, v0);
+    *p1 = project(H, u1, v1);
+#endif
 }
 
 typedef struct {
@@ -202,8 +305,6 @@ typedef struct {
     lens_frame f;
 } quad_map;
 
-/* How far lens frame f bends a quad, px: at its side midpoints and centre, the distance between the lens image of the
- * plane quad (homography Hp from the unit square) and the pixel quad (H); HUGE_VAL when the lens cannot map a point. */
 static double lens_departure(const lens_frame *f, const double Hp[9], const double H[9]) {
     static const double at[5][2] = {{0.5, 0}, {1, 0.5}, {0.5, 1}, {0, 0.5}, {0.5, 0.5}};
     double departure = 0;
@@ -283,10 +384,8 @@ static void quad_sample_line(const image_view *im, const quad_map *m, const doub
     sample_points_impl(im, identity, xs, ys, n, out, raw);
 }
 
-/* Compare-exchange: branch-free, and exact because it only moves values. */
 #define NAPA_CE(a, b) do { const double lo_ = x[a] < x[b] ? x[a] : x[b], hi_ = x[a] < x[b] ? x[b] : x[a]; \
     x[a] = lo_, x[b] = hi_; } while (0)
-/* Ranks 13 and 14 of 28: Batcher merge network over 32 wires, pads of +inf removed, pruned (131 exchanges). */
 static double median_28(const double *v) {
     double x[28];
     memcpy(x, v, sizeof x);
@@ -313,7 +412,6 @@ static double median_28(const double *v) {
     NAPA_CE(11, 13); NAPA_CE(14, 16); NAPA_CE(13, 14);
     return 0.5 * (x[13] + x[14]);
 }
-/* Ranks 17 and 18 of 36: Batcher merge network over 64 wires, pads of +inf removed, pruned (214 exchanges). */
 static double median_36(const double *v) {
     double x[36];
     memcpy(x, v, sizeof x);
@@ -437,7 +535,6 @@ static double median_of(const double *a, int n, double *scratch) {
     return n & 1 ? upper : 0.5 * (select_kth(a, n, n / 2 - 1, scratch) + upper);
 }
 
-/* The centre of the payload cell next to border cell c. */
 static vec2 border_probe_point(const quad_map *M, const family_layout *L, int side, int c) {
     const double *depth = L->border_depth[side == 1 || side == 2];
     const double along = L->cell_center[L->outer + c + 1];
@@ -464,7 +561,6 @@ typedef char napa_border_cells_fit[NAPA_BORDER_CELLS_MAX >= 4 * (16 - 2) ? 1 : -
 
 static int border_bias(const family_layout *L, const image_view *im, const vec2 q[4], double black, double white,
                        double *delta, double *disagreement, double *thin_cell) {
-    /* border_depth spans [-0.5, 1.5] cells: 1/4 is the outline, 3/4 is one cell inside. */
     enum { N = BORDER_PROFILE_SAMPLES, AT_OUTLINE = (N - 1) / 4, AT_ONE_CELL = 3 * (N - 1) / 4 };
     double cell_d[NAPA_BORDER_CELLS_MAX], mean_cell = 0;
     unsigned char cell_side[NAPA_BORDER_CELLS_MAX];
@@ -474,45 +570,131 @@ static int border_bias(const family_layout *L, const image_view *im, const vec2 
     quad_map_init(im, q, &M);
     double mid = 0.5 * (black + white);
     *thin_cell = HUGE_VAL;
-    for (int side = 0; side < 4; side++) {
-        double nx = q[side].y - q[(side + 1) & 3].y;
-        double ny = q[(side + 1) & 3].x - q[side].x;
-        double side_len = vec_length(nx, ny);
-        nx /= side_len; ny /= side_len;
-        const int step = M.lens ? 1 : L->width - 3;
-        const double *depth = L->border_depth[side == 1 || side == 2];
-        const int horizontal = side == 0 || side == 2;
-        for (int c = 1; c < L->width - 1; c += step) {
-            const double along = L->cell_center[L->outer + c + 1];
-            const vec2 e0 = horizontal ? quad_point(&M, along, depth[AT_OUTLINE]) : quad_point(&M, depth[AT_OUTLINE], along);
-            const vec2 e1 = horizontal ? quad_point(&M, along, depth[AT_ONE_CELL]) : quad_point(&M, depth[AT_ONE_CELL], along);
-            const double cell_px = fabs((e1.x - e0.x) * nx + (e1.y - e0.y) * ny);
-            if (cell_px < *thin_cell) *thin_cell = cell_px;
+    if (!M.lens) {
+        double snx[4], sny[4];
+        int valid_side[4] = {0, 0, 0, 0};
+        double pu[NAPA_BORDER_CELLS_MAX], pv[NAPA_BORDER_CELLS_MAX], pval[NAPA_BORDER_CELLS_MAX];
+        unsigned char p_side[NAPA_BORDER_CELLS_MAX], p_c[NAPA_BORDER_CELLS_MAX];
+        int nprobes = 0;
+        for (int side = 0; side < 4; side++) {
+            double nx = q[side].y - q[(side + 1) & 3].y;
+            double ny = q[(side + 1) & 3].x - q[side].x;
+            double side_len = vec_length(nx, ny);
+            if (!(side_len > 0 && isfinite(side_len))) continue;
+            nx /= side_len, ny /= side_len;
+            snx[side] = nx, sny[side] = ny, valid_side[side] = 1;
+            const double *depth = L->border_depth[side == 1 || side == 2];
+            const int horizontal = side == 0 || side == 2;
+            for (int c = 1; c < L->width - 1; c += L->width - 3) {
+                const double along = L->cell_center[L->outer + c + 1];
+                vec2 e0, e1;
+                if (horizontal) project_pair_quad(M.H, along, depth[AT_OUTLINE], along, depth[AT_ONE_CELL], &e0, &e1);
+                else project_pair_quad(M.H, depth[AT_OUTLINE], along, depth[AT_ONE_CELL], along, &e0, &e1);
+                const double cell_px = fabs((e1.x - e0.x) * nx + (e1.y - e0.y) * ny);
+                if (cell_px < *thin_cell) *thin_cell = cell_px;
+            }
+            for (int c = 1; c < L->width - 1; c++) {
+                const double along = L->cell_center[L->outer + c + 1];
+                pu[nprobes] = horizontal ? along : depth[N - 1];
+                pv[nprobes] = horizontal ? depth[N - 1] : along;
+                p_side[nprobes] = (unsigned char)side;
+                p_c[nprobes] = (unsigned char)c;
+                nprobes++;
+            }
         }
-        /* The probes first: each is a short dependent chain, and only the light ones lead to a profile. */
-        vec2 probe[16];
-        double payload[16];
-        for (int c = 1; c < L->width - 1; c++) {
-            probe[c] = border_probe_point(&M, L, side, c);
-            payload[c] = sample_bilinear(im, probe[c].x, probe[c].y);
+        if (nprobes > 0) sample_points(im, M.H, pu, pv, nprobes, pval);
+        enum { BORDER_CHUNK = 24 };
+        double bu[BORDER_CHUNK * (N - 1)], bv[BORDER_CHUNK * (N - 1)], bprof[BORDER_CHUNK * (N - 1)];
+        int active_idx[NAPA_BORDER_CELLS_MAX], nactive = 0;
+        for (int p = 0; p < nprobes; p++) {
+            if (pval[p] >= mid) active_idx[nactive++] = p;
         }
-        for (int c = 1; c < L->width - 1; c++) {
-            double prof[N];
-            vec2 pts[N];
-            if (payload[c] < mid) continue;
-            border_profile(im, &M, L, side, c, probe[c], payload[c], prof, pts);
-            double jo = lobe_centroid(prof, 1, N / 2 - 1, 1), ji = lobe_centroid(prof, N / 2 + 1, N - 2, 0);
-            if (jo < 0 || ji < 0) continue;
-            vec2 a0 = pts[(int)jo], a1 = pts[(int)jo + 1], b0 = pts[(int)ji], b1 = pts[(int)ji + 1];
-            double fo = jo - (int)jo, fi = ji - (int)ji;
-            double width_px = fabs((b0.x + (b1.x - b0.x) * fi - a0.x - (a1.x - a0.x) * fo) * nx +
-                                   (b0.y + (b1.y - b0.y) * fi - a0.y - (a1.y - a0.y) * fo) * ny);
-            vec2 e0 = pts[AT_OUTLINE], e1 = pts[AT_ONE_CELL];
-            double cell_px = fabs((e1.x - e0.x) * nx + (e1.y - e0.y) * ny);
-            /* Symmetric edge bias delta shrinks border width against the shrunk outline by ~1.75*delta. */
-            double d = (cell_px - width_px) / 1.75;
-            cell_d[n] = d, cell_side[n] = (unsigned char)side;
-            n++;
+        for (int base = 0; base < nactive; base += BORDER_CHUNK) {
+            const int chunk = nactive - base < BORDER_CHUNK ? nactive - base : BORDER_CHUNK;
+            for (int a = 0; a < chunk; a++) {
+                const int p = active_idx[base + a], side = p_side[p], c = p_c[p];
+                const double *depth = L->border_depth[side == 1 || side == 2];
+                const double along = L->cell_center[L->outer + c + 1];
+                const int horizontal = side == 0 || side == 2;
+                double *u_dst = bu + a * (N - 1), *v_dst = bv + a * (N - 1);
+                if (horizontal) {
+                    for (int j = 0; j < N - 1; j++) u_dst[j] = along, v_dst[j] = depth[j];
+                } else {
+                    for (int j = 0; j < N - 1; j++) u_dst[j] = depth[j], v_dst[j] = along;
+                }
+            }
+            sample_points(im, M.H, bu, bv, chunk * (N - 1), bprof);
+            for (int a = 0; a < chunk; a++) {
+                const int p = active_idx[base + a], side = p_side[p], c = p_c[p];
+                if (!valid_side[side]) continue;
+                double prof[N];
+                memcpy(prof, bprof + a * (N - 1), (N - 1) * sizeof(double));
+                prof[N - 1] = pval[p];
+                const double jo = lobe_centroid(prof, 1, N / 2 - 1, 1), ji = lobe_centroid(prof, N / 2 + 1, N - 2, 0);
+                if (jo < 0 || ji < 0) continue;
+                const double *depth = L->border_depth[side == 1 || side == 2];
+                const double along = L->cell_center[L->outer + c + 1];
+                const int horizontal = side == 0 || side == 2;
+                const int io = (int)jo, ii = (int)ji;
+                vec2 a0, a1, b0, b1, e0, e1;
+                if (horizontal) {
+                    project_pair_quad(M.H, along, depth[io], along, depth[io + 1], &a0, &a1);
+                    project_pair_quad(M.H, along, depth[ii], along, depth[ii + 1], &b0, &b1);
+                    project_pair_quad(M.H, along, depth[AT_OUTLINE], along, depth[AT_ONE_CELL], &e0, &e1);
+                } else {
+                    project_pair_quad(M.H, depth[io], along, depth[io + 1], along, &a0, &a1);
+                    project_pair_quad(M.H, depth[ii], along, depth[ii + 1], along, &b0, &b1);
+                    project_pair_quad(M.H, depth[AT_OUTLINE], along, depth[AT_ONE_CELL], along, &e0, &e1);
+                }
+                const double fo = jo - io, fi = ji - ii;
+                const double nx = snx[side], ny = sny[side];
+                const double width_px = fabs((b0.x + (b1.x - b0.x) * fi - a0.x - (a1.x - a0.x) * fo) * nx +
+                                             (b0.y + (b1.y - b0.y) * fi - a0.y - (a1.y - a0.y) * fo) * ny);
+                const double cell_px = fabs((e1.x - e0.x) * nx + (e1.y - e0.y) * ny);
+                cell_d[n] = (cell_px - width_px) / 1.75;
+                cell_side[n] = (unsigned char)side;
+                n++;
+            }
+        }
+    } else {
+        for (int side = 0; side < 4; side++) {
+            double nx = q[side].y - q[(side + 1) & 3].y;
+            double ny = q[(side + 1) & 3].x - q[side].x;
+            double side_len = vec_length(nx, ny);
+            if (!(side_len > 0 && isfinite(side_len))) continue;
+            nx /= side_len; ny /= side_len;
+            const double *depth = L->border_depth[side == 1 || side == 2];
+            const int horizontal = side == 0 || side == 2;
+            for (int c = 1; c < L->width - 1; c++) {
+                const double along = L->cell_center[L->outer + c + 1];
+                const vec2 e0 = horizontal ? quad_point(&M, along, depth[AT_OUTLINE]) : quad_point(&M, depth[AT_OUTLINE], along);
+                const vec2 e1 = horizontal ? quad_point(&M, along, depth[AT_ONE_CELL]) : quad_point(&M, depth[AT_ONE_CELL], along);
+                const double cell_px = fabs((e1.x - e0.x) * nx + (e1.y - e0.y) * ny);
+                if (cell_px < *thin_cell) *thin_cell = cell_px;
+            }
+            vec2 probe[16];
+            double payload[16];
+            for (int c = 1; c < L->width - 1; c++) {
+                probe[c] = border_probe_point(&M, L, side, c);
+                payload[c] = sample_bilinear(im, probe[c].x, probe[c].y);
+            }
+            for (int c = 1; c < L->width - 1; c++) {
+                double prof[N];
+                vec2 pts[N];
+                if (payload[c] < mid) continue;
+                border_profile(im, &M, L, side, c, probe[c], payload[c], prof, pts);
+                double jo = lobe_centroid(prof, 1, N / 2 - 1, 1), ji = lobe_centroid(prof, N / 2 + 1, N - 2, 0);
+                if (jo < 0 || ji < 0) continue;
+                vec2 a0 = pts[(int)jo], a1 = pts[(int)jo + 1], b0 = pts[(int)ji], b1 = pts[(int)ji + 1];
+                double fo = jo - (int)jo, fi = ji - (int)ji;
+                double width_px = fabs((b0.x + (b1.x - b0.x) * fi - a0.x - (a1.x - a0.x) * fo) * nx +
+                                       (b0.y + (b1.y - b0.y) * fi - a0.y - (a1.y - a0.y) * fo) * ny);
+                vec2 e0 = pts[AT_OUTLINE], e1 = pts[AT_ONE_CELL];
+                double cell_px = fabs((e1.x - e0.x) * nx + (e1.y - e0.y) * ny);
+                double d = (cell_px - width_px) / 1.75;
+                cell_d[n] = d, cell_side[n] = (unsigned char)side;
+                n++;
+            }
         }
     }
     if (!n) return 0;
@@ -523,7 +705,7 @@ static int border_bias(const family_layout *L, const image_view *im, const vec2 
     if (reach < 0.1) reach = 0.1;
     int kept = 0;
     for (int i = 0; i < n; i++) {
-        if (fabs(cell_d[i] - middle) > reach) continue;
+        if (!(fabs(cell_d[i] - middle) <= reach)) continue;
         sum += cell_d[i], side_sum[cell_side[i]] += cell_d[i], side_n[cell_side[i]]++, kept++;
     }
     n = kept;
@@ -573,66 +755,127 @@ static int payload_bias(const family_layout *L, const image_view *im, const vec2
     quad_map_init(im, q, &M);
     const double mid = 0.5 * (black + white);
     const int cells = L->cells, steps = (cells - 3) * PER;
-    /* Scan positions along a line, in cells and in unit-square coordinates: the same for every line. */
     double scan_x[MAXC * PER + 1], scan_t[MAXC * PER + 1];
     for (int j = 0; j <= steps; j++) scan_x[j] = 1.5 + (double)j / PER, scan_t[j] = scan_x[j] / cells;
-    for (int axis = 0; axis < 2; axis++)
-        for (int line = 1; line < cells - 1; line++) {
-            double prev = 0, xprev = 0, xs[MAXC], xa[MAXC], xb[MAXC], va[MAXC], vb[MAXC];
-            int dark_after[MAXC], count = 0;
-            const double across = (line + 0.5) / cells;
-            quad_line ln;
-            quad_line_init(&ln, &M, axis, across, cells, 1.0, cells - 1.0);
-            double scan[MAXC * PER + 1], su[MAXC * PER + 1], sv[MAXC * PER + 1];
-            if (!M.lens) {
-                for (int j = 0; j <= steps; j++) su[j] = axis ? across : scan_t[j], sv[j] = axis ? scan_t[j] : across;
-                sample_points(im, M.H, su, sv, steps + 1, scan);
-            }
-            for (int j = 0; j <= steps && count < MAXC; j++) {
-                const double x = scan_x[j];
-                double val;
-                if (M.lens) {
-                    const vec2 p = quad_line_point(&ln, x);
-                    val = sample_bilinear(im, p.x, p.y);
-                } else val = scan[j];
-                if (j > 0 && (prev < mid) != (val < mid)) {
-                    xa[count] = xprev, xb[count] = x, va[count] = prev, vb[count] = val;
-                    dark_after[count++] = val < mid;
+    if (!M.lens) {
+        enum { MAX_LINES = 2 * (MAXC - 2), MAX_SCAN = MAX_LINES * ((MAXC - 3) * PER + 1), MAX_CROSS = MAX_LINES * MAXC };
+        double su[MAX_SCAN], sv[MAX_SCAN], scan_all[MAX_SCAN];
+        const int nlines = cells - 2, line_pts = steps + 1;
+        int sp = 0;
+        for (int axis = 0; axis < 2; axis++)
+            for (int line = 1; line < cells - 1; line++) {
+                const double across = (line + 0.5) / cells;
+                if (axis) {
+                    for (int j = 0; j <= steps; j++) su[sp] = across, sv[sp] = scan_t[j], sp++;
+                } else {
+                    for (int j = 0; j <= steps; j++) su[sp] = scan_t[j], sv[sp] = across, sp++;
                 }
-                prev = val, xprev = x;
             }
-            /* The crossings bisect independently: step them together so their samples overlap. */
-            for (int it = 0; it < 5; it++)
-                for (int k = 0; k < count; k++) {
-                    const double xm = 0.5 * (xa[k] + xb[k]);
-                    const vec2 pm = quad_line_point(&ln, xm);
-                    const double vm = sample_bilinear(im, pm.x, pm.y);
-                    if ((vm < mid) == (va[k] < mid)) xa[k] = xm, va[k] = vm; else xb[k] = xm, vb[k] = vm;
+        sample_points(im, M.H, su, sv, sp, scan_all);
+        double xa[MAX_CROSS], xb[MAX_CROSS], va[MAX_CROSS], vb[MAX_CROSS], c_across[MAX_CROSS];
+        unsigned char c_axis[MAX_CROSS], c_dark[MAX_CROSS];
+        int total_k = 0;
+        for (int axis = 0; axis < 2; axis++)
+            for (int line = 1; line < cells - 1; line++) {
+                const double across = (line + 0.5) / cells;
+                const double *scan = scan_all + ((axis * nlines + (line - 1)) * line_pts);
+                double prev = 0, xprev = 0;
+                int count = 0;
+                for (int j = 0; j <= steps && count < MAXC; j++) {
+                    const double x = scan_x[j], val = scan[j];
+                    if (j > 0 && (prev < mid) != (val < mid)) {
+                        xa[total_k] = xprev, xb[total_k] = x, va[total_k] = prev, vb[total_k] = val;
+                        c_across[total_k] = across;
+                        c_axis[total_k] = (unsigned char)axis;
+                        c_dark[total_k] = (unsigned char)(val < mid);
+                        total_k++, count++;
+                    }
+                    prev = val, xprev = x;
                 }
-            for (int k = 0; k < count; k++)
-                xs[k] = vb[k] != va[k] ? xa[k] + (mid - va[k]) / (vb[k] - va[k]) * (xb[k] - xa[k]) : 0.5 * (xa[k] + xb[k]);
-            for (int k = 0; k < count; k++) {
-                const double g = floor(xs[k] + 0.5);
-                if (fabs(xs[k] - g) >= 0.35) continue;
-                const vec2 p0 = quad_line_point(&ln, xs[k] - 0.5);
-                const vec2 p1 = quad_line_point(&ln, xs[k] + 0.5);
-                const double off = (xs[k] - g) * vec_length(p1.x - p0.x, p1.y - p0.y);
-                /* Fit off = a + b*(g - mid) + delta*(+1 entering black, -1 leaving) to isolate bias from grid shift/scale. */
-                const double row[3] = {1, g - 0.5 * cells, dark_after[k] ? 1 : -1};
+            }
+        if (total_k > 0) {
+            double xm[MAX_CROSS];
+            for (int it = 0; it < 5; it++) {
+                for (int k = 0; k < total_k; k++) {
+                    xm[k] = 0.5 * (xa[k] + xb[k]);
+                    const double t = xm[k] / cells;
+                    if (c_axis[k]) su[k] = c_across[k], sv[k] = t;
+                    else su[k] = t, sv[k] = c_across[k];
+                }
+                sample_points(im, M.H, su, sv, total_k, scan_all);
+                for (int k = 0; k < total_k; k++) {
+                    if ((scan_all[k] < mid) == (va[k] < mid)) xa[k] = xm[k], va[k] = scan_all[k];
+                    else xb[k] = xm[k], vb[k] = scan_all[k];
+                }
+            }
+            for (int k = 0; k < total_k; k++) {
+                const double xs = vb[k] != va[k] ? xa[k] + (mid - va[k]) / (vb[k] - va[k]) * (xb[k] - xa[k])
+                                                 : 0.5 * (xa[k] + xb[k]);
+                const double g = floor(xs + 0.5);
+                if (fabs(xs - g) >= 0.35) continue;
+                const int axis = c_axis[k];
+                const double across = c_across[k];
+                vec2 p0, p1;
+                if (axis) project_pair_quad(M.H, across, (xs - 0.5) / cells, across, (xs + 0.5) / cells, &p0, &p1);
+                else project_pair_quad(M.H, (xs - 0.5) / cells, across, (xs + 0.5) / cells, across, &p0, &p1);
+                const double off = (xs - g) * vec_length(p1.x - p0.x, p1.y - p0.y);
+                const double row[3] = {1, g - 0.5 * cells, c_dark[k] ? 1 : -1};
                 for (int i = 0; i < 3; i++) {
                     for (int j2 = 0; j2 < 3; j2++) A[axis][i][j2] += row[i] * row[j2];
                     B[axis][i] += row[i] * off;
                 }
-                n[dark_after[k]]++;
+                n[c_dark[k]]++;
             }
         }
+    } else {
+        for (int axis = 0; axis < 2; axis++)
+            for (int line = 1; line < cells - 1; line++) {
+                double prev = 0, xprev = 0, xs[MAXC], xa[MAXC], xb[MAXC], va[MAXC], vb[MAXC];
+                int dark_after[MAXC], count = 0;
+                const double across = (line + 0.5) / cells;
+                quad_line ln;
+                quad_line_init(&ln, &M, axis, across, cells, 1.0, cells - 1.0);
+                for (int j = 0; j <= steps && count < MAXC; j++) {
+                    const double x = scan_x[j];
+                    const vec2 p = quad_line_point(&ln, x);
+                    const double val = sample_bilinear(im, p.x, p.y);
+                    if (j > 0 && (prev < mid) != (val < mid)) {
+                        xa[count] = xprev, xb[count] = x, va[count] = prev, vb[count] = val;
+                        dark_after[count++] = val < mid;
+                    }
+                    prev = val, xprev = x;
+                }
+                for (int it = 0; it < 5; it++)
+                    for (int k = 0; k < count; k++) {
+                        const double xm = 0.5 * (xa[k] + xb[k]);
+                        const vec2 pm = quad_line_point(&ln, xm);
+                        const double vm = sample_bilinear(im, pm.x, pm.y);
+                        if ((vm < mid) == (va[k] < mid)) xa[k] = xm, va[k] = vm; else xb[k] = xm, vb[k] = vm;
+                    }
+                for (int k = 0; k < count; k++)
+                    xs[k] = vb[k] != va[k] ? xa[k] + (mid - va[k]) / (vb[k] - va[k]) * (xb[k] - xa[k]) : 0.5 * (xa[k] + xb[k]);
+                for (int k = 0; k < count; k++) {
+                    const double g = floor(xs[k] + 0.5);
+                    if (fabs(xs[k] - g) >= 0.35) continue;
+                    const vec2 p0 = quad_line_point(&ln, xs[k] - 0.5);
+                    const vec2 p1 = quad_line_point(&ln, xs[k] + 0.5);
+                    const double off = (xs[k] - g) * vec_length(p1.x - p0.x, p1.y - p0.y);
+                    const double row[3] = {1, g - 0.5 * cells, dark_after[k] ? 1 : -1};
+                    for (int i = 0; i < 3; i++) {
+                        for (int j2 = 0; j2 < 3; j2++) A[axis][i][j2] += row[i] * row[j2];
+                        B[axis][i] += row[i] * off;
+                    }
+                    n[dark_after[k]]++;
+                }
+            }
+    }
     if (n[0] < 6 || n[1] < 6) return 0;
     double total = 0, weight = 0;
     for (int axis = 0; axis < 2; axis++) {
         double (*mat)[3] = A[axis], *r = B[axis];
         const double det = mat[0][0] * (mat[1][1] * mat[2][2] - mat[1][2] * mat[2][1]) - mat[0][1] * (mat[1][0] * mat[2][2] - mat[1][2] * mat[2][0]) +
                            mat[0][2] * (mat[1][0] * mat[2][1] - mat[1][1] * mat[2][0]);
-        if (fabs(det) < 1e-6 * mat[0][0] * mat[1][1] * mat[2][2] || mat[0][0] < 6) continue;
+        if (!(fabs(det) >= 1e-6 * mat[0][0] * mat[1][1] * mat[2][2]) || mat[0][0] < 6) continue;
         const double d2 = mat[0][0] * (mat[1][1] * r[2] - r[1] * mat[2][1]) - mat[0][1] * (mat[1][0] * r[2] - r[1] * mat[2][0]) +
                           r[0] * (mat[1][0] * mat[2][1] - mat[1][1] * mat[2][0]);
         total += mat[0][0] * d2 / det, weight += mat[0][0];
@@ -713,7 +956,7 @@ static int measure_corner_sides(const vec2 q[4], int k, double cell, corner_side
     }
     double dot = f->ux[0] * f->ux[1] + f->uy[0] * f->uy[1];
     dot = dot > 1 ? 1 : dot < -1 ? -1 : dot;
-    double wedge = 2 * sqrt((1 - dot) / (1 + dot)); /* 2 tan(acos(dot) / 2) */
+    double wedge = 2 * sqrt((1 - dot) / (1 + dot));
     if (wedge < 0.2) wedge = 0.2;
     f->near_end = 3.5 / wedge;
     if (f->near_end < 0.45 * cell) f->near_end = 0.45 * cell;
@@ -792,7 +1035,6 @@ static int refit_corner(const image_view *view, const vec2 c, const corner_sides
 static int refine_x_corner(const image_view *view, double *x, double *y) {
     enum { WINDOW = 3 };
     const double start_x = *x, start_y = *y;
-    /* exp(-k / 9) correctly rounded, k = i*i + j*j. */
     static const double weight[2 * WINDOW * WINDOW + 1] = {
         1.0, 0.8948393168143698, 0.8007374029168081, 0.7165313105737893, 0.6411803884299546, 0.5737534207374327,
         0.513417119032592, 0.45942582403592663, 0.41111229050718745, 0.36787944117144233, 0.32919298780790557,

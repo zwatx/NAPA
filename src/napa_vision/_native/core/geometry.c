@@ -2,7 +2,6 @@
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
 
-/* Pixel centers are at integers, so image edges lie at -0.5 and w-0.5 / h-0.5. */
 static NAPA_NOINLINE int frame_side(const image_view *im, vec2 a, vec2 b, double r_out, double *lx, double *ly,
                                     double *dx, double *dy) {
     double tol = r_out + 1.0, right = im->w - 0.5, bottom = im->h - 0.5;
@@ -86,16 +85,18 @@ static NAPA_FORCE_INLINE int fit_side_line(double px[], double py[], double wt[]
         tls_axis(sxx, syy, sxy, &ct, &st);
         *lx = mx, *ly = my, *dx = ct, *dy = st;
         if (pass == 0) {
+            unsigned char keep[NAPA_SIDE_SAMPLES];
+            const double limit = 1.0 + 0.1 * reach;
             int kept = 0;
             for (int i = 0; i < good; i++) {
-                double dist = fabs((px[i] - mx) * (-(*dy)) + (py[i] - my) * (*dx));
-                if (dist <= 1.0 + 0.1 * reach) kept++;
+                const double dist = fabs((px[i] - mx) * (-(*dy)) + (py[i] - my) * (*dx));
+                keep[i] = (unsigned char)(dist <= limit);
+                kept += keep[i];
             }
             if (kept == good || kept < 3 || 2 * kept < good) break;
             kept = 0;
             for (int i = 0; i < good; i++) {
-                double dist = fabs((px[i] - mx) * (-(*dy)) + (py[i] - my) * (*dx));
-                if (dist <= 1.0 + 0.1 * reach) {
+                if (keep[i]) {
                     px[kept] = px[i];
                     py[kept] = py[i];
                     wt[kept] = wt[i];
@@ -188,21 +189,25 @@ static void fit_curve_side(curve_side *s, vec2 a, vec2 b, const double *px, cons
     s->a = a;
     s->len = vec_length(b.x - a.x, b.y - a.y);
     if (n < 12 || n > NAPA_SIDE_SAMPLES || !(s->len >= 6)) return;
-    s->ex = (b.x - a.x) / s->len;
-    s->ey = (b.y - a.y) / s->len;
+    const double inv_len = 1.0 / s->len;
+    s->ex = (b.x - a.x) * inv_len;
+    s->ey = (b.y - a.y) * inv_len;
     s->nx = -s->ey;
     s->ny = s->ex;
-    double m[5] = {0}, v[3] = {0}, half[2] = {0};
+    const double uex = s->ex * inv_len, uey = s->ey * inv_len;
+    double m[5] = {0}, v[3] = {0}, half[2] = {0}, syy = 0;
     double us[NAPA_SIDE_SAMPLES], ys[NAPA_SIDE_SAMPLES];
     for (int i = 0; i < n; i++) {
-        double u = ((px[i] - a.x) * s->ex + (py[i] - a.y) * s->ey) / s->len - 0.5;
-        double y = (px[i] - a.x) * s->nx + (py[i] - a.y) * s->ny;
+        const double dx = px[i] - a.x, dy = py[i] - a.y;
+        const double u = dx * uex + dy * uey - 0.5;
+        const double y = dx * s->nx + dy * s->ny;
         if (!isfinite(u) || !isfinite(y) || !(wt[i] > 0) || !isfinite(wt[i])) return;
         us[i] = u, ys[i] = y;
         half[u >= 0] += wt[i];
         const double w = wt[i], wy = w * y, u2 = u * u, u3 = u2 * u, u4 = u3 * u;
         m[0] += w, m[1] += w * u, m[2] += w * u2, m[3] += w * u3, m[4] += w * u4;
         v[0] += wy, v[1] += wy * u, v[2] += wy * u2;
+        syy += wy * y;
     }
     if (!(m[0] > 0) || half[0] < 0.15 * m[0] || half[1] < 0.15 * m[0]) return;
     double variance = m[2] / m[0] - (m[1] / m[0]) * (m[1] / m[0]);
@@ -210,6 +215,8 @@ static void fit_curve_side(curve_side *s, vec2 a, vec2 b, const double *px, cons
     double det = m[0] * m[2] - m[1] * m[1];
     double line[2] = {(v[0] * m[2] - v[1] * m[1]) / det,
                       (v[1] * m[0] - v[0] * m[1]) / det};
+    double sse1_fast = syy - line[0] * v[0] - line[1] * v[1];
+    if (isfinite(sse1_fast) && sse1_fast < 0.005 * m[0]) return;
     double sse1 = 0;
     for (int i = 0; i < n; i++) {
         const double u = us[i], y = ys[i];
@@ -347,7 +354,7 @@ static int solve_linear(double *a, int n, double *x) {
     for (int p = 0; p < n; p++) {
         int pivot = p;
         for (int r = p + 1; r < n; r++) if (fabs(a[r * m + p]) > fabs(a[pivot * m + p])) pivot = r;
-        if (fabs(a[pivot * m + p]) < 1e-12) return 0;
+        if (!(fabs(a[pivot * m + p]) >= 1e-12)) return 0;
         if (pivot != p) for (int q = 0; q < m; q++) { double w = a[p * m + q]; a[p * m + q] = a[pivot * m + q]; a[pivot * m + q] = w; }
         for (int r = 0; r < n; r++) {
             if (r == p) continue;
@@ -364,7 +371,6 @@ typedef struct {
     double x[4][NAPA_SIDE_SAMPLES], y[4][NAPA_SIDE_SAMPLES], w[4][NAPA_SIDE_SAMPLES];
 } side_samples;
 
-/* Pass 2 divides weights by |J*n|^2 to undo normal-distance stretching from the radial map. */
 static double side_line(const double *x, const double *y, const double *w, int n, double kappa, double cx, double cy,
                         double scale, double *mx, double *my, double *dx, double *dy) {
     double ax = 0, ay = 0, ct = 1, st = 0, least = 0;
@@ -464,7 +470,6 @@ static int shared_lens_quad(const image_view *im, side_samples *s, const int sid
         clear_bent += side_line(s->x[k], s->y[k], s->w[k], s->n[k], kappa, cx, cy, scale, NULL, NULL, NULL, NULL);
     }
     const int samples = s->n[0] + s->n[1] + s->n[2] + s->n[3];
-    /* F-test: 9 parameters (2 per side + kappa). */
     if (!(fabs(kappa) >= NAPA_LENS_MIN_KAPPA) || !(sse <= (1 - NAPA_LENS_MIN_GAIN) * cost[STRAIGHT]) ||
         !(sse <= NAPA_LENS_MAX_EXCESS * sse_quadratic) ||
         !((cost[STRAIGHT] - sse) * (samples - 9) >= NAPA_LENS_MIN_F * sse) || !(clear_straight > 0) ||
@@ -488,7 +493,6 @@ static int shared_lens_quad(const image_view *im, side_samples *s, const int sid
     return 1;
 }
 
-/* One Newton step of the equal-area crossing at c; 0 when the window leaves the profile or the edge does not fall. */
 static NAPA_FORCE_INLINE int balance_step(const uint32_t *prof, int K, double h, double c, double mid, double *move) {
     const double a = c - h, b = c + h;
     if (!(a >= 0) || !(b <= K - 1)) return 0;
@@ -507,7 +511,6 @@ static NAPA_FORCE_INLINE int balance_step(const uint32_t *prof, int K, double h,
     return 1;
 }
 
-/* Newton root of integral_{c-h}^{c+h} (prof - mid) = 0 (equal-area crossing over +/-1 px, h = 1 / step). */
 static double balanced_crossing(const uint32_t *prof, int K, double h, double c, double mid) {
     const double start = c;
     for (int it = 0; it < 3; it++) {
@@ -521,9 +524,6 @@ static double balanced_crossing(const uint32_t *prof, int K, double h, double c,
 
 enum { PROFILE_STRIDE = (REFINEMENT_PROFILE_POINTS + 3) & ~3 };
 
-/* balanced_crossing of profiles prof[m] for m in pick[0..n), from and into c[m]; pick holds distinct indices below
- * NAPA_SIDE_SAMPLES. Steps run round by round across profiles, so independent Newton chains overlap and convergence
- * is a count, not a branch. */
 static void balanced_crossings(const uint32_t (*prof)[PROFILE_STRIDE], int K, double h, const int *pick, int n,
                                const double *mid, double *c) {
     double start[NAPA_SIDE_SAMPLES];

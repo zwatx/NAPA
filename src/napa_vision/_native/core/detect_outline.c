@@ -2,7 +2,6 @@
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
 
-/* lut undoes a camera's gamma: enough of the tag's contrast must be left after it. */
 static int linear_contrast_enough(const uint8_t lut[256], double black, double white, const napa_params *params) {
     const int b = black < 0 ? 0 : black > 255 ? 255 : (int)(black + 0.5), w = white < 0 ? 0 : white > 255 ? 255 : (int)(white + 0.5);
     return (double)lut[w] - lut[b] >= NAPA_LINEAR_MIN_CONTRAST * params->min_contrast;
@@ -21,11 +20,27 @@ static int halve_frame(napa_detector *det, const uint8_t *img, int width, int he
         if (across) {
             const uint8_t *a = img + (size_t)r * stride;
             const int pairs = width / 2;
-            for (int i = 0; i < pairs; i++) dst[i] = (uint8_t)((a[2 * i] + a[2 * i + 1] + 1) >> 1);
+            int i = 0;
+#ifdef NAPA_NEON
+            for (; i + 16 <= pairs; i += 16) {
+                const uint8x16x2_t p = vld2q_u8(a + 2 * i);
+                vst1q_u8(dst + i, vrhaddq_u8(p.val[0], p.val[1]));
+            }
+#endif
+            for (; i < pairs; i++) dst[i] = (uint8_t)((a[2 * i] + a[2 * i + 1] + 1) >> 1);
             if (width & 1) dst[pairs] = a[width - 1];
         } else {
             const uint8_t *a = img + (size_t)(2 * r) * stride, *b = 2 * r + 1 < height ? a + stride : a;
-            for (int x = 0; x < width; x++) dst[x] = (uint8_t)((a[x] + b[x] + 1) >> 1);
+            int x = 0;
+#ifdef NAPA_NEON
+            for (; x + 16 <= width; x += 16) vst1q_u8(dst + x, vrhaddq_u8(vld1q_u8(a + x), vld1q_u8(b + x)));
+#elif defined(NAPA_SSE2)
+            for (; x + 16 <= width; x += 16)
+                _mm_storeu_si128((__m128i *)(dst + x),
+                                 _mm_avg_epu8(_mm_loadu_si128((const __m128i *)(a + x)),
+                                              _mm_loadu_si128((const __m128i *)(b + x))));
+#endif
+            for (; x < width; x++) dst[x] = (uint8_t)((a[x] + b[x] + 1) >> 1);
         }
     }
     *ow = w, *oh = h;
@@ -132,7 +147,6 @@ static int regrow_small(napa_detector *det, const image_view *view, const vec2 r
 NAPA_TARGET("ssse3") NAPA_NOINLINE
 #endif
 static void small_quad_indices(const component *comp, int idx[4]) {
-    /* 70 ordered 4-tuples of the 8 even extremes (padded to 72); deltas fit int8_t, 2*area fits int16_t. */
     static const uint8_t quads[9][4][8] = {
         {{0, 0, 0, 0, 0, 0, 0, 0}, {1, 1, 1, 1, 1, 1, 1, 1}, {2, 2, 2, 2, 2, 3, 3, 3}, {3, 4, 5, 6, 7, 4, 5, 6}},
         {{0, 0, 0, 0, 0, 0, 0, 0}, {1, 1, 1, 1, 1, 1, 1, 2}, {3, 4, 4, 4, 5, 5, 6, 3}, {7, 5, 6, 7, 6, 7, 7, 4}},
@@ -163,7 +177,6 @@ static void small_quad_indices(const component *comp, int idx[4]) {
         {{4,5,4,5,4,5,4,5,4,5,4,5,4,5,4,5}, {7,6,7,6,7,6,7,6,7,6,9,8,9,8,9,8}, {8,9,8,9,10,11,10,11,12,13,10,11,10,11,12,13}, {13,12,15,14,13,12,15,14,15,14,13,12,15,14,15,14}},
         {{4,5,6,7,6,7,6,7,6,7,8,9,8,9,8,9}, {11,10,9,8,9,8,9,8,11,10,11,10,11,10,11,10}, {12,13,10,11,10,11,12,13,12,13,12,13,12,13,12,13}, {15,14,13,12,15,14,15,14,15,14,15,14,15,14,15,14}}
     };
-    /* v[1],v[3] swap (y,x); sign=(+1,-1) bytes so maddubs computes ac.x*bd.y - ac.y*bd.x. */
     const __m128i sign = _mm_set1_epi16(-255);
     __m128i best = _mm_set1_epi16(-1), at = _mm_setzero_si128();
     __m128i lanes = _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7);
@@ -279,7 +292,6 @@ static NAPA_NOINLINE void rough_pick(const component *comp, int undersized_whole
 #endif
     }
 #if defined(NAPA_NEON64) || defined(NAPA_SSE2)
-    /* SIMD sweep narrows coordinates to int16_t and cross products to int32_t; safe because NAPA_MAX_SIDE <= 30000. */
     typedef char napa_rough_pick_side_check[(NAPA_MAX_SIDE <= 32767 && 2LL * NAPA_MAX_SIDE * NAPA_MAX_SIDE < INT32_MAX) ? 1 : -1];
     (void)sizeof(napa_rough_pick_side_check);
 #endif
@@ -444,7 +456,6 @@ static int restore_rough_corner(const component *comp, int pick[4][2], double st
 #define QUIET_SIDE_SHARE 0.25
 #define QUIET_STRICT_SUM(shadow) ((shadow) ? 6.0 : 4.8)
 
-/* Eight-cell tags: each side's quiet-zone contrast, white minus black over two sample pairs half a cell apart. */
 static void quiet_sides8(const image_view *view, const double H[9], double sides[4]) {
     static const double u[16] = {.25,.25,.75,.75, 1.0625,.9375,1.0625,.9375,
                                  .25,.25,.75,.75, -.0625,.0625,-.0625,.0625};
@@ -785,7 +796,6 @@ static int fit_initial_memo(first_fit_memo *memo, const image_view *view, const 
         return fit_initial_from_level(view, rough, fine, s, scale, min_contrast, width, cells, frame_sides,
                                       allow_clipped, coarse);
     }
-    /* Quiet-NaN sentinel to detect which outputs fit_initial_from_level writes (bits 0..3: fine, bit 4: width). */
     const uint64_t unset = UINT64_C(0x7ff8a5c0de5eed11);
     for (int k = 0; k < 4; k++) memcpy(&e->fine[k].x, &unset, sizeof unset), memcpy(&e->fine[k].y, &unset, sizeof unset);
     memcpy(&e->width, &unset, sizeof unset);
@@ -909,7 +919,6 @@ static int contour_may_change(const contour_level *det, const component *c, int 
         }
         return 0;
     }
-    /* When contour_bit_stride == 0, level_bits stores 2x2 cap thresholds (uint8_t) instead of bitmasks. */
     const uint8_t *caps = (const uint8_t *)det->level_bits;
     const int hx0 = (c->minx - 1) / 2, hx1 = (c->maxx + 1) / 2;
     for (int hy = (c->miny - 1) / 2; hy <= (c->maxy + 1) / 2; hy++) {
@@ -995,7 +1004,6 @@ static int grow_contour_rows(const contour_level *det, const component *c, int o
         seeds &= dark[y];
         if (!seeds) continue;
         if (!y || y == h - 1) return 0;
-        /* Carry in (ink + seeds) propagates through contiguous 1-bits; reverse to flood lower bits too. */
         uint64_t ink = dark[y], reversed = reverse_contour_bits(ink), back_seeds = reverse_contour_bits(seeds);
         uint64_t run = seeds | (ink & ~(ink + seeds)) | reverse_contour_bits(reversed & ~(reversed + back_seeds));
         if (run & ends) return 0;

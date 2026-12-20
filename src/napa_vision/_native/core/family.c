@@ -18,8 +18,6 @@ static void free_index(code_index *ix) {
 static int build_index(code_index *ix, const uint64_t *codes, int n, int nbits, int blocks, int probe) {
     ix->blocks = blocks;
     ix->probe = probe;
-    /* Where the lists stay small (tag36h11: 3 x 30k entries), each code is also listed under its one-bit neighbours,
-     * so a probe reads one bucket instead of bits + 1: the same codes are visited. */
     ix->expanded = probe && (size_t)n * (size_t)(nbits / blocks + 2) <= ((size_t)1 << 16);
     for (int b = 0, shift = 0; b < blocks; b++) {
         ix->shift[b] = shift;
@@ -47,7 +45,7 @@ static int build_index(code_index *ix, const uint64_t *codes, int n, int nbits, 
     return 0;
 }
 
-static int nearest_code(napa_detector *det, uint64_t code, int max_bits, int *distance) {
+static NAPA_FORCE_INLINE int nearest_code_impl(napa_detector *det, uint64_t code, int max_bits, int *distance, int hw_popcnt) {
     family_layout *L = &det->fam;
     const code_index *ix = max_bits <= 3 ? &L->index3 : &L->index5;
     const int use_stamp = max_bits > L->max_hamming && !ix->probe;
@@ -68,8 +66,13 @@ static int nearest_code(napa_detector *det, uint64_t code, int max_bits, int *di
                     if (L->stamp[i] == L->stamp_now) continue;
                     L->stamp[i] = L->stamp_now;
                 }
-                int d = napa_popcount64(code ^ L->codes[i]);
-                /* Codes are >= 2*max_hamming + 1 apart, so any match within max_hamming is unique. */
+                const uint64_t diff = code ^ L->codes[i];
+#if defined(NAPA_SSSE3_DISPATCH) && (defined(__x86_64__) || defined(_M_X64))
+                int d = hw_popcnt ? NAPA_HW_POPCOUNT64(diff) : napa_popcount64(diff);
+#else
+                (void)hw_popcnt;
+                int d = napa_popcount64(diff);
+#endif
                 if (d <= L->max_hamming && d <= max_bits) {
                     *distance = d;
                     return (int)i;
@@ -80,6 +83,20 @@ static int nearest_code(napa_detector *det, uint64_t code, int max_bits, int *di
     }
     if (best >= 0) *distance = best_d;
     return best;
+}
+
+#if defined(NAPA_SSSE3_DISPATCH) && (defined(__x86_64__) || defined(_M_X64))
+NAPA_TARGET("popcnt")
+static NAPA_NOINLINE int nearest_code_popcnt(napa_detector *det, uint64_t code, int max_bits, int *distance) {
+    return nearest_code_impl(det, code, max_bits, distance, 1);
+}
+#endif
+
+static int nearest_code(napa_detector *det, uint64_t code, int max_bits, int *distance) {
+#if defined(NAPA_SSSE3_DISPATCH) && (defined(__x86_64__) || defined(_M_X64))
+    if (det->popcnt) return nearest_code_popcnt(det, code, max_bits, distance);
+#endif
+    return nearest_code_impl(det, code, max_bits, distance, 0);
 }
 
 static int errors_connected(const family_layout *L, uint64_t diff);
@@ -130,7 +147,6 @@ static int init_layout(family_layout *L, const napa_family *f, int8_t perm[64]) 
     }
     for (int k = 0; k < f->nbits; k++) {
         int gx = L->cell[k] % L->grid, gy = L->cell[k] / L->grid;
-        /* 90 deg CCW rotation: out[y][x] = in[x][grid - 1 - y] */
         int src = gx * L->grid + (L->grid - 1 - gy);
         perm[k] = -1;
         for (int j = 0; j < f->nbits; j++)
@@ -191,11 +207,9 @@ static int load_family(family_layout *L, const napa_family *f) {
     }
     for (int gy = 1; gy < f->width - 1; gy++)
         for (int gx = 1; gx < f->width - 1; gx++) max_dark += !L->is_data[(gy + L->outer) * L->grid + gx + L->outer];
-    /* Anchor fill_limit to tag36h11's 54/64 max dark fraction at 0.95. */
     int dark_cells = 4 * (f->width - 1) + max_dark;
     L->fill_limit = 0.95 + ((double)dark_cells / (f->width * f->width) - 54.0 / 64.0);
     if (build_index(&L->index3, L->codes, L->nrot, f->nbits, 4, 0) != 0) return -1;
-    /* Pigeonhole for <=5 errors: 3 blocks with 1-bit probing, or 6 exact blocks. */
     const int probe = L->nrot > 4096 || f->nbits >= 36;
     if (build_index(&L->index5, L->codes, L->nrot, f->nbits, probe ? 3 : 6, probe) != 0) return -1;
     return 0;

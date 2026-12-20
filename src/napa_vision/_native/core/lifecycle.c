@@ -15,7 +15,6 @@ static void napa_cpuid(int leaf, unsigned r[4]) {
 #endif
 }
 
-/* Read once per detector. popcnt bit 1 is BMI2. AVX2 also needs the OS to save YMM state (OSXSAVE, XCR0). */
 static void cpu_features(napa_detector *det) {
     unsigned r[4], max_leaf;
     napa_cpuid(0, r);
@@ -74,12 +73,12 @@ static void free_workers(napa_detector *det) {
     det->workers = NULL, det->worker_count = 0;
 }
 
-/* n worker detectors sharing det's family, or NULL when any allocation fails. */
 static napa_detector *new_workers(const napa_detector *det, int n) {
     napa_detector *w = (napa_detector *)calloc((size_t)n, sizeof(napa_detector));
     if (w == NULL) return NULL;
     for (int i = 0; i < n; i++) {
         w[i].fam = det->fam;
+        w[i].ssse3 = det->ssse3, w[i].sse41 = det->sse41, w[i].popcnt = det->popcnt, w[i].avx2 = det->avx2;
         w[i].fam.stamp_now = 0;
         w[i].fam.stamp = (uint32_t *)calloc((size_t)det->fam.nrot, sizeof(uint32_t));
         if (w[i].fam.stamp == NULL) {
@@ -242,6 +241,7 @@ static int ensure_buffers(napa_detector *det, size_t pixels, size_t tiles, size_
         /* +64 bytes for SIMD over-reads past the last row. */
         uint8_t *level = (uint8_t *)realloc(det->level, pixels + 64);
         if (level == NULL) return -1;
+        memset(level + pixels, 0, 64);
         det->level = level;
         det->level_capacity = pixels;
     }

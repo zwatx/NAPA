@@ -129,7 +129,6 @@ static int light_plane(double points[][3], int n, int white, double out[3]) {
         for (int i = 0; i < n; i++) {
             double x[3] = {1, points[i][0], points[i][1]}, value = points[i][2];
             double residual = value - (out[0] + out[1] * x[1] + out[2] * x[2]);
-            /* Asymmetric expectile weights (tau = 0.9) down-weight samples pulled toward the other colour. */
             double weight = pass == 0 ? 1.0 : ((white ? residual < 0 : residual > 0) ? 0.1 : 0.9);
             for (int r = 0; r < 3; r++) {
                 for (int c = 0; c < 3; c++) a[r][c] += weight * x[r] * x[c];
@@ -139,7 +138,7 @@ static int light_plane(double points[][3], int n, int white, double out[3]) {
         for (int c = 0; c < 3; c++) {
             int pivot = c;
             for (int r = c + 1; r < 3; r++) if (fabs(a[r][c]) > fabs(a[pivot][c])) pivot = r;
-            if (fabs(a[pivot][c]) < 1e-9) return 0;
+            if (!(fabs(a[pivot][c]) >= 1e-9)) return 0;
             for (int k = c; k < 4; k++) { double t = a[c][k]; a[c][k] = a[pivot][k]; a[pivot][k] = t; }
             double scale = a[c][c];
             for (int k = c; k < 4; k++) a[c][k] /= scale;
@@ -170,19 +169,29 @@ static void edge_light_model(const family_layout *L, const double H[9], const ve
         bp[nb][0] = (pos.x-levels->cx)/levels->scale; bp[nb][1] = (pos.y-levels->cy)/levels->scale;
         bp[nb][2] = value; nb++;
     }
-    for (int i = 0; i < W + 2; i++) for (int side = 0; side < 2; side++) {
-        vec2 pos = project(H, (i-0.5)/L->cells, (side ? W+0.5 : -0.5)/L->cells);
-        const double value = ring[wi++];
-        if (visible != NULL && !sample_is_observed(visible, pos.x, pos.y)) continue;
-        wp[nw][0] = (pos.x-levels->cx)/levels->scale; wp[nw][1] = (pos.y-levels->cy)/levels->scale;
-        wp[nw][2] = value; nw++;
+    for (int i = 0; i < W + 2; i++) {
+        vec2 p0, p1;
+        project_pair_quad(H, (i - 0.5) / L->cells, -0.5 / L->cells, (i - 0.5) / L->cells, (W + 0.5) / L->cells, &p0, &p1);
+        const vec2 ps[2] = {p0, p1};
+        for (int side = 0; side < 2; side++) {
+            const vec2 pos = ps[side];
+            const double value = ring[wi++];
+            if (visible != NULL && !sample_is_observed(visible, pos.x, pos.y)) continue;
+            wp[nw][0] = (pos.x - levels->cx) / levels->scale; wp[nw][1] = (pos.y - levels->cy) / levels->scale;
+            wp[nw][2] = value; nw++;
+        }
     }
-    for (int i = 1; i < W + 1; i++) for (int side = 0; side < 2; side++) {
-        vec2 pos = project(H, (side ? W+0.5 : -0.5)/L->cells, (i-0.5)/L->cells);
-        const double value = ring[wi++];
-        if (visible != NULL && !sample_is_observed(visible, pos.x, pos.y)) continue;
-        wp[nw][0] = (pos.x-levels->cx)/levels->scale; wp[nw][1] = (pos.y-levels->cy)/levels->scale;
-        wp[nw][2] = value; nw++;
+    for (int i = 1; i < W + 1; i++) {
+        vec2 p0, p1;
+        project_pair_quad(H, -0.5 / L->cells, (i - 0.5) / L->cells, (W + 0.5) / L->cells, (i - 0.5) / L->cells, &p0, &p1);
+        const vec2 ps[2] = {p0, p1};
+        for (int side = 0; side < 2; side++) {
+            const vec2 pos = ps[side];
+            const double value = ring[wi++];
+            if (visible != NULL && !sample_is_observed(visible, pos.x, pos.y)) continue;
+            wp[nw][0] = (pos.x - levels->cx) / levels->scale; wp[nw][1] = (pos.y - levels->cy) / levels->scale;
+            wp[nw][2] = value; nw++;
+        }
     }
     if (visible != NULL) {
         if (nb < 3 || nw < 3) return;
@@ -201,7 +210,6 @@ static void edge_light_model(const family_layout *L, const double H[9], const ve
             if (!(black >= 0 && white <= 255 && white > black)) return;
         }
         for (int k = 0; k < 3; k++) levels->midpoint[k] = 0.5 * (b[k] + w[k]);
-        /* Multiplicative lighting: take midpoint slope from the white ring; inversion breaks this. */
         if (!L->f->reversed) {
             memcpy(levels->independent_midpoint, levels->midpoint, sizeof levels->midpoint);
             double scale = levels->midpoint[0] / w[0];
@@ -256,7 +264,6 @@ static void push_soft_candidate(soft_candidate **items, size_t *count, size_t *c
     (*count)++;
 }
 
-/* A keep_early or lattice read whose corners the soft pass may replace with its own aligned ones. */
 static int keep_soft_replaceable(napa_detector *det, const napa_detection *d) {
     if (det->kept_early_count == det->kept_early_capacity) {
         const size_t cap = det->kept_early_capacity ? 2 * det->kept_early_capacity : 64;

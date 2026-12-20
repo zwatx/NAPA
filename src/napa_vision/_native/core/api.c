@@ -10,13 +10,80 @@
 typedef struct {
     const uint8_t *src;
     uint8_t *dst;
-    int width, height, stride, dst_stride, pixel_bytes, colour, chunks;
+    int width, height, stride, dst_stride, pixel_bytes, colour, chunks, ssse3;
 } gray_job;
+
+#ifdef NAPA_SSSE3_DISPATCH
+NAPA_TARGET("ssse3")
+static NAPA_NOINLINE void gray_rows_ssse3(const gray_job *job, int y0, int y1) {
+    const int w = job->width, step = job->pixel_bytes;
+    const __m128i w_bg = _mm_setr_epi16((short)NAPA_GRAY_B, (short)NAPA_GRAY_G, (short)NAPA_GRAY_B, (short)NAPA_GRAY_G,
+                                        (short)NAPA_GRAY_B, (short)NAPA_GRAY_G, (short)NAPA_GRAY_B, (short)NAPA_GRAY_G);
+    const __m128i w_r = _mm_setr_epi16((short)NAPA_GRAY_R, 0, (short)NAPA_GRAY_R, 0, (short)NAPA_GRAY_R, 0,
+                                       (short)NAPA_GRAY_R, 0);
+    const __m128i rnd = _mm_set1_epi32(16384);
+    const __m128i bg3 = _mm_setr_epi8(0, -1, 1, -1, 3, -1, 4, -1, 6, -1, 7, -1, 9, -1, 10, -1);
+    const __m128i r3 = _mm_setr_epi8(2, -1, -1, -1, 5, -1, -1, -1, 8, -1, -1, -1, 11, -1, -1, -1);
+    const __m128i bg4 = _mm_setr_epi8(0, -1, 1, -1, 4, -1, 5, -1, 8, -1, 9, -1, 12, -1, 13, -1);
+    const __m128i r4 = _mm_setr_epi8(2, -1, -1, -1, 6, -1, -1, -1, 10, -1, -1, -1, 14, -1, -1, -1);
+    const __m128i p2 = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1);
+    const __m128i p4 = _mm_setr_epi8(0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+    const int safe_end = step == 3 ? w - 2 : w - 1;
+    for (int y = y0; y < y1; y++) {
+        const uint8_t *s = job->src + (size_t)y * job->stride;
+        uint8_t *d = job->dst + (size_t)y * job->dst_stride;
+        int x = 0;
+        if (!job->colour) {
+            if (step == 2) {
+                for (; x + 16 <= safe_end; x += 16) {
+                    const __m128i a = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(s + 2 * x)), p2);
+                    const __m128i b = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(s + 2 * x + 16)), p2);
+                    _mm_storeu_si128((__m128i *)(d + x), _mm_unpacklo_epi64(a, b));
+                }
+            } else if (step == 4) {
+                for (; x + 16 <= safe_end; x += 16) {
+                    const __m128i a = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(s + 4 * x)), p4);
+                    const __m128i b = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(s + 4 * x + 16)), p4);
+                    const __m128i c = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(s + 4 * x + 32)), p4);
+                    const __m128i e = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(s + 4 * x + 48)), p4);
+                    _mm_storeu_si128((__m128i *)(d + x), _mm_unpacklo_epi64(_mm_unpacklo_epi32(a, b), _mm_unpacklo_epi32(c, e)));
+                }
+            }
+            for (; x < w; x++) d[x] = s[(size_t)x * step];
+            continue;
+        }
+        const __m128i sh_bg = step == 3 ? bg3 : bg4;
+        const __m128i sh_r = step == 3 ? r3 : r4;
+        for (; x + 8 <= safe_end; x += 8) {
+            const __m128i v0 = _mm_loadu_si128((const __m128i *)(s + (size_t)x * step));
+            const __m128i v1 = _mm_loadu_si128((const __m128i *)(s + (size_t)(x + 4) * step));
+            const __m128i g0 = _mm_srli_epi32(
+                _mm_add_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_shuffle_epi8(v0, sh_bg), w_bg),
+                                            _mm_madd_epi16(_mm_shuffle_epi8(v0, sh_r), w_r)), rnd), 15);
+            const __m128i g1 = _mm_srli_epi32(
+                _mm_add_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_shuffle_epi8(v1, sh_bg), w_bg),
+                                            _mm_madd_epi16(_mm_shuffle_epi8(v1, sh_r), w_r)), rnd), 15);
+            const __m128i packed = _mm_packus_epi16(_mm_packs_epi32(g0, g1), _mm_setzero_si128());
+            _mm_storel_epi64((__m128i *)(d + x), packed);
+        }
+        for (; x < w; x++) {
+            const uint8_t *p = s + (size_t)x * step;
+            d[x] = (uint8_t)((p[0] * NAPA_GRAY_B + p[1] * NAPA_GRAY_G + p[2] * NAPA_GRAY_R + 16384u) >> 15);
+        }
+    }
+}
+#endif
 
 static void gray_rows(void *arg, int k, int worker) {
     (void)worker;
     const gray_job *job = (const gray_job *)arg;
     const int y0 = (int)((long long)job->height * k / job->chunks), y1 = (int)((long long)job->height * (k + 1) / job->chunks);
+#ifdef NAPA_SSSE3_DISPATCH
+    if (job->ssse3) {
+        gray_rows_ssse3(job, y0, y1);
+        return;
+    }
+#endif
     const int w = job->width, step = job->pixel_bytes;
 #ifdef NAPA_NEON
     /* Leave the last pixel scalar: a strided view may end before pixel_bytes on the final pixel. */
@@ -78,7 +145,7 @@ int napa_gray_from_pixels(napa_detector *det, const uint8_t *src, int width, int
     if (stride < (width - 1) * pixel_bytes + (colour ? 3 : 1)) return -1;
     const size_t pixels = (size_t)width * height;
     const int chunks = colour && det != NULL && pool_for(det, pixels) ? det->threads * 2 : 1;
-    gray_job job = {src, dst, width, height, stride, dst_stride, pixel_bytes, colour != 0, chunks};
+    gray_job job = {src, dst, width, height, stride, dst_stride, pixel_bytes, colour != 0, chunks, det != NULL && det->ssse3};
     pool_run(chunks > 1 ? det->pool : NULL, gray_rows, &job, chunks);
     return 0;
 }
@@ -178,6 +245,8 @@ int napa_border_bias_cells(napa_detector *det, const uint8_t *img, int width, in
     for (int k = 0; k < 4; k++) q[k].x = corners[2 * k], q[k].y = corners[2 * k + 1];
     wind_positive(q);
     const double side = mean_side(q);
+    const double cell = side / det->fam.width;
+    if (!(cell > 0 && isfinite(cell))) return 1;
     edge_levels levels;
     napa_detection unused;
     levels.black = 255, levels.white = 0;
@@ -185,7 +254,6 @@ int napa_border_bias_cells(napa_detector *det, const uint8_t *img, int width, in
     if (!(levels.black < levels.white)) return 1;
     border_bias(&det->fam, &view, q, levels.black, levels.white, &delta, &disagreement, &thin_cell);
     if (!isfinite(delta)) return 1;
-    const double cell = side / det->fam.width;
     *bias_cells = delta / cell;
     if (edge_cells != NULL) {
         vec2 fitted[4];
@@ -234,7 +302,6 @@ static int lattice_site_of(const napa_detection *d, lattice_site *a, double max_
     return 1;
 }
 
-/* Inverse of project() by the adjugate. */
 static int unit_coords(const double H[9], vec2 p, double *u, double *v) {
     const double w = (H[3] * H[7] - H[4] * H[6]) * p.x + (H[1] * H[6] - H[0] * H[7]) * p.y + H[0] * H[4] - H[1] * H[3];
     if (!(fabs(w) > 1e-12)) return 0;
@@ -244,7 +311,6 @@ static int unit_coords(const double H[9], vec2 p, double *u, double *v) {
 }
 
 static inline unsigned lattice_cell_hash(int gx, int gy) {
-    /* 19*dx + 3*dy stays non-zero and distinct mod 512 for every offset with |dx|, |dy| <= 2. */
     return ((unsigned)gx * 19u + (unsigned)gy * 3u) & LATTICE_GRID_MASK;
 }
 
@@ -288,7 +354,6 @@ static inline int lattice_record_gap(const lattice_site *a, const lattice_site *
     return 0;
 }
 
-/* Board pitch in tag sides: the median gap between axis neighbours among board outputs, if most gaps agree. */
 static double lattice_pitch(const lattice_site *sites, int n, int *scratch_next) {
     enum { GAPS = 256 };
     double gaps[GAPS];
@@ -305,7 +370,6 @@ static double lattice_pitch(const lattice_site *sites, int n, int *scratch_next)
         for (int i = 0; i < n && count < GAPS; i++) {
             const lattice_site *a = &sites[i];
             if (!a->tiny) continue;
-            /* Near the cap, fall back to j-order so the collected multiset matches the O(n^2) scan bit-for-bit. */
             if (GAPS - count < 16) {
                 for (int j = 0; j < n && count < GAPS; j++)
                     if (j != i) lattice_record_gap(a, &sites[j], gaps, &count, GAPS);
@@ -379,8 +443,6 @@ static int lattice_occupied(const lattice_site *sites, int n, const lattice_grid
     return 0;
 }
 
-/* Cheap quiet-zone screen for a predicted board site: check white-minus-black contrast across the 4 sides directly
- * through the neighbour's homography H, skipping empty background sites outside a board before fit_initial_sides. */
 static int lattice_site_quiet_pass(const image_view *view, const double H[9], double du, double dv, int min_contrast) {
     static const double bu[16] = {.25, .25, .75, .75, 1.08, .92, 1.08, .92,
                                   .25, .25, .75, .75, -.08, .08, -.08, .08};
@@ -405,7 +467,7 @@ static int lattice_corners_in_frame(const napa_detection *d, const image_view *v
 }
 
 typedef struct {
-    const double *H;
+    int site_idx;
     double du, dv, side;
     vec2 site;
     candidate_outcome result;
@@ -419,16 +481,18 @@ typedef struct {
     const napa_params *params;
     const decode_policy *policy;
     double max_side;
+    const lattice_site *sites;
     lattice_work *work;
 } lattice_job;
 
 static void lattice_eval_job(void *arg, int index, int worker) {
     const lattice_job *job = (const lattice_job *)arg;
     lattice_work *w = &job->work[index];
+    const double *H = job->sites[w->site_idx].H;
     w->status = 0;
     vec2 rough[4];
-    rough[0] = project(w->H, w->du, w->dv), rough[1] = project(w->H, 1 + w->du, w->dv);
-    rough[2] = project(w->H, 1 + w->du, 1 + w->dv), rough[3] = project(w->H, w->du, 1 + w->dv);
+    rough[0] = project(H, w->du, w->dv), rough[1] = project(H, 1 + w->du, w->dv);
+    rough[2] = project(H, 1 + w->du, 1 + w->dv), rough[3] = project(H, w->du, 1 + w->dv);
     candidate_fit fit;
     const double outer_r = 0.15 * w->side > 2.5 ? 0.15 * w->side : 2.5;
     const double inner_r = 0.10 * w->side > 1.5 ? 0.10 * w->side : 1.5;
@@ -450,11 +514,6 @@ static void lattice_eval_job(void *arg, int index, int worker) {
     w->status = 1;
 }
 
-/* Tags on a board whose blobs merged or whose reads failed: every qualifying output predicts the sites one board pitch
-   away along its axes. An empty site is fitted and read like a candidate, and kept only as a read of the predicted
-   size whose centre lands on the site and that corrected at most one bit, or that the weighed ladder accepted for
-   the ID the first fit read with at most one corrected bit (a weighed accept stops decode_and_refine falling back
-   to that read); new outputs predict further sites. */
 static int lattice_recover(napa_detector *det, const image_view *view, const napa_params *params,
                            napa_detection *out, int n, int max_out, int soft, int generalized) {
     const double max_side = generalized ? LATTICE_MAX_SIDE : LATTICE_TINY_MAX_SIDE;
@@ -480,29 +539,34 @@ static int lattice_recover(napa_detector *det, const image_view *view, const nap
         if (sites != stack_sites) free(sites);
         return n;
     }
-    /* Only boards pay for room to grow. */
+    double occ_cell = 0;
+    for (int i = 0; i < nsites; i++)
+        if (sites[i].side > occ_cell) occ_cell = sites[i].side;
+    const int use_grid = nsites > 16 && occ_cell > 0;
+    const size_t max_sites = (size_t)max_out;
+    const size_t tried_limit = (size_t)max_out > (size_t)INT_MAX / 4 ? (size_t)INT_MAX : (size_t)4 * (size_t)max_out;
+    size_t sites_cap = (size_t)nsites > 64 ? (size_t)nsites : 64;
+    if (sites_cap > max_sites) sites_cap = max_sites;
+    size_t tried_cap = 256;
+    if (tried_cap > tried_limit) tried_cap = tried_limit;
     lattice_site *grown;
     if (sites == stack_sites) {
-        grown = (lattice_site *)malloc((size_t)max_out * sizeof *sites);
+        grown = (lattice_site *)malloc(sites_cap * sizeof *sites);
         if (grown != NULL) memcpy(grown, stack_sites, (size_t)nsites * sizeof *sites);
     } else {
-        grown = (lattice_site *)realloc(sites, (size_t)max_out * sizeof *sites);
+        grown = (lattice_site *)realloc(sites, sites_cap * sizeof *sites);
     }
-    vec2 *tried = (vec2 *)malloc((size_t)4 * max_out * sizeof *tried);
-    int *snext = (int *)malloc((size_t)max_out * sizeof *snext);
-    int *tnext = (int *)malloc((size_t)4 * max_out * sizeof *tnext);
-    if (grown == NULL || tried == NULL || snext == NULL || tnext == NULL) {
+    vec2 *tried = tried_cap ? (vec2 *)malloc(tried_cap * sizeof *tried) : NULL;
+    int *snext = use_grid ? (int *)malloc(sites_cap * sizeof *snext) : NULL;
+    int *tnext = use_grid && tried_cap ? (int *)malloc(tried_cap * sizeof *tnext) : NULL;
+    if (grown == NULL || (tried_cap && tried == NULL) || (use_grid && (snext == NULL || (tried_cap && tnext == NULL)))) {
         if (grown != NULL) free(grown);
         else if (sites != stack_sites) free(sites);
         free(tried), free(snext), free(tnext);
         return -2;
     }
     sites = grown;
-    double occ_cell = 0;
-    for (int i = 0; i < nsites; i++)
-        if (sites[i].side > occ_cell) occ_cell = sites[i].side;
     lattice_grid sgrid, tgrid;
-    const int use_grid = nsites > 16 && occ_cell > 0;
     if (use_grid) {
         lattice_grid_init(&sgrid, snext, 1.5 * occ_cell);
         lattice_grid_init(&tgrid, tnext, 1.5 * occ_cell);
@@ -525,7 +589,26 @@ static int lattice_recover(napa_detector *det, const image_view *view, const nap
                 if (!(site.x >= 0 && site.y >= 0 && site.x <= view->w - 1 && site.y <= view->h - 1) ||
                     lattice_occupied(sites, nsites, use_grid ? &sgrid : NULL,
                                      tried, ntried, use_grid ? &tgrid : NULL, site, side) ||
-                    (size_t)ntried == (size_t)4 * (size_t)max_out) continue;
+                    (size_t)ntried >= tried_limit) continue;
+                if ((size_t)ntried == tried_cap) {
+                    const size_t next_cap = tried_cap <= tried_limit / 2 ? 2 * tried_cap : tried_limit;
+                    vec2 *nt = (vec2 *)realloc(tried, next_cap * sizeof *nt);
+                    if (nt == NULL) {
+                        free(work), free(sites), free(tried), free(snext), free(tnext);
+                        return -2;
+                    }
+                    tried = nt;
+                    if (use_grid) {
+                        int *nn = (int *)realloc(tnext, next_cap * sizeof *nn);
+                        if (nn == NULL) {
+                            free(work), free(sites), free(tried), free(snext), free(tnext);
+                            return -2;
+                        }
+                        tnext = nn;
+                        tgrid.next = tnext;
+                    }
+                    tried_cap = next_cap;
+                }
                 if (use_grid) lattice_grid_add(&tgrid, ntried, site);
                 tried[ntried++] = site;
                 if (side >= 20.0 && !lattice_site_quiet_pass(view, H, du, dv, params->min_contrast)) continue;
@@ -539,7 +622,7 @@ static int lattice_recover(napa_detector *det, const image_view *view, const nap
                     work = nw;
                     work_cap = next_cap;
                 }
-                work[nwork].H = H;
+                work[nwork].site_idx = a;
                 work[nwork].du = du, work[nwork].dv = dv, work[nwork].side = side;
                 work[nwork].site = site;
                 work[nwork].status = 0;
@@ -547,7 +630,7 @@ static int lattice_recover(napa_detector *det, const image_view *view, const nap
             }
         }
         if (nwork == 0) break;
-        lattice_job job = {det, view, params, &policy, max_side, work};
+        lattice_job job = {det, view, params, &policy, max_side, sites, work};
         if (parallel && nwork >= 4) {
             prepare_workers(det);
             pool_run(det->pool, lattice_eval_job, &job, nwork);
@@ -563,12 +646,29 @@ static int lattice_recover(napa_detector *det, const image_view *view, const nap
         for (int i = 0; i < nwork && n < max_out; i++) {
             if (work[i].status == 0) continue;
             if (recovery_duplicate(out, n, &work[i].result.d)) continue;
-            /* A shadow pass after this one tests coverage against every output's saved centre; a soft read
-             * of the same tag may replace a lattice read's corners. */
             if (!save_center(&det->out_centers, &det->out_center_capacity, n, &work[i].result.d) ||
                 (soft && !keep_soft_replaceable(det, &work[i].result.d)) || !note_placed(det, &work[i].result)) {
                 free(work), free(sites), free(tried), free(snext), free(tnext);
                 return -2;
+            }
+            if ((size_t)nsites == sites_cap) {
+                const size_t next_cap = sites_cap <= max_sites / 2 ? 2 * sites_cap : max_sites;
+                lattice_site *ns = (lattice_site *)realloc(sites, next_cap * sizeof *ns);
+                if (ns == NULL) {
+                    free(work), free(sites), free(tried), free(snext), free(tnext);
+                    return -2;
+                }
+                sites = ns;
+                if (use_grid) {
+                    int *nn = (int *)realloc(snext, next_cap * sizeof *nn);
+                    if (nn == NULL) {
+                        free(work), free(sites), free(tried), free(snext), free(tnext);
+                        return -2;
+                    }
+                    snext = nn;
+                    sgrid.next = snext;
+                }
+                sites_cap = next_cap;
             }
             out[n++] = work[i].result.d;
             if (use_grid) lattice_grid_add(&sgrid, nsites, work[i].found.center);
@@ -581,15 +681,9 @@ static int lattice_recover(napa_detector *det, const image_view *view, const nap
     return n;
 }
 
-/* One try at gamma 2.2 for each candidate that decoded but could not be refined, nearly always a blurred tag. It runs
- * after the other ordinary passes and adds only tags they all missed, so it never takes a tag that one of them places
- * better. A candidate under the size minimum needs no exact code here, unlike in the ordinary pass: any read must find
- * the same ID at both tone curves. */
 static int gamma_fallback_pass(napa_detector *det, const image_view *view, const napa_params *params,
                                napa_detection *out, int n, int max_out) {
     if (n < 0 || n >= max_out) return n;
-    /* Like lattice sites, these are not ordinary candidates: the soft pass has already noted them. The lens cache is put
-     * back as a precaution: no later pass is known to read differently without it. */
     const int soft = det->soft_capturing;
     det->soft_capturing = 0;
     lens_memo ordinary_lens;
@@ -601,9 +695,6 @@ static int gamma_fallback_pass(napa_detector *det, const image_view *view, const
         load_fit_geometry(&fit, &saved->fit);
         const int decoded = decode_initial_candidate(det, view, &policy, &fit, saved->fit.fine, 0);
         if (decoded < 0) n = -2;
-        /* Undoing the curve can turn a doubtful cell, so the wrong bits are capped as the picture shows them too.
-         * One tag is never reported twice: the re-fit keeps the ID, so the first fit already overlaps that tag's output.
-         * The check after the re-fit only differs where another tag overlaps this one by about half. */
         if (decoded <= 0 || fit.early.hamming > params->max_hamming || recovery_duplicate(out, n, &fit.early)) continue;
         napa_detection d;
         const refinement_result refined = refine_gamma_fallback(det, view, &policy, &fit, &d);
@@ -684,7 +775,6 @@ int napa_detect_options(napa_detector *det, const uint8_t *img, int width, int h
         det->align_corners = 0, det->fit_tag_edges = 0;
     }
     det->recovery_support_count = 0;
-    /* Last, so the fine search only appends to what the other options give. */
     det->fine.defer = 0, det->align_corners = align, det->fit_tag_edges = edges;
     n = fine_search_pass(det, img, width, height, stride, params, out, max_out, n, centred);
     det->align_corners = 0, det->fit_tag_edges = 0;
@@ -698,5 +788,7 @@ int napa_detect_soft(napa_detector *det, const uint8_t *img, int width, int heig
     return napa_detect_options(det, img, width, height, stride, params, out, max_out, recover_shadows, shadow_min_tag_px, NAPA_OPTION_SOFT_DECODE);
 }
 
+#ifdef NAPA_PYTHON_EXTENSION
 /* Linker stub required by setuptools on Windows; library is loaded via ctypes. */
 NAPA_API void *PyInit__napa_core(void) { return 0; }
+#endif

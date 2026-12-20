@@ -195,19 +195,30 @@ static void pool_run(napa_pool *pool, void (*fn)(void *, int, int), void *ctx, i
     pool->jobs = n, pool->next = 0, pool->done = 0;
     pool->generation++;
     napa_cond_broadcast(&pool->work);
-    pool_drain(pool, 0);
+    for (;;) {
+        pool_drain(pool, 0);
+        if (pool->done == pool->jobs) break;
 #ifdef NAPA_POOL_SPIN
-    if (pool->done < pool->jobs) {
         const int jobs = pool->jobs;
         napa_mutex_unlock(&pool->lock);
         for (int i = 0; i < 512; i++) {
-            if (__atomic_load_n(&pool->done, __ATOMIC_ACQUIRE) >= jobs) break;
+            if (__atomic_load_n(&pool->done, __ATOMIC_ACQUIRE) >= jobs ||
+                __atomic_load_n(&pool->next, __ATOMIC_RELAXED) < __atomic_load_n(&pool->jobs, __ATOMIC_ACQUIRE)) break;
             __asm__ volatile("yield");
         }
         napa_mutex_lock(&pool->lock);
-    }
+        if (pool->done == pool->jobs) break;
+        if (__atomic_load_n(&pool->next, __ATOMIC_RELAXED) < pool->jobs) continue;
 #endif
-    while (pool->done < pool->jobs) napa_cond_wait(&pool->done_cond, &pool->lock);
+        while (pool->done < pool->jobs) {
+#ifdef NAPA_ATOMIC_POOL
+            if (__atomic_load_n(&pool->next, __ATOMIC_RELAXED) < pool->jobs) break;
+#else
+            if (pool->next < pool->jobs) break;
+#endif
+            napa_cond_wait(&pool->done_cond, &pool->lock);
+        }
+    }
     napa_mutex_unlock(&pool->lock);
     napa_mutex_unlock(&pool->owner);
 }
@@ -245,6 +256,7 @@ static int pool_extend(napa_pool *pool, const void *ctx, int n) {
         /* Bump generation so workers already asleep on the previous generation wake up. */
         pool->generation++;
         napa_cond_broadcast(&pool->work);
+        napa_cond_broadcast(&pool->done_cond);
     }
     napa_mutex_unlock(&pool->lock);
     return on_pool;

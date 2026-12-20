@@ -11,7 +11,7 @@ typedef struct {
     napa_detector *det;
     int lw, lh, factor, shadow;
     const int *first, *need;
-    const uint8_t *tile_mask; /* the fine search's atlas: label with threshold_masked */
+    const uint8_t *tile_mask;
 } band_job;
 
 static int arena_reserve(band_arena *a, size_t runs) {
@@ -59,7 +59,7 @@ static void band_label(void *arg, int k, int worker) {
 
 static void band_place(void *arg, int k, int worker) {
     (void)worker;
-    k++; /* band 0 is already in place */
+    k++;
     band_job *job = (band_job *)arg;
     napa_detector *det = job->det;
     const napa_band *b = &det->bands[k];
@@ -78,7 +78,6 @@ enum { RAKE_PREFETCH_BYTES = 6 * 64 };
 
 static void rake_rows(napa_detector *det, int lw, int y0, int y1) {
     for (int y = y0; y < y1; y++) {
-        /* Every 8th row was already raked by contrast_floors_raked. */
         if (!(y & 7)) continue;
         uint8_t *row = det->level + (size_t)y * lw;
         if (GATHER_HINTS && det->rake_s == 2 && lw <= det->rake_width / 2) {
@@ -145,7 +144,6 @@ static void rake_band_job(void *arg, int i, int worker) {
 
 enum { BANDS_PER_THREAD = 3, MIN_BAND_TILE_ROWS = 4, PARALLEL_PLACE_RUNS = 16384 };
 
-/* The fine search's packed windows as one level: only marked tiles keep a threshold. */
 static int threshold_fine_rows(napa_detector *det, int lw, int lh) {
     label_context ctx = label_context_for(det);
     ctx.tile_mask = det->fine.mask;
@@ -166,7 +164,6 @@ static int threshold_banded(napa_detector *det, int lw, int lh, int factor, int 
     }
     int edge[NAPA_MAX_THREADS * BANDS_PER_THREAD + 1];
     edge[0] = 0, edge[bands] = th;
-    /* Cumulative guided shares (1.8 down to 0.2) so smaller bands finish last. */
     for (int k = 1; k < bands; k++) {
         const double before = 1.8 * k - 0.8 * k * (k - 1) / (bands - 1);
         edge[k] = (int)(th * before / bands + 0.5);
@@ -187,7 +184,6 @@ static int threshold_banded(napa_detector *det, int lw, int lh, int factor, int 
         const int chunks = (lh + RAKE_CHUNK - 1) / RAKE_CHUNK;
         int first[NAPA_MAX_THREADS * BANDS_PER_THREAD], need[NAPA_MAX_THREADS * BANDS_PER_THREAD];
         for (int k = 0; k < bands; k++) {
-            /* Include neighbor tile extrema and dark_bits' 64-byte overrun on narrow rows. */
             const int r0 = (det->bands[k].ty0 - 1) * TILE, r1_ext = (det->bands[k].ty1 + 2) * TILE;
             const int dark_end = det->bands[k].ty1 * TILE - 1 +
                 (int)(((((size_t)lw + 63) & ~(size_t)63) + (size_t)lw - 1) / (size_t)lw);
@@ -234,7 +230,7 @@ static int threshold_level(napa_detector *det, int lw, int lh, int factor, int s
 
 enum { INITIAL_PROFILE_POINTS = 11, REFINEMENT_PROFILE_POINTS = 15 };
 
-#if defined(NAPA_SSE2) || (defined(NAPA_LINUX_AARCH64) && defined(__GNUC__) && !defined(__clang__))
+#if defined(NAPA_SSE2) || defined(NAPA_LINUX_AARCH64)
 #define NAPA_PROFILE_INLINE NAPA_FORCE_INLINE
 #else
 #define NAPA_PROFILE_INLINE
@@ -243,15 +239,17 @@ enum { INITIAL_PROFILE_POINTS = 11, REFINEMENT_PROFILE_POINTS = 15 };
 /* 16.16 coords -> 8.24 bilinear; prof must be padded to a multiple of 4 for SIMD stores. */
 static NAPA_PROFILE_INLINE void profile_fixed(const uint8_t *img, int stride, int32_t fxp, int32_t fyp, int32_t ixp, int32_t iyp, int K,
                           uint32_t *prof) {
+    uint32_t ux = (uint32_t)fxp, uy = (uint32_t)fyp;
+    const uint32_t uix = (uint32_t)ixp, uiy = (uint32_t)iyp;
 #ifdef NAPA_SSE2
     const __m128i zero = _mm_setzero_si128(), one = _mm_set1_epi32(4096), low15 = _mm_set1_epi32(0x7fff);
-    __m128i px = _mm_add_epi32(_mm_set1_epi32(fxp), _mm_setr_epi32(0, ixp, 2 * ixp, 3 * ixp));
-    __m128i py = _mm_add_epi32(_mm_set1_epi32(fyp), _mm_setr_epi32(0, iyp, 2 * iyp, 3 * iyp));
-    const __m128i px4 = _mm_set1_epi32(4 * ixp), py4 = _mm_set1_epi32(4 * iyp);
+    __m128i px = _mm_add_epi32(_mm_set1_epi32(fxp), _mm_setr_epi32(0, ixp, (int32_t)(2u * uix), (int32_t)(3u * uix)));
+    __m128i py = _mm_add_epi32(_mm_set1_epi32(fyp), _mm_setr_epi32(0, iyp, (int32_t)(2u * uiy), (int32_t)(3u * uiy)));
+    const __m128i px4 = _mm_set1_epi32((int32_t)(4u * uix)), py4 = _mm_set1_epi32((int32_t)(4u * uiy));
     for (int g = 0; g < K; g += 4, px = _mm_add_epi32(px, px4), py = _mm_add_epi32(py, py4)) {
         uint64_t u = 0, d = 0;
-        for (int k = 0; k < 4 && g + k < K; k++, fxp += ixp, fyp += iyp) {
-            const uint8_t *q = img + (size_t)(fyp >> 16) * stride + (fxp >> 16);
+        for (int k = 0; k < 4 && g + k < K; k++, ux += uix, uy += uiy) {
+            const uint8_t *q = img + (size_t)(uy >> 16) * stride + (ux >> 16);
             uint16_t a, b;
             memcpy(&a, q, 2), memcpy(&b, q + stride, 2);
             u |= (uint64_t)a << (16 * k), d |= (uint64_t)b << (16 * k);
@@ -273,56 +271,81 @@ static NAPA_PROFILE_INLINE void profile_fixed(const uint8_t *img, int stride, in
         _mm_storeu_si128((__m128i *)(prof + g), v);
     }
 #elif defined(NAPA_NEON64_LE)
-    static const int32_t lanes[4] = {0, 1, 2, 3};
-    const int32x4_t frac = vdupq_n_s32(4095);
-    int32x4_t px = vaddq_s32(vdupq_n_s32(fxp), vmulq_s32(vdupq_n_s32(ixp), vld1q_s32(lanes)));
-    int32x4_t py = vaddq_s32(vdupq_n_s32(fyp), vmulq_s32(vdupq_n_s32(iyp), vld1q_s32(lanes)));
-    const int32x4_t px4 = vdupq_n_s32(4 * ixp), py4 = vdupq_n_s32(4 * iyp);
-    for (int j = 0; j < K; j += 4, px = vaddq_s32(px, px4), py = vaddq_s32(py, py4)) {
-        uint64_t u = 0, d = 0;
-        for (int k = 0; k < 4 && j + k < K; k++, fxp += ixp, fyp += iyp) {
-            const uint8_t *q = img + (size_t)(fyp >> 16) * stride + (fxp >> 16);
-            uint16_t a, b;
-            memcpy(&a, q, 2), memcpy(&b, q + stride, 2);
-            u |= (uint64_t)a << (16 * k), d |= (uint64_t)b << (16 * k);
+    static const uint32_t lanes[4] = {0, 1, 2, 3};
+    const uint32x4_t frac = vdupq_n_u32(4095);
+    uint32x4_t px = vaddq_u32(vdupq_n_u32(ux), vmulq_u32(vdupq_n_u32(uix), vld1q_u32(lanes)));
+    uint32x4_t py = vaddq_u32(vdupq_n_u32(uy), vmulq_u32(vdupq_n_u32(uiy), vld1q_u32(lanes)));
+    const uint32x4_t px4 = vdupq_n_u32(4u * uix), py4 = vdupq_n_u32(4u * uiy);
+    for (int j = 0; j < K; j += 4, px = vaddq_u32(px, px4), py = vaddq_u32(py, py4)) {
+        uint16_t a0 = 0, a1 = 0, a2 = 0, a3 = 0, b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+        if (j + 4 <= K) {
+            const uint8_t *q0 = img + (size_t)(uy >> 16) * stride + (ux >> 16);
+            ux += uix, uy += uiy;
+            const uint8_t *q1 = img + (size_t)(uy >> 16) * stride + (ux >> 16);
+            ux += uix, uy += uiy;
+            const uint8_t *q2 = img + (size_t)(uy >> 16) * stride + (ux >> 16);
+            ux += uix, uy += uiy;
+            const uint8_t *q3 = img + (size_t)(uy >> 16) * stride + (ux >> 16);
+            ux += uix, uy += uiy;
+            memcpy(&a0, q0, 2), memcpy(&b0, q0 + stride, 2);
+            memcpy(&a1, q1, 2), memcpy(&b1, q1 + stride, 2);
+            memcpy(&a2, q2, 2), memcpy(&b2, q2 + stride, 2);
+            memcpy(&a3, q3, 2), memcpy(&b3, q3 + stride, 2);
+        } else {
+            const uint8_t *q0 = img + (size_t)(uy >> 16) * stride + (ux >> 16);
+            ux += uix, uy += uiy;
+            memcpy(&a0, q0, 2), memcpy(&b0, q0 + stride, 2);
+            if (j + 1 < K) {
+                const uint8_t *q1 = img + (size_t)(uy >> 16) * stride + (ux >> 16);
+                ux += uix, uy += uiy;
+                memcpy(&a1, q1, 2), memcpy(&b1, q1 + stride, 2);
+            }
+            if (j + 2 < K) {
+                const uint8_t *q2 = img + (size_t)(uy >> 16) * stride + (ux >> 16);
+                ux += uix, uy += uiy;
+                memcpy(&a2, q2, 2), memcpy(&b2, q2 + stride, 2);
+            }
         }
+        const uint64_t u = ((uint64_t)a0 | ((uint64_t)a1 << 16)) | (((uint64_t)a2 | ((uint64_t)a3 << 16)) << 32);
+        const uint64_t d = ((uint64_t)b0 | ((uint64_t)b1 << 16)) | (((uint64_t)b2 | ((uint64_t)b3 << 16)) << 32);
         const uint8x8_t uv = vreinterpret_u8_u64(vcreate_u64(u));
         const uint8x8_t dv = vreinterpret_u8_u64(vcreate_u64(d));
         const uint8x8_t lo = vuzp1_u8(uv, dv), hi = vuzp2_u8(uv, dv);
         const int16x8_t base = vreinterpretq_s16_u16(vmovl_u8(lo));
         const int16x8_t dx = vreinterpretq_s16_u16(vsubl_u8(hi, lo));
-        const int16x4_t fx = vmovn_s32(vandq_s32(vshrq_n_s32(px, 4), frac));
-        const int32x4_t fy = vandq_s32(vshrq_n_s32(py, 4), frac);
+        const int16x4_t fx = vreinterpret_s16_u16(vmovn_u32(vandq_u32(vshrq_n_u32(px, 4), frac)));
+        const int32x4_t fy = vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(py, 4), frac));
         const int32x4_t top = vmlal_s16(vshll_n_s16(vget_low_s16(base), 12), vget_low_s16(dx), fx);
         const int32x4_t bot = vmlal_s16(vshll_n_s16(vget_high_s16(base), 12), vget_high_s16(dx), fx);
         const int32x4_t diff = vsubq_s32(bot, top);
         vst1q_u32(prof + j, vreinterpretq_u32_s32(vmlaq_s32(vshlq_n_s32(top, 12), diff, fy)));
     }
 #else
-    for (int j = 0; j < K; j++, fxp += ixp, fyp += iyp) {
-        int x0 = fxp >> 16, y0 = fyp >> 16;
-        int32_t fx = (fxp >> 4) & 4095, fy = (fyp >> 4) & 4095;
+    for (int j = 0; j < K; j++, ux += uix, uy += uiy) {
+        const uint32_t x0 = ux >> 16, y0 = uy >> 16;
+        const int32_t fx = (int32_t)((ux >> 4) & 4095u), fy = (int32_t)((uy >> 4) & 4095u);
         const uint8_t *q = img + (size_t)y0 * stride + x0;
-        int32_t top = (q[0] << 12) + (q[1] - q[0]) * fx;
-        int32_t bot = (q[stride] << 12) + ((q + stride)[1] - q[stride]) * fx;
+        const int32_t top = (q[0] << 12) + (q[1] - q[0]) * fx;
+        const int32_t bot = (q[stride] << 12) + ((q + stride)[1] - q[stride]) * fx;
         prof[j] = ((uint32_t)top << 12) + (uint32_t)(bot - top) * (uint32_t)fy;
     }
 #endif
 }
 
-#if defined(NAPA_SSE2) || (defined(NAPA_LINUX_AARCH64) && defined(__GNUC__) && !defined(__clang__))
+#if defined(NAPA_SSE2) || defined(NAPA_LINUX_AARCH64)
 #ifdef NAPA_SSE41_DISPATCH
 NAPA_TARGET("sse4.1")
 static NAPA_FORCE_INLINE void profile_fixed_sse41_impl(const uint8_t *img, int stride, int32_t fxp, int32_t fyp,
                                                        int32_t ixp, int32_t iyp, int K, uint32_t *prof) {
     const __m128i zero = _mm_setzero_si128(), one = _mm_set1_epi32(4096);
     const uint8_t *ptrs[16];
-    int32_t cx = fxp, cy = fyp;
-    for (int j = 0; j < K; j++, cx += ixp, cy += iyp)
+    uint32_t cx = (uint32_t)fxp, cy = (uint32_t)fyp;
+    const uint32_t uix = (uint32_t)ixp, uiy = (uint32_t)iyp;
+    for (int j = 0; j < K; j++, cx += uix, cy += uiy)
         ptrs[j] = img + (size_t)(cy >> 16) * stride + (cx >> 16);
-    __m128i px = _mm_add_epi32(_mm_set1_epi32(fxp), _mm_setr_epi32(0, ixp, 2 * ixp, 3 * ixp));
-    __m128i py = _mm_add_epi32(_mm_set1_epi32(fyp), _mm_setr_epi32(0, iyp, 2 * iyp, 3 * iyp));
-    const __m128i px4 = _mm_set1_epi32(4 * ixp), py4 = _mm_set1_epi32(4 * iyp);
+    __m128i px = _mm_add_epi32(_mm_set1_epi32(fxp), _mm_setr_epi32(0, ixp, (int32_t)(2u * uix), (int32_t)(3u * uix)));
+    __m128i py = _mm_add_epi32(_mm_set1_epi32(fyp), _mm_setr_epi32(0, iyp, (int32_t)(2u * uiy), (int32_t)(3u * uiy)));
+    const __m128i px4 = _mm_set1_epi32((int32_t)(4u * uix)), py4 = _mm_set1_epi32((int32_t)(4u * uiy));
     for (int g = 0; g < K; g += 4, px = _mm_add_epi32(px, px4), py = _mm_add_epi32(py, py4)) {
         uint16_t a0 = 0, a1 = 0, a2 = 0, a3 = 0, b0 = 0, b1 = 0, b2 = 0, b3 = 0;
         if (g + 4 <= K) {
@@ -480,8 +503,6 @@ static NAPA_FORCE_INLINE uint32_t profile_fixed_and_grad_avx2_impl(const uint8_t
         }
         _mm256_storeu_si256((__m256i *)prof, p0);
         _mm256_storeu_si256((__m256i *)(prof + 8), p1);
-        /* Write the overlap last with the first vector. Each four-lane
-         * read starting at 1, 5 or 9 then comes from a single store. */
         _mm256_storeu_si256((__m256i *)(g + 6), g6_13);
         _mm256_storeu_si256((__m256i *)(g + 1), g1_8);
         NAPA_AVX2_LEAVE();
