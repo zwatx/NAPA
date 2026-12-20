@@ -259,8 +259,7 @@ def test_camera_gamma_crop_has_no_cross_frame_stale_pixels() -> None:
         np.testing.assert_array_equal(found_reused[0].corners, found_fresh[0].corners)
 
 
-def test_fisheye_horizontal_ray_near_180_degrees_stays_finite() -> None:
-    # Fisheye lens where horizontal edge approaches theta ~ pi/2 (z[0] -> 1).
+def test_fisheye_detection_near_the_horizontal_frame_edge() -> None:
     camera_matrix = np.array([[220.0, 0.0, 320.0], [0.0, 220.0, 240.0], [0.0, 0.0, 1.0]])
     distortion = np.array([0.0, 0.0, 0.0, 0.0])
     tag = tag_image(3, cell_px=6)
