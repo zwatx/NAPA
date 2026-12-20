@@ -13,10 +13,8 @@ import pytest
 
 from napa_vision import (
     ArtifactProvenance,
-    CalibrationError,
     CameraCalibration,
     CameraPoseSolver,
-    CheckerboardSpec,
     FiducialImageObservation,
     NapaDetector,
     NativeLibraryError,
@@ -197,13 +195,6 @@ def test_center_angle_covariances_isolates_singular_tag(monkeypatch: pytest.Monk
     covs = center_angle_covariances(valid_angles, cal.camera_matrix, cal.distortion_coefficients, 0.5)
     assert np.all(np.isfinite(covs[0]))
     assert np.all(np.isnan(covs[1]))
-
-
-def test_checkerboard_spec_requires_at_least_3x3() -> None:
-    with pytest.raises(CalibrationError, match="3x3"):
-        CheckerboardSpec(2, 5, 0.025)
-    with pytest.raises(CalibrationError, match="3x3"):
-        CheckerboardSpec(5, 2, 0.025)
 
 
 def test_detector_and_compat_context_managers() -> None:

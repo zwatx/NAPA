@@ -32,10 +32,10 @@ class CheckerboardSpec:
             or isinstance(self.rows, bool)
             or not isinstance(self.columns, int)
             or not isinstance(self.rows, int)
-            or self.columns < 3
-            or self.rows < 3
+            or self.columns < 2
+            or self.rows < 2
         ):
-            raise CalibrationError("checkerboard must have at least 3x3 inner corners")
+            raise CalibrationError("checkerboard must have at least 2x2 inner corners")
         if (
             isinstance(self.square_size_m, bool)
             or not isinstance(self.square_size_m, (int, float))
@@ -359,9 +359,12 @@ def calibrate_checkerboard_images(
 
     Images without a complete checkerboard are recorded in ``rejected_images``.
     All accepted images must have the same resolution. ``columns`` and ``rows``
-    in ``checkerboard`` are inner-corner counts, not square counts.
+    in ``checkerboard`` count inner corners. Measurement requires at least
+    three inner corners along each axis.
     """
 
+    if checkerboard.columns < 3 or checkerboard.rows < 3:
+        raise CalibrationError("checkerboard measurement needs at least 3x3 inner corners")
     cv2 = _import_cv2()
 
     if minimum_views < 3:

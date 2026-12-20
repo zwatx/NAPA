@@ -160,3 +160,12 @@ def test_loading_accepts_an_unversioned_file_with_default_distortion(tmp_path: P
     assert loaded.distortion_coefficients.tolist() == [0.0] * 5
     assert loaded.image_size is None
     assert loaded.provenance.kind is ProvenanceKind.MEASURED
+
+
+@pytest.mark.parametrize("columns, rows", [(2, 5), (5, 2)])
+def test_legacy_checkerboard_metadata_loads_but_cannot_be_measured(tmp_path: Path, columns: int, rows: int) -> None:
+    path = _write_calibration_json(tmp_path, checkerboard={"columns": columns, "rows": rows, "square_size_m": 0.025})
+    checkerboard = load_calibration_data(path).checkerboard
+    assert checkerboard == CheckerboardSpec(columns, rows, 0.025)
+    with pytest.raises(CalibrationError, match="3x3 inner corners"):
+        calibrate_checkerboard_images([tmp_path / "image.png"], checkerboard)
