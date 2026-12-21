@@ -84,21 +84,56 @@ def test_overexposed_frames_keep_the_tag_size(size: tuple[int, int]) -> None:
             shifts.append(_outward_shift(found[tag.tag_id], tag.corners))
             errors.append(worst_corner_error(found[tag.tag_id], tag.corners))
     assert abs(np.mean(shifts)) < 0.01
+    # The mean could hide tags grown and shrunk alike: 1.0.0 left single tags 0.27 px small.
+    assert max(abs(shift) for shift in shifts) < 0.12
     assert np.percentile(errors, 90) < 0.2
+    assert max(errors) < 0.25
+
+
+def _glared(
+    side: int, angle: float, peak: float, sigma: float, centre: tuple[float, float], blur: float = 0.0
+) -> tuple[np.ndarray, np.ndarray]:
+    image, expected = scene(42, side, angle_deg=angle)
+    light = cv2.GaussianBlur(image.astype(np.float64), (0, 0), blur) if blur else image.astype(np.float64)
+    yy, xx = np.mgrid[0 : image.shape[0], 0 : image.shape[1]]
+    glow = peak * np.exp(-((xx - centre[0]) ** 2 + (yy - centre[1]) ** 2) / (2 * sigma**2))
+    return np.clip(np.rint(30 + 1.3 * light + glow), 0, 255).astype(np.uint8), expected
 
 
 def test_glare_on_the_black_does_not_grow_the_tag() -> None:
-    # A glow lights part of the black, so edges there shift more than elsewhere; the payload's edges then read a
-    # larger spread than the outline has, and taking it grows the tag 0.19 px.
-    image, expected = scene(42, 200, angle_deg=17.0)
-    yy, xx = np.mgrid[0 : image.shape[0], 0 : image.shape[1]]
-    glow = 160 * np.exp(-((xx - 350) ** 2 + (yy - 220) ** 2) / (2 * 70.0**2))
-    glared = np.clip(np.rint(30 + 1.3 * image + glow), 0, 255).astype(np.uint8)
+    # A glow lights part of the border's black, so edges there shift more than elsewhere; the payload's edges then
+    # read a larger spread than the outline has, and taking it grows the tag 0.19 px.
+    glared, expected = _glared(200, 17.0, 160, 70.0, (350, 220))
 
     [tag] = NapaDetector().detect(glared)
 
     assert tag.tag_id == 42
     assert abs(_outward_shift(tag.corners, expected)) < 0.1
+
+
+@pytest.mark.parametrize(
+    "angle,blur,peak,sigma,centre,limit",
+    [
+        (0.0, 0.0, 125, 57.6, (320, 240), 0.09),
+        (17.0, 0.0, 125, 57.6, (320, 240), 0.06),
+        (0.0, 1.0, 125, 57.6, (320, 240), 0.07),
+        (0.0, 0.0, 100, 57.6, (320, 240), 0.1),
+        (0.0, 0.0, 150, 30.0, (270, 290), 0.11),
+        (30.0, 0.0, 150, 30.0, (270, 290), 0.04),
+    ],
+)
+def test_glare_inside_a_clipped_tag_does_not_move_its_corners(
+    angle: float, blur: float, peak: float, sigma: float, centre: tuple[float, float], limit: float
+) -> None:
+    # The border reads evenly, but a glow inside the tag lifts some payload blacks toward the threshold, so their
+    # edges shift by more or less than the clipped white moves the outline. Taking the payload's spread there grew
+    # the centred tags by up to 3 px and shrank the off-centre ones by 0.06 px.
+    glared, expected = _glared(320, angle, peak, sigma, centre, blur)
+
+    [tag] = NapaDetector().detect(glared)
+
+    assert tag.tag_id == 42
+    assert worst_corner_error(tag.corners, expected) < limit
 
 
 @pytest.mark.parametrize("side,angle,sigma", [(64, 15.0, 2.2), (40, 20.0, 1.4), (80, 10.0, 2.6)])

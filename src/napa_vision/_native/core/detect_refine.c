@@ -207,15 +207,24 @@ static int straight_fit(const refined_quad *q) {
     return 1;
 }
 
-/* Range of the black border's cell levels over the tag's contrast: near 0 under even light. */
-static double border_spread(const family_layout *L, const image_view *im, const vec2 q[4], double white) {
-    double H[9], grid[256], border[64], black, ignored;
+/* Range of the levels of every black cell, border and payload, over the tag's contrast: near 0 under even light. */
+static double black_spread(const family_layout *L, const image_view *im, const napa_detection *d, double white) {
+    double H[9], grid[256], cells[64 + 64], black, ignored, u[64], v[64];
+    vec2 q[4];
+    for (int k = 0; k < 4; k++) q[k].x = d->corners[2 * k], q[k].y = d->corners[2 * k + 1];
     square_to_quad(q, H);
-    if (read_border(L, im, H, 0, grid, border, &black, &ignored, NULL) < 0 || !(white > black)) return HUGE_VAL;
-    double lo = border[0], hi = border[0];
-    for (int i = 1; i < 4 * L->width - 4; i++) {
-        if (border[i] < lo) lo = border[i];
-        if (border[i] > hi) hi = border[i];
+    if (read_border(L, im, H, 0, grid, cells, &black, &ignored, NULL) < 0 || !(white > black)) return HUGE_VAL;
+    int n = 4 * L->width - 4, dark = 0;
+    const uint64_t code = L->codes[d->id];
+    for (int k = 0; k < L->nbits; k++)
+        if (!(code >> (L->nbits - 1 - k) & 1))
+            u[dark] = L->cell_center[L->cell[k] % L->grid + 1], v[dark++] = L->cell_center[L->cell[k] / L->grid + 1];
+    sample_points(im, H, u, v, dark, cells + n);
+    n += dark;
+    double lo = cells[0], hi = cells[0];
+    for (int i = 1; i < n; i++) {
+        if (cells[i] < lo) lo = cells[i];
+        if (cells[i] > hi) hi = cells[i];
     }
     return (hi - lo) / (white - black);
 }
@@ -243,15 +252,18 @@ static NAPA_FORCE_INLINE void undo_border_bias(napa_detector *det, const image_v
             if (check_clipped_payload) {
                 const double clip_override = enough_bias * fade(payload_delta / delta, 0.75, 1.0);
                 if (clip_override > share) share = clip_override;
-                /* When the black reads evenly, clipped white spreads into every black edge by the same amount, so
-                 * the whole estimate applies whatever the sides' scatter. The border profile is sampled every
-                 * 1/16 cell: once that step is coarse beside the edge width it overshoots, and the payload's
-                 * crossings measure the spread instead. Glare lights the black unevenly and keeps the faded share. */
+                /* When every black cell, border and payload, reads alike, clipped white spreads into every black
+                 * edge by the same amount, so the whole estimate applies whatever the sides' scatter. Glare that
+                 * lights any of the black unevenly shifts its edges by different amounts and keeps the faded
+                 * share. The border profile is sampled every 1/16 cell: once that step is coarse beside the edge
+                 * width it overshoots, and the payload's crossings measure the spread instead. That error only
+                 * overshoots, so the payload may only lower the estimate, which then stays within the limits
+                 * checked on the border's. */
                 const double even = fade(payload_delta / delta, 0.2, 0.3) *
-                                    (1 - fade(border_spread(&det->fam, rview, q->finer, q->final_lv.white), 0.06, 0.12));
+                                    (1 - fade(black_spread(&det->fam, rview, &q->d, q->final_lv.white), 0.06, 0.12));
                 const double step = 2 * q->cell / (BORDER_PROFILE_SAMPLES - 1);
                 share += even * (enough_bias - share);
-                bias += even * fade(step, 0.4 * q->edge_w, 0.6 * q->edge_w) * (payload_delta - bias);
+                if (payload_delta < delta) bias += even * fade(step, 0.4 * q->edge_w, 0.6 * q->edge_w) * (payload_delta - delta);
             }
             if (!clipped) c->payload_agreement = agreement;
         }
