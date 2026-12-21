@@ -44,7 +44,7 @@ On a Raspberry Pi 5, one core, that takes 1.05 ms per 1280x960 robot-camera fram
 | --- | --- |
 | Most cameras | `NapaDetector()` |
 | More small and distant tags for a quarter to a third more time | `NapaDetector(fine_search=True)` |
-| The speed of NAPA 0.5.1 | `NapaDetector(min_tag_px=32, recover_shadows=False)` |
+| Only large tags, at about NAPA 0.5.1's speed | `NapaDetector(min_tag_px=32)` |
 | Tags in shade or against a bright window | `NapaDetector(recover_shadows=True, shadow_min_tag_px=64)` |
 | Calibration boards, tags touching other tags | `NapaDetector(min_tag_px=16, split_touching=True, max_detections=256)` |
 | The most tags per frame | The preset below |
@@ -56,9 +56,6 @@ merges into a dim background. That is what the shadow pass in the table is for.
 Every setting corrects blurred and motion-streaked tag36h11 tags by itself, which takes 0.25 to 0.7 ms per streaked tag
 on a Raspberry Pi 5. It also reads a few more blurred tags, whose corners can be several pixels off; see [Camera
 gamma](#camera-gamma).
-
-The 0.5.1 settings above run faster than 0.5.1 (0.85x its mean time on those Pi 5 frames) with the newer corner
-fitting, and found at least as many tags as 0.5.1 everywhere.
 
 ### High-accuracy preset
 
@@ -130,13 +127,15 @@ corners. A board where every tag merges has no such cue. To split every frame, i
 detector = NapaDetector(min_tag_px=16, split_touching=True, max_detections=256)
 ```
 
-Split tags come after ordinary ones. tag16h5 and tagCircle21h7 never split (their codes match random pieces too
-often). With `True`, cost is +15-30% on frames with no touching tags and 2.5-3x on boards at `min_tag_px=16`.
-Auto keeps the ordinary results when no splitting cue is found, and both `"auto"` and `True` also run board-lattice
-recovery (predicting and reading missing tags up to 256 px whenever at least three decoded tags form a regular pitch).
-`False` turns splitting off, and board-lattice recovery off from `min_tag_px=16` up; below 16 it always runs. With `True` and a `min_tag_px` of 22 or more, split pieces
-are tried down to the size of the smallest ordinary candidate, so merged board tags below the default's band (11-13 px)
-are read too (adding 857 labelled tags on ICRA forward boards in isolation, before board-lattice recovery).
+Split tags come after ordinary ones. tag16h5 and tagCircle21h7 never split (their codes match random pieces too often).
+With `True`, cost is +15-30% on frames with no touching tags and 2.5-3x on boards at `min_tag_px=16`. Auto keeps the
+ordinary results when no splitting cue is found, and both `"auto"` and `True` also run board-lattice recovery on
+eligible eight-cell families without `tag_shape` or `camera_gamma` (predicting and reading missing tags up to 256 px
+whenever at least three decoded tags form a regular pitch). `False` turns splitting off, and board-lattice recovery off
+from `min_tag_px=16` up; below 16 it still runs for eligible configurations up to a 24 px tag side. With `True` and a
+`min_tag_px` of 22 or more, split pieces are tried down to the size of the smallest ordinary candidate, so merged board
+tags below the default's band (11-13 px) are read too (adding 857 labelled tags on ICRA forward boards in isolation,
+before board-lattice recovery).
 
 On the [Locus AprilGrid renders](../benchmarks/results/2026-10-31_split_touching/report.md) (single-threaded on a
 12th-generation laptop CPU, `min_tag_px=16`, `split_touching=True`), this found 96.9% of tags (AprilTag full

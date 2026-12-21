@@ -55,6 +55,7 @@ setup(
                 *sorted(glob(f"{NATIVE}/families/*.h")),
             ],
             include_dirs=[NATIVE],
+            define_macros=[("NAPA_PYTHON_EXTENSION", "1")],
             optional=False,
         )
     ],

@@ -92,7 +92,7 @@ static int probe_cutoff(void) {
     assert(init_layout(&layout, &napa_families[0], perm) == 0 && layout.is_tag36h11);
     const int hi = LO + layout.width * CELL;
     static uint8_t pixels[S * S];
-    const image_view im = {pixels, S, S, S, 0, NULL};
+    const image_view im = {pixels, S, S, S, 0, NULL, 0, 0, 0};
     vec2 q[4] = {{LO - 0.5, LO - 0.5}, {hi - 0.5, LO - 0.5}, {hi - 0.5, hi - 0.5}, {LO - 0.5, hi - 0.5}};
     wind_positive(q);
     const double black = 0, white = 254, mid = 0.5 * (black + white); /* 254 puts the midpoint on a whole level */
@@ -116,18 +116,38 @@ static int probe_cutoff(void) {
     return kept[1];
 }
 
+static void singular_payload_bias_returns_zero(void) {
+    uint8_t img[100 * 100];
+    for (int y = 0; y < 100; y++)
+        for (int x = 0; x < 100; x++)
+            img[y * 100 + x] = (uint8_t)(((x < 50) == (y < 50)) ? 20 : 230);
+    const image_view im = {img, 100, 100, 100, 0, NULL, 0, 0, 0, 0, 0, 0, 0};
+    const vec2 q[4] = {{10, 10}, {90, 10}, {90, 90}, {10, 90}};
+    napa_detector *det = napa_create_family("tag36h11");
+    assert(det != NULL);
+    double delta = 42.0;
+    const int n = payload_bias(&det->fam, &im, q, 20.0, 230.0, &delta);
+    assert(n == 0 && delta == 42.0);
+    napa_destroy(det);
+}
+
 int main(void) {
     invalid_border_measurements();
+    singular_payload_bias_returns_zero();
     const int cutoff_cells = probe_cutoff();
     const int lengths[] = {0,1,2,3,7,16,31,32,33,68};
     const double special[] = {0.0,-0.0,-1000,1000,DBL_MIN,-DBL_MIN,DBL_MAX,-DBL_MAX,
                               INFINITY,-INFINITY,NAN,0x1p-1074,15.999,11.999};
     int cases = 0, points = 0, profiles = 0, profile_points = 0;
+    napa_detector *probe = napa_create();
+    assert(probe != NULL);
+    const int has_avx2 = probe->avx2;
+    napa_destroy(probe);
     for (int padded = 0; padded < 2; padded++) for (int invert = 0; invert < 2; invert++) {
         uint8_t pixels[24 * 13], saved_pixels[24 * 13];
         for (size_t i = 0; i < sizeof pixels; i++) pixels[i] = (uint8_t)(rnd() >> 24);
         memcpy(saved_pixels,pixels,sizeof pixels);
-        image_view im = {pixels,17,13,padded ? 24 : 17,invert,NULL};
+        image_view im = {pixels,17,13,padded ? 24 : 17,invert,NULL,0,0,0};
         for (int t = 0; t < 64; t++) for (unsigned k = 0; k < sizeof lengths / sizeof lengths[0]; k++) {
             int n = lengths[k];
             double H[9] = {1,0,0,0,1,0,0,0,1}, saved_H[9];
@@ -140,32 +160,36 @@ int main(void) {
             memcpy(saved_H,H,sizeof H);
             double ub[70], vb[70], out[70], wrapped[70], saved_u[70], saved_v[70];
             vec2 raw[70];
-            memset(ub,0xa5,sizeof ub); memset(vb,0xa5,sizeof vb);
-            memset(out,0xa5,sizeof out); memset(wrapped,0xa5,sizeof wrapped); memset(raw,0xa5,sizeof raw);
-            for (int j = 0; j < n; j++) {
-                ub[j+1] = j < 14 ? special[j] : ((int32_t)rnd()) / 1048576.0;
-                vb[j+1] = j < 14 ? special[(j+7)%14] : ((int32_t)rnd()) / 1048576.0;
+            for (int avx2 = 0; avx2 <= has_avx2; avx2++) {
+                im.avx2 = avx2;
+                memset(ub,0xa5,sizeof ub); memset(vb,0xa5,sizeof vb);
+                memset(out,0xa5,sizeof out); memset(wrapped,0xa5,sizeof wrapped); memset(raw,0xa5,sizeof raw);
+                for (int j = 0; j < n; j++) {
+                    ub[j+1] = j < 14 ? special[j] : ((int32_t)rnd()) / 1048576.0;
+                    vb[j+1] = j < 14 ? special[(j+7)%14] : ((int32_t)rnd()) / 1048576.0;
+                }
+                /* Both coordinates +0 ensure the all-negative-zero homography returns raw -0. */
+                if (n && t == 1) ub[1] = vb[1] = 0.0;
+                memcpy(saved_u,ub,sizeof ub); memcpy(saved_v,vb,sizeof vb);
+                sample_points_impl(&im,H,ub+1,vb+1,n,out+1,raw+1);
+                sample_points(&im,H,ub+1,vb+1,n,wrapped+1);
+                for (int j = 1; j <= n; j++) {
+                    vec2 p = project_reference(H,ub[j],vb[j]);
+                    double value = sample_reference(&im,p.x,p.y);
+                    same(raw[j].x,p.x); same(raw[j].y,p.y);
+                    same(out[j],value); same(wrapped[j],value);
+                    if (avx2 == 0) points++;
+                }
+                assert(!memcmp(ub,saved_u,sizeof ub) && !memcmp(vb,saved_v,sizeof vb));
+                assert(!memcmp(H,saved_H,sizeof H) && !memcmp(pixels,saved_pixels,sizeof pixels));
+                canaries(out,sizeof *out,n); canaries(wrapped,sizeof *wrapped,n); canaries(raw,sizeof *raw,n);
             }
-            /* Both coordinates +0 ensure the all-negative-zero homography returns raw -0. */
-            if (n && t == 1) ub[1] = vb[1] = 0.0;
-            memcpy(saved_u,ub,sizeof ub); memcpy(saved_v,vb,sizeof vb);
-            sample_points_impl(&im,H,ub+1,vb+1,n,out+1,raw+1);
-            sample_points(&im,H,ub+1,vb+1,n,wrapped+1);
-            for (int j = 1; j <= n; j++) {
-                vec2 p = project_reference(H,ub[j],vb[j]);
-                double value = sample_reference(&im,p.x,p.y);
-                same(raw[j].x,p.x); same(raw[j].y,p.y);
-                same(out[j],value); same(wrapped[j],value); points++;
-            }
-            assert(!memcmp(ub,saved_u,sizeof ub) && !memcmp(vb,saved_v,sizeof vb));
-            assert(!memcmp(H,saved_H,sizeof H) && !memcmp(pixels,saved_pixels,sizeof pixels));
-            canaries(out,sizeof *out,n); canaries(wrapped,sizeof *wrapped,n); canaries(raw,sizeof *raw,n);
             cases++;
         }
     }
     uint8_t pixels[71 * 48];
     for (size_t i = 0; i < sizeof pixels; i++) pixels[i] = (uint8_t)(rnd() >> 24);
-    image_view im = {pixels,64,48,71,0,NULL};
+    image_view im = {pixels,64,48,71,0,NULL,0,0,0};
     quad_map M = {0};
     const double H[9] = {40,7,10,-3,30,8,0.2,-0.1,1};
     memcpy(M.H,H,sizeof H);
@@ -178,14 +202,17 @@ int main(void) {
             double prof[33], cells = napa_families[f].width;
             vec2 pts[33];
             const vec2 pc = border_probe_point(&M,&layout,side,c);
-            border_profile(&im,&M,&layout,side,c,pc,sample_bilinear(&im,pc.x,pc.y),prof,pts);
-            for (int j = 0; j < 33; j++) {
-                double u,v;
-                unit(cells,side,c,-0.5+j/16.0,&u,&v);
-                vec2 p = project_reference(H,u,v);
-                same(pts[j].x,p.x); same(pts[j].y,p.y);
-                same(prof[j],sample_reference(&im,p.x,p.y));
-                profile_points++;
+            for (int avx2 = 0; avx2 <= has_avx2; avx2++) {
+                im.avx2 = avx2;
+                border_profile(&im,&M,&layout,side,c,pc,sample_bilinear(&im,pc.x,pc.y),prof,pts);
+                for (int j = 0; j < 33; j++) {
+                    double u,v;
+                    unit(cells,side,c,-0.5+j/16.0,&u,&v);
+                    vec2 p = project_reference(H,u,v);
+                    same(pts[j].x,p.x); same(pts[j].y,p.y);
+                    same(prof[j],sample_reference(&im,p.x,p.y));
+                    if (avx2 == 0) profile_points++;
+                }
             }
             profiles++;
         }

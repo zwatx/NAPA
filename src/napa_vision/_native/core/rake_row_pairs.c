@@ -38,7 +38,6 @@ static NAPA_FORCE_INLINE int bits_any(const uint64_t *b, int lo, int hi) {
     return v != 0;
 }
 
-/* Bit x marks a valid 8-connected contact in cols {x-1, x}; carry packs prev bit 63 (up:0, dn:1); reads trailing zero word. */
 static NAPA_FORCE_INLINE uint64_t boundary_word(const label_context *ctx, int lw, int lh, int factor,
                                                 const uint64_t *up, const uint64_t *dn, int w, int y, int *carry) {
     const uint64_t u = up[w], d = dn[w], ul = u << 1 | (uint64_t)(*carry & 1), dl = d << 1 | (uint64_t)(*carry >> 1);
@@ -117,7 +116,6 @@ static NAPA_FORCE_INLINE int index_pair(const label_context *ctx, int lw, int lh
             } while (remaining);
             count += INDEX_POPCOUNT(hw, e);
         }
-        /* Since t,b <= x, x + t propagates a carry to the 0 bit after each run iff t is nonzero in it. */
         uint64_t sum = x + t, v = sum + ct;
         ct = (uint64_t)((sum < x) | (v < sum));
         ft[w] = v & ~x;
@@ -192,7 +190,6 @@ static NAPA_FORCE_INLINE int label_row_pair(const label_context *ctx, int lw, in
     int top_runs, has_junc = 0;
     int ne = index_pair(ctx, lw, lh, factor, up, top, bot, has_bottom, words, y, edge, ft, fb, junction, &top_runs, &has_junc, 0);
     if (ne >= 0) {
-        /* Place top-bearing runs before bottom-only runs to preserve single-row raster order for roots. */
         int bottom_slot = n + top_runs;
         if (ne & 1) edge[ne++] = (uint16_t)lw;
         if (!prank || !has_junc) {
@@ -300,9 +297,6 @@ static const uint8_t napa_edge_cnt_lut[256] = {0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4,1
 #endif
 
 #ifdef NAPA_NEON64_LE
-/* Apple cores move GPRs to SIMD in a cycle or two and find the run above by a popcount of its row's edges. Cortex-A
-   cores pay several cycles each way on that dependent path, so Linux AArch64 builds, which mostly run on them, walk
-   a cursor and skip the edge index. */
 #ifdef NAPA_LINUX_AARCH64
 enum { LINK_CURSOR = 1 };
 #else
@@ -318,8 +312,6 @@ static NAPA_NOINLINE int label_row_pair_fallback_neon(
                              junction, 0);
 }
 
-/* The NEON and x86 pair labellers (label_row_pair_neon, label_row_pair_x86_impl) repeat label_row_pair's connectivity,
- * junction and run-order rules: change all three together. native_contact_kernels.c checks them against a flood fill. */
 static NAPA_FORCE_INLINE int index_pair_neon_both(
     const label_context *ctx, int lw, int lh, int factor, const uint64_t *up,
     const uint64_t *top, const uint64_t *bot, int words, int y,
@@ -417,7 +409,6 @@ static NAPA_FORCE_INLINE int index_pair_neon_both(
     return count;
 }
 
-/* masks[side] and prefixes[side] index this pair, [side ^ 1] the pair above; [2] is scratch. */
 static NAPA_NOINLINE int label_row_pair_neon(
     const label_context *ctx, int lw, int lh, int factor, int y, int has_bottom, int n,
     const row_link *prank, row_link *rank, uint64_t (*masks)[INDEX_WORDS], int32_t (*prefixes)[INDEX_WORDS], int side,
@@ -487,8 +478,6 @@ static NAPA_NOINLINE int label_row_pair_neon(
             if (bits_any(junction, x0, end)) {
                 const row_link *link;
                 if (LINK_CURSOR) {
-                    /* The links above are sorted, disjoint and end in a sentinel, and x0 only grows along the pair. A
-                       junction means a run above reaches x0 - 1 or beyond, so the walk stops on a real link. */
                     while (above->x1 + 1 < x0) above++;
                     link = above;
                 } else link = above + (edges_before(masks[side ^ 1], prefixes[side ^ 1], x0, 0) >> 1);
@@ -689,7 +678,6 @@ static NAPA_FORCE_INLINE int label_row_pair_x86_impl(
         for (int k = 0; k < ne; k += 2) {
             uint32_t pair_e;
             memcpy(&pair_e, edge + k, 4);
-            /* Packed {x0, end} -> {x0, x1 = end - 1} matching napa_run / row_link layout. */
             const uint32_t span = pair_e - 0x00010000u;
             const int end = (int)(pair_e >> 16);
             const int top_bit = (int)((ft[end >> 6] >> (end & 63)) & 1);
@@ -778,7 +766,6 @@ static void join_band_pairs(const label_context *ctx, int lw, int lh, int factor
     while (above > 0 && R[above - 1].y >= y - 2) above--;
     if (above == c || c == end || R[c].y != y || !(R[c].rows & 1)) return;
     const uint64_t *top = ctx->level_bits + (size_t)(y - 2) * stride, *bot = top + stride;
-    /* Union runs store even y - 2; y - 1 means the previous pair fell back to single rows. */
     const int single = R[c - 1].y == y - 1;
     row_link *prank = ctx->scratch->pair_rank;
     index_edges(single ? bot : top, bot, words, mask, prefix, 0);

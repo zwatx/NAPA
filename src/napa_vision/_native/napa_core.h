@@ -12,7 +12,15 @@ extern "C" {
 #endif
 
 #if defined(_WIN32)
+#if defined(NAPA_STATIC)
+#define NAPA_API
+#elif defined(NAPA_BUILDING_CORE)
 #define NAPA_API __declspec(dllexport)
+#elif defined(NAPA_SHARED)
+#define NAPA_API __declspec(dllimport)
+#else
+#define NAPA_API
+#endif
 #else
 #define NAPA_API __attribute__((visibility("default")))
 #endif
@@ -39,8 +47,9 @@ typedef struct {
                            * AprilGrid boards and checkerboards; slower. 2: only on frames where a decoded tag
                            * touches dark shapes at its corners, detecting those again with 1. 0: off */
 } napa_params;
-/* With split_touching 1 or 2, and with 0 too when min_tag_px is under 16, board-lattice recovery reads missing tags up
- * to 256 pixels on a regular grid of at least three reads (eight-cell families, no tag shape or camera gamma). */
+/* With split_touching 1 or 2, board-lattice recovery reads missing tags up to 256 pixels on a regular grid of at
+ * least three reads; with 0 and min_tag_px under 16, it runs up to 24 pixels (eight-cell families, no tag shape or
+ * camera gamma). */
 
 /* napa_detection.hamming of a tag read as a whole picture (napa_detect_soft): no bits were counted. */
 #define NAPA_SOFT_DECODED (-1)
@@ -68,8 +77,7 @@ typedef struct {
     int8_t x[64], y[64];
 } napa_family_layout;
 
-/* Size of the napa_params layout this library reads. Callers must use a matching header.
- * Libraries predating this query require a rebuild to use split_touching. */
+/* Size of the napa_params layout this library reads. Callers must use a matching header. */
 NAPA_API int napa_params_size(void);
 
 /* A detector for tag36h11, the default family. */
@@ -169,10 +177,11 @@ NAPA_API int napa_set_fast_lens_guide(napa_detector *det, int on);
  * when sampled every other pixel, for a few percent more time. 0 (the default) doesn't. Applies to every later call on
  * this detector. 0, or -1 for another value. */
 NAPA_API int napa_set_regrow_small_tags(napa_detector *det, int on);
-/* tag36h11 only. 0 (the default) leaves the search unbounded. NAPA_MIN_WORK_BUDGET to NAPA_MAX_WORK_BUDGET (128
- * recommended) bounds a cluttered frame's time: each search level tries its most tag-like candidates first and stops
- * after that many failed fits and decodes since its last decoded tag, with 16 more for each decoded tag. Applies to
- * every later call on this detector. 0, or -1 for another value or family. */
+/* Nonzero budgets are tag36h11 only; 0 (the default) leaves the search unbounded on any family.
+ * NAPA_MIN_WORK_BUDGET to NAPA_MAX_WORK_BUDGET (128 recommended) bounds a cluttered frame's time: each search level
+ * tries its most tag-like candidates first and stops after that many failed fits and decodes since its last decoded
+ * tag, with 16 more for each decoded tag. Applies to every later call on this detector. 0, or -1 for another value
+ * or family. */
 #define NAPA_MIN_WORK_BUDGET 16
 #define NAPA_MAX_WORK_BUDGET 65535
 NAPA_API int napa_set_work_budget(napa_detector *det, int failures);
@@ -196,11 +205,12 @@ NAPA_API int napa_gray_from_pixels(napa_detector *det, const uint8_t *src, int w
  * the cores, leave it at 1. Applies to every later call on this detector. 0, -1 for an invalid count, or -2 if the
  * threads or their per-thread state can't be allocated (the previous setting stays). */
 NAPA_API int napa_set_threads(napa_detector *det, int threads);
-/* A tag's mean border-width bias, in cells, at the given corners: positive when the black border reads narrow. If
- * edge_cells is not NULL it receives the width of the blurred outer edges in cells, or NaN if they could not be
- * fitted. 0 on success; 1 if nothing could be measured or -1 on invalid input, both leaving bias_cells and
- * edge_cells as they were. Width/height must be 2 to NAPA_MAX_SIDE, stride at least width, corners finite, and
- * parameters within napa_params ranges. */
+/* A tag's mean border-width bias, in cells, at the given corners: positive when the black border reads narrow.
+ * Samples raw pixels in frame coordinates without gamma linearization. If edge_cells is
+ * not NULL it receives the width of the blurred outer edges in cells, or NaN if they could not be fitted.
+ * 0 on success; 1 if nothing could be measured or -1 on invalid input, both leaving bias_cells and edge_cells as they
+ * were. Width/height must be 2 to NAPA_MAX_SIDE, stride at least width, corners finite, and parameters within napa_params
+ * ranges. */
 NAPA_API int napa_border_bias_cells(napa_detector *det, const uint8_t *img, int width, int height, int stride,
                                     const napa_params *params, const double corners[8], double *bias_cells,
                                     double *edge_cells);

@@ -16,7 +16,6 @@ static NAPA_NOINLINE double visible_rim_contrast(const image_view *im, const dou
         int x = (int)(pt.x + .5), y = (int)(pt.y + .5);
         ptrdiff_t s = im->stride;
         const uint8_t *row = im->p + (size_t)y * s + x;
-        /* Mixed second-difference noise stencil: cancels linear ramps, L2 norm = 6. */
         noise[nn++] = fabs((double)(4 * row[0] - 2 * (row[-1] + row[1] + row[s] + row[-s]) + row[s + 1] +
                                     row[s - 1] + row[1 - s] + row[-s - 1])) /
                       6;
@@ -145,7 +144,6 @@ static int corrections_uncertain(const family_layout *L, const double *grid, dou
     return clearer * denominator >= agreeing * (denominator - 1);
 }
 
-/* Sum over the wrong cells of their distance from thr, each capped at the contrast. */
 static double correction_penalty(const family_layout *L, const double *grid, double thr, double contrast,
                                  uint64_t wrong) {
     double sum = 0;
@@ -157,7 +155,6 @@ static double correction_penalty(const family_layout *L, const double *grid, dou
     return sum;
 }
 
-/* Sets of at most 5 cells, from w[at..n) sorted ascending, whose sum with `sum` stays within p; stops past limit. */
 static int plausible_sets(const double *w, int n, int at, int size, double sum, double p, int limit) {
     int count = 1;
     for (int k = at; k < n && size < 5 && count <= limit && sum + w[k] <= p; k++)
@@ -165,9 +162,6 @@ static int plausible_sets(const double *w, int n, int at, int size, double sum, 
     return count;
 }
 
-/* A correction is weighed as likely when its penalty is under 3/4 of the contrast and at most `limit` cell sets read
- * as near thr: the chance that a random word lands that close to one of 2348 rotated codes is then under
- * limit * 3.4e-8, and a blurred random payload, whose many grey cells make thousands of such sets, is refused. */
 static int likely_correction(const family_layout *L, const double *grid, double thr, double contrast,
                              double penalty, int limit) {
     if (penalty > 0.75 * contrast) return 0;
@@ -254,6 +248,12 @@ static void capture_soft_samples(napa_detector *det, const image_view *im, const
         memcpy(sampled, grid, sizeof sampled);
         sample_inner_cells(im, H, W, G, o, center, sampled);
         soft_grid = sampled;
+    }
+    vec2 frame_quad[4];
+    if (im->frame_x || im->frame_y) {
+        for (int k = 0; k < 4; k++)
+            frame_quad[k] = (vec2){q[k].x + im->frame_x, q[k].y + im->frame_y};
+        q = frame_quad;
     }
     soft_capture(det, q, soft_black, soft_white, soft_grid);
     const double *blocked_grid = raster ? soft_grid : grid;
@@ -469,7 +469,6 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         int unsharpened_best = 64, match = nearest_code(det, unsharpened_code, 0, &unsharpened_best);
         if (match >= 0) bi = match, best = unsharpened_best, code = unsharpened_code, memcpy(grid, unsharpened, sizeof(double) * (size_t)(G * G));
     }
-    /* Soft Hamming past hard_limit: every wrong bit must be strictly closer to thr than every agreeing bit. */
     if (bi < 0 && slack == 0 && max_hamming > hard_limit) {
         bi = nearest_code(det, code, max_hamming, &best);
         if (bi >= 0) {
@@ -489,7 +488,7 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         best = hard_distance;
     }
     if (guarded && (bi < 0 || best > 0)) {
-        if (dark < 26 || !recovery_supported(det, q)) return 0;
+        if (dark < 26 || !recovery_supported(det, im, q)) return 0;
         const double gains[] = {.15,.40}, fractions[] = {.46,.34};
         int agreed = -1, agreed_bits = 3;
         for (int a = 0; a < 2; a++) {
@@ -513,11 +512,6 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         }
         bi = agreed, best = agreed_bits;
     }
-    /* A weighed tag36h11 final read with every border cell dark also takes the code within the recommended 3-bit
-     * limit (never exceeding max_hamming) when the bits past 2 (or past max_hamming if lower, as on undersized tags)
-     * read near thr. On clutter that reaches a final read this adds ~1e-3 of the random-word chance of the 3-bit
-     * rule; reads otherwise held to fewer bits than the family recommends are bounded more tightly. A third connected
-     * bit beside over 5 light border cells must also read near thr, which takes ~7% off the 3-bit rule's chance. */
     const double contrast = white - black;
     const int soft_read = slack == 0 && weigh && L->is_tag36h11 && dark == full_border && !guarded;
     const int soft_match = bi < 0 && soft_read;
@@ -537,7 +531,6 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
         penalty > 1.75 * contrast) return 0;
     if (code_out != NULL) *code_out = slack && best > max_hamming ? code : L->codes[bi];
     int rot = L->rotations[bi];
-    /* Observed == rot90(canonical, rot), so canonical corner k sits at (k - rot + 4) & 3. */
     for (int k = 0; k < 4; k++) {
         vec2 c = (raster == COMPACT_GRID_RASTER ? raster_bounds : q)[(k - rot + 4) & 3];
         out->corners[2 * k] = c.x;
@@ -652,7 +645,6 @@ static int extend_cut_sides(const family_layout *L, const image_view *im, const 
             if (fabs(cross) < NAPA_CORNER_MIN_SIN) return 0;
             in[k] = side_corner(lx, ly, dx, dy, k, cross);
         }
-        /* in[] is inset by 1 cell on cut sides (0=top,1=right,2=bottom,3=left); extrapolate back to [0,1]^2. */
         double u0 = inset[3], u1 = 1 - inset[1], v0 = inset[0], v1 = 1 - inset[2], Hi[9];
         square_to_quad(in, Hi);
         for (int k = 0; k < 4; k++) {

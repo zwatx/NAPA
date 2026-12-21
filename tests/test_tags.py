@@ -169,3 +169,16 @@ def test_a_printed_tag_in_the_field_yields_the_field_layout_corners() -> None:
     [observation] = NapaDetector().detect(image)
     assert observation.tag_id == 3
     np.testing.assert_allclose(observation.corners, expected, atol=0.3)
+
+
+def test_napa_tag_rejects_huge_range_immediately(tmp_path, capsys) -> None:
+    status = tag_main(["0-999999999", "--output", str(tmp_path)])
+    assert status == 2
+    assert "0..586" in capsys.readouterr().err
+    status = tag_main(["999", "--output", str(tmp_path)])
+    assert status == 2
+    err = capsys.readouterr().err
+    assert "got 999" in err and "999-999" not in err
+    status = tag_main([*(["0-500"] * 20), "999", "--output", str(tmp_path)])
+    assert status == 2
+    assert "got 999" in capsys.readouterr().err

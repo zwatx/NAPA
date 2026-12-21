@@ -44,8 +44,8 @@ Experimental options have separate entry points:
 | `napa_gray_from_pixels` | Greyscale from BGR or BGRA (OpenCV's `BGR2GRAY` values exactly) or from one byte of each interleaved pixel, such as YUYV's luma, for `napa_detect`. |
 | `napa_border_bias_cells` | Measure a tag's mean border-width bias in cells, used by `estimate_camera_gamma`. |
 
-`napa_params_size()` reports the library's parameter-struct size. Python checks it before detection; older libraries
-without this query can only be used with `split_touching=False`.
+`napa_params_size()` reports the library's parameter-struct size so callers can check header/library ABI compatibility
+before detection.
 
 Calling one of the newer symbols needs a newer library. From Python, asking for a feature an old library lacks
 raises `NativeLibraryError` and tells you to rebuild. The header documents each function's return values. In short,
@@ -69,7 +69,8 @@ find_package(napa REQUIRED)
 target_link_libraries(your_app PRIVATE napa::napa)
 ```
 
-The build is static by default. Pass `-DBUILD_SHARED_LIBS=ON` for a shared library. Build with
+The build is static by default. Pass `-DBUILD_SHARED_LIBS=ON` for a shared library; `find_package(napa)` sets the
+matching Windows import macro, and projects that link the DLL without CMake define `NAPA_SHARED`. Build with
 `-DNAPA_BUILD_EXAMPLES=ON` to get `examples/c/detect_pgm.c` as a runnable program that detects tags in a PGM image
 and prints them.
 

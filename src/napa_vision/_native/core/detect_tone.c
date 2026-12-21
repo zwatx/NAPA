@@ -53,18 +53,19 @@ static int tone_side_visible(const image_view *view, vec2 a, vec2 b, vec2 center
         const double o = corner & 1 ? far_offset : -TONE_BAND_CELLS * c, d = corner & 2 ? far_row : 0.2 * length, x = a.x + ex * d + px * o, y = a.y + ey * d + py * o;
         if (x < 1 || y < 1 || x > view->w - 2 || y > view->h - 2) return 0;
     }
-    double profile[MAX_OFFSETS], xs[MAX_OFFSETS], ys[MAX_OFFSETS], row[MAX_OFFSETS];
+    double profile[MAX_OFFSETS], xs[VISIBLE_ROWS * MAX_OFFSETS], ys[VISIBLE_ROWS * MAX_OFFSETS], vals[VISIBLE_ROWS * MAX_OFFSETS];
     for (int j = 0; j < offsets; j++) profile[j] = 0;
     for (int i = 0; i < rows; i++) {
         const double d = 0.2 * length + row_gap * i;
         for (int j = 0; j < offsets; j++) {
             const double o = -TONE_BAND_CELLS * c + dp * j, x = a.x + ex * d + px * o, y = a.y + ey * d + py * o;
             if (x < 1 || y < 1 || x > view->w - 2 || y > view->h - 2) return 0;
-            xs[j] = x, ys[j] = y;
+            xs[i * offsets + j] = x, ys[i * offsets + j] = y;
         }
-        sample_at(view, xs, ys, offsets, row);
-        for (int j = 0; j < offsets; j++) profile[j] += row[j];
     }
+    sample_at(view, xs, ys, rows * offsets, vals);
+    for (int i = 0; i < rows; i++)
+        for (int j = 0; j < offsets; j++) profile[j] += vals[i * offsets + j];
     double white = 0, black = 0;
     int white_n = 0, black_n = 0, peak = -1;
     double best = 0;
@@ -93,7 +94,6 @@ static int tone_side_visible(const image_view *view, vec2 a, vec2 b, vec2 center
     return 1;
 }
 
-/* Empirical side shift (in cells) vs blur s (cells) and tone curvature k. */
 static double tone_side_shift(double s, double k) {
     return -0.00567 + s * (0.09974 + s * (-0.55038 + s * 0.53232)) +
            k * (-0.01674 + s * (0.19018 + s * (0.77825 + s * -0.04047))) + k * k * (-0.02427 + s * (0.44033 + s * -0.77273));
@@ -103,7 +103,6 @@ static double tone_straight_shift(double s) {
     return 0.015747 + s * (-0.166991 + s * (0.386275 + s * 0.339914));
 }
 
-/* by_column[k][r] is tag cell (row r, column k). Zero weights outside [first, end) would add nothing. */
 static void tone_across(const float by_column[10][10], const tone_kernel *blur, int step, float across[10][32]) {
     for (int col = 0; col < 30; col += step) {
         float value[10];
@@ -145,34 +144,70 @@ static void tone_across(const float by_column[10][10], const tone_kernel *blur, 
 }
 
 static NAPA_FORCE_INLINE void tone_blur_row(const float across[10][32], const tone_kernel *kernel, int r, int columns, float values[32]) {
+#ifdef NAPA_NEON64
+    if (columns <= 16) {
+        float32x4_t v0 = vdupq_n_f32(0), v1 = v0, v2 = v0, v3 = v0;
+        for (int k = kernel->first[r]; k < kernel->end[r]; k++) {
+            const float32x4_t w = vdupq_n_f32(kernel->weights[r][k]);
+            const float *pk = across[k];
+            v0 = vaddq_f32(v0, vmulq_f32(w, vld1q_f32(pk)));
+            v1 = vaddq_f32(v1, vmulq_f32(w, vld1q_f32(pk + 4)));
+            v2 = vaddq_f32(v2, vmulq_f32(w, vld1q_f32(pk + 8)));
+            if (columns > 12) v3 = vaddq_f32(v3, vmulq_f32(w, vld1q_f32(pk + 12)));
+        }
+        vst1q_f32(values, v0), vst1q_f32(values + 4, v1), vst1q_f32(values + 8, v2);
+        if (columns > 12) vst1q_f32(values + 12, v3);
+        return;
+    }
+    float32x4_t v0 = vdupq_n_f32(0), v1 = v0, v2 = v0, v3 = v0, v4 = v0, v5 = v0, v6 = v0, v7 = v0;
+    for (int k = kernel->first[r]; k < kernel->end[r]; k++) {
+        const float32x4_t w = vdupq_n_f32(kernel->weights[r][k]);
+        const float *pk = across[k];
+        v0 = vaddq_f32(v0, vmulq_f32(w, vld1q_f32(pk)));
+        v1 = vaddq_f32(v1, vmulq_f32(w, vld1q_f32(pk + 4)));
+        v2 = vaddq_f32(v2, vmulq_f32(w, vld1q_f32(pk + 8)));
+        v3 = vaddq_f32(v3, vmulq_f32(w, vld1q_f32(pk + 12)));
+        v4 = vaddq_f32(v4, vmulq_f32(w, vld1q_f32(pk + 16)));
+        v5 = vaddq_f32(v5, vmulq_f32(w, vld1q_f32(pk + 20)));
+        v6 = vaddq_f32(v6, vmulq_f32(w, vld1q_f32(pk + 24)));
+        v7 = vaddq_f32(v7, vmulq_f32(w, vld1q_f32(pk + 28)));
+    }
+    vst1q_f32(values, v0), vst1q_f32(values + 4, v1), vst1q_f32(values + 8, v2), vst1q_f32(values + 12, v3);
+    vst1q_f32(values + 16, v4), vst1q_f32(values + 20, v5), vst1q_f32(values + 24, v6), vst1q_f32(values + 28, v7);
+#elif defined(NAPA_SSE2)
+    if (columns <= 16) {
+        __m128 v0 = _mm_setzero_ps(), v1 = v0, v2 = v0, v3 = v0;
+        for (int k = kernel->first[r]; k < kernel->end[r]; k++) {
+            const __m128 w = _mm_set1_ps(kernel->weights[r][k]);
+            const float *pk = across[k];
+            v0 = _mm_add_ps(v0, _mm_mul_ps(w, _mm_loadu_ps(pk)));
+            v1 = _mm_add_ps(v1, _mm_mul_ps(w, _mm_loadu_ps(pk + 4)));
+            v2 = _mm_add_ps(v2, _mm_mul_ps(w, _mm_loadu_ps(pk + 8)));
+            if (columns > 12) v3 = _mm_add_ps(v3, _mm_mul_ps(w, _mm_loadu_ps(pk + 12)));
+        }
+        _mm_storeu_ps(values, v0), _mm_storeu_ps(values + 4, v1), _mm_storeu_ps(values + 8, v2);
+        if (columns > 12) _mm_storeu_ps(values + 12, v3);
+        return;
+    }
     memset(values, 0, 32 * sizeof *values);
     for (int k = kernel->first[r]; k < kernel->end[r]; k++) {
-        const float weight = kernel->weights[r][k];
-#ifdef NAPA_NEON64
-        const float32x4_t w = vdupq_n_f32(weight);
-        const float *pk = across[k];
-        for (int i = 0; i < columns; i += 4)
-            vst1q_f32(values + i, vaddq_f32(vld1q_f32(values + i), vmulq_f32(w, vld1q_f32(pk + i))));
-#elif defined(NAPA_SSE2)
-        const __m128 w = _mm_set1_ps(weight);
+        const __m128 w = _mm_set1_ps(kernel->weights[r][k]);
         const float *pk = across[k];
         for (int i = 0; i < columns; i += 4)
             _mm_storeu_ps(values + i, _mm_add_ps(_mm_loadu_ps(values + i), _mm_mul_ps(w, _mm_loadu_ps(pk + i))));
-#else
-        for (int i = 0; i < columns; i++) values[i] += weight * across[k][i];
-#endif
     }
+#else
+    memset(values, 0, 32 * sizeof *values);
+    for (int k = kernel->first[r]; k < kernel->end[r]; k++) {
+        const float weight = kernel->weights[r][k];
+        for (int i = 0; i < columns; i++) values[i] += weight * across[k][i];
+    }
+#endif
 }
 
-/* Fits n (1 or 2) blurred pictures to y: fit j blurs across[j] by kernel[j]. Two fits share the SIMD double vectors,
- * fit j in lane j repeating the scalar loop's operations in order, so on the 64-bit targets NAPA supports a fit's result
- * never depends on its partner (x87 arithmetic would differ).
- * c[j] is written only when its solve succeeds. Requires y standardized (mean 0, var 1) over the stepped subset so
- * sum(y)=0, sum(y^2)=count. */
 static void tone_fit(const float y[NAPA_SOFT_AREA], int step, int n, const float (*const across[2])[32],
                      const tone_kernel *const kernel[2], double sse[2], double c[2][3]) {
     const int columns = (30 + step - 1) / step;
-    /* Per fit: sums of t, t^2, t^3, t^4, y t and y t^2 over the points. */
     double sums[6][2];
     memset(sums, 0, sizeof sums);
 #ifdef NAPA_NEON64
@@ -182,7 +217,6 @@ static void tone_fit(const float y[NAPA_SOFT_AREA], int step, int n, const float
     const __m128d half = _mm_set1_pd(0.5);
     __m128d s1 = _mm_setzero_pd(), s2 = s1, s3 = s1, s4 = s1, sy1 = s1, sy2 = s1;
 #endif
-    /* With SIMD two fits share the vector loop below; otherwise the scalar loop after it runs one or both. */
     for (int r = 0; r < 30; r += step) {
         float values[2][32];
         const float *row = y + r * 30;
@@ -227,7 +261,6 @@ static void tone_fit(const float y[NAPA_SOFT_AREA], int step, int n, const float
     }
 #endif
     for (int j = 0; j < n; j++) {
-        /* Rows step like columns over the 30 x 30 picture: columns * columns points. */
         const double m[5] = {columns * columns, sums[0][j], sums[1][j], sums[2][j], sums[3][j]};
         double a[3][4];
         for (int r = 0; r < 3; r++) for (int q = 0; q < 3; q++) a[r][q] = m[r + q];
@@ -236,19 +269,37 @@ static void tone_fit(const float y[NAPA_SOFT_AREA], int step, int n, const float
     }
 }
 
-static void tone_read(const image_view *view, const vec2 q[4], int step, int have, double raw[NAPA_SOFT_AREA]) {
-    double H[9], u[30], v[30], value[30];
-    int column[30];
+static void tone_read_rest(const image_view *view, const vec2 q[4], double raw[NAPA_SOFT_AREA]) {
+    double H[9], u[NAPA_SOFT_AREA], v[NAPA_SOFT_AREA], value[NAPA_SOFT_AREA];
+    int idx[NAPA_SOFT_AREA];
     square_to_quad(q, H);
+    int n = 0;
+    for (int r = 0; r < 30; r++) {
+        const double vr = soft_position(r) / 8;
+        const int r_even = !(r & 1), r_mul3 = r % 3 == 0;
+        for (int c = 0; c < 30; c++) {
+            if ((r_even && !(c & 1)) || (r_mul3 && c % 3 == 0)) continue;
+            u[n] = soft_position(c) / 8, v[n] = vr, idx[n++] = r * 30 + c;
+        }
+    }
+    sample_points(view, H, u, v, n, value);
+    for (int i = 0; i < n; i++) raw[idx[i]] = value[i];
+}
+
+static void tone_read(const image_view *view, const vec2 q[4], int step, int have, double raw[NAPA_SOFT_AREA]) {
+    double H[9], u[NAPA_SOFT_AREA], v[NAPA_SOFT_AREA], value[NAPA_SOFT_AREA];
+    int idx[NAPA_SOFT_AREA];
+    square_to_quad(q, H);
+    int n = 0;
     for (int r = 0; r < 30; r += step) {
-        int n = 0;
+        const double vr = soft_position(r) / 8;
         for (int c = 0; c < 30; c += step) {
             if (have && r % have == 0 && c % have == 0) continue;
-            u[n] = soft_position(c) / 8, v[n] = soft_position(r) / 8, column[n++] = c;
+            u[n] = soft_position(c) / 8, v[n] = vr, idx[n++] = r * 30 + c;
         }
-        sample_points(view, H, u, v, n, value);
-        for (int i = 0; i < n; i++) raw[r * 30 + column[i]] = value[i];
     }
+    sample_points(view, H, u, v, n, value);
+    for (int i = 0; i < n; i++) raw[idx[i]] = value[i];
 }
 
 static void tone_standardize(const double raw[NAPA_SOFT_AREA], int step, float y[NAPA_SOFT_AREA], double *mean_out, double *sigma_out) {
@@ -260,7 +311,7 @@ static void tone_standardize(const double raw[NAPA_SOFT_AREA], int step, float y
             y[r * 30 + c] = (float)v, sum += v, squares += v * v, n++;
         }
     }
-    const double mean = sum / n, sigma = sqrt(squares / n - mean * mean);
+    const double mean = sum / n, var = squares / n - mean * mean, sigma = var > 0 ? sqrt(var) : 0;
     if (mean_out != NULL) *mean_out = mean;
     if (sigma_out != NULL) *sigma_out = sigma;
 #ifdef NAPA_NEON64
@@ -287,8 +338,6 @@ static void tone_sample(const image_view *view, const vec2 q[4], float y[NAPA_SO
     tone_standardize(raw, 1, y, NULL, NULL);
 }
 
-/* Fits the blur pairs (us[i], vs[i]) in order, two at a time, keeping a running minimum: each sse strictly below
- * *best replaces *best, *u, *v and tone. */
 static void tone_fit_pairs(const napa_detector *det, const float by_column[10][10], const float y[NAPA_SOFT_AREA], int step, int n,
                            const int us[], const int vs[], double *best, int *u, int *v, double tone[3]) {
     float across[2][10][32];
@@ -310,20 +359,17 @@ static void tone_fit_pairs(const napa_detector *det, const float by_column[10][1
     }
 }
 
-/* One round of tone_measure_tag's search: refits every blur along one axis with the other fixed. On entry *best is
- * HUGE_VAL or the sse of (*u, *v) at this y and step. */
 static void tone_sweep(const napa_detector *det, const float by_column[10][10], const float y[NAPA_SOFT_AREA], int step, int vary_v, int *u, int *v,
                        double *best, double tone[3]) {
     const int was_u = *u, was_v = *v;
     int us[NAPA_TONE_SIGMAS], vs[NAPA_TONE_SIGMAS], n = 0;
-    /* *best is the sse of (*u, *v) at this y and step, so refitting that incumbent would repeat it and never win. */
     for (int b = 0; b < NAPA_TONE_SIGMAS; b++)
         if (*best == HUGE_VAL || b != (vary_v ? was_v : was_u)) us[n] = vary_v ? was_u : b, vs[n++] = vary_v ? b : was_v;
     tone_fit_pairs(det, by_column, y, step, n, us, vs, best, u, v, tone);
 }
 
 typedef struct {
-    float cells[10][10]; /* [column][row] */
+    float cells[10][10];
     float picture[NAPA_SOFT_AREA], seen[NAPA_SOFT_AREA];
     double seen_at[8];
     double tone[3], fit, curvature, ring_error, blur_u, blur_v, mean_side, raw_mean, raw_sigma;
@@ -349,8 +395,6 @@ static int tone_sides_visible(const image_view *view, const vec2 q[4], tone_meas
     return 1;
 }
 
-/* The last step of a measurement: one fit at blurs u and v over every point of raw. y receives raw standardized. A
- * failed solve keeps the tone in start. */
 static void tone_fit_whole(const napa_detector *det, const double raw[NAPA_SOFT_AREA], int u, int v, const double start[3],
                            float y[NAPA_SOFT_AREA], tone_measure *m) {
     tone_standardize(raw, 1, y, &m->raw_mean, &m->raw_sigma);
@@ -369,8 +413,6 @@ static void tone_fit_whole(const napa_detector *det, const double raw[NAPA_SOFT_
     m->blur_u = NAPA_TONE_SIGMA_STEP * (u + 1), m->blur_v = NAPA_TONE_SIGMA_STEP * (v + 1);
 }
 
-/* Fits m's tag again at d's corners, which lie near the ones m was measured at: the blur is kept, and the sides are not
- * looked at again. */
 static void tone_remeasure(const napa_detector *det, const image_view *view, const napa_detection *d, tone_measure *m) {
     vec2 q[4];
     for (int k = 0; k < 4; k++) q[k].x = d->corners[2 * k], q[k].y = d->corners[2 * k + 1];
@@ -399,7 +441,6 @@ static int tone_measure_tag(napa_detector *det, const image_view *view, const na
     for (int k = 0; k < 36; k++) m->cells[L->cell[k] % L->grid + 1][L->cell[k] / L->grid + 1] = (code >> (35 - k) & 1) ? 1.0f : -1.0f;
     double best = HUGE_VAL, tone[3] = {0, 0, 0};
     {
-        /* A coarse screen: only the best blur's tone is kept. */
         const int us[3] = {NAPA_TONE_START, NAPA_TONE_START, NAPA_TONE_START}, vs[3] = {2, 4, 6};
         int screen_u = 0, screen_v = 0;
         tone_read(view, q, 3, 0, raw);
@@ -410,7 +451,7 @@ static int tone_measure_tag(napa_detector *det, const image_view *view, const na
     if (m->straight_only && !(edge_width >= straight_edge_cells * m->mean_side / 8)) return 0;
     m->sides_visible = 1;
     if (!aligning && !tone_sides_visible(view, q, m)) return 0;
-    tone_read(view, q, 1, 3, raw);
+    tone_read(view, q, 2, 3, raw);
     tone_standardize(raw, 2, y, NULL, NULL);
     best = HUGE_VAL;
     int u = NAPA_TONE_START, v = NAPA_TONE_START;
@@ -418,6 +459,7 @@ static int tone_measure_tag(napa_detector *det, const image_view *view, const na
         if (round == 1) kept_u = u;
         tone_sweep(det, (const float (*)[10])m->cells, y, 2, !(round & 1), &u, &v, &best, tone);
     }
+    tone_read_rest(view, q, raw);
     tone_fit_whole(det, raw, u, v, tone, y, m);
     if (aligning) {
         m->sides_visible = tone_sides_visible(view, q, m);
@@ -442,15 +484,12 @@ static int tone_anisotropic_gamma(const tone_measure *m, double most, double lea
            most >= NAPA_TONE_ANISO_MIN_BLUR;
 }
 
-/* How well the tag of m, drawn at d's corners and then blurred and toned, matches the view there (R^2). */
 static double tone_fit_at(const napa_detector *det, const image_view *view, const napa_detection *d, const tone_measure *m) {
     tone_measure at = *m;
     tone_remeasure(det, view, d, &at);
     return at.fit;
 }
 
-/* The gamma that puts the tag's mid-tone halfway between its black and white in linear light; 0 when none between
- * NAPA_TONE_GAMMA_MIN and NAPA_TONE_GAMMA_MAX does. Rough: callers keep its re-fit only where the tag fits better. */
 static double tone_estimate_gamma(const tone_measure *m) {
     if (!m->sides_visible) return 0;
     double b = (m->raw_mean + m->raw_sigma * m->tone[0]) / 255.0;
@@ -537,7 +576,6 @@ static NAPA_NOINLINE int tone_aligned_quad(const image_view *view, const napa_de
             for (int r = 0; r < 30; r++)
                 for (int c = 0; c < 30; c++) {
                     const int i = r * 30 + c, cl = c > 0 ? c - 1 : c, cr = c < 29 ? c + 1 : c, ru = r > 0 ? r - 1 : r, rd = r < 29 ? r + 1 : r;
-                    /* Lattice step in unit-square (u,v) is (1/3)/8 = 1/24. */
                     gu[i] = (g[r * 30 + cr] - g[r * 30 + cl]) * 24.0f / (cr - cl);
                     gv[i] = (g[rd * 30 + c] - g[ru * 30 + c]) * 24.0f / (rd - ru);
                 }
@@ -586,7 +624,6 @@ static NAPA_NOINLINE int tone_aligned_quad(const image_view *view, const napa_de
         value /= NAPA_SOFT_AREA;
         if (value > best) best = value, memcpy(kept, x, sizeof kept);
     }
-    /* Require 8% of remaining correlation headroom, clamped between the floor and fixed cap. */
     double min_gain = NAPA_ALIGN_MIN_REL_GAIN * (1.0 - start);
     if (min_gain > NAPA_ALIGN_MIN_GAIN) min_gain = NAPA_ALIGN_MIN_GAIN;
     if (min_gain < NAPA_ALIGN_MIN_GAIN_FLOOR) min_gain = NAPA_ALIGN_MIN_GAIN_FLOOR;

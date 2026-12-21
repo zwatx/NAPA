@@ -2,7 +2,6 @@
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
 
-/* sqrt(2) * Phi^-1(0.75): median |d| of adjacent N(0, sigma^2) samples. */
 #define NOISE_MEDIAN_SIGMAS 0.954
 
 static int hist_median(const uint32_t hist[64], uint32_t n) {
@@ -85,12 +84,11 @@ typedef struct {
     const uint8_t *L;
     size_t pitch;
     int lw, lh, cols;
-    uint8_t floor_of[64]; /* floor_from by median */
+    uint8_t floor_of[64];
     uint32_t (*all)[64];
     const struct gather_job *rake;
 } floor_job;
 
-/* A region's sampled pair count, split over four lanes, fits a byte counter. */
 typedef char napa_region_fits_byte_counters[(NAPA_REGION / 8 * (NAPA_REGION / 2) + 3) / 4 <= 255 ? 1 : -1];
 
 static void floor_row_regions(void *arg, int ry, int worker) {
@@ -106,7 +104,6 @@ static void floor_row_regions(void *arg, int ry, int worker) {
         int x0 = rx * NAPA_REGION, x1 = x0 + NAPA_REGION < lw ? x0 + NAPA_REGION : lw;
         int y1 = (ry + 1) * NAPA_REGION < lh ? (ry + 1) * NAPA_REGION : lh;
         int pairs = (x1 - x0) / 2;
-        /* All the region's rows, then one counting loop. */
         uint8_t diffs[NAPA_REGION / 8 * NAPA_REGION / 2];
         for (int y = ry * NAPA_REGION; y < y1; y += 8, n += (uint32_t)pairs)
             pair_diffs(job->L + (size_t)y * job->pitch + x0, pairs, diffs + n);
@@ -176,7 +173,6 @@ typedef struct gather_job {
 
 enum { GATHER_ROWS = 64 };
 
-/* Every 8th row was already gathered for floors; still invert all rows. */
 static void gather_rest(void *arg, int k, int worker) {
     (void)worker;
     gather_job *job = (gather_job *)arg;
@@ -197,7 +193,6 @@ static void gather_rest(void *arg, int k, int worker) {
     }
 }
 
-/* Gather next band before thresholding this one for its lower tile halo. */
 static int threshold_streamed(gather_job *rake) {
     napa_detector *det = rake->det;
     const int lw = rake->lw, lh = rake->lh, bands = (lh + GATHER_ROWS - 1) / GATHER_ROWS;
@@ -254,14 +249,12 @@ static void floor_rake_job(void *arg, int ry, int worker) {
     if (det->pool != NULL) napa_mutex_unlock(&det->pool->lock);
 }
 
-/* Pairs (2k, 2k + 1) of row with |difference| <= limit. */
 static int small_pairs(const uint8_t *row, int pairs, int limit) {
     int n = 0, k = 0;
 #ifdef NAPA_SSE2
     const __m128i even = _mm_set1_epi16(0x00ff), lim = _mm_set1_epi8((char)limit), zero = _mm_setzero_si128();
     __m128i sum = zero;
     while (k + 16 <= pairs) {
-        /* Byte lanes count down from 0 by the all-ones mask; 255 steps at most before widening. */
         const int end = k + 16 * 255 < pairs ? k + 16 * 255 : pairs;
         __m128i acc = zero;
         for (; k + 16 <= end; k += 16) {
@@ -278,7 +271,6 @@ static int small_pairs(const uint8_t *row, int pairs, int limit) {
 #elif defined(NAPA_NEON64)
     const uint8x16_t lim = vdupq_n_u8((uint8_t)limit);
     while (k + 16 <= pairs) {
-        /* Byte lanes count down from 0 by the all-ones mask; 255 steps at most before widening. */
         const int end = k + 16 * 255 < pairs ? k + 16 * 255 : pairs;
         uint8x16_t acc = vdupq_n_u8(0);
         for (; k + 16 <= end; k += 16) {
@@ -301,7 +293,6 @@ static int minimum_frame_floor(const uint8_t *level, size_t pitch, int lw, int l
     while (limit < 63 && floor_level(sigmas, limit + 1) <= minimum) limit++;
     const int pairs = lw / 2, rows = (lh + 7) / 8, need = (pairs * rows + 1) / 2;
     int small = 0, seen = 0;
-    /* Rows in bit-reversed eighths, so each eighth spans the frame. */
     static const uint8_t eighth[8] = {0, 4, 2, 6, 1, 5, 3, 7};
     for (int e = 0; e < 8; e++) {
         for (int u = eighth[e]; u < rows; u += 8) {
@@ -309,7 +300,6 @@ static int minimum_frame_floor(const uint8_t *level, size_t pitch, int lw, int l
             if (small >= need) return 1;
             if (seen - small > pairs * rows - need) return 0;
         }
-        /* Cost only: under 7/16 small in the first eighth leaves the decision to the histogram. */
         if (e == 0 && 16 * small < 7 * seen) return 0;
     }
     return 0;

@@ -201,9 +201,11 @@ def run_replay_benchmark(
 
     if not isinstance(manifest, CorpusManifest):
         manifest = load_corpus_manifest(manifest)
-    options = options or BenchmarkOptions()
-    detector = detector or NapaDetector()
+    options = BenchmarkOptions() if options is None else options
     corpus_sha256 = _verify_corpus(manifest) if options.verify_integrity else None
+    if detector is None:
+        with NapaDetector() as owned:
+            return _run_replay_benchmark(manifest, owned, options, corpus_sha256=corpus_sha256)
     return _run_replay_benchmark(manifest, detector, options, corpus_sha256=corpus_sha256)
 
 

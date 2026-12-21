@@ -5,6 +5,8 @@ from __future__ import annotations
 import copy
 import math
 import pickle
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import cv2
@@ -25,6 +27,7 @@ from napa_vision import (
 from napa_vision.covariance import (
     CORRELATION_SLACK,
     _rotation_matrices,
+    center_angle_covariances,
     mirror_path_pose,
     mixture_pose,
     pose_difference,
@@ -37,6 +40,7 @@ from napa_vision.geometry import (
     tag_object_points,
     transform_matrix,
 )
+from tests._helpers import example_calibration
 
 TAG_SIZE_M = 0.1651
 CAMERA = SimpleNamespace(
@@ -637,3 +641,39 @@ def test_copies_and_replacements_keep_uncertainty_consistent() -> None:
         assert clone.covariance == pytest.approx(field_pose.covariance)
     widened = dataclasses.replace(field_pose, covariance=4.0 * field_pose.covariance)
     assert widened.transform_by(np.eye(4)).covariance == pytest.approx(widened.covariance)
+
+
+def test_pose_difference_half_turn_works_without_opencv() -> None:
+    code = (
+        "import math, sys, numpy as np; sys.modules['cv2'] = None; "
+        "from napa_vision.covariance import pose_difference; "
+        "a = np.eye(4); "
+        "b = np.diag([-1.0, -1.0, 1.0, 1.0]); "
+        "diff = pose_difference(a, b); "
+        "assert abs(np.linalg.norm(diff[3:]) - math.pi) < 1e-12, diff; "
+        "assert abs(abs(diff[5]) - math.pi) < 1e-12, diff"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_center_angle_covariances_isolates_singular_tag(monkeypatch: pytest.MonkeyPatch) -> None:
+    cal = example_calibration()
+    valid_angles = np.array(
+        [
+            [[-0.1, -0.1], [0.1, -0.1], [0.1, 0.1], [-0.1, 0.1]],
+            [[-0.1, -0.1], [0.1, -0.1], [0.1, 0.1], [-0.1, 0.1]],
+        ]
+    )
+    real_project = cv2.projectPoints
+
+    def singular_second(points, rvec, tvec, k, d):
+        projected, jac = real_project(points, rvec, tvec, k, d)
+        jac = jac.copy()
+        jac[8:16, 3:5] = 0.0
+        return projected, jac
+
+    monkeypatch.setattr(cv2, "projectPoints", singular_second)
+    covs = center_angle_covariances(valid_angles, cal.camera_matrix, cal.distortion_coefficients, 0.5)
+    assert np.all(np.isfinite(covs[0]))
+    assert np.all(np.isnan(covs[1]))

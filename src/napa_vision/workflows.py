@@ -69,8 +69,8 @@ def calibration_main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
-def _tag_ids(value: str) -> list[int]:
-    ids: list[int] = []
+def _tag_ranges(value: str) -> list[tuple[int, int]]:
+    ranges: list[tuple[int, int]] = []
     for part in value.split(","):
         first, dash, last = part.strip().partition("-")
         try:
@@ -80,8 +80,8 @@ def _tag_ids(value: str) -> list[int]:
             raise argparse.ArgumentTypeError(f"{part!r} is not an ID or a range like 0-9") from None
         if stop < start:
             raise argparse.ArgumentTypeError(f"{part!r} is an empty range")
-        ids.extend(range(start, stop + 1))
-    return ids
+        ranges.append((start, stop))
+    return ranges
 
 
 def tag_parser() -> argparse.ArgumentParser:
@@ -89,7 +89,7 @@ def tag_parser() -> argparse.ArgumentParser:
         description="Write AprilTags to print, as SVG (exact printed size) or PNG files",
         epilog="Example: napa-tag 0-7 --size-mm 165.1 --output tags/",
     )
-    parser.add_argument("ids", type=_tag_ids, nargs="+", help="Tag IDs or ranges, e.g. 3 or 0-9 or 1,4,7-8")
+    parser.add_argument("ids", type=_tag_ranges, nargs="+", help="Tag IDs or ranges, e.g. 3 or 0-9 or 1,4,7-8")
     parser.add_argument("--output", default=".", help="Directory to write into (created if missing)")
     parser.add_argument("--family", default="tag36h11", help="Tag family (default: tag36h11, the FRC family)")
     parser.add_argument("--format", choices=("svg", "png"), default="svg", help="File format (default: svg)")
@@ -112,10 +112,15 @@ def tag_main(argv: Sequence[str] | None = None) -> int:
     output = Path(args.output).expanduser()
     written = []
     try:
-        # Draw every tag before touching the disk, so an invalid ID or option leaves nothing behind.
-        digits = len(str(family_layout(args.family).ncodes - 1))
+        ncodes = family_layout(args.family).ncodes
+        digits = len(str(ncodes - 1))
+        ranges = [span for group in args.ids for span in group]
+        for start, stop in ranges:
+            if start < 0 or stop >= ncodes:
+                bad = str(start) if start == stop else f"{start}-{stop}"
+                raise ValueError(f"tag IDs for {args.family} must be in 0..{ncodes - 1}, got {bad}")
         files: dict[Path, str | bytes] = {}
-        for tag_id in dict.fromkeys(tag_id for group in args.ids for tag_id in group):
+        for tag_id in dict.fromkeys(i for start, stop in ranges for i in range(start, stop + 1)):
             path = output / f"{args.family}-{tag_id:0{digits}d}.{args.format}"
             if args.format == "svg":
                 files[path] = tag_svg(

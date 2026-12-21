@@ -80,13 +80,13 @@ feature the loaded native library does not have raises `NativeLibraryError`.
 | Parameter | Range | Meaning |
 | --- | --- | --- |
 | `family` | `families()` | The tag family. The default, tag36h11, is the FRC family. One detector per family. |
-| `min_tag_px` | 8 to 30000 | Smallest tag-size square side, in pixels, that the ordinary scan is guaranteed to sample. The guarantee does not apply with `fast_lens_guide=True`. Default 22. The value 32 with `recover_shadows=False` runs at about NAPA 0.5.1's speed. |
+| `min_tag_px` | 8 to 30000 | Smallest tag-size square side, in pixels, that the ordinary scan is guaranteed to sample. The guarantee does not apply with `fast_lens_guide=True`. Default 22. Raise it toward the smallest tag side you need, such as 32, for a faster scan. |
 | `max_hamming` | `None`, 0 to 3 | Payload bits that may be corrected. Families with close codes correct some of them only when they read nearest the threshold. At 3, tag36h11 may also correct up to 3 scattered bits on a tag whose border reads all dark, when the wrong cells read near the threshold. `None` uses the family's default (see [Tag families](#tag-families)). Larger values are capped at what the family's code distance allows. Read the value in use from `detector.max_hamming`. |
 | `min_contrast` | 1 to 255 | Smallest grey-level gap between tag black and its white quiet zone |
 | `min_border_cells` | 0 to 28 | Border cells that must read dark before decoding, out of tag36h11's 28. Scaled for other families. |
 | `sharpening` | 0 to 1 | Cell sharpening before decoding |
 | `max_detections` | 1 or more | Results returned per frame. A frame with more tags warns (`RuntimeWarning`) and drops the rest. |
-| `split_touching` | `bool` or `"auto"` | Decode blobs split where they touch at a corner or a narrow neck, and run board-lattice recovery for missing tags up to 256 px on regular grids, for AprilGrid boards and checkerboards. The default `"auto"` repeats detection with splitting only when an ordinary tag shows dark shapes beyond three corners, and runs board-lattice recovery whenever at least three decoded tags form a regular grid. `True` splits every frame as well, including boards where no ordinary tag is found. `False` turns splitting off, and board-lattice recovery off from `min_tag_px=16` up; below 16 it always runs. |
+| `split_touching` | `bool` or `"auto"` | Decode blobs split where they touch at a corner or a narrow neck, and run board-lattice recovery for missing tags up to 256 px on regular grids (eight-cell families without `tag_shape` or `camera_gamma`), for AprilGrid boards and checkerboards. The default `"auto"` repeats detection with splitting only when an ordinary tag shows dark shapes beyond three corners, and runs board-lattice recovery whenever at least three decoded tags form a regular grid. `True` splits every frame as well, including boards where no ordinary tag is found. `False` turns splitting off, and board-lattice recovery off from `min_tag_px=16` up; below 16 it still runs for eligible configurations up to a 24 px tag side. |
 | `recover_shadows` | `bool` | Experimental. Add the lower-threshold second search for tags merged into dim backgrounds. Appends exact-code recoveries after ordinary results. |
 | `shadow_min_tag_px` | `int` or `None` | Sampling minimum for recovery only, from `min_tag_px` to 30000. Requires `recover_shadows=True`. `None` keeps full sensitivity. |
 | `soft_decode` | `bool` | Experimental, tag36h11 only. Add tiny tags (about 8 to 19 px) read as a whole picture, and tags with a flat patch over part of the payload. They carry `soft_decoded=True` and `hamming=None`. Non-tags can pass. |
@@ -109,7 +109,8 @@ installed. Frames smaller than 16 px on a side return `[]`. A side larger than 3
 frame whose size differs from the `image_size` of a `CameraCalibration` passed as `camera`. A failed native allocation
 raises `MemoryError`.
 
-**`close()`** frees the native buffers now. Later `detect` calls raise `RuntimeError`.
+**`close()`** frees the native buffers now. Later `detect` calls raise `RuntimeError`. `NapaDetector` also works as a
+context manager (`with NapaDetector() as detector:`).
 
 One instance reuses buffers between calls. Use one instance per camera stream, and do not call it from two threads
 at once. The native call releases the GIL, so separate instances run in parallel. The settings in force are readable
@@ -244,7 +245,8 @@ exceptions propagate.
 
 ### `RollingShutter(readout_s, direction="top_to_bottom", max_frame_gap_s=0.1)`
 
-A frozen dataclass. `readout_s` is the time from reading the first line to the last, for the frame as delivered.
+A frozen dataclass. `readout_s` is the time between consecutive lines multiplied by the number of lines in the
+delivered frame.
 `direction` is `"top_to_bottom"`, `"bottom_to_top"`, `"left_to_right"`, or `"right_to_left"`, in the delivered image.
 `max_frame_gap_s` is the longest gap between sightings of a tag that still gives a usable speed.
 
@@ -341,7 +343,7 @@ Why the camera pose came out as it did. Also reported when no pose was accepted.
 | --- | --- |
 | `attempted_tag_ids` | Every detected tag |
 | `accepted_tag_ids` | Tags in the final pose |
-| `rejected_tag_reasons` | `{tag_id: reason}` for tags left out: not in the layout, duplicate, bad corners, or outlier |
+| `rejected_tag_reasons` | `{tag_id: reason}` for tags left out: not in the layout, an ID seen more than once (every copy is dropped), bad corners, or outlier |
 | `per_tag_rms_reprojection_error_px` | Each tag's RMS reprojection error under the last solve |
 | `overall_rms_reprojection_error_px` | All corners' RMS error under the last solve |
 | `iterations` | Solve attempts, including outlier rounds |
@@ -462,18 +464,8 @@ per-frame covariance captures.
 ## Solvers
 
 `VisionProcessor` composes these. Use them directly to solve corners from another source. Each takes a `camera` with
-`calibration_matrix` (3x3) and `distortion_coefficients` attributes. That is the `CameraGeometry` protocol, which any
-object with those two attributes satisfies. Note the name: `CameraCalibration` calls its matrix `camera_matrix`, so it
-does not satisfy the protocol on its own. Adapt it like this:
-
-```python
-from types import SimpleNamespace
-
-camera = SimpleNamespace(
-    calibration_matrix=calibration.camera_matrix,
-    distortion_coefficients=calibration.distortion_coefficients,
-)
-```
+`calibration_matrix` (3x3) and `distortion_coefficients` attributes (`CameraGeometry`). `CameraCalibration` exposes
+`calibration_matrix` as a read-only alias for `camera_matrix`, so it can be passed directly.
 
 ### `SingleTagPoseSolver`
 
@@ -589,7 +581,8 @@ why a monocular result could not use stereo.
 
 ### `CheckerboardSpec(columns, rows, square_size_m)`
 
-A checkerboard's inner-corner `columns` and `rows`, and its square size in metres.
+A checkerboard's inner-corner `columns` and `rows`, and its square size in metres. Measuring from images needs at least
+3 inner corners along each axis; saved calibrations may record 2.
 
 ### `CameraCalibration`
 
@@ -616,7 +609,7 @@ A frozen dataclass. Arrays are copied and made read-only. Invalid values raise `
 | `load_calibration_data(path) -> CameraCalibration` | Reads a calibration JSON file. A file without a `provenance` block is marked `imported`. |
 | `save_calibration_data(path, calibration)` | Writes one |
 | `discover_checkerboard_images(directory) -> tuple[Path, ...]` | Lists a directory's BMP, JPEG, PNG, and TIFF files, sorted. Raises `CalibrationError` if the directory does not exist. |
-| `calibrate_checkerboard_images(image_paths, checkerboard, *, minimum_views=8, calibration_flags=0) -> CameraCalibration` | Calibrates with OpenCV and marks the result `measured`. Raises `CalibrationError` with fewer than `minimum_views` (at least 3) complete views, or with images of mixed sizes. |
+| `calibrate_checkerboard_images(image_paths, checkerboard, *, minimum_views=8, calibration_flags=0) -> CameraCalibration` | Calibrates with OpenCV and marks the result `measured`. Raises `CalibrationError` with fewer than `minimum_views` (at least 3) complete views, a board under 3x3 inner corners, or images of mixed sizes. |
 
 The file format is JSON with `schema_version` (1), `camera_matrix`, `distortion_coefficients`, and
 `image_size: {width, height}`. Optional fields are `rms_reprojection_error_px`, `mean_reprojection_error_px`, `views_used`,
@@ -695,6 +688,8 @@ The other upstream parameters are kept in `params` but have no effect. `napa_opt
 **`detect(img, estimate_tag_pose=False, camera_params=None, tag_size=None) -> list[Detection]`** detects tags in a `uint8`
 greyscale image. With `estimate_tag_pose=True`, `camera_params` is `(fx, fy, cx, cy)` and `tag_size` is the side of the
 tag-size square in metres (see [Tag families](#tag-families)). Leaving either out raises `ValueError`. Poses need OpenCV.
+
+**`close()`** frees the underlying detectors' native buffers early. `Detector` also works as a context manager.
 
 ### `Detection`
 

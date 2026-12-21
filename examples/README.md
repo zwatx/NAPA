@@ -107,7 +107,7 @@ cmake --build build --config Release
 ```
 
 Multi-configuration generators such as Visual Studio put the executable in `build/Release/`. The example reads 8-bit
-binary PGM (`P5`) files whose header has no comments. To convert a photo, install the `headless` extra and run:
+binary PGM (`P5`) files. To convert a photo, install the `headless` extra and run:
 
 ```bash
 python -c "import cv2; image = cv2.imread('photo.jpg', cv2.IMREAD_GRAYSCALE); assert image is not None; assert cv2.imwrite('frame.pgm', image)"

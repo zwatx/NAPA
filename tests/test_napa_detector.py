@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import warnings
 
 import cv2
@@ -7,7 +8,7 @@ import numpy as np
 import pytest
 
 import napa_vision.napa_detector as napa_detector
-from napa_vision import NapaDetector, VisionProcessor, native_available
+from napa_vision import NapaDetector, NativeLibraryError, VisionProcessor, native_available
 from napa_vision.tags import tag_image
 from tests._helpers import DICTIONARY, rot90_corners, streaked_scene, worst_corner_error
 from tests._helpers import scene as _scene
@@ -219,7 +220,6 @@ def test_multiple_tags_and_processor_default() -> None:
 def test_missing_native_library_is_a_clear_error(monkeypatch, tmp_path) -> None:
     napa_detector._library.cache_clear()
     monkeypatch.setenv("NAPA_CORE_LIBRARY", str(tmp_path / "missing.so"))
-    monkeypatch.setattr(napa_detector, "_LIBRARY_PATTERNS", ())
     try:
         assert not native_available()
         with pytest.raises(napa_detector.NativeLibraryError, match="NAPA_CORE_LIBRARY"):
@@ -781,3 +781,40 @@ def test_fit_tag_edges_places_an_overexposed_tag_better() -> None:
     assert (fitted.tag_id, fitted.hamming) == (ordinary.tag_id, ordinary.hamming) == (42, 0)
     assert worst_corner_error(fitted.corners, corners) < 0.5 * worst_corner_error(ordinary.corners, corners)
     np.testing.assert_array_equal(fitted.corners, again.corners)  # measured 0.047 -> 0.004 px
+
+
+def test_missing_mandatory_symbol_raises_native_library_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    class EmptyLib:
+        pass
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda _path: EmptyLib())
+    with pytest.raises(NativeLibraryError, match="napa_destroy"):
+        napa_detector._library.__wrapped__()
+
+
+def test_border_bias_cells_rejects_degenerate_zero_side_quad() -> None:
+    with NapaDetector() as detector:
+        image = np.full((64, 64), 200, dtype=np.uint8)
+        corners = (ctypes.c_double * 8)(10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0)
+        bias = ctypes.c_double(42.0)
+        edge = ctypes.c_double(42.0)
+        status = detector._library.napa_border_bias_cells(
+            detector._handle,
+            image.ctypes.data,
+            64,
+            64,
+            64,
+            ctypes.byref(detector._params),
+            corners,
+            ctypes.byref(bias),
+            ctypes.byref(edge),
+        )
+        assert status == 1
+        assert bias.value == 42.0 and edge.value == 42.0
+
+
+def test_closed_detector_refuses_to_detect() -> None:
+    with NapaDetector() as detector:
+        assert detector.detect(np.full((64, 64), 255, dtype=np.uint8)) == []
+    with pytest.raises(RuntimeError, match="close"):
+        detector.detect(np.full((64, 64), 255, dtype=np.uint8))

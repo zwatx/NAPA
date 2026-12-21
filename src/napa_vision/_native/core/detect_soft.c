@@ -20,7 +20,6 @@ struct soft_tables {
 
 static double normal_cdf(double x) { return 0.5 * (1 + portable_erf(x / sqrt(2.0))); }
 
-/* Cell coords across [-1, 9]: 3 samples/cell for 8-cell tag + 1-cell white ring. */
 static inline double soft_position(int i) { return (i + 0.5) / 3 - 1; }
 
 static void soft_template(const soft_bin *B, const float p[36], float out[NAPA_SOFT_AREA]) {
@@ -88,7 +87,7 @@ static int invert_fit_matrix(double a[NAPA_SOFT_FIT][NAPA_SOFT_FIT]) {
     for (int p = 0; p < NAPA_SOFT_FIT; p++) {
         int pivot = p;
         for (int r = p + 1; r < NAPA_SOFT_FIT; r++) if (fabs(m[r][p]) > fabs(m[pivot][p])) pivot = r;
-        if (fabs(m[pivot][p]) < 1e-12) return 0;
+        if (!(fabs(m[pivot][p]) >= 1e-12)) return 0;
         if (pivot != p) for (int c = 0; c < 2 * NAPA_SOFT_FIT; c++) { double w = m[p][c]; m[p][c] = m[pivot][c]; m[pivot][c] = w; }
         const double scale = m[p][p];
         for (int c = 0; c < 2 * NAPA_SOFT_FIT; c++) m[p][c] /= scale;
@@ -309,8 +308,6 @@ static int soft_replaceable(const napa_detector *det, const napa_detection *d) {
     return 0;
 }
 
-/* Whether q overlaps an output the soft pass must keep; *replaceable: the one keep_early or lattice output it
-   overlaps, or -1. */
 static int overlaps_kept(const napa_detector *det, const napa_detection *out, int n, const vec2 q[4], int *replaceable) {
     *replaceable = -1;
     for (int i = 0; i < n; i++) {
@@ -435,7 +432,6 @@ static int soft_pass(napa_detector *det, const image_view *view, napa_detection 
         int known = 0;
         for (size_t j = 0; j < count && !known; j++) known = quad_overlap(q, accepted[j].q) >= 0.5;
         if (known) continue;
-        /* Blur bin for 0.7 px blur converted to cells (cell = side / 8). */
         int b = (int)floor(0.7 * 8 / side / NAPA_SOFT_BIN_WIDTH + 0.5) - NAPA_SOFT_FIRST_BIN;
         b = b < 0 ? 0 : b >= NAPA_SOFT_BINS ? NAPA_SOFT_BINS - 1 : b;
         const soft_bin *B = &T->bins[b];
@@ -495,8 +491,14 @@ static int soft_pass(napa_detector *det, const image_view *view, napa_detection 
         if (!(soft_disagreement(B, &P, T->payload[code]) <= NAPA_SOFT_MAX_DISAGREEMENT)) continue;
         double H[9], white_sum = 0, black_sum = 0;
         int white_cells = 0;
-        const double threshold = 0.5 * (a->black + a->white);
         square_to_quad(q, H);
+        double threshold = 0.5 * (a->black + a->white);
+        if (det->has_camera_gamma) {
+            /* A candidate may come from linear light. The decision margin uses raw pixels. */
+            double levels[64];
+            sample_points(view, H, grid8_border_u, grid8_border_v, 64, levels);
+            threshold = 0.5 * (median_even(levels, 28) + median_even(levels + 28, 36));
+        }
         for (int i = 0; i < 6; i++) {
             for (int j = 0; j < 6; j++) {
                 const vec2 p = project(H, (j + 1.5) / 8, (i + 1.5) / 8);
@@ -505,8 +507,6 @@ static int soft_pass(napa_detector *det, const image_view *view, napa_detection 
                 else black_sum += threshold - v;
             }
         }
-        /* A soft read of a keep_early or lattice tag lends it its aligned corners; the ordinary read keeps its ID,
-           hamming and margin. */
         napa_detection d;
         soft_detection(L, code, q, white_sum / white_cells, black_sum / (36 - white_cells), &d);
         if (replace < 0) out[n++] = d;

@@ -3,7 +3,7 @@
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
 
 typedef struct {
-    uint16_t x0, x1, y, rows; /* rows: bit 0 row y, bit 1 row y + 1 (row-pair mode) */
+    uint16_t x0, x1, y, rows;
 } napa_run;
 
 typedef struct {
@@ -37,8 +37,7 @@ typedef struct {
     int has_extrema;
     union {
         struct {
-            int y, x0, x1;
-            /* x0 == -1: empty; x1 < 0: unresolved union end encoded as -x1 - 1 */
+            int y, x0, x1; /* x0 == -1 marks empty; x1 < 0 is an unresolved union end encoded as -x1 - 1. */
             int top_x0, top_x1, bot_x0, bot_x1;
             int16_t pair_y;
             int16_t aspect;
@@ -52,30 +51,28 @@ typedef struct {
 
 typedef struct fine_whole fine_whole;
 
-/* Fine search. A window of frame tiles given a second look, and the atlas tile of its apron's corner. */
 typedef struct {
     uint16_t tx0, tx1, ty0, ty1, ax, ay;
 } fine_slot;
 
-/* A run of marked frame tiles; link is its union-find parent, then the window it landed in. */
 typedef struct {
     uint16_t x0, x1, y;
     int32_t link;
 } fine_run;
 
 typedef struct {
-    int on, pass, defer; /* defer: an outer call runs the second look after its own passes */
+    int on, pass, defer;
     size_t notes;
-    uint8_t *tiles;  /* per frame tile: 0xff marked */
-    uint64_t *rows;  /* per tile row: which 64ths of the row hold a mark */
+    uint8_t *tiles;
+    uint64_t *rows;
     size_t tile_capacity, row_capacity;
     int tw, th;
     fine_run *runs;
     size_t run_capacity;
     fine_slot *slots, *placed;
     size_t slot_n, slot_capacity;
-    uint8_t *mask;   /* per atlas tile: 0xff marked */
-    uint16_t *owner; /* per atlas tile: its window */
+    uint8_t *mask;
+    uint16_t *owner;
     size_t atlas_capacity;
     int aw, ah;
 } fine_search;
@@ -136,7 +133,6 @@ typedef struct {
     int queried;
 } lens_query;
 typedef struct lens_replay lens_replay;
-/* OpenCV conventions (pixel centers at integers); k: [k1,k2,p1,p2,k3,k4,k5,k6,s1..s4] or fisheye [k1..k4]. */
 typedef struct {
     int model;
     double fx, fy, cx, cy, skew;
@@ -197,7 +193,7 @@ typedef struct {
     uint8_t *contour_tiles;
     uint8_t *level_extrema_out;
     napa_run *runs;
-    int32_t *parent;
+    int32_t *parent; /* >= 0 is a union-find link; < 0 is -component_index - 1 after aggregation. */
     const label_scratch *scratch;
     uint64_t *level_bits;
     int popcnt, avx2;
@@ -218,7 +214,7 @@ typedef struct soft_tables soft_tables;
 
 typedef struct {
     napa_run *runs;
-    int32_t *parent;
+    int32_t *parent; /* >= 0 is a union-find link; < 0 is -component_index - 1 after aggregation. */
     size_t run_capacity, used;
     label_scratch scratch;
 } band_arena;
@@ -308,12 +304,12 @@ struct napa_detector {
     soft_candidate *soft_candidates;
     size_t soft_count, soft_capacity;
     int soft_capturing, soft_failed;
-    napa_detection *kept_early; /* outputs keep_early read while soft capturing: the soft pass may replace them */
+    napa_detection *kept_early;
     size_t kept_early_count, kept_early_capacity;
     struct recovery_fit *recovery_fits;
     size_t recovery_count, recovery_capacity;
     int recovery_capture, recovery_failed;
-    struct blurred_fit *blurred_fits; /* decoded but not refined, for gamma_fallback_pass */
+    struct blurred_fit *blurred_fits;
     size_t blurred_count, blurred_capacity;
     const napa_detection *recovery_support;
     int recovery_support_count;
@@ -335,7 +331,7 @@ struct napa_detector {
     uint8_t limit_half_cap;
     label_scratch scratch;
     napa_run *runs;
-    int32_t *parent; /* >= 0: union-find link; < 0: -component_index - 1 after aggregation */
+    int32_t *parent; /* >= 0 is a union-find link; < 0 is -component_index - 1 after aggregation. */
     blob_box *boxes;
     int32_t *slot;
     component *cands;
@@ -400,7 +396,7 @@ struct napa_detector {
     size_t fine_whole_capacity;
     vec2 *out_centers, *piece_centers;
     size_t out_center_capacity, piece_center_capacity;
-    placed_read *placed; /* reads with better corners than the passes decide by (note_placed) */
+    placed_read *placed;
     size_t placed_n, placed_capacity;
     uint8_t *fates;
     size_t fate_capacity;

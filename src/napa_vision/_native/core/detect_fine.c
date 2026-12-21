@@ -2,10 +2,6 @@
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
 
-/* Fine search: where the stride-2 level saw a blob it could not read, look again at stride 1. The blobs' tiles are
-   marked on the frame, connected groups of marked tiles become windows, and the windows are packed into one small
-   image (the "atlas") that is thresholded and labelled like any stride-1 level. Cost follows the marked area. */
-
 static int fine_begin(napa_detector *det, int width, int height) {
     fine_search *f = &det->fine;
     const int tw = (width + TILE - 1) / TILE, th = (height + TILE - 1) / TILE;
@@ -33,10 +29,8 @@ static int fine_begin(napa_detector *det, int width, int height) {
     return 0;
 }
 
-/* Tiles per bit of a row's mark summary. */
 static int fine_chunk(int tw) { return (tw + 63) / 64; }
 
-/* A stride-2 blob [x0, x1] x [y0, y1] worth a second look: mark its tiles, with a margin. */
 static void fine_note(napa_detector *det, int width, int height, int x0, int x1, int y0, int y1) {
     fine_search *f = &det->fine;
     x0 = 2 * x0 - NAPA_FINE_MARGIN_PX, x1 = 2 * x1 + 1 + NAPA_FINE_MARGIN_PX;
@@ -52,7 +46,6 @@ static void fine_note(napa_detector *det, int width, int height, int x0, int x1,
     f->notes++;
 }
 
-/* First tile in [x, end) that is marked (flip 0) or unmarked (flip ~0), or end; tiles are 0 or 0xff. */
 static int fine_scan(const uint8_t *row, int x, int end, uint64_t flip) {
     uint64_t word;
     for (; x + 8 <= end; x += 8) {
@@ -68,7 +61,6 @@ static int32_t fine_root(fine_run *runs, int32_t i) {
     return i;
 }
 
-/* Unmark the tiles whose centre lies inside a tag already read. */
 static void fine_clear_read(fine_search *f, const napa_detection *out, int found) {
     const int tw = f->tw, th = f->th;
     const double width = tw * TILE, height = th * TILE;
@@ -97,8 +89,6 @@ static void fine_clear_read(fine_search *f, const napa_detection *out, int found
     }
 }
 
-/* Runs of marked tiles, joined to the row above where they touch, corners included. Returns the count, 0 once the
-   marked tiles alone pass the budget, or -1. */
 static int32_t fine_label_tiles(fine_search *f) {
     const int tw = f->tw, th = f->th, chunk = fine_chunk(tw);
     const size_t budget = (size_t)tw * th / NAPA_FINE_BUDGET;
@@ -141,9 +131,6 @@ static int32_t fine_label_tiles(fine_search *f) {
     return n;
 }
 
-/* Lay the marked tiles out as the atlas. Each connected group becomes a window with a one-tile apron of real pixels,
-   so its tile thresholds match the full frame's; windows go tallest first along shelves. Leaves fine.slot_n at 0
-   when there is nothing to look at or the windows pass the budget. */
 static int fine_layout(napa_detector *det, const napa_detection *out, int found) {
     fine_search *f = &det->fine;
     f->slot_n = 0;
@@ -159,7 +146,6 @@ static int fine_layout(napa_detector *det, const napa_detection *out, int found)
     fine_run *runs = f->runs;
     fine_slot *S = f->slots, *placed = S + n;
     int32_t m = 0;
-    /* A root is its group's first run in raster order, so its link holds the window before any member asks. */
     for (int32_t i = 0; i < n; i++) runs[i].link = fine_root(runs, i);
     for (int32_t i = 0; i < n; i++) {
         const int32_t r = runs[i].link;
@@ -226,14 +212,11 @@ static int fine_layout(napa_detector *det, const napa_detection *out, int found)
     return 0;
 }
 
-/* Atlas-to-frame shift of the window holding atlas pixel (x, y). */
 static void fine_shift(const fine_search *f, int x, int y, int *dx, int *dy) {
     const fine_slot *s = &f->placed[f->owner[(size_t)(y / TILE) * f->aw + x / TILE]];
     *dx = (s->tx0 - 1 - s->ax) * TILE, *dy = (s->ty0 - 1 - s->ay) * TILE;
 }
 
-/* Moves a blob's box (box set) or extrema (box clear) by (dx, dy) to frame coordinates; pixels repeated past the
-   frame edge fold back onto it. */
 static void fine_to_frame(component *c, int dx, int dy, int box, int width, int height) {
     const int right = width - 1, bottom = height - 1;
     if (box) {
@@ -248,7 +231,6 @@ static void fine_to_frame(component *c, int dx, int dy, int box, int width, int 
     }
 }
 
-/* The shift of a blob whose extrema the workers find, from its first run. */
 static void fine_run_shift(const fine_search *f, const napa_run *head, int *dx, int *dy) {
     fine_shift(f, head->x0, head->y + !(head->rows & 1), dx, dy);
 }

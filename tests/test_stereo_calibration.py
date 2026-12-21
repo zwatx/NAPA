@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import cv2
@@ -16,6 +17,7 @@ from napa_vision.stereo_calibration import (
     load_stereo_calibration,
     save_stereo_calibration,
 )
+from tests._helpers import example_calibration
 
 
 def _camera(
@@ -211,3 +213,22 @@ def test_stereo_fit_rejects_unmatched_or_nonfinite_points() -> None:
         calibrate_stereo_points(world, [np.zeros((5, 2))] * 3, valid_pixels, camera, camera, source="paired run")
     with pytest.raises(CalibrationError, match="at least 3"):
         calibrate_stereo_points(world[:2], valid_pixels[:2], valid_pixels[:2], camera, camera, source="paired run")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX symlinks")
+def test_stereo_save_writes_through_a_symlink(tmp_path: Path) -> None:
+    left = example_calibration()
+    stereo = StereoCalibration(
+        left=left,
+        right=left,
+        rig_to_left=np.eye(4),
+        rig_to_right=transform_matrix([0.0, -0.1, 0.0], [0.0, 0.0, 0.0]),
+        provenance=ArtifactProvenance(ProvenanceKind.EXAMPLE, "stereo test"),
+    )
+    target = tmp_path / "real.json"
+    target.write_text("{}", encoding="utf-8")
+    link = tmp_path / "link.json"
+    link.symlink_to(target)
+    save_stereo_calibration(link, stereo)
+    assert link.is_symlink()
+    assert json.loads(target.read_text(encoding="utf-8"))["provenance"]["source"]

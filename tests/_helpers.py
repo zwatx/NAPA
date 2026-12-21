@@ -5,6 +5,9 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
+from napa_vision import ArtifactProvenance, CameraCalibration, ProvenanceKind
+from napa_vision.tags import tag_image
+
 DICTIONARY = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
 
 
@@ -96,3 +99,28 @@ def rot90_corners(corners: np.ndarray, width: int) -> np.ndarray:
 
     pts = np.asarray(corners, dtype=float)
     return np.column_stack((pts[:, 1], width - 1 - pts[:, 0]))
+
+
+def example_calibration() -> CameraCalibration:
+    """A distortion-free 640x480 example calibration."""
+
+    return CameraCalibration(
+        camera_matrix=np.array([[600.0, 0.0, 320.0], [0.0, 600.0, 240.0], [0.0, 0.0, 1.0]]),
+        distortion_coefficients=np.zeros(5),
+        image_size=(640, 480),
+        provenance=ArtifactProvenance(ProvenanceKind.EXAMPLE, "test calibration"),
+    )
+
+
+def lattice_81_frame() -> np.ndarray:
+    """A 9x9 board of tags with 2 px cells; a blot on the last tag leaves it for board-lattice recovery to read."""
+
+    frame = np.full((300, 300), 255, dtype=np.uint8)
+    pitch = 24
+    for r in range(9):
+        for c in range(9):
+            tag = tag_image(r * 9 + c, cell_px=2, quiet_zone_cells=0)
+            y0, x0 = 40 + r * pitch, 40 + c * pitch
+            frame[y0 : y0 + tag.shape[0], x0 : x0 + tag.shape[1]] = tag
+    frame[40 + 8 * pitch + 14 : 40 + 8 * pitch + 20, 40 + 8 * pitch + 14 : 40 + 8 * pitch + 22] = 0
+    return frame

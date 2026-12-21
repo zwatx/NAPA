@@ -130,3 +130,13 @@ def test_upstream_thread_count_is_used_unless_napa_threads_override_it(nthreads,
     finally:
         for native in detector._detectors:
             native.close()
+
+
+def test_closed_detector_refuses_use_and_reentry() -> None:
+    with Detector("tag36h11") as detector:
+        assert detector.detect(np.full((64, 64), 255, dtype=np.uint8)) == []
+    with pytest.raises(RuntimeError, match="close"):
+        detector.detect(np.zeros((4, 4), dtype=np.uint8))
+    with pytest.raises(RuntimeError, match="close"):
+        with detector:
+            pass

@@ -4,9 +4,134 @@ from __future__ import annotations
 
 from importlib import import_module
 from types import ModuleType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ._version import __version__
+
+if TYPE_CHECKING:
+    from .calibration import (
+        CalibrationError as CalibrationError,
+    )
+    from .calibration import (
+        CameraCalibration as CameraCalibration,
+    )
+    from .calibration import (
+        CheckerboardSpec as CheckerboardSpec,
+    )
+    from .calibration import (
+        calibrate_checkerboard_images as calibrate_checkerboard_images,
+    )
+    from .calibration import (
+        discover_checkerboard_images as discover_checkerboard_images,
+    )
+    from .calibration import (
+        load_calibration_data as load_calibration_data,
+    )
+    from .calibration import (
+        save_calibration_data as save_calibration_data,
+    )
+    from .covariance import (
+        Pose2dWithCovariance as Pose2dWithCovariance,
+    )
+    from .covariance import (
+        PoseWithCovariance as PoseWithCovariance,
+    )
+    from .covariance import (
+        camera_pose_covariance as camera_pose_covariance,
+    )
+    from .napa_detector import (
+        CameraGammaEstimate as CameraGammaEstimate,
+    )
+    from .napa_detector import (
+        NapaDetector as NapaDetector,
+    )
+    from .napa_detector import (
+        NativeLibraryError as NativeLibraryError,
+    )
+    from .napa_detector import (
+        estimate_camera_gamma as estimate_camera_gamma,
+    )
+    from .napa_detector import (
+        families as families,
+    )
+    from .napa_detector import (
+        native_available as native_available,
+    )
+    from .processing import (
+        RollingShutterEstimate as RollingShutterEstimate,
+    )
+    from .processing import (
+        VisionProcessor as VisionProcessor,
+    )
+    from .processing import (
+        estimate_rolling_shutter as estimate_rolling_shutter,
+    )
+    from .provenance import (
+        ArtifactProvenance as ArtifactProvenance,
+    )
+    from .provenance import (
+        ProvenanceError as ProvenanceError,
+    )
+    from .provenance import (
+        ProvenanceKind as ProvenanceKind,
+    )
+    from .solvers import (
+        CameraPoseSolver as CameraPoseSolver,
+    )
+    from .solvers import (
+        SingleTagPoseSolver as SingleTagPoseSolver,
+    )
+    from .solvers import (
+        TagAngleSolver as TagAngleSolver,
+    )
+    from .stereo import (
+        StereoPoseResult as StereoPoseResult,
+    )
+    from .stereo import (
+        StereoPoseSolver as StereoPoseSolver,
+    )
+    from .stereo import (
+        StereoSolveDiagnostics as StereoSolveDiagnostics,
+    )
+    from .stereo_calibration import (
+        StereoCalibration as StereoCalibration,
+    )
+    from .stereo_calibration import (
+        calibrate_stereo_points as calibrate_stereo_points,
+    )
+    from .stereo_calibration import (
+        load_stereo_calibration as load_stereo_calibration,
+    )
+    from .stereo_calibration import (
+        save_stereo_calibration as save_stereo_calibration,
+    )
+    from .types import (
+        CameraPoseBounds as CameraPoseBounds,
+    )
+    from .types import (
+        CameraPoseObservation as CameraPoseObservation,
+    )
+    from .types import (
+        FiducialDetector as FiducialDetector,
+    )
+    from .types import (
+        FiducialImageObservation as FiducialImageObservation,
+    )
+    from .types import (
+        FrameResult as FrameResult,
+    )
+    from .types import (
+        PoseSolveDiagnostics as PoseSolveDiagnostics,
+    )
+    from .types import (
+        RollingShutter as RollingShutter,
+    )
+    from .types import (
+        SingleTagPoseObservation as SingleTagPoseObservation,
+    )
+    from .types import (
+        TagAngleObservation as TagAngleObservation,
+    )
 
 _OPENCV_INSTALL_HINT = (
     "OpenCV is not installed; pose processing and calibration need it. Install "

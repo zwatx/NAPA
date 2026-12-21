@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
@@ -97,23 +97,15 @@ def test_calibrated_replay_survives_worker_pool_resize() -> None:
 def test_threads_across_detectors_running_at_once() -> None:
     frames = [_busy_frame(seed=seed) for seed in range(3)]
     expected = [_results(NapaDetector(min_tag_px=16), frame) for frame in frames]
-    errors: list[str] = []
 
     def run(index: int) -> None:
-        detector = NapaDetector(min_tag_px=16, threads=3)
-        try:
+        with NapaDetector(min_tag_px=16, threads=3) as detector:
             for _ in range(3):
-                if _results(detector, frames[index]) != expected[index]:
-                    errors.append(f"frame {index}")
-        finally:
-            detector.close()
+                assert _results(detector, frames[index]) == expected[index]
 
-    workers = [threading.Thread(target=run, args=(index,)) for index in range(3)]
-    for worker in workers:
-        worker.start()
-    for worker in workers:
-        worker.join()
-    assert errors == []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for future in [pool.submit(run, index) for index in range(3)]:
+            future.result()
 
 
 @pytest.mark.parametrize("threads", [0, -1, 17, 2.0, True, "4"])

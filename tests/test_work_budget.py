@@ -3,10 +3,12 @@ first, so clutter cannot run a frame's time up; frames where no level stops are 
 
 from __future__ import annotations
 
+import ctypes
+
 import numpy as np
 import pytest
 
-from napa_vision import NapaDetector, napa_detector
+from napa_vision import NapaDetector, NativeLibraryError, napa_detector
 from napa_vision.tags import tag_image
 from tests._helpers import scene
 
@@ -148,3 +150,24 @@ def test_work_budget_is_tag36h11_only() -> None:
         assert library.napa_set_work_budget(handle, 0) == 0
     finally:
         library.napa_destroy(handle)
+
+
+def test_partial_work_budget_library_does_not_leak_attribute_error(monkeypatch) -> None:
+    real_lib = napa_detector._library()
+
+    class PartialBudgetLib:
+        def __getattr__(self, name: str):
+            if name == "napa_work_budget_cut":
+                raise AttributeError(name)
+            return getattr(real_lib, name)
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda _path: PartialBudgetLib())
+    napa_detector._library.cache_clear()
+    try:
+        lib = napa_detector._library()
+        assert hasattr(lib, "napa_set_work_budget")
+        assert not hasattr(lib, "napa_work_budget_cut")
+        with pytest.raises(NativeLibraryError, match="work_budget"):
+            NapaDetector(work_budget=128)
+    finally:
+        napa_detector._library.cache_clear()

@@ -15,6 +15,7 @@ from napa_vision import (
     estimate_rolling_shutter,
 )
 from napa_vision.geometry import tag_field_corners, tag_object_points
+from tests._helpers import example_calibration
 
 WIDTH, HEIGHT, SIZE = 640, 480, 0.2
 READOUT, DT = 0.02, 0.02
@@ -510,3 +511,47 @@ def test_off_centre_corners_are_corrected_with_their_own_speeds() -> None:
     truth = project(time)
     assert np.abs(corners - truth).max() > 1.0
     assert np.linalg.norm(np.asarray(corrected[0].corners) - truth, axis=1).max() < 0.08
+
+
+def test_rolling_shutter_copies_observation_corners() -> None:
+    cal = example_calibration()
+    corners_t0, _ = cv2.projectPoints(
+        tag_object_points(0.1651),
+        np.zeros((3, 1)),
+        np.array([[-0.1], [0.0], [1.5]]),
+        cal.calibration_matrix,
+        cal.distortion_coefficients,
+    )
+    corners_t0 = corners_t0.reshape(4, 2)
+    corners_t1 = corners_t0 + np.array([20.0, 0.0])
+
+    def run(mutate: bool) -> np.ndarray:
+        c0 = corners_t0.copy()
+        c1 = corners_t1.copy()
+
+        class ScriptedDetector:
+            def __init__(self) -> None:
+                self.frames = [[FiducialImageObservation(1, c0)], [FiducialImageObservation(1, c1)]]
+                self.index = 0
+
+            def detect(self, _image: np.ndarray) -> list[FiducialImageObservation]:
+                out = self.frames[self.index]
+                self.index += 1
+                return out
+
+        processor = VisionProcessor(
+            detector=ScriptedDetector(),
+            calibration=cal,
+            tag_size_m=0.1651,
+            rolling_shutter=RollingShutter(readout_s=0.015),
+        )
+        frame = np.zeros((480, 640), dtype=np.uint8)
+        first = processor.process(frame, timestamp=1.0)
+        if mutate:
+            first.image_observations[0].corners[:] = 0.0
+        second = processor.process(frame, timestamp=1.02)
+        assert second.uncorrected_tag_ids == ()
+        assert len(second.single_tag_poses) == 1
+        return second.single_tag_poses[0].pose_0_tvec
+
+    np.testing.assert_array_equal(run(mutate=True), run(mutate=False))

@@ -58,7 +58,10 @@ def test_image_json_and_annotation(photo: Path, tmp_path: Path) -> None:
     # Corners follow the official artwork's bottom-right, bottom-left, top-left, top-right.
     expected = [[415.5, 335.5], [223.5, 335.5], [223.5, 143.5], [415.5, 143.5]]
     np.testing.assert_allclose(tags[0]["corners_px"], expected, atol=1e-3)  # measured 2e-4 px
-    assert not np.array_equal(cv2.imread(str(output)), cv2.imread(str(photo)))
+    assert output.is_file()
+    annotated = cv2.imread(str(output))
+    assert annotated is not None
+    assert not np.array_equal(annotated, cv2.imread(str(photo)))
 
 
 def test_image_no_tags_and_errors(tmp_path: Path, photo: Path) -> None:
@@ -131,3 +134,33 @@ def test_pose_candidates_and_resolution_check(photo: Path, tmp_path: Path) -> No
     assert mismatch.returncode != 0 and "not 100x100" in mismatch.stderr
     invalid = run_example("estimate_pose.py", photo, "--calibration", path, "--tag-size-m", -1)
     assert invalid.returncode != 0 and "tag_size_m must be finite and greater than zero" in invalid.stderr
+
+
+def test_estimate_pose_example_marks_covariance_less_tags_unsolved(tmp_path: Path) -> None:
+    cal = CameraCalibration(
+        camera_matrix=np.array([[600.0, 0.0, 320.0], [0.0, 600.0, 240.0], [0.0, 0.0, 1.0]]),
+        distortion_coefficients=np.zeros(5),
+        image_size=(640, 480),
+        rms_reprojection_error_px=0.2,
+        views_used=20,
+        provenance=ArtifactProvenance(ProvenanceKind.MEASURED, "measured bench"),
+    )
+    cal_path = tmp_path / "cal.json"
+    save_calibration_data(cal_path, cal)
+    tag = tag_image(7, cell_px=4)
+    side = tag.shape[0]
+    frame = np.full((480, 640), 255, dtype=np.uint8)
+    y0, x0 = 240 - side // 2, 320 - side // 2
+    frame[y0 : y0 + side, x0 : x0 + side] = tag
+    img_path = tmp_path / "tag7.png"
+    assert cv2.imwrite(str(img_path), frame)
+    script = Path(__file__).resolve().parents[1] / "examples" / "python" / "estimate_pose.py"
+    result = subprocess.run(
+        [sys.executable, str(script), str(img_path), "--calibration", str(cal_path), "--tag-size-m", "0.00001"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(result.stdout)
+    assert payload["poses"] == []
+    assert payload["unsolved_tag_ids"] == [7]

@@ -75,10 +75,19 @@ jobs:
                   target.parent.mkdir(parents=True, exist_ok=True)
                   (shutil.copytree if source.is_dir() else shutil.copy)(source, target)
               subprocess.run(wheels["test-command"], shell=True, cwd=root, check=True)
-      - name: NEON kernel checks
-        # The only arm64 runner here; Linux and Windows run these on x86.
+      - name: NEON kernel and parity checks
+        # The only arm64 runner here: NEON kernels, then NEON, scalar and Linux-ARM64 builds must agree on every seed.
         if: matrix.os == 'macos-latest'
-        run: python -m pytest tests/test_native_speed_kernels.py
+        run: |
+          python -m pytest tests/test_native_speed_kernels.py
+          cc -std=c99 -O2 -ffp-contract=off -Isrc/napa_vision/_native tests/fuzz/napa_fuzz.c src/napa_vision/_native/napa_core.c -lm -lpthread -o fuzz_neon
+          cc -std=c99 -O2 -ffp-contract=off -DNAPA_NO_SIMD -Isrc/napa_vision/_native tests/fuzz/napa_fuzz.c src/napa_vision/_native/napa_core.c -lm -lpthread -o fuzz_scalar
+          cc -std=c99 -O2 -ffp-contract=off -DNAPA_LINUX_AARCH64=1 -Isrc/napa_vision/_native tests/fuzz/napa_fuzz.c src/napa_vision/_native/napa_core.c -lm -lpthread -o fuzz_linux_arm64
+          ./fuzz_neon 200 > fuzz_neon.txt
+          ./fuzz_scalar 200 > fuzz_scalar.txt
+          ./fuzz_linux_arm64 200 > fuzz_linux_arm64.txt
+          diff -u fuzz_neon.txt fuzz_scalar.txt
+          diff -u fuzz_neon.txt fuzz_linux_arm64.txt
 
   c-library:
     # The core on its own, as C and C++ programs build it: CMake, no Python in the library.
@@ -92,6 +101,9 @@ jobs:
             os: ubuntu-latest
           - name: windows-msvc
             os: windows-latest
+          - name: windows-msvc-shared
+            os: windows-latest
+            cmake-flags: -DBUILD_SHARED_LIBS=ON
           # clang-cl compiles the SIMD dispatch the way clang does but links MSVC's runtime. Ninja builds one
           # configuration, and CMake's own default for it with an MSVC-style compiler is Debug.
           - name: windows-clang-cl
@@ -111,11 +123,12 @@ jobs:
         run: |
           set -euo pipefail
           prefix=$(python -c 'import os; print(os.path.abspath("install").replace("\\", "/"))')
+          version=$(python -c 'import re, runpy; print(re.match(r"[0-9]+\.[0-9]+\.[0-9]+", runpy.run_path("src/napa_vision/_version.py")["__version__"]).group(0))')
           mkdir -p consumer
-          cat > consumer/CMakeLists.txt <<'EOF'
+          cat > consumer/CMakeLists.txt <<EOF
           cmake_minimum_required(VERSION 3.15)
           project(consumer LANGUAGES C)
-          find_package(napa REQUIRED)
+          find_package(napa ${version} REQUIRED)
           add_executable(consumer main.c)
           target_link_libraries(consumer PRIVATE napa::napa)
           EOF
@@ -132,7 +145,7 @@ jobs:
           cmake --build consumer-build --config Release
           consumer_bin=$(find consumer-build -name 'consumer*' -type f | grep -E '/consumer(\.exe)?$' | head -1)
           test -n "$consumer_bin"
-          "$consumer_bin"
+          PATH="$PWD/install/bin:$PATH" "$consumer_bin"
       - run: python -m pip install -e .
       - name: The C example finds a drawn tag
         shell: bash

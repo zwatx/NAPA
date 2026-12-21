@@ -10,7 +10,14 @@ import numpy as np
 import pytest
 from conftest import example_profile, project_field_tag
 
-from napa_vision import CameraPoseSolver, NapaDetector, SingleTagPoseSolver, TagAngleSolver, geometry
+from napa_vision import (
+    CameraPoseSolver,
+    NapaDetector,
+    SingleTagPoseObservation,
+    SingleTagPoseSolver,
+    TagAngleSolver,
+    geometry,
+)
 from napa_vision.calibration import undistorted_corner_angles
 from napa_vision.geometry import (
     opencv_translation_to_wpilib,
@@ -20,6 +27,7 @@ from napa_vision.geometry import (
     wpilib_points_to_opencv,
 )
 from napa_vision.types import CameraPoseBounds, FiducialImageObservation
+from tests._helpers import example_calibration
 
 
 @pytest.mark.parametrize("count", [0, 1, 4, 64])
@@ -505,3 +513,150 @@ def test_camera_pose_solver_accepts_python_integer_counts(name, value):
 def test_camera_pose_solver_requires_python_integer_counts(name, value):
     with pytest.raises(ValueError, match=name):
         CameraPoseSolver(**{name: value})
+
+
+def test_camera_pose_solver_rejects_duplicate_tag_ids_consistently() -> None:
+    cal = example_calibration()
+    layout = {
+        1: transform_matrix([2.0, 0.0, 1.0], [0.0, 0.0, math.pi]),
+        2: transform_matrix([2.0, 0.5, 1.0], [0.0, 0.0, math.pi]),
+    }
+    obs_a = FiducialImageObservation(1, np.array([[100.0, 100.0], [160.0, 100.0], [160.0, 160.0], [100.0, 160.0]]))
+    obs_b = FiducialImageObservation(1, np.array([[400.0, 200.0], [460.0, 200.0], [460.0, 260.0], [400.0, 260.0]]))
+    obs_c = FiducialImageObservation(2, np.array([[380.0, 220.0], [440.0, 220.0], [440.0, 280.0], [380.0, 280.0]]))
+    single = SingleTagPoseSolver().solve(obs_b, cal, 0.1651)
+    assert single is not None
+    solver = CameraPoseSolver()
+    assert solver.solve([obs_a, obs_b], [single], cal, 0.1651, layout) is None
+    assert solver.last_diagnostics is not None
+    assert "duplicate" in (solver.last_diagnostics.rejection_reason or "")
+    # Multi-tag path also excludes duplicated tag ID 1 rather than accepting and rejecting it simultaneously.
+    single_c = SingleTagPoseSolver().solve(obs_c, cal, 0.1651)
+    assert single_c is not None
+    result = solver.solve([obs_a, obs_b, obs_c], [single, single_c], cal, 0.1651, layout)
+    assert result is not None
+    assert result.tag_ids == [2]
+    assert solver.last_diagnostics is not None
+    assert 1 not in solver.last_diagnostics.accepted_tag_ids
+    assert "duplicate" in solver.last_diagnostics.rejected_tag_reasons[1]
+    # A duplicate with bad corners still makes the ID ambiguous.
+    bad_copy = FiducialImageObservation(1, np.full((4, 2), np.nan))
+    result = solver.solve([bad_copy, obs_b, obs_c], [single, single_c], cal, 0.1651, layout)
+    assert result is not None
+    assert result.tag_ids == [2]
+    assert "duplicate" in solver.last_diagnostics.rejected_tag_reasons[1]
+
+
+@pytest.mark.parametrize(
+    ("error_0", "distance"),
+    [(math.nan, 2.0), (-0.1, 2.0), (0.5, math.nan), (0.5, -1.0)],
+)
+def test_camera_pose_solver_rejects_nonfinite_or_negative_single_metrics(error_0: float, distance: float) -> None:
+    cal = example_calibration()
+    layout = {1: transform_matrix([2.0, 0.0, 1.0], [0.0, 0.0, math.pi])}
+    obs = FiducialImageObservation(1, np.array([[280.0, 200.0], [360.0, 200.0], [360.0, 280.0], [280.0, 280.0]]))
+    bad = SingleTagPoseObservation(
+        tag_id=1,
+        pose_0_rvec=np.zeros((3, 1)),
+        pose_0_tvec=np.array([[0.0], [0.0], [2.0]]),
+        error_0=error_0,
+        pose_1_rvec=np.zeros((3, 1)),
+        pose_1_tvec=np.array([[0.0], [0.0], [2.0]]),
+        error_1=0.2,
+        distance=distance,
+    )
+    solver = CameraPoseSolver()
+    assert solver.solve([obs], [bad], cal, 0.1651, layout) is None
+
+
+def test_camera_pose_solver_validates_tag_layout_rigidity() -> None:
+    cal = example_calibration()
+    bad_layout = {1: np.full((4, 4), math.nan)}
+    corners, _ = cv2.projectPoints(
+        tag_object_points(0.1651),
+        np.array([[0.1], [-0.1], [0.0]]),
+        np.array([[0.0], [0.0], [2.0]]),
+        cal.calibration_matrix,
+        cal.distortion_coefficients,
+    )
+    obs = FiducialImageObservation(1, corners.reshape(4, 2))
+    single = SingleTagPoseSolver().solve(obs, cal, 0.1651)
+    assert single is not None
+    with pytest.raises(ValueError, match="tag_layout"):
+        CameraPoseSolver().solve([obs], [single], cal, 0.1651, bad_layout)
+
+
+def test_camera_pose_solver_rejects_negative_depth_and_overflow_single_tag_pose() -> None:
+    cal = example_calibration()
+    layout = {1: transform_matrix([2.0, 0.0, 1.0], [0.0, 0.0, math.pi])}
+    obs = FiducialImageObservation(1, np.array([[290.0, 270.0], [350.0, 270.0], [350.0, 210.0], [290.0, 210.0]]))
+    solver = CameraPoseSolver()
+
+    for bad_rvec, bad_tvec in (
+        (np.zeros(3), np.array([0.0, 0.0, -1.5])),
+        (np.array([1e200, 0.0, 0.0]), np.array([0.0, 0.0, 1.5])),
+        (np.array([10**400, 0, 0], dtype=object), np.array([0.0, 0.0, 1.5])),
+        (np.array([math.pi / 3.0, 0.0, 0.0]), np.array([0.0, 0.0, 0.02])),
+    ):
+        bad_single = SingleTagPoseObservation(
+            tag_id=1,
+            pose_0_rvec=bad_rvec,
+            pose_0_tvec=bad_tvec,
+            error_0=0.1,
+            pose_1_rvec=np.zeros(3),
+            pose_1_tvec=np.array([0.0, 0.0, 1.5]),
+            error_1=0.2,
+            distance=1.5,
+        )
+        assert solver.solve([obs], [bad_single], cal, 0.1651, layout) is None
+        assert solver.last_diagnostics is not None and solver.last_diagnostics.rejection_reason
+
+    for kwargs in (
+        {"error_0": 10**400},
+        {"error_1": 10**400},
+        {"distance": 10**400},
+    ):
+        bad_metric = SingleTagPoseObservation(
+            tag_id=1,
+            pose_0_rvec=np.zeros(3),
+            pose_0_tvec=np.array([0.0, 0.0, 1.5]),
+            error_0=kwargs.get("error_0", 0.1),
+            pose_1_rvec=np.zeros(3),
+            pose_1_tvec=np.array([0.0, 0.0, 1.5]),
+            error_1=kwargs.get("error_1", 0.2),
+            distance=kwargs.get("distance", 1.5),
+        )
+        assert solver.solve([obs], [bad_metric], cal, 0.1651, layout) is None
+        assert solver.last_diagnostics is not None and solver.last_diagnostics.rejection_reason
+
+
+def test_single_tag_solution_accepts_numpy_integral_indices() -> None:
+    cal = example_calibration()
+    obs = FiducialImageObservation(1, np.array([[400.0, 200.0], [460.0, 200.0], [460.0, 260.0], [400.0, 260.0]]))
+    single = SingleTagPoseSolver().solve(obs, cal, 0.1651)
+    assert single is not None
+    idx = np.argmin([single.error_0, single.error_1])
+    assert isinstance(idx, np.integer)
+    np.testing.assert_array_equal(single.camera_to_tag(idx).transform, single.camera_to_tag(int(idx)).transform)
+    np.testing.assert_array_equal(single.camera_to_tag(np.int64(1)).transform, single.camera_to_tag(1).transform)
+    with pytest.raises(ValueError, match="solution must be 0 or 1"):
+        single.camera_to_tag(True)
+    with pytest.raises(ValueError, match="solution must be 0 or 1"):
+        single.camera_to_tag(0.0)
+
+
+def test_camera_calibration_satisfies_camera_geometry_directly() -> None:
+    cal = example_calibration()
+    rvec = np.array([[0.1], [-0.2], [0.05]])
+    tvec = np.array([[0.2], [-0.1], [2.0]])
+    corners, _ = cv2.projectPoints(
+        tag_object_points(0.1651), rvec, tvec, cal.calibration_matrix, cal.distortion_coefficients
+    )
+    obs = FiducialImageObservation(1, corners.reshape(4, 2))
+    single = SingleTagPoseSolver().solve(obs, cal, 0.1651)
+    assert single is not None
+    angles = TagAngleSolver().solve(obs, cal, single)
+    assert angles.center_covariance is not None
+    layout = {1: transform_matrix([3.0, 0.0, 1.0], [0.0, 0.0, math.pi])}
+    pose = CameraPoseSolver().solve([obs], [single], cal, 0.1651, layout)
+    assert pose is not None and pose.covariance_0 is not None

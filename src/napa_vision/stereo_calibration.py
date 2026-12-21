@@ -16,6 +16,7 @@ from .calibration import (
     _camera_calibration_to_dict,
     _number,
     _positive_integer,
+    _write_json_atomic,
 )
 from .geometry import OPENCV_TO_WPILIB_BASIS, _rigid_transform, invert_transform
 from .provenance import ArtifactProvenance, ProvenanceError, ProvenanceKind
@@ -141,14 +142,7 @@ def save_stereo_calibration(path: str | Path, calibration: StereoCalibration) ->
         "rms_reprojection_error_px": calibration.rms_reprojection_error_px,
         "views_used": calibration.views_used,
     }
-    destination = Path(path).expanduser()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        with destination.open("w", encoding="utf-8") as file:
-            json.dump(payload, file, indent=2, allow_nan=False)
-            file.write("\n")
-    except OSError as exc:
-        raise CalibrationError(f"could not write stereo calibration {destination}: {exc}") from exc
+    _write_json_atomic(Path(path).expanduser(), payload, "stereo calibration")
 
 
 def load_stereo_calibration(path: str | Path) -> StereoCalibration:

@@ -8,9 +8,6 @@ import numpy as np
 
 from . import _import_cv2
 
-# OpenCV camera coordinates are +X right, +Y down, +Z forward. WPILib uses
-# +X forward, +Y left, +Z up. These matrices convert vector coordinates and
-# conjugate full transforms between the two right-handed bases.
 WPILIB_TO_OPENCV_ROTATION = np.array(
     [[0.0, -1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]],
     dtype=np.float64,
@@ -134,8 +131,6 @@ def tag_object_points(tag_size_m: float) -> np.ndarray:
     return points
 
 
-# Upstream AprilTag's tag coordinates for each of Napa's corners. Napa returns corners in OpenCV's order, which is
-# upstream's p[1], p[0], p[3], p[2]; upstream maps p[0..3] from (-1, 1), (1, 1), (1, -1), (-1, -1).
 _HOMOGRAPHY_TAG_POINTS = np.array([[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]])
 _HOMOGRAPHY_TAG_POINTS.setflags(write=False)
 
@@ -150,6 +145,21 @@ def tag_homography(corners: np.ndarray) -> np.ndarray:
     points = np.asarray(corners, dtype=np.float64)
     if points.shape != (4, 2) or not np.all(np.isfinite(points)):
         raise ValueError("corners must be a finite 4x2 array")
+    centred = points - points.mean(axis=0)
+    scale2 = float(np.max(np.sum(centred * centred, axis=1)))
+    if scale2 == 0.0:
+        raise ValueError("corners do not form a quadrilateral")
+    sign = 0
+    for index in range(4):
+        a, b, c = centred[index], centred[(index + 1) % 4], centred[(index + 2) % 4]
+        cross = float((b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]))
+        if abs(cross) <= 1e-12 * scale2:
+            raise ValueError("corners do not form a quadrilateral")
+        step_sign = 1 if cross > 0.0 else -1
+        if sign == 0:
+            sign = step_sign
+        elif step_sign != sign:
+            raise ValueError("corners do not form a convex quadrilateral")
     u, v = _HOMOGRAPHY_TAG_POINTS[:, 0], _HOMOGRAPHY_TAG_POINTS[:, 1]
     x, y = points[:, 0], points[:, 1]
     zeros, ones = np.zeros(4), np.ones(4)
@@ -160,7 +170,10 @@ def tag_homography(corners: np.ndarray) -> np.ndarray:
         solution = np.linalg.solve(system, points.reshape(8))
     except np.linalg.LinAlgError:
         raise ValueError("corners do not form a quadrilateral") from None
-    return np.append(solution, 1.0).reshape(3, 3)
+    homography = np.append(solution, 1.0).reshape(3, 3)
+    if not np.all(np.isfinite(homography)):
+        raise ValueError("corners do not form a quadrilateral")
+    return homography
 
 
 def tag_field_corners(field_to_tag: np.ndarray, tag_size_m: float) -> np.ndarray:

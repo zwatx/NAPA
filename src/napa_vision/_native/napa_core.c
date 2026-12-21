@@ -3,6 +3,7 @@
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
 
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -57,6 +58,7 @@
 #endif
 #endif
 
+#define NAPA_BUILDING_CORE 1
 #include "napa_core.h"
 #include "families.h"
 

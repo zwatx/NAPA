@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from numbers import Real
+from numbers import Integral, Real
 from typing import Any, Protocol
 
 import numpy as np
@@ -65,9 +65,12 @@ Distributions = tuple[PoseWithCovariance | None, PoseWithCovariance | None]
 
 
 def _solution(solution: int) -> int:
-    if solution not in (0, 1) or isinstance(solution, bool):
+    if isinstance(solution, bool) or not isinstance(solution, Integral):
         raise ValueError("solution must be 0 or 1")
-    return solution
+    index = int(solution)
+    if index not in (0, 1):
+        raise ValueError("solution must be 0 or 1")
+    return index
 
 
 Fingerprint = tuple[tuple[bytes, ...] | None, tuple[bytes, ...] | None]
@@ -205,7 +208,7 @@ _SHUTTER_DIRECTIONS = ("top_to_bottom", "bottom_to_top", "left_to_right", "right
 class RollingShutter:
     """How a rolling-shutter camera reads each frame, for ``VisionProcessor(rolling_shutter=...)``.
 
-    ``readout_s`` is the time from reading the first line to reading the last, for the frame as delivered.
+    ``readout_s`` is the full-frame scan time (line period times the number of lines in the delivered frame).
     ``direction`` is the order lines are read in the delivered image: ``"top_to_bottom"``, ``"bottom_to_top"``, or
     ``"left_to_right"`` and ``"right_to_left"`` for a sensor mounted a quarter turn. ``max_frame_gap_s`` is the longest
     time between sightings of a tag that still gives a usable velocity.

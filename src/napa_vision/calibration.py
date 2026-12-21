@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
+import secrets
+import stat
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -116,6 +119,12 @@ class CameraCalibration:
         object.__setattr__(self, "rejected_images", tuple(self.rejected_images))
         if self.image_size is not None:
             object.__setattr__(self, "image_size", tuple(self.image_size))
+
+    @property
+    def calibration_matrix(self) -> np.ndarray:
+        """Read-only alias for ``camera_matrix``, satisfying ``CameraGeometry`` directly."""
+
+        return self.camera_matrix
 
     def validate_for_image_size(self, width: int, height: int) -> None:
         if self.image_size is None:
@@ -296,18 +305,69 @@ def load_calibration_data(path: str | Path) -> CameraCalibration:
     return _camera_calibration_from_dict(data, default_source=str(source))
 
 
+def _write_json_atomic(destination: Path, payload: dict[str, object], label: str) -> None:
+    text = json.dumps(payload, indent=2, allow_nan=False) + "\n"
+    temp_path: Path | None = None
+    try:
+        target = destination
+        if destination.is_symlink():
+            try:
+                target = Path(os.path.realpath(destination, strict=True))
+            except FileNotFoundError:
+                fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666)
+                with os.fdopen(fd, "w", encoding="utf-8") as file:
+                    file.write(text)
+                return
+            if not os.path.samestat(os.stat(destination), os.stat(target)):
+                raise OSError("symlink target changed while resolving it")
+        existing_mode: int | None = None
+        try:
+            st = os.lstat(target)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if not stat.S_ISREG(st.st_mode):
+                raise CalibrationError(f"cannot write {label} to non-regular file {destination}")
+            writable = os.access(target, os.W_OK) if os.name != "nt" else bool(st.st_mode & stat.S_IWRITE)
+            if not writable:
+                raise CalibrationError(f"could not write {label} {destination}: permission denied")
+            existing_mode = stat.S_IMODE(st.st_mode)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        create_mode = existing_mode if existing_mode is not None else 0o666
+        for _ in range(16):
+            candidate = target.parent / f".napa-{secrets.token_hex(8)}.tmp"
+            try:
+                fd = os.open(str(candidate), os.O_WRONLY | os.O_CREAT | os.O_EXCL, create_mode)
+                temp_path = candidate
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise OSError("could not allocate temporary file")
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            file.write(text)
+            file.flush()
+            os.fsync(file.fileno())
+            actual_mode = stat.S_IMODE(os.fstat(file.fileno()).st_mode)
+        if existing_mode is not None and actual_mode != existing_mode:
+            os.chmod(temp_path, existing_mode)
+        os.replace(temp_path, target)
+        temp_path = None
+    except OSError as exc:
+        raise CalibrationError(f"could not write {label} {destination}: {exc}") from exc
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+
+
 def save_calibration_data(path: str | Path, calibration: CameraCalibration) -> None:
     """Write a validated, self-describing calibration artifact."""
 
     payload = _camera_calibration_to_dict(calibration)
-    destination = Path(path).expanduser()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        with destination.open("w", encoding="utf-8") as file:
-            json.dump(payload, file, indent=2, allow_nan=False)
-            file.write("\n")
-    except OSError as exc:
-        raise CalibrationError(f"could not write calibration {destination}: {exc}") from exc
+    _write_json_atomic(Path(path).expanduser(), payload, "calibration")
 
 
 def discover_checkerboard_images(directory: str | Path) -> tuple[Path, ...]:
@@ -331,9 +391,12 @@ def calibrate_checkerboard_images(
 
     Images without a complete checkerboard are recorded in ``rejected_images``.
     All accepted images must have the same resolution. ``columns`` and ``rows``
-    in ``checkerboard`` are inner-corner counts, not square counts.
+    in ``checkerboard`` count inner corners. Measurement requires at least
+    three inner corners along each axis.
     """
 
+    if checkerboard.columns < 3 or checkerboard.rows < 3:
+        raise CalibrationError("checkerboard measurement needs at least 3x3 inner corners")
     cv2 = _import_cv2()
 
     if minimum_views < 3:
@@ -364,21 +427,24 @@ def calibrate_checkerboard_images(
                 f"checkerboard images mix resolutions {image_size[0]}x{image_size[1]} and "
                 f"{current_size[0]}x{current_size[1]} ({path})"
             )
-        found, corners = cv2.findChessboardCorners(
-            image,
-            (checkerboard.columns, checkerboard.rows),
-            flags=detection_flags,
-        )
-        if not found or corners is None:
-            rejected_paths.append(f"{path}: complete checkerboard not found")
-            continue
-        refined = cv2.cornerSubPix(
-            image,
-            np.asarray(corners, dtype=np.float32),
-            (11, 11),
-            (-1, -1),
-            (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 30, 1e-3),
-        )
+        try:
+            found, corners = cv2.findChessboardCorners(
+                image,
+                (checkerboard.columns, checkerboard.rows),
+                flags=detection_flags,
+            )
+            if not found or corners is None:
+                rejected_paths.append(f"{path}: complete checkerboard not found")
+                continue
+            refined = cv2.cornerSubPix(
+                image,
+                np.asarray(corners, dtype=np.float32),
+                (11, 11),
+                (-1, -1),
+                (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 30, 1e-3),
+            )
+        except cv2.error as exc:
+            raise CalibrationError(f"OpenCV checkerboard detection failed on {path}: {exc}") from exc
         object_points.append(template.copy())
         image_points.append(refined)
 
