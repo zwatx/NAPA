@@ -14,7 +14,7 @@ authors = [{ name = "Zachary Wilson" }]
 requires-python = ">=3.11"
 keywords = ["apriltag", "computer-vision", "fiducial", "pose-estimation", "robotics"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.11",
