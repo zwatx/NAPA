@@ -4,6 +4,7 @@ import cv2
 import numpy as np
 import pytest
 
+import benchmarks.performance_matrix as matrix
 from napa_vision.napa_detector import NapaDetector
 from napa_vision.tags import tag_cells
 from tests._helpers import scene, streaked_scene, worst_corner_error
@@ -66,6 +67,38 @@ def _outward_shift(actual: np.ndarray, expected: np.ndarray) -> float:
     center = expected.mean(axis=0)
     outward = (expected - center) / np.linalg.norm(expected - center, axis=1, keepdims=True)
     return float(((best - expected) * outward).sum(axis=1).mean())
+
+
+@pytest.mark.parametrize("size", [(640, 480), (1280, 720)])
+def test_overexposed_frames_keep_the_tag_size(size: tuple[int, int]) -> None:
+    # Clipped white reads too dark, so every edge slides toward the black and the tag shrinks on all sides alike.
+    # 1.0.0 left these tags 0.040 px (640x480) and 0.014 px (1280x720) small on average; the border profile alone
+    # grows the larger frames' sharp, wide-celled tags 0.033 px too far.
+    detector = NapaDetector()
+    shifts, errors = [], []
+    for index in range(10):
+        frame = matrix.render_frame("overexposed", index, size)
+        found = {tag.tag_id: tag.corners for tag in detector.detect(frame.image)}
+        assert sorted(found) == sorted(tag.tag_id for tag in frame.tags)
+        for tag in frame.tags:
+            shifts.append(_outward_shift(found[tag.tag_id], tag.corners))
+            errors.append(worst_corner_error(found[tag.tag_id], tag.corners))
+    assert abs(np.mean(shifts)) < 0.01
+    assert np.percentile(errors, 90) < 0.2
+
+
+def test_glare_on_the_black_does_not_grow_the_tag() -> None:
+    # A glow lights part of the black, so edges there shift more than elsewhere; the payload's edges then read a
+    # larger spread than the outline has, and taking it grows the tag 0.19 px.
+    image, expected = scene(42, 200, angle_deg=17.0)
+    yy, xx = np.mgrid[0 : image.shape[0], 0 : image.shape[1]]
+    glow = 160 * np.exp(-((xx - 350) ** 2 + (yy - 220) ** 2) / (2 * 70.0**2))
+    glared = np.clip(np.rint(30 + 1.3 * image + glow), 0, 255).astype(np.uint8)
+
+    [tag] = NapaDetector().detect(glared)
+
+    assert tag.tag_id == 42
+    assert abs(_outward_shift(tag.corners, expected)) < 0.1
 
 
 @pytest.mark.parametrize("side,angle,sigma", [(64, 15.0, 2.2), (40, 20.0, 1.4), (80, 10.0, 2.6)])
