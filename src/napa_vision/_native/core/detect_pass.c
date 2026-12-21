@@ -1013,7 +1013,7 @@ static int decode_and_refine(napa_detector *det, const image_view *view, const d
         out->refined = REFINE_DECODE_FAILED, det->edge_spec_n = edge_before;
     out->confirmed_one_bit = out->refined == REFINE_ACCEPTED &&
         small_tag_one_bit(det, policy->params, &fit->early) && out->d.id == fit->early.id;
-    return out->refined == REFINE_NO_MEMORY ? -2 : 0;
+    return 0;
 }
 
 static int first_fit_stage(napa_detector *det, const image_view *view_in, const pass_config *config, const component *comp,

@@ -1820,6 +1820,18 @@ static int check_fresh_table(const family_layout *L) {
     assert(memcmp(first[0].corners, second[0].corners, sizeof first[0].corners) == 0);
     assert(napa_detect(det, img, W, W, W, &params, second, 4) == 1 && det->edge_spec_n == 0 && det->placed_n == 0);
     assert(memcmp(first[0].corners, second[0].corners, sizeof first[0].corners) != 0);
+    /* Worker buffers clear on every new top-level frame as well. */
+    assert(napa_set_threads(det, 4) == 0);
+    static uint8_t blank[W * W];
+    memset(blank, 240, sizeof blank);
+    for (int w = 0; w < det->worker_count; w++) {
+        det->workers[w].edge_specs = (edge_fit_spec *)malloc(sizeof(edge_fit_spec));
+        assert(det->workers[w].edge_specs != NULL);
+        det->workers[w].edge_spec_capacity = 1, det->workers[w].edge_spec_n = 1;
+    }
+    assert(napa_detect_options(det, blank, W, W, W, &params, second, 4, 0, 0, NAPA_OPTION_FIT_TAG_EDGES) == 0);
+    assert(det->edge_spec_n == 0);
+    for (int w = 0; w < det->worker_count; w++) assert(det->workers[w].edge_spec_n == 0);
     napa_destroy(det);
     return 2;
 }

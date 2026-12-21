@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from napa_vision import NapaDetector, napa_detector
-from tests._helpers import DICTIONARY, long_streak_tag, streaked_scene, worst_corner_error
+from tests._helpers import DICTIONARY, long_streak_tag, scene, streaked_scene, worst_corner_error
 from tests.test_lens_model import K, _lens_render
 from tests.test_napa_detector import _aprilgrid
 
@@ -514,10 +514,8 @@ def test_auto_split_memo_replay_keeps_fitted_corners() -> None:
 
 
 def test_shadow_and_fine_search_recoveries_are_fitted() -> None:
-    from tests._helpers import scene as _scene
-
     # A uniformly dim tag beside a bright region that only recover_shadows finds.
-    bright, _ = _scene(137, 96, angle_deg=17)
+    bright, _ = scene(137, 96, angle_deg=17)
     dim = (bright * 0.35).astype(np.uint8)
     dim[:, 385:] = 250
     with closing(NapaDetector(min_tag_px=16, recover_shadows=False)) as plain:
@@ -557,12 +555,21 @@ def test_fit_improves_corners_with_camera_gamma() -> None:
     light = (_render(58, corners, sigma=1.2) / 255.0) ** 2.2
     encoded = np.rint(255 * cv2.GaussianBlur(light, (0, 0), 1.0) ** (1 / 2.2)).astype(np.uint8)
     off, on = _pair(encoded, camera_gamma=2.2)
-    with closing(NapaDetector(min_tag_px=16, fit_tag_edges=True, camera_gamma=2.2, threads=4)) as four:
-        threaded = four.detect(encoded)
-    assert [d.tag_id for d in threaded] == [d.tag_id for d in on] == [d.tag_id for d in off] == [58]
-    np.testing.assert_array_equal(threaded[0].corners, on[0].corners)
+    assert [d.tag_id for d in on] == [d.tag_id for d in off] == [58]
     assert not np.array_equal(on[0].corners, off[0].corners)
     assert _errors(on[0], corners).max() < _errors(off[0], corners).max()
+
+    # Multiple eligible tags under camera_gamma exercise the serial fallback when threads > 1.
+    tiled = np.hstack([encoded, encoded])
+    with (
+        closing(NapaDetector(min_tag_px=16, fit_tag_edges=True, camera_gamma=2.2)) as one,
+        closing(NapaDetector(min_tag_px=16, fit_tag_edges=True, camera_gamma=2.2, threads=4)) as four,
+    ):
+        single, threaded = one.detect(tiled), four.detect(tiled)
+    assert len(single) == len(threaded) == 2
+    for a, b in zip(single, threaded, strict=True):
+        assert (a.tag_id, a.hamming, a.decision_margin) == (b.tag_id, b.hamming, b.decision_margin)
+        np.testing.assert_array_equal(a.corners, b.corners)
 
 
 def test_fit_improves_corners_with_camera_gamma_and_lens() -> None:

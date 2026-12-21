@@ -1677,8 +1677,8 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     if (det->fit_tag_edges && tag_edges_eligible(&q, &correction, chosen.provisional)) {
         napa_detection e = placed->id >= 0 ? *placed : *result;
         const napa_detection reported = e;
-        const int curved = placed->id < 0 && correction.accepted_curve;
-        if (curved) {
+        const int curved = correction.accepted_curve != 0;
+        if (curved && placed->id < 0) {
             const int first = nearest_corner(q.finer, (vec2){e.corners[0], e.corners[1]});
             for (int k = 0; k < 4; k++)
                 e.corners[2 * k] = q.finer[(first + k) & 3].x, e.corners[2 * k + 1] = q.finer[(first + k) & 3].y;

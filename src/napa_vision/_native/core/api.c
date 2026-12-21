@@ -842,15 +842,13 @@ static int replay_small_candidates(napa_detector *det, const image_view *view, c
         }
         if (result.decoded && result.refined == REFINE_ACCEPTED && result.d.hamming <= 2 &&
             !recovery_duplicate(out, n, &result.d)) {
-            if (det->fit_tag_edges && det->edge_spec_n > spec_before) {
+            if (det->edge_spec_n > spec_before) {
                 /* Re-decode while recovery_support is active so small-tag recovery guards still apply. */
                 const edge_fit_spec spec = det->edge_specs[--det->edge_spec_n];
-                napa_detection fitted = spec.from;
-                if (!fit_tag_edges_one(det, view, &spec, &fitted)) {
+                if (!fit_tag_edges_one(det, view, &spec, &result.placed)) {
                     n = -2;
                     break;
                 }
-                if (memcmp(&fitted, &spec.from, sizeof fitted) != 0) result.placed = fitted;
             }
             if (!note_placed(det, &result)) {
                 n = -2;
