@@ -265,16 +265,12 @@ typedef struct {
 } placed_read;
 
 typedef struct {
+    napa_detection from;
     double start_corners[8];
     double black, white, side_width;
     napa_params decode_params;
     int min_contrast, lin_box[4];
-    uint8_t eligible, curved, invert, linear;
-} edge_fit_note;
-
-typedef struct {
-    napa_detection from;
-    edge_fit_note note;
+    uint8_t curved, linear;
 } edge_fit_spec;
 
 struct napa_detector {

@@ -95,7 +95,7 @@ for poses.
 | `soft_decode` | `False` | Read tiny or patched-over tags as whole pictures. tag36h11, experimental. |
 | `align_corners` | `False` | Re-fit blurred tags' corners onto their picture. tag36h11, experimental. |
 | `recover_small_tags` | `False` | Retry undersized fits and append guarded tag36h11 detections. Experimental. |
-| `fit_tag_edges` | `False` | Re-fit corners to every outer and interior edge at once. tag36h11, experimental. See [Tag edge fit](#tag-edge-fit). |
+| `fit_tag_edges` | `False` | Re-fit corners to every outer and interior edge, or the whole tag when blurred or cluttered. tag36h11, experimental. See [Tag edge fit](#tag-edge-fit). |
 | `camera_gamma` | `None` | Fit corners in linear light for gamma-encoded cameras. tag36h11, experimental. |
 | `tag_shape` | `None` | `"tall"`/`"wide"`: halve sampled rows/columns for turned tags. Needs `min_tag_px` ≤ 31. |
 | `fast_lens_guide` | `False` | Crop large, sparse frames to a contrast-guided search rectangle. Can miss tags. Experimental. See [Fast lens guide](#fast-lens-guide). |
@@ -376,8 +376,8 @@ used through a lens that bends the tag. Without `camera`, the edge fit refuses b
 The whole-tag fit assumes a flat tag with straight sides and has no such check: it skips tags read as curved, but a
 blurred tag the edge fit does not take, or refuses for a reason other than bowed sides, can still reach it and take some
 of the lens' bend into its corners. The fitted corners replace the ordinary ones only when `detect` returns, so which
-tags are reported never changes, IDs never change, `hamming` never rises and leaving the option off is bit-identical to
-before. `decision_margin` is measured again at the fitted corners and can move slightly either way, so a filter on it
+tags are reported never changes, IDs never change, `hamming` never rises and leaving the option off does not change any
+result. `decision_margin` is measured again at the fitted corners and can move slightly either way, so a filter on it
 can keep or drop a different tag.
 
 It keeps the ordinary corners for tags cut by or touching the frame, uncertain reads, tags read only after NAPA assumed

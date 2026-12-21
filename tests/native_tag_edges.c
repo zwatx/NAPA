@@ -1238,8 +1238,8 @@ static int check_covered(void) {
     return cases;
 }
 
-/* Each eligibility condition alone keeps the ordinary corners; curved tags are now tried, and edges up to
- * NAPA_EDGE_MAX_CELLS cells wide. */
+/* Each eligibility condition alone keeps the ordinary corners; curved tags, and edges up to NAPA_EDGE_MAX_CELLS cells
+ * wide, are tried. */
 static int check_eligibility(void) {
     refined_quad q;
     border_correction c;
@@ -1811,9 +1811,11 @@ static int check_fresh_table(const family_layout *L) {
     napa_detector *det = napa_create();
     napa_detection first[4], second[4];
     render_tag(L, 5, H, img, W, W, 1.0, 1.0, 1.6);
+    assert(napa_detect(det, img, W, W, W, &params, second, 4) == 1);
+    assert(det->edge_specs == NULL && det->edge_spec_capacity == 0);
     assert(napa_detect_options(det, img, W, W, W, &params, first, 4, 0, 0, NAPA_OPTION_FIT_TAG_EDGES) == 1);
     assert(det->edge_spec_n == 1 && memcmp(det->edge_specs[0].from.corners, first[0].corners, sizeof first[0].corners) != 0);
-    det->edge_specs[0].note.start_corners[0] += 100;
+    det->edge_specs[0].start_corners[0] += 100;
     assert(napa_detect_options(det, img, W, W, W, &params, second, 4, 0, 0, NAPA_OPTION_FIT_TAG_EDGES) == 1);
     assert(memcmp(first[0].corners, second[0].corners, sizeof first[0].corners) == 0);
     assert(napa_detect(det, img, W, W, W, &params, second, 4) == 1 && det->edge_spec_n == 0 && det->placed_n == 0);
@@ -2117,6 +2119,33 @@ static int check_curved_whole(const family_layout *L) {
     return 2;
 }
 
+/* Curved tags start from the straight sides, so fit_tag_edges_one still holds the fitted corners within
+ * NAPA_EDGE_MOVE_PX of the reported curved corners. */
+static int check_curved_near(const family_layout *L) {
+    enum { W = 240 };
+    static uint8_t img[W * W];
+    const double H[9] = {12.5, 0, 70, 0, 12.5, 70, 0, 0, 1};
+    const napa_params params = {16, 2, 20, 22, 25, 0};
+    const image_view im = {img, W, W, W, 0, NULL, 0, 0, 0, 0, 0, 0, 0};
+    napa_detector *det = napa_create();
+    napa_detection out[4];
+    render_tag(L, 5, H, img, W, W, 1.0, 1.0, 1.6);
+    assert(napa_detect_options(det, img, W, W, W, &params, out, 4, 0, 0, NAPA_OPTION_FIT_TAG_EDGES) == 1);
+    assert(det->edge_spec_n == 1);
+    edge_fit_spec spec = det->edge_specs[0];
+    spec.curved = 1;
+    spec.from.corners[0] += 1.2;
+    napa_detection far = spec.from;
+    assert(fit_tag_edges_one(det, &im, &spec, &far));
+    assert(memcmp(far.corners, spec.from.corners, sizeof far.corners) == 0);
+    spec.from.corners[0] = det->edge_specs[0].from.corners[0] + 0.2;
+    napa_detection close = spec.from;
+    assert(fit_tag_edges_one(det, &im, &spec, &close));
+    assert(memcmp(close.corners, spec.from.corners, sizeof close.corners) != 0);
+    napa_destroy(det);
+    return 2;
+}
+
 /* The lens fit (lens_fits) at three barrel lenses. With the lens the sides' bow costs nothing; without it the
  * straightness gates refuse tags whose sides bow 0.16 px and more, and the whole-tag fit, which assumes straight sides,
  * is not tried. Measured bow, fits with the lens and their worst corner error, fits without it and refusals there by
@@ -2216,7 +2245,7 @@ int main(void) {
                        check_sample_bounds() + check_covered() + check_blur_start();
     const int eligibility = check_eligibility(), reads = check_reads(L), chords = check_chords(L);
     const int settle = check_sharpen_rendered(L);
-    const int degenerate = check_degenerate(L) + check_image_border(L) + check_curved_whole(L);
+    const int degenerate = check_degenerate(L) + check_image_border(L) + check_curved_whole(L) + check_curved_near(L);
     const int probes = check_width_probes(L) + check_width_scale(L) + check_lens_straight(L) + check_min_contrast(L) +
                        check_lens_unmapped(L) + check_lens_stretch(L) + check_fresh_table(L);
     const int soft = check_soft_candidates(L), bowed = check_lens_bow(L);

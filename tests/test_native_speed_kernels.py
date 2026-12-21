@@ -61,7 +61,7 @@ EXPECTED_OUTPUT: dict[str, tuple[str, ...]] = {
         "tag edge fit: 587 templates, 140021 normal area, 16776 response, 200340 power, 4000 tone, 13189 blur light, "
         "500 accumulate, 4000 sharpen, 8 settle, 4000 jacobian, 22000 normal, 2060 misfit, 1400 support, "
         "200 agreement, 200 located, 200 lens ray, 262 guard, 9 eligibility, 458 read, 14648 chord, 50 probe, "
-        "26 degenerate, 1 soft, 18 bowed cases, recovery and gates passed",
+        "28 degenerate, 1 soft, 18 bowed cases, recovery and gates passed",
     ),
 }
 

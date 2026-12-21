@@ -137,8 +137,8 @@ NAPA_API int napa_detect_soft(napa_detector *det, const uint8_t *img, int width,
  * after decoding. NAPA_OPTION_RECOVER_SMALL_TAGS appends guarded reads from the ordinary scan's undersized fits when
  * max_hamming is at least two. NAPA_OPTION_FIT_TAG_EDGES re-fits each decoded tag36h11 tag's corners to all its outer
  * and interior edges, with blur and shift estimates per tag axis and one clipped-white estimate (in the lens'
- * undistorted plane when one is set), or to its whole picture when the edges are wide or its white margin is cluttered
- * and neither a lens bends the tag nor it was read as curved. It keeps the ordinary corners when no fit passes its
+ * undistorted plane when one is set), or to its whole picture when the edges are wide or its white margin is cluttered,
+ * when no lens bends the tag and it was not read as curved. It keeps the ordinary corners when no fit passes its
  * checks.
  * Experimental, tag36h11 only (-1 otherwise); -1 for unknown flags. */
 NAPA_API int napa_detect_options(napa_detector *det, const uint8_t *img, int width, int height, int stride,

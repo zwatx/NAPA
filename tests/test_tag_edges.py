@@ -426,8 +426,7 @@ def test_option_combines_with_the_other_passes(options: dict) -> None:
 
 @pytest.mark.parametrize("k1", [None, -0.01], ids=["no-camera", "camera"])
 def test_worker_threads_fit_like_one_thread(k1: float | None) -> None:
-    # Worker threads refine candidates too, and fit them: four threads give the one-thread fitted corners, on a board
-    # where some of the tags are fitted (8 of 24; the touching quiet zones refuse the others).
+    # Four threads give the exact one-thread fitted corners on a multi-tag board.
     image = _board(5)
     options = {"min_tag_px": 16}
     if k1 is not None:
@@ -461,7 +460,8 @@ def test_lattice_reads_are_fitted() -> None:
 
 def test_small_recovery_reads_are_fitted() -> None:
     # A 30 px tag under min_tag_px with two payload and two border cells inverted: only the recover_small_tags replay
-    # reads it, with both bits corrected, and its read is fitted like every other pass's.
+    # reads it, with both bits corrected, and its read is fitted like every other pass's while keeping the recovery
+    # guards intact.
     pattern = np.full((10, 10), 255, np.uint8)
     pattern[1:9, 1:9] = cv2.aruco.generateImageMarker(DICTIONARY, 226, 8, borderBits=1)
     for row, column in [(6, 4), (4, 6), (8, 3), (1, 8)]:
@@ -481,13 +481,86 @@ def test_small_recovery_reads_are_fitted() -> None:
     assert not np.array_equal(on[0].corners, off[0].corners)
     assert _errors(on[0], truth).max() < 0.7 * _errors(off[0], truth).max()  # measured 0.034 -> 0.022 px
 
+    # One bright pixel on the border drops the fitted corners below the guarded recovery border count (25 vs 26 dark
+    # cells), so the recovery guard must reject the edge fit and keep the ordinary corners.
+    guarded = image.copy()
+    guarded[165, 230] = 82
+    with (
+        closing(NapaDetector(**options)) as off_detector,
+        closing(NapaDetector(fit_tag_edges=True, **options)) as on_detector,
+    ):
+        g_off, g_on = off_detector.detect(guarded), on_detector.detect(guarded)
+    assert [(d.tag_id, d.hamming) for d in g_off] == [(d.tag_id, d.hamming) for d in g_on] == [(226, 2)]
+    np.testing.assert_array_equal(g_on[0].corners, g_off[0].corners)
+
+
+def test_auto_split_memo_replay_keeps_fitted_corners() -> None:
+    image, _ = _aprilgrid(list(range(100, 136)), columns=6, tag_px=90, angle_deg=25.0)
+    options = {"min_tag_px": 32, "max_detections": 128, "split_touching": "auto", "recover_shadows": False}
+    with (
+        closing(NapaDetector(**options)) as off_det,
+        closing(NapaDetector(fit_tag_edges=True, **options)) as one,
+        closing(NapaDetector(fit_tag_edges=True, threads=4, **options)) as four,
+    ):
+        off = off_det.detect(image)
+        first_1, second_1 = one.detect(image), one.detect(image)
+        first_4, second_4 = four.detect(image), four.detect(image)
+    assert len(first_1) == len(off) == 36
+    for reads in (second_1, first_4, second_4):
+        assert [(d.tag_id, d.hamming) for d in reads] == [(d.tag_id, d.hamming) for d in first_1]
+        for a, b in zip(first_1, reads, strict=True):
+            np.testing.assert_array_equal(a.corners, b.corners)
+    assert all(not np.array_equal(a.corners, b.corners) for a, b in zip(off, second_1, strict=True))
+
+
+def test_shadow_and_fine_search_recoveries_are_fitted() -> None:
+    from tests._helpers import scene as _scene
+
+    # A uniformly dim tag beside a bright region that only recover_shadows finds.
+    bright, _ = _scene(137, 96, angle_deg=17)
+    dim = (bright * 0.35).astype(np.uint8)
+    dim[:, 385:] = 250
+    with closing(NapaDetector(min_tag_px=16, recover_shadows=False)) as plain:
+        assert plain.detect(dim) == []
+    with (
+        closing(NapaDetector(min_tag_px=16, recover_shadows=True)) as off_s,
+        closing(NapaDetector(min_tag_px=16, recover_shadows=True, fit_tag_edges=True)) as on_s,
+        closing(NapaDetector(min_tag_px=16, recover_shadows=True, fit_tag_edges=True, threads=4)) as on_s4,
+    ):
+        s_off, s_on, s_on4 = off_s.detect(dim), on_s.detect(dim), on_s4.detect(dim)
+    assert [d.tag_id for d in s_off] == [d.tag_id for d in s_on] == [d.tag_id for d in s_on4] == [137]
+    np.testing.assert_array_equal(s_on[0].corners, s_on4[0].corners)
+    assert not np.array_equal(s_on[0].corners, s_off[0].corners)
+
+    # A tag whose quiet zone bridges to a nearby dark bar on the coarse grid, so only fine_search recovers it.
+    corners = _tag_corners(32, 0, 0.0)
+    fine_img = _render(33, corners, sigma=0.5, gain=1.6)
+    x1 = int(np.ceil(corners[:, 0].max()))
+    y0, y1 = int(np.floor(corners[:, 1].min())), int(np.ceil(corners[:, 1].max()))
+    fine_img[y0:y1, x1 + 1 : x1 + 13] = 20
+    opts = {"min_tag_px": 22, "split_touching": False}
+    with closing(NapaDetector(fine_search=False, **opts)) as plain_f:
+        assert plain_f.detect(fine_img) == []
+    with (
+        closing(NapaDetector(fine_search=True, **opts)) as off_f,
+        closing(NapaDetector(fine_search=True, fit_tag_edges=True, **opts)) as on_f,
+        closing(NapaDetector(fine_search=True, fit_tag_edges=True, threads=4, **opts)) as on_f4,
+    ):
+        f_off, f_on, f_on4 = off_f.detect(fine_img), on_f.detect(fine_img), on_f4.detect(fine_img)
+    assert [d.tag_id for d in f_off] == [d.tag_id for d in f_on] == [d.tag_id for d in f_on4] == [33]
+    np.testing.assert_array_equal(f_on[0].corners, f_on4[0].corners)
+    assert not np.array_equal(f_on[0].corners, f_off[0].corners)
+
 
 def test_fit_improves_corners_with_camera_gamma() -> None:
     corners = _tag_corners(140, 21)
     light = (_render(58, corners, sigma=1.2) / 255.0) ** 2.2
     encoded = np.rint(255 * cv2.GaussianBlur(light, (0, 0), 1.0) ** (1 / 2.2)).astype(np.uint8)
     off, on = _pair(encoded, camera_gamma=2.2)
-    assert [d.tag_id for d in on] == [d.tag_id for d in off] == [58]
+    with closing(NapaDetector(min_tag_px=16, fit_tag_edges=True, camera_gamma=2.2, threads=4)) as four:
+        threaded = four.detect(encoded)
+    assert [d.tag_id for d in threaded] == [d.tag_id for d in on] == [d.tag_id for d in off] == [58]
+    np.testing.assert_array_equal(threaded[0].corners, on[0].corners)
     assert not np.array_equal(on[0].corners, off[0].corners)
     assert _errors(on[0], corners).max() < _errors(off[0], corners).max()
 

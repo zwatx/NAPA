@@ -1503,7 +1503,7 @@ static NAPA_NOINLINE refinement_result refine_gamma_fallback(napa_detector *det,
 
 static refinement_result refine_decoded_candidate(napa_detector *det, const image_view *view, const decode_policy *policy,
                                     candidate_fit *fit, napa_detection *result, image_view *result_view,
-                                    int *weighed, napa_detection *placed, edge_fit_note *edge) {
+                                    int *weighed, napa_detection *placed) {
     vec2 measured_rim[4];
     const rim_use rim = eight_cell(&det->fam) && compact_search(policy->params) &&
         !det->has_camera_gamma && policy->bit_limit < 0 && !lens_bends(view, fit->fine) &&
@@ -1672,10 +1672,13 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
             result->corners[2*k+1] = p.y;
         }
     }
-    if (det->fit_tag_edges && edge != NULL && tag_edges_eligible(&q, &correction, chosen.provisional)) {
+    edge_fit_spec spec;
+    int save_edge = 0;
+    if (det->fit_tag_edges && tag_edges_eligible(&q, &correction, chosen.provisional)) {
         napa_detection e = placed->id >= 0 ? *placed : *result;
         const napa_detection reported = e;
-        if (correction.accepted_curve) {
+        const int curved = placed->id < 0 && correction.accepted_curve;
+        if (curved) {
             const int first = nearest_corner(q.finer, (vec2){e.corners[0], e.corners[1]});
             for (int k = 0; k < 4; k++)
                 e.corners[2 * k] = q.finer[(first + k) & 3].x, e.corners[2 * k + 1] = q.finer[(first + k) & 3].y;
@@ -1686,16 +1689,15 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
             clear &= inside_frame(rview, (vec2){at[0], at[1]});
         }
         if (clear) {
-            edge->eligible = 1;
-            memcpy(edge->start_corners, e.corners, sizeof edge->start_corners);
-            edge->decode_params = *policy->decode_params;
-            edge->min_contrast = policy->params->min_contrast;
-            edge->black = q.final_lv.black, edge->white = q.final_lv.white;
-            edge->side_width = q.side_widths_seen[1];
-            edge->curved = (uint8_t)(correction.accepted_curve != 0);
-            edge->invert = (uint8_t)(rview->invert != 0);
-            edge->linear = (uint8_t)(rview == &lin_view);
-            memcpy(edge->lin_box, lin_box, sizeof edge->lin_box);
+            save_edge = 1;
+            memcpy(spec.start_corners, e.corners, sizeof spec.start_corners);
+            spec.decode_params = *policy->decode_params;
+            spec.min_contrast = policy->params->min_contrast;
+            spec.black = q.final_lv.black, spec.white = q.final_lv.white;
+            spec.side_width = q.side_widths_seen[1];
+            spec.curved = (uint8_t)curved;
+            spec.linear = (uint8_t)(rview == &lin_view);
+            memcpy(spec.lin_box, lin_box, sizeof spec.lin_box);
         }
     }
     if (rview == &lin_view) {
@@ -1712,6 +1714,17 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
             for (int k = 0; k < 4; k++)
                 placed->corners[2 * k] += lin_ix0, placed->corners[2 * k + 1] += lin_iy0;
         }
+    }
+    if (save_edge) {
+        spec.from = placed->id >= 0 ? *placed : *result;
+        if (det->edge_spec_n == det->edge_spec_capacity) {
+            edge_fit_spec *p = (edge_fit_spec *)grown(det->edge_specs, &det->edge_spec_capacity,
+                                                      det->edge_spec_capacity ? 2 * det->edge_spec_capacity : 64,
+                                                      sizeof *p);
+            if (p == NULL) return REFINE_NO_MEMORY;
+            det->edge_specs = p;
+        }
+        det->edge_specs[det->edge_spec_n++] = spec;
     }
     return REFINE_ACCEPTED;
 }

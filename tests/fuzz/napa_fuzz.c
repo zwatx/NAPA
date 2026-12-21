@@ -343,25 +343,30 @@ static void check_deterministic_cases(void) {
         free(img);
     }
     for (int blurred = 0; blurred < 2; blurred++) {
-        const int w = 240, h = 240;
+        const int w = 360, h = 240;
         napa_family_layout L;
-        uint64_t code = 0;
-        check(napa_family_info("tag36h11", &L) == 0 && napa_family_code("tag36h11", 5, &code) == 0, "fit family");
+        uint64_t code0 = 0, code1 = 0;
+        check(napa_family_info("tag36h11", &L) == 0 && napa_family_code("tag36h11", 5, &code0) == 0 &&
+                  napa_family_code("tag36h11", 7, &code1) == 0,
+              "fit family");
         uint8_t *img = (uint8_t *)malloc((size_t)w * h), *line = (uint8_t *)malloc((size_t)w);
         check(img != NULL && line != NULL, "fit alloc");
         memset(img, 240, (size_t)w * h);
-        draw_tag(img, w, h, w, &L, code, 40, 40, blurred ? 12 : 8, 0, 15, 240);
-        for (int pass = 0; blurred && pass < 6; pass++)
-            for (int r = 0; r < w; r++) {
-                const int along = pass % 2 ? w : 1, across = pass % 2 ? 1 : w;
+        draw_tag(img, w, h, w, &L, code0, 32, 40, blurred ? 12 : 8, 0, 15, 240);
+        draw_tag(img, w, h, w, &L, code1, 200, 40, blurred ? 12 : 8, 0, 15, 240);
+        for (int pass = 0; blurred && pass < 6; pass++) {
+            const int rows = pass % 2 ? w : h, len = pass % 2 ? h : w;
+            const int along = pass % 2 ? w : 1, across = pass % 2 ? 1 : w;
+            for (int r = 0; r < rows; r++) {
                 uint8_t *px = img + (size_t)r * across;
-                for (int i = 0; i < w; i++) {
+                for (int i = 0; i < len; i++) {
                     int sum = 0;
-                    for (int j = i - 4; j <= i + 4; j++) sum += px[(j < 0 ? 0 : j >= w ? w - 1 : j) * along];
+                    for (int j = i - 4; j <= i + 4; j++) sum += px[(j < 0 ? 0 : j >= len ? len - 1 : j) * along];
                     line[i] = (uint8_t)((sum + 4) / 9);
                 }
-                for (int i = 0; i < w; i++) px[i * along] = line[i];
+                for (int i = 0; i < len; i++) px[i * along] = line[i];
             }
+        }
         napa_detector *det = napa_create(), *ref = napa_create();
         check(det != NULL && ref != NULL, "fit create");
         check(napa_set_threads(det, 4) == 0 && napa_set_threads(ref, 1) == 0, "fit threads");
@@ -372,8 +377,11 @@ static void check_deterministic_cases(void) {
         int no = napa_detect(ref, img, w, h, w, &p, off, 4);
         compare(n, out, nr, exp, 4);
         hash_detections(n, out);
-        check(n == 1 && no == 1 && out[0].id == off[0].id && out[0].hamming == off[0].hamming, "fit keeps the read");
-        check(memcmp(out[0].corners, off[0].corners, sizeof off[0].corners) != 0, "fit kept");
+        check(n == 2 && no == 2, "fit keeps both reads");
+        for (int k = 0; k < 2; k++) {
+            check(out[k].id == off[k].id && out[k].hamming == off[k].hamming, "fit keeps the read");
+            check(memcmp(out[k].corners, off[k].corners, sizeof off[k].corners) != 0, "fit kept");
+        }
         napa_destroy(det);
         napa_destroy(ref);
         free(line);

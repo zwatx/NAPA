@@ -100,7 +100,6 @@ typedef struct {
     refinement_result refined;
     napa_detection d;
     napa_detection placed;
-    edge_fit_note edge;
     image_view view;
 } candidate_outcome;
 

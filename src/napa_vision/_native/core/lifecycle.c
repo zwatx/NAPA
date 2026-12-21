@@ -64,6 +64,7 @@ static void free_worker_array(napa_detector *workers, int n) {
         free(workers[w].fam.stamp);
         free(workers[w].lens_candidates.entries);
         free(workers[w].lens_wholes.entries);
+        free(workers[w].edge_specs);
     }
     free(workers);
 }
