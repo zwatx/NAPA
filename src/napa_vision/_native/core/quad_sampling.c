@@ -928,6 +928,8 @@ static int border_bias(const family_layout *L, const image_view *im, const vec2 
         if (share > *disagreement) *disagreement = share;
         if (side_sum[side] / side_n[side] < *least_side) *least_side = side_sum[side] / side_n[side];
     }
+    /* A side with no reading supports no shift. */
+    if (!side_n[0] || !side_n[1] || !side_n[2] || !side_n[3]) *least_side = 0;
     return n;
 }
 

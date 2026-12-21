@@ -69,15 +69,14 @@ def _outward_shift(actual: np.ndarray, expected: np.ndarray) -> float:
     return float(((best - expected) * outward).sum(axis=1).mean())
 
 
-@pytest.mark.parametrize("size,max_shift", [((640, 480), 0.2), ((1280, 720), 0.12)])
-def test_overexposed_frames_keep_the_tag_size(size: tuple[int, int], max_shift: float) -> None:
+def test_overexposed_frames_keep_the_tag_size() -> None:
     # Clipped white reads too dark, so every edge slides toward the black and the tag shrinks on all sides alike.
-    # 1.0.0 left these tags 0.040 px (640x480) and 0.014 px (1280x720) small on average and single tags up to
-    # 0.27 px off; the border profile alone moves single tags on the larger frames 0.15 px.
+    # 1.0.0 left these tags 0.014 px small on average and single tags 0.23 px small. Their cells are wide enough
+    # that the border profile samples each edge coarsely; at 640x480 it resolves them, and the faded share stands.
     detector = NapaDetector()
     shifts, errors = [], []
     for index in range(10):
-        frame = matrix.render_frame("overexposed", index, size)
+        frame = matrix.render_frame("overexposed", index, (1280, 720))
         found = {tag.tag_id: tag.corners for tag in detector.detect(frame.image)}
         assert sorted(found) == sorted(tag.tag_id for tag in frame.tags)
         for tag in frame.tags:
@@ -85,7 +84,7 @@ def test_overexposed_frames_keep_the_tag_size(size: tuple[int, int], max_shift: 
             errors.append(worst_corner_error(found[tag.tag_id], tag.corners))
     assert abs(np.mean(shifts)) < 0.03
     # The mean could hide tags grown and shrunk alike.
-    assert max(abs(shift) for shift in shifts) < max_shift
+    assert max(abs(shift) for shift in shifts) < 0.12
     assert np.percentile(errors, 90) < 0.2
     assert max(errors) < 0.27
 
@@ -183,6 +182,86 @@ def test_a_spotlight_inside_a_clipped_tag_does_not_grow_it() -> None:
 
     assert tag.tag_id == 42
     assert worst_corner_error(tag.corners, expected) < 0.05
+
+
+def test_light_rising_across_a_clipped_tag_does_not_grow_it() -> None:
+    # Every white clips and every black reads alike, but the exposure doubles across the tag, and the border's
+    # sides read the clipped white's spread as 0.52 to 1.03 px. Their edges are sampled finely enough for that
+    # difference to be real; growing every side by the smallest moved the corners 0.31 px further off.
+    light = 1 + 0.5 * (1 + np.tanh(12 * (_X / 80 + 0.15)))
+    lit, expected = _lit(80, 36.0, 1.2, light)
+
+    [tag] = NapaDetector().detect(lit)
+
+    assert tag.tag_id == 42
+    assert worst_corner_error(tag.corners, expected) < 0.85
+
+
+def test_blur_along_one_axis_does_not_grow_a_clipped_tag() -> None:
+    # Blur 3.5 px along x and 1.5 px along y spreads the clipped white 0.87 px into two sides and 0.44 px into the
+    # other two. One shift for all four moved the corners 0.17 px further off.
+    image, expected = scene(42, 160, angle_deg=12.0)
+    light = cv2.GaussianBlur(image.astype(np.float64), (0, 0), 3.5, sigmaY=1.5)
+    lit = np.clip(np.rint(15 + 1.1 * light), 0, 255).astype(np.uint8)
+
+    [tag] = NapaDetector().detect(lit)
+
+    assert tag.tag_id == 42
+    assert worst_corner_error(tag.corners, expected) < 0.15
+
+
+def test_a_border_side_without_readings_supports_no_shift() -> None:
+    # Tag 100's payload column beside one side of its border is all black, so that side never reads a width; the
+    # three that do agreed, and taking them for all four moved the corners of this small tag 0.07 px.
+    image, expected = scene(100, 30, angle_deg=0.0)
+    light = cv2.GaussianBlur(image.astype(np.float64), (0, 0), 0.65)
+    lit = np.clip(np.rint(15 + 0.96 * light), 0, 255).astype(np.uint8)
+
+    [tag] = NapaDetector().detect(lit)
+
+    assert tag.tag_id == 100
+    assert worst_corner_error(tag.corners, expected) < 0.06
+
+
+def test_light_on_the_border_side_without_readings_does_not_grow_the_tag() -> None:
+    # The light is four times brighter on the side of tag 100 that never reads. The three sides that do read
+    # cannot speak for it, and taking them as support moved the corners 0.03 px further off.
+    image, expected = scene(100, 240, angle_deg=0.0)
+    image, expected = image[60:420, 140:500], expected - [140, 60]
+    x = np.arange(-180, 180)[np.newaxis, :]
+    light = cv2.GaussianBlur(image.astype(np.float64), (0, 0), 0.5)
+    gain = 1 + 3 * (0.5 + 0.5 * np.tanh(16 * (0.1 - x / 240)))
+    lit = np.clip(np.rint(15 + light * gain), 0, 255).astype(np.uint8)
+
+    [tag] = NapaDetector().detect(lit)
+
+    assert tag.tag_id == 100
+    assert worst_corner_error(tag.corners, expected) < 1.08
+
+
+def test_light_falling_off_beside_a_clipped_tag_does_not_grow_it() -> None:
+    # The light falls to nothing past one side. Every payload white still clips and the border's blacks read alike,
+    # but the quiet zone on the dark side reads 110: only that read shows the exposure is not one level, and
+    # growing the tag without it moved the corners 0.09 px further off.
+    image, expected = scene(42, 240, angle_deg=43.0)
+    light = cv2.GaussianBlur(image.astype(np.float64), (0, 0), 0.75)
+    lit = np.clip(np.rint((10 + 2.1 * light) * np.maximum(0, 1 + _X / 240)), 0, 255).astype(np.uint8)
+
+    [tag] = NapaDetector().detect(lit)
+
+    assert tag.tag_id == 42
+    assert worst_corner_error(tag.corners, expected) < 1.22
+
+
+def test_glare_that_lights_the_blacks_unevenly_does_not_grow_a_clipped_tag() -> None:
+    # The glow lifts the black cells under it, so they no longer read alike; growing the tag as if one exposure
+    # covered it left the worst corner 0.21 px off instead of 0.08 px.
+    glared, expected = _glared(320, 10.0, 150, 57.6, (400, 250), 0.75)
+
+    [tag] = NapaDetector().detect(glared)
+
+    assert tag.tag_id == 42
+    assert worst_corner_error(tag.corners, expected) < 0.12
 
 
 @pytest.mark.parametrize("side,angle,sigma", [(64, 15.0, 2.2), (40, 20.0, 1.4), (80, 10.0, 2.6)])

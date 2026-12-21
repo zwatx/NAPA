@@ -266,13 +266,18 @@ static NAPA_FORCE_INLINE void undo_border_bias(napa_detector *det, const image_v
                  * amount, and the payload's estimate and each side's of the border measure that one shift. The share
                  * may then rise to what all of them support, but never lowers what is already applied. A shadow, side
                  * light or glare breaks that premise where it leaves a white unclipped or lights the black unevenly,
-                 * and keeps the faded share. */
+                 * and keeps the faded share.
+                 * The rise is only for a border profile that samples its edges coarsely, in steps of a third of an edge
+                 * width or more: its side estimates then scatter about the one shift. A profile that resolves its edges
+                 * reads real differences between sides, from uneven light or blur, which the faded share already weighs. */
                 const double supported = enough_bias * (payload_delta < least_side ? payload_delta : least_side) / delta;
-                if (supported > share) {
+                const double profile_step = 2 * q->cell / (BORDER_PROFILE_SAMPLES - 1);
+                const double coarse = fade(profile_step, 0.3 * q->edge_w, 0.4 * q->edge_w);
+                if (supported > share && coarse > 0) {
                     double darkest_white;
                     const double spread = exposure_spread(&det->fam, rview, &q->d, q->final_lv.white, &darkest_white);
-                    share += (1 - fade(spread, 0.06, 0.12)) * fade(darkest_white, NAPA_CLIP_WHITE - 10, NAPA_CLIP_WHITE) *
-                             (supported - share);
+                    share += coarse * (1 - fade(spread, 0.06, 0.12)) *
+                             fade(darkest_white, NAPA_CLIP_WHITE - 10, NAPA_CLIP_WHITE) * (supported - share);
                 }
             }
             if (!clipped) c->payload_agreement = agreement;
