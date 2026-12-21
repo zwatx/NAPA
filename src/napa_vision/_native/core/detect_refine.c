@@ -671,9 +671,8 @@ static int polish_decoded_corners(napa_detector *det, const image_view *rview, c
 }
 
 static int tag_edges_eligible(const refined_quad *q, const border_correction *c, int provisional) {
-    return !c->near_frame && !c->accepted_curve && c->raw_curve_span < NAPA_CURVED_TAG_MIN &&
-           !q->weighed && !provisional && q->cell >= NAPA_EDGE_MIN_CELL_PX && q->side_widths_seen[1] > 0 &&
-           q->side_widths_seen[1] <= NAPA_CROSSING_CELLS * q->cell;
+    return !c->near_frame && !q->weighed && !provisional && q->cell >= NAPA_EDGE_MIN_CELL_PX &&
+           q->side_widths_seen[1] > 0 && q->side_widths_seen[1] <= NAPA_EDGE_MAX_CELLS * q->cell;
 }
 
 typedef struct {
@@ -1504,7 +1503,7 @@ static NAPA_NOINLINE refinement_result refine_gamma_fallback(napa_detector *det,
 
 static refinement_result refine_decoded_candidate(napa_detector *det, const image_view *view, const decode_policy *policy,
                                     candidate_fit *fit, napa_detection *result, image_view *result_view,
-                                    int *weighed, napa_detection *placed) {
+                                    int *weighed, napa_detection *placed, edge_fit_note *edge) {
     vec2 measured_rim[4];
     const rim_use rim = eight_cell(&det->fam) && compact_search(policy->params) &&
         !det->has_camera_gamma && policy->bit_limit < 0 && !lens_bends(view, fit->fine) &&
@@ -1548,16 +1547,15 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     image_view lin_view = *view;
     napa_lens lin_lens;
     candidate_fit fit_lin;
-    int lin_ix0 = 0, lin_iy0 = 0;
+    int lin_ix0 = 0, lin_iy0 = 0, lin_box[4] = {0};
     const image_view *rview = view;
     candidate_fit *rfit = fit;
     refine_attempt chosen;
     int try_linear = 0;
     if (det->has_camera_gamma && linear_contrast_enough(det->linearize, fit->lv.black, fit->lv.white, policy->params)) {
         const double cell = mean_cell_px(fit->fine, det->fam.width);
-        int box[4];
-        margin_box(view, fit->fine, NAPA_LINEAR_MARGIN_CELLS * cell + NAPA_LINEAR_MARGIN_PIXELS, box);
-        const int cw = box[2] - box[0] + 1, ch = box[3] - box[1] + 1;
+        margin_box(view, fit->fine, NAPA_LINEAR_MARGIN_CELLS * cell + NAPA_LINEAR_MARGIN_PIXELS, lin_box);
+        const int cw = lin_box[2] - lin_box[0] + 1, ch = lin_box[3] - lin_box[1] + 1;
         if (cw >= 8 && ch >= 8) {
             const size_t need = (size_t)cw * (size_t)ch;
             if (det->linear_capacity < need) {
@@ -1566,8 +1564,8 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
                 det->linear_frame = buf;
                 det->linear_capacity = need;
             }
-            lin_ix0 = box[0], lin_iy0 = box[1];
-            map_box(view, box, det->linearize, det->linear_frame, cw);
+            lin_ix0 = lin_box[0], lin_iy0 = lin_box[1];
+            map_box(view, lin_box, det->linearize, det->linear_frame, cw);
             lin_view.frame_w = view->frame_w ? view->frame_w : view->w;
             lin_view.frame_h = view->frame_h ? view->frame_h : view->h;
             lin_view.p = det->linear_frame, lin_view.w = cw, lin_view.h = ch, lin_view.stride = cw;
@@ -1674,16 +1672,31 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
             result->corners[2*k+1] = p.y;
         }
     }
-    if (det->fit_tag_edges && tag_edges_eligible(&q, &correction, chosen.provisional)) {
-        vec2 fitted[4];
+    if (det->fit_tag_edges && edge != NULL && tag_edges_eligible(&q, &correction, chosen.provisional)) {
         napa_detection e = placed->id >= 0 ? *placed : *result;
-        trial_scope trial;
-        begin_trial(det, rview, &trial);
-        if (fit_tag_edges(&det->fam, &trial.view, &e, q.final_lv.black, q.final_lv.white, policy->params->min_contrast,
-                          fitted) &&
-            redecode_no_worse(det, &trial.view, policy, fitted, 0, &e))
-            *placed = e;
-        end_trial(det, &trial);
+        const napa_detection reported = e;
+        if (correction.accepted_curve) {
+            const int first = nearest_corner(q.finer, (vec2){e.corners[0], e.corners[1]});
+            for (int k = 0; k < 4; k++)
+                e.corners[2 * k] = q.finer[(first + k) & 3].x, e.corners[2 * k + 1] = q.finer[(first + k) & 3].y;
+        }
+        int clear = 1;
+        for (int k = 0; k < 8; k++) {
+            const double *at = (k < 4 ? reported.corners : e.corners) + 2 * (k & 3);
+            clear &= inside_frame(rview, (vec2){at[0], at[1]});
+        }
+        if (clear) {
+            edge->eligible = 1;
+            memcpy(edge->start_corners, e.corners, sizeof edge->start_corners);
+            edge->decode_params = *policy->decode_params;
+            edge->min_contrast = policy->params->min_contrast;
+            edge->black = q.final_lv.black, edge->white = q.final_lv.white;
+            edge->side_width = q.side_widths_seen[1];
+            edge->curved = (uint8_t)(correction.accepted_curve != 0);
+            edge->invert = (uint8_t)(rview->invert != 0);
+            edge->linear = (uint8_t)(rview == &lin_view);
+            memcpy(edge->lin_box, lin_box, sizeof edge->lin_box);
+        }
     }
     if (rview == &lin_view) {
         /* Gamma disables decode-ahead and memoization, so the caller samples this crop before reuse. */

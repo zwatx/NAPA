@@ -359,50 +359,64 @@ Real-camera accuracy is unmeasured. On 637 real tags it moved 8 by up to 0.5 px,
 
 ### Tag edge fit
 
-Experimental and off by default. Try `fit_tag_edges=True` when corner precision matters more than time and your tags are
-sharp, overexposed or gamma-encoded. Leave it off with an uncalibrated lens, or when about 0.2 ms more per tag on a
-Raspberry Pi 5 is too much. It has not been shown to improve corners on real footage.
+Experimental and off by default. Try `fit_tag_edges=True` when corner precision matters more than time, especially on
+overexposed, blurred or motion-streaked tags. Leave it off with an uncalibrated lens, or when about 0.3 ms per decoded
+tag on a Raspberry Pi 5 is too much. Gains on real footage are not established, because there is no ground truth.
 
-`fit_tag_edges=True` re-fits each decoded tag's corners after the ordinary refinement. It measures edge points about a
-pixel apart (at most 64 per outer side and 3 per cell of an interior edge) along every outer and interior cell edge
-the decoded code predicts, and fits one homography to all of them, together with one shift per tag axis of every edge
-toward its dark side. That shift absorbs what clipping, a camera's tone curve and blur do to an edge's apparent
-position, including blur that differs between the two axes. With `camera`, the edges are straight only in the lens'
-undistorted plane, so the fit runs there: profiles are still read in pixels, across each edge's image. The fitted
-corners replace the ordinary ones only when `detect` returns, so the option never changes which tags are reported. IDs
-never change and hamming distances never rise. `decision_margin` is measured again at the fitted corners and can move a
-little either way, so a filter on it can keep or drop a different tag.
+`fit_tag_edges=True` re-fits each eligible decoded tag's corners after ordinary refinement. Width probes across the
+outer sides measure edge blur per direction. When the widest edge is at most 0.5 cell, an edge-by-edge fit measures
+stations along every outer and interior cell edge the decoded code predicts (up to 64 per outer side and 4 per cell of
+an interior edge), estimates blur per axis and the clipped white level between passes, and fits one homography plus one
+shift per tag axis toward the dark side to absorb what the blur model misses. Where the probes fail, the edges are wider
+than 0.3 cell or the white margin is cluttered, and the edge fit is not run or does not hold, a whole-tag fit runs
+instead if no lens bends the tag: it fits the decoded tag's whole picture to its pixels by Gauss-Newton for the
+homography, blur covariance (including a motion streak), dark and light levels and a camera tone curve. With `camera`,
+the edge fit runs in the lens' undistorted plane while stations are still measured in pixels; the whole-tag fit is not
+used through a lens that bends the tag. Without `camera`, the edge fit refuses bowed sides from an uncalibrated lens.
+The whole-tag fit assumes a flat tag with straight sides and has no such check: it skips tags read as curved, but a
+blurred tag the edge fit does not take, or refuses for a reason other than bowed sides, can still reach it and take some
+of the lens' bend into its corners. The fitted corners replace the ordinary ones only when `detect` returns, so which
+tags are reported never changes, IDs never change, `hamming` never rises and leaving the option off is bit-identical to
+before. `decision_margin` is measured again at the fitted corners and can move slightly either way, so a filter on it
+can keep or drop a different tag.
 
-It keeps the ordinary corners for tags touching the frame, curved tags, cells under 3 px, even blur over about a tenth
-of a cell, most streaks over half a cell, tags read only after NAPA assumed a gamma for them, and whenever the tag's
-edges do not agree with one flat, evenly printed tag.
-[How it works](how-it-works.md#tag-edge-fit) lists the checks.
+It keeps the ordinary corners for tags cut by or touching the frame, uncertain reads, tags read only after NAPA assumed
+a gamma for them, cells under 3 px, ordinary side edges wider than 3 cells, and whenever the fit fails its checks (tags
+read as curved get the edge fit only, which refuses bowed sides). [How it works](how-it-works.md#tag-edge-fit) lists the
+checks. Because the edge fit uses one shift per axis across border and interior edges alike, even ink spread is absorbed
+into that shift, so corners land on the square as designed rather than on the slightly larger black square as printed.
+If you measure the printed square for `tag_size_m`, the ordinary corners match it better.
 
-On rendered frames it mainly helps overexposed tags (corner p95 0.20 to 0.10 px at the default settings), sharp small
-tags (p95 0.056 to 0.034 px) and gamma-encoded blur, and it is more precise than the ordinary corners on clean large
-tags. Through a calibrated lens with mild barrel distortion, the median corner error fell from 0.013 to 0.008 px. Under
-heavy sensor noise it mostly keeps the ordinary corners. Without `camera`, mild lens distortion makes the fitted corners
-slightly worse: the median of two generated sets rose from 0.06 to 0.07 px, because sides too straight to be turned away
-still bend the fit.
+Across 17 rendered scenarios (including blur, motion blur, overexposure, underexposure, noise, JPEG, uneven light, steep
+angle and small tags) at 640x480, 1280x720 and 1920x1080 (50 frames each, `min_tag_px=16`), the fit improved both median
+and 95th-percentile corner error in every scenario. Against exact truth on a 16x16 supersampled renderer, overall corner
+error (median / p95 / max) fell from 0.0079 / 0.0498 / 0.851 px to 0.0026 / 0.0142 / 0.085 px; on a 4x4 supersampled
+renderer, whose corner truth carries quarter-pixel steps, it fell from 0.0098 / 0.0549 / 0.873 px to 0.0044 / 0.0205 /
+0.216 px. On the fine renderer, p95 fell from 0.236 to 0.0097 px on overexposed tags, 0.0735 to 0.0264 px on motion blur
+(max 0.851 to 0.061 px), 0.0307 to 0.0142 px on blur, 0.0474 to 0.0084 px on small tags, 0.0563 to 0.0256 px on noise,
+0.0574 to 0.0243 px on underexposed tags and 0.0176 to 0.0016 px on noise-free frames. Through a calibrated barrel lens
+(`k1` -0.02 to -0.22), rendered tags landed with worst corner errors of 0.006 to 0.015 px; without `camera`, the
+straightness check refused 4 of 6 rendered tags whose sides bow about 0.16 px and all 6 at about 0.3 px; its limit
+widens with image noise. Gains are smaller when cells are misprinted: a 30 px tag at half contrast with four misprinted
+cells improved only from 0.034 to 0.022 px.
 
-The fit takes the border and the cells inside it for one print: every edge shifted alike toward the dark. Ink that
-spreads evenly passes for that shift, so the corners land on the square as designed, not on the slightly larger black
-square as printed. With a spread of 0.01 cell, rendered tags came out a median 0.04 px from the first and 0.18 px from
-the second. If you measure the printed square for `tag_size_m`, the ordinary corners match it better. Cells whose edges
-shift and the border's do not can fool the checks too: at 0.01 cell, the fit made 38 of 250 rendered tags worse by more
-than 0.10 px, and 10 of another 100, by up to 0.15 px.
+On real footage there is no ground truth. Across 671 reads over 14 sets of frames (FRC, robot cameras, GoPro, printed
+boards, public datasets and two sets of rendered tag artwork), the fit moved 84 reads (13%). It moved 35 of 38 (median
+0.03, max 0.28 px) and 12 of 12 (median 0.016, max 0.045 px) on two printed-board sets, 9 of 50 on GoPro footage (median
+0.37, max 0.54 px, all outward), 6 of 19 (median 0.15, max 0.49 px) and 4 of 16 (median 0.35, max 0.42 px) on two FRC
+sets, 8 of 18 on an industrial camera (median 0.37, max 0.61 px, all inward), 6 of 6 (median 0.04 px) and 4 of 19
+(median 0.05 px) on two other sets, and none on the other 6 sets, the two rendered ones among them. As a
+self-consistency check on real FRC competition frames shrunk to half size, 129 tags fitted at both scales agreed between
+scales to a median 0.021 px (p95 0.066 px), compared with 0.063 px (p95 0.201 px) for ordinary corners; at a third of
+the size (46 tags), 0.023 px (p95 0.080 px) against 0.055 px (p95 0.263 px). At full size the fit moved corners outward
+by a median 0.065 px. This suggests, but does not prove, that fitted corners are closer to the truth on real footage.
 
-Expect less on real footage. On most of the real sets tested, from FRC and robot cameras to printed boards, the fit
-moved 0 to 5% of reads and kept the ordinary corners of the rest, with median moves of 0.1 to 0.25 px, mostly outward.
-On two related sets it moved 10 and 23%, by about 0.04 px, nearly all inward. Whether any of these are improvements is
-not established: on the one set with labels, 8 of 1,183 tags moved more than 0.1 px away from theirs, the worst by 0.45
-px, and none as far toward them, though the labels may be the ones that are off. Every frame still pays for the tags it
-tries: in whole-frame timings on a Raspberry Pi 5, a fitted tag added about 0.2 ms, a little more when it was the only
-one in the frame, and a tag the first fit turned away about 0.07 ms. Of 535 fits tried on a pack of 104 real frames, 40
-were kept; tags past `max_detections` are tried too. On that Pi, the pack took 1.27 times as long in total, and 640x480
-frames with a tag to fit in every one about 1.9 times. Most tags under a streak longer than half a cell are refused
-before a fit is tried and cost nothing; a set of streaked tags alone took 1.17 times as long. A plate warped too little
-for its checks to notice still biases the corners. Test it on your footage before relying on it.
+Every eligible decoded tag pays the fitting cost whether kept or refused. On a Raspberry Pi 5, that added about 0.28 ms
+per decoded tag on real FRC frames (frame time 1.7 times as long, geometric mean; 2.6 times in total), about 0.31 ms per
+tag on clean rendered 640x480 frames, and up to about 0.8 ms per tag on gamma-encoded motion-streaked tags. The worst
+case seen was busy benchmark frames full of tags whose white clips: frame time about 10 times as long on one core (6.6
+times with four threads), with every one of those tags refused. A plate warped too little for the checks to notice still
+biases the corners. Test on your footage before relying on it.
 
 ### Camera gamma
 

@@ -228,7 +228,8 @@ jobs:
           ./napa_fuzz -max_total_time=120 -max_len=8192 -timeout=20
       - name: Tag edge kernels (gcc, ASan + UBSan)
         run: |
-          gcc $SAN_FLAGS -fsanitize=address,undefined -UNDEBUG tests/native_tag_edges.c -lm -o native_tag_edges_san
+          gcc $SAN_FLAGS -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=float-cast-overflow \
+            -UNDEBUG tests/native_tag_edges.c -lm -o native_tag_edges_san
           ./native_tag_edges_san
       - name: Detector tests on a sanitized core
         run: |

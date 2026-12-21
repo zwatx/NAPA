@@ -978,7 +978,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
 static int decode_and_refine(napa_detector *det, const image_view *view, const decode_policy *policy, candidate_fit *fit,
                              const vec2 rough[4], double regrow_extent, candidate_outcome *out) {
     out->view = *view;
-    out->weighed = 0, out->kept_early = 0, out->placed.id = -1;
+    out->weighed = 0, out->kept_early = 0, out->placed.id = -1, out->edge.eligible = 0;
     out->decoded = decode_initial_candidate(det, view, policy, fit, rough, regrow_extent);
     if (out->decoded < 0) return -2;
     if (!out->decoded) return 0;
@@ -995,10 +995,11 @@ static int decode_and_refine(napa_detector *det, const image_view *view, const d
         redecode_within_limits(det, policy, fit->early.hamming);
     candidate_fit early_fit;
     if (keep_early) early_fit = *fit;
-    out->refined = refine_decoded_candidate(det, view, policy, fit, &out->d, &out->view, &out->weighed, &out->placed);
+    out->refined = refine_decoded_candidate(det, view, policy, fit, &out->d, &out->view, &out->weighed, &out->placed,
+                                            &out->edge);
     if (keep_early && (out->refined == REFINE_DECODE_FAILED || out->refined == REFINE_FIT_FAILED)) {
         *fit = early_fit;
-        out->d = fit->early, out->placed.id = -1;
+        out->d = fit->early, out->placed.id = -1, out->edge.eligible = 0;
         out->view = *view;
         out->refined = REFINE_ACCEPTED;
         out->kept_early = 1;
@@ -1178,14 +1179,25 @@ static int append_extra(napa_detection **list, size_t *capacity, vec2 **centers,
 }
 
 static int note_placed(napa_detector *det, const candidate_outcome *o) {
-    if (o->placed.id < 0) return 1;
-    if (det->placed_n == det->placed_capacity) {
-        placed_read *p = (placed_read *)grown(det->placed, &det->placed_capacity,
-                                              det->placed_capacity ? 2 * det->placed_capacity : 64, sizeof *p);
-        if (p == NULL) return 0;
-        det->placed = p;
+    if (o->placed.id >= 0) {
+        if (det->placed_n == det->placed_capacity) {
+            placed_read *p = (placed_read *)grown(det->placed, &det->placed_capacity,
+                                                  det->placed_capacity ? 2 * det->placed_capacity : 64, sizeof *p);
+            if (p == NULL) return 0;
+            det->placed = p;
+        }
+        det->placed[det->placed_n++] = (placed_read){o->d, o->placed};
     }
-    det->placed[det->placed_n++] = (placed_read){o->d, o->placed};
+    if (o->edge.eligible) {
+        if (det->edge_spec_n == det->edge_spec_capacity) {
+            edge_fit_spec *p = (edge_fit_spec *)grown(det->edge_specs, &det->edge_spec_capacity,
+                                                      det->edge_spec_capacity ? 2 * det->edge_spec_capacity : 64,
+                                                      sizeof *p);
+            if (p == NULL) return 0;
+            det->edge_specs = p;
+        }
+        det->edge_specs[det->edge_spec_n++] = (edge_fit_spec){o->placed.id >= 0 ? o->placed : o->d, o->edge};
+    }
     return 1;
 }
 
@@ -1557,7 +1569,7 @@ static int detect_args_valid(const napa_detector *det, const uint8_t *img, int w
 static int detect_pass(napa_detector *det, const uint8_t *img, int width, int height, int stride, const napa_params *params,
                 napa_detection *out, int max_out, int found, int shadow) {
     det->touching_seen = 0;
-    if (!shadow && !det->fine.pass) det->blurred_count = 0, det->placed_n = 0;
+    if (!shadow && !det->fine.pass) det->blurred_count = 0, det->placed_n = 0, det->edge_spec_n = 0;
     if (width < 16 || height < 16) return found;
     const int split = params->split_touching == 1 && det->fam.piece_hamming >= 0;
     const int watch = params->split_touching == 2 && !shadow && det->fam.piece_hamming >= 0;
