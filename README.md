@@ -45,29 +45,35 @@ from napa_vision.compat import Detector  # was: from pupil_apriltags import Dete
 
 ## How it compares
 
-Single-core performance on a 12th-generation laptop CPU (2026-12-08 snapshot), across 3,000 labelled synthetic images:
+Single-core performance on one P-core of an Intel i7-12700H (v1.0.0, 5 timing rounds; median over images of each
+frame's median across rounds). NAPA builds are timed as native calls; AprilTag 3 and ArUco Nano through Python bindings,
+which adds a few microseconds.
 
-| Detector | Median ms | p95 ms | Tags found | Wrong IDs |
-| --- | --- | --- | --- | --- |
-| NAPA defaults (`min_tag_px=22`) | 0.301 | 1.823 | 5519/5521 | 1 |
-| NAPA, `min_tag_px=16` | 0.490 | 3.209 | 5521/5521 | 1 |
-| AprilTag, WPILib defaults | 10.592 | 38.662 | 4759/5521 | 0 |
-| AprilTag, decimate 2 | 13.915 | 47.833 | 5503/5521 | 3 |
-| AprilTag, full resolution | 54.030 | 191.283 | 5517/5521 | 3 |
-| ArUco Nano | 1.779 | 7.924 | 5517/5521 | 0 |
+| Detector | Range (900 tags) | bd-cudatag Hard (2,389 tags) | Basler consensus (1,259 tags) |
+| --- | ---: | ---: | ---: |
+| NAPA 1.0 defaults (`min_tag_px=22`) | 894 (0.0329 ms) | 2,360 (0.1418 ms) | 1,250 (0.4743 ms) |
+| NAPA 1.0, `min_tag_px=16` | 900 (0.0471 ms) | 2,365 (0.2859 ms) | 1,253 (1.140 ms) |
+| NAPA 0.6.2 defaults (`min_tag_px=22`) | 893 (0.0441 ms) | 2,350 (0.1891 ms) | 1,244 (0.6191 ms) |
+| NAPA 0.5.1 defaults (`min_tag_px=32`) | 748 (0.0303 ms) | 2,267 (0.2121 ms) | 1,171 (0.4139 ms) |
+| AprilTag 3, full resolution | 899 (24.14 ms) | 2,317 (33.56 ms) | 1,246 (30.62 ms) |
+| ArUco Nano | 882 (0.3196 ms) | 2,298 (1.977 ms) | 1,239 (6.948 ms) |
 
-NAPA defaults are `min_tag_px=22`, `split_touching="auto"`, shadows off, and `max_detections=64`. On matched tags
-in the main corpus, its median/p95 worst-corner error was 0.017/0.075 px. Matches are scored by ID; corner error
-uses the best corner ordering and counts only matched tags.
+Every row above had 0 false detections on `range` (900 frames) and `bd-cudatag Hard` (780 frames). The Basler pack
+(585 robot-camera frames) has no ground truth and scores 2-of-3 consensus of AprilTag 3, ArUco Nano, and OpenCV ArUco
+subpixel. On `vkapriltag` (9,991 tags across 4,113 frames), NAPA 1.0 defaults found 9,847 tags (98.56%) in 0.1104 ms per
+frame.
 
-Including the 600 stress and 900 range frames, NAPA defaults found 10,953 of 10,998 tags, with one wrong ID.
-The [full report](benchmarks/results/2026-12-08_cpu_comparison/report.md) has all 16 settings, per-scene
-results, and the timing method. The [measurement audit](benchmarks/results/2026-12-08_cpu_comparison/audit.md)
-covers frequency and temperature variation during the run.
+On matched tags, NAPA 1.0 defaults had a median/p95 worst-corner error of 0.0294/0.1074 px on `range` and
+0.0188/0.0794 px on `vkapriltag` (AprilTag 3 full resolution: 0.0504/0.2693 px and 0.0383/0.1413 px; ArUco Nano:
+0.0488/0.2403 px and 0.0391/0.1979 px). Corner error uses the best of 8 corner orderings and counts only matched tags.
+The [v1.0.0 benchmark report](benchmarks/results/2026-12-20_v1_release/report.md) has the figures, Locus, hard-frame
+corner error, and timing caveats.
 
-On a Raspberry Pi 5, NAPA takes 13% less time per frame than release 0.6.2 on one core and 45% less with four
-threads, at the default setting across 26 datasets of camera footage and rendered frames. The
-[Pi report](benchmarks/results/2026-12-08_pi_release_ab/report.md) has both settings and thread counts.
+On a Raspberry Pi 5 across 26 datasets of camera footage and rendered frames, v1.0.0 cuts geometric-mean frame time by
+20.3% on one core and 46.1% with four threads compared to v0.6.2 at default settings (`min_tag_px=22`), and by 24.5%
+(one core) and 40.2% (four threads) at `min_tag_px=8`. Across all labelled datasets it lost 0 tags and added 0 wrong
+IDs, gaining 1,396 tags at `min_tag_px=22` and 2,179 at `min_tag_px=8`. The
+[Pi report](benchmarks/results/2026-12-20_pi_v1_release_ab/report.md) has both settings, thread counts, and scorecards.
 
 The [benchmark guide](benchmarks/README.md#latest-results) has the full method.
 For results on your camera and hardware, [measure your own footage](docs/measuring.md).
