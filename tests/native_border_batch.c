@@ -105,9 +105,9 @@ static int probe_cutoff(void) {
             const int in_payload = x >= LO + CELL && x < hi - CELL && y >= LO + CELL && y < hi - CELL;
             pixels[y * S + x] = in_payload ? payload : in_tag ? 0 : 255;
         }
-        double disagreement = 0, thin_cell;
+        double disagreement = 0, thin_cell, least_side;
         delta[k] = NAN;
-        kept[k] = border_bias(&layout, &im, q, black, white, &delta[k], &disagreement, &thin_cell);
+        kept[k] = border_bias(&layout, &im, q, black, white, &delta[k], &disagreement, &thin_cell, &least_side);
     }
     assert(kept[0] == 0 && isnan(delta[0]));
     assert(kept[1] == 4 * (layout.width - 2) && kept[2] == kept[1]);

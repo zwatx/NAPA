@@ -14,10 +14,10 @@ enum { W = 1000, H = 800 };
 static uint8_t blank[H][W];
 
 static double thinnest(napa_detector *det, const image_view *im, vec2 q[4]) {
-    double delta = 0, disagreement = 0, thin_cell = 0;
+    double delta = 0, disagreement = 0, thin_cell = 0, least_side = 0;
     wind_positive(q);
     /* A blank frame has no border to measure: only the geometry is under test. */
-    assert(border_bias(&det->fam, im, q, 0, 255, &delta, &disagreement, &thin_cell) == 0);
+    assert(border_bias(&det->fam, im, q, 0, 255, &delta, &disagreement, &thin_cell, &least_side) == 0);
     return thin_cell;
 }
 
