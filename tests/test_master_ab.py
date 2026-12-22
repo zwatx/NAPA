@@ -22,6 +22,7 @@ from benchmarks.master_scoring import (  # noqa: E402
     tag_geometry,
     truth_pairs,
 )
+from napa_vision import NapaDetector  # noqa: E402
 from napa_vision.tags import tag_image  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -554,6 +555,12 @@ def test_ab_runs_each_build_on_its_own_wrapper_and_core(tmp_path: Path, monkeypa
     assert report["min16"]["reasons"] == ["datasets that failed: 1", "no frame was compared"]
     errors = [json.loads(line) for line in (out / "witnesses.jsonl").read_text().splitlines()]
     assert [w.get("candidate") for w in errors if w["setting"] == "min16"] == ["RuntimeError: marked core"]
+
+
+def test_ab_fits_tag_edges_only_on_the_family_that_has_it() -> None:
+    make = master_ab.backend(master_ab.Build("base", NapaDetector, {}), "base-edges", master_ab.SETTINGS["edges"])
+    assert make("tag36h11", 1).config["fit_tag_edges"] is True
+    assert "fit_tag_edges" not in make("tag16h5", 1).config
 
 
 def test_ab_refuses_a_bad_request_before_it_builds(tmp_path: Path) -> None:
