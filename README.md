@@ -54,7 +54,6 @@ which adds a few microseconds.
 | NAPA 1.0 defaults (`min_tag_px=22`) | 894 (0.0329 ms) | 2,360 (0.1418 ms) | 1,250 (0.4743 ms) |
 | NAPA 1.0, `min_tag_px=16` | 900 (0.0471 ms) | 2,365 (0.2859 ms) | 1,253 (1.140 ms) |
 | NAPA 0.6.2 defaults (`min_tag_px=22`) | 893 (0.0441 ms) | 2,350 (0.1891 ms) | 1,244 (0.6191 ms) |
-| NAPA 0.5.1 defaults (`min_tag_px=32`) | 748 (0.0303 ms) | 2,267 (0.2121 ms) | 1,171 (0.4139 ms) |
 | AprilTag 3, full resolution | 899 (24.14 ms) | 2,317 (33.56 ms) | 1,246 (30.62 ms) |
 | ArUco Nano | 882 (0.3196 ms) | 2,298 (1.977 ms) | 1,239 (6.948 ms) |
 
