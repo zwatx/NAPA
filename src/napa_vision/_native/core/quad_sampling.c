@@ -712,7 +712,7 @@ static NAPA_FORCE_INLINE void sample_const_axis_line_neon64(
 #endif
 
 static int border_bias(const family_layout *L, const image_view *im, const vec2 q[4], double black, double white,
-                       double *delta, double *disagreement, double *thin_cell) {
+                       double *delta, double *disagreement, double *thin_cell, double *least_side) {
     enum { N = BORDER_PROFILE_SAMPLES, AT_OUTLINE = (N - 1) / 4, AT_ONE_CELL = 3 * (N - 1) / 4 };
     double cell_d[NAPA_BORDER_CELLS_MAX], mean_cell = 0;
     unsigned char cell_side[NAPA_BORDER_CELLS_MAX];
@@ -921,11 +921,15 @@ static int border_bias(const family_layout *L, const image_view *im, const vec2 
     if (!n) return 0;
     *delta = sum / n;
     *disagreement = 0;
+    *least_side = *delta;
     for (int side = 0; side < 4; side++) {
         if (!side_n[side]) continue;
         const double share = fabs(side_sum[side] / side_n[side] - *delta) / ((0.05 + 0.25 * fabs(*delta)) * L->bias_slack);
         if (share > *disagreement) *disagreement = share;
+        if (side_sum[side] / side_n[side] < *least_side) *least_side = side_sum[side] / side_n[side];
     }
+    /* A side with no reading supports no shift. */
+    if (!side_n[0] || !side_n[1] || !side_n[2] || !side_n[3]) *least_side = 0;
     return n;
 }
 

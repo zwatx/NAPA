@@ -207,12 +207,44 @@ static int straight_fit(const refined_quad *q) {
     return 1;
 }
 
+/* Range of the levels of every black cell, border and payload, over the tag's contrast (near 0 under even light).
+ * Also reports the darkest white read: the quiet zone and the payload's white cells. */
+static double exposure_spread(const family_layout *L, const image_view *im, const napa_detection *d, double white,
+                              double *darkest_white) {
+    double H[9], grid[256], blacks[64 + 64], whites[4 * 16 + 4 + 64], black, ignored, bu[64], bv[64], wu[64], wv[64];
+    vec2 q[4];
+    *darkest_white = 0;
+    for (int k = 0; k < 4; k++) q[k].x = d->corners[2 * k], q[k].y = d->corners[2 * k + 1];
+    square_to_quad(q, H);
+    if (read_border(L, im, H, 0, grid, blacks, &black, &ignored, whites) < 0 || !(white > black)) return HUGE_VAL;
+    int nb = 4 * L->width - 4, nw = 4 * L->width + 4, dark = 0, light = 0;
+    const uint64_t code = L->codes[d->id];
+    for (int k = 0; k < L->nbits; k++) {
+        const double u = L->cell_center[L->cell[k] % L->grid + 1], v = L->cell_center[L->cell[k] / L->grid + 1];
+        if (code >> (L->nbits - 1 - k) & 1) wu[light] = u, wv[light++] = v;
+        else bu[dark] = u, bv[dark++] = v;
+    }
+    sample_points(im, H, bu, bv, dark, blacks + nb);
+    sample_points(im, H, wu, wv, light, whites + nw);
+    nb += dark, nw += light;
+    double lo = blacks[0], hi = blacks[0];
+    for (int i = 1; i < nb; i++) {
+        if (blacks[i] < lo) lo = blacks[i];
+        if (blacks[i] > hi) hi = blacks[i];
+    }
+    *darkest_white = whites[0];
+    for (int i = 1; i < nw; i++)
+        if (whites[i] < *darkest_white) *darkest_white = whites[i];
+    return (hi - lo) / (white - black);
+}
+
 static NAPA_FORCE_INLINE void undo_border_bias(napa_detector *det, const image_view *rview, const decode_policy *policy,
                                               refined_quad *q, border_correction *c) {
     c->bias_estimate = 0;
     if (!q->cut) {
-        double disagreement = 0, thin_cell = 0;
-        const int samples = border_bias(&det->fam, rview, q->finer, q->final_lv.black, q->final_lv.white, &c->bias_estimate, &disagreement, &thin_cell);
+        double disagreement = 0, thin_cell = 0, least_side = 0;
+        const int samples = border_bias(&det->fam, rview, q->finer, q->final_lv.black, q->final_lv.white, &c->bias_estimate,
+                                        &disagreement, &thin_cell, &least_side);
         if (2 * fabs(c->bias_estimate) >= thin_cell) c->bias_estimate = 0;
         const double delta = c->bias_estimate;
         const int clipped = q->final_lv.white >= NAPA_CLIP_WHITE || q->final_lv.black <= NAPA_CLIP_BLACK;
@@ -226,12 +258,28 @@ static NAPA_FORCE_INLINE void undo_border_bias(napa_detector *det, const image_v
         if ((share > 0 || check_clipped_payload) && straight_fit(q) &&
             payload_bias(&det->fam, rview, q->finer, q->final_lv.black, q->final_lv.white, &payload_delta)) {
             const double agreement = fade(payload_delta / delta, 0.25, 0.75);
-            double s_agree = share * agreement;
+            share *= agreement;
             if (check_clipped_payload) {
                 const double clip_override = enough_bias * fade(payload_delta / delta, 0.75, 1.0);
-                if (clip_override > s_agree) s_agree = clip_override;
+                if (clip_override > share) share = clip_override;
+                /* Under one exposure all around the tag, clipped white spreads into every black edge by the same
+                 * amount, and the payload's estimate and each side's of the border measure that one shift. The share
+                 * may then rise to what all of them support, but never lowers what is already applied. A shadow, side
+                 * light or glare breaks that premise where it leaves a white unclipped or lights the black unevenly,
+                 * and keeps the faded share.
+                 * The rise is only for a border profile that samples its edges coarsely, in steps of a third of an edge
+                 * width or more: its side estimates then scatter about the one shift. A profile that resolves its edges
+                 * reads real differences between sides, from uneven light or blur, which the faded share already weighs. */
+                const double supported = enough_bias * (payload_delta < least_side ? payload_delta : least_side) / delta;
+                const double profile_step = 2 * q->cell / (BORDER_PROFILE_SAMPLES - 1);
+                const double coarse = fade(profile_step, 0.3 * q->edge_w, 0.4 * q->edge_w);
+                if (supported > share && coarse > 0) {
+                    double darkest_white;
+                    const double spread = exposure_spread(&det->fam, rview, &q->d, q->final_lv.white, &darkest_white);
+                    share += coarse * (1 - fade(spread, 0.06, 0.12)) *
+                             fade(darkest_white, NAPA_CLIP_WHITE - 10, NAPA_CLIP_WHITE) * (supported - share);
+                }
             }
-            share = s_agree;
             if (!clipped) c->payload_agreement = agreement;
         }
         if (share > 0) {

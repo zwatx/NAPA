@@ -241,7 +241,7 @@ int napa_border_bias_cells(napa_detector *det, const uint8_t *img, int width, in
         if (!isfinite(corners[k])) return -1;
     const image_view view = {img, width, height, stride, det->fam.f->reversed, NULL, det->ssse3, det->sse41, det->avx2, 0, 0, 0, 0};
     vec2 q[4];
-    double delta = NAN, disagreement = 0, thin_cell;
+    double delta = NAN, disagreement = 0, thin_cell, least_side;
     for (int k = 0; k < 4; k++) q[k].x = corners[2 * k], q[k].y = corners[2 * k + 1];
     wind_positive(q);
     const double side = mean_side(q);
@@ -252,7 +252,7 @@ int napa_border_bias_cells(napa_detector *det, const uint8_t *img, int width, in
     levels.black = 255, levels.white = 0;
     decode_quad(det, &view, q, params, 0, &unused, NULL, &levels, NULL);
     if (!(levels.black < levels.white)) return 1;
-    border_bias(&det->fam, &view, q, levels.black, levels.white, &delta, &disagreement, &thin_cell);
+    border_bias(&det->fam, &view, q, levels.black, levels.white, &delta, &disagreement, &thin_cell, &least_side);
     if (!isfinite(delta)) return 1;
     *bias_cells = delta / cell;
     if (edge_cells != NULL) {
