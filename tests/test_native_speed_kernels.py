@@ -58,10 +58,10 @@ EXPECTED_OUTPUT: dict[str, tuple[str, ...]] = {
         "240 fine-search atlases: 185 laid out (1092 windows, 56867 tiles match the whole frame), 50 over budget",
     ),
     "native_tag_edges.c": (
-        "tag edge fit: 587 templates, 140021 normal area, 16776 response, 200340 power, 4000 tone, 13189 blur light, "
+        "tag edge fit: 587 templates, 140021 normal area, 16776 response, 200340 power, 4000 tone, 53189 blur light, "
         "500 accumulate, 4000 sharpen, 8 settle, 4000 jacobian, 22000 normal, 2060 misfit, 1400 support, "
-        "200 agreement, 200 located, 200 lens ray, 262 guard, 9 eligibility, 458 read, 14648 chord, 50 probe, "
-        "28 degenerate, 1 soft, 18 bowed cases, recovery and gates passed",
+        "200 agreement, 200 located, 200 lens ray, 262 guard, 9 eligibility, 458 read, 7200 row, 14648 chord, "
+        "50 probe, 28 degenerate, 1 soft, 18 bowed cases, recovery and gates passed",
     ),
 }
 

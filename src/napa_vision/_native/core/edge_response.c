@@ -5,6 +5,7 @@
  * blurred by a Gaussian. Tables of constants and +, -, *, /, sqrt, fabs: the same on every platform. */
 
 #define NAPA_RESPONSE_STEPS 16     /* table entries per px */
+#define NAPA_RESPONSE_FINE (1 << 20) /* places between table entries: positions are 12.20 fixed point */
 #define NAPA_RESPONSE_HALF_PX 8    /* table half-length, px */
 #define NAPA_RESPONSE_TAILS 3.2    /* blur sds past the square pixel where the response has settled (0.07%) */
 #define NAPA_RESPONSE_SKEW 0.02    /* least |nx| or |ny|: the square's profile across the edge needs sloping sides */
@@ -63,9 +64,10 @@ static double normal_area(double z, double *density) {
 /* Entry [centre + NAPA_RESPONSE_STEPS d], d px from the edge toward its dark side: the light the pixel reads, 1 to 0;
  * minus its derivative in d; that derivative smoothed, the weight a pixel's residual gets in the edge's position; and
  * the light's derivatives in the blur variance and in the gain. gain > 1 models light that clips: true white is `gain`
- * times the brightest level recorded, 1. */
+ * times the brightest level recorded, 1. one, light and slope lead so that a pixel's (1, light, slope, reading) is one
+ * load and two lanes set; fall is what light loses per NAPA_RESPONSE_FINE-th of an entry past its place. */
 typedef struct {
-    double light, slope, filter, spread, lift;
+    float one, light, slope, fall, filter, spread, lift, unused;
 } response_at;
 
 typedef struct {
@@ -91,6 +93,8 @@ static void edge_response_make(edge_response *r, double nx, double ny, double bl
     double range = at[0] + NAPA_RESPONSE_TAILS * sd;
     if (range > NAPA_RESPONSE_HALF_PX - (SMOOTH + 2) * step) range = NAPA_RESPONSE_HALF_PX - (SMOOTH + 2) * step;
     const int n = (int)(range * NAPA_RESPONSE_STEPS) + 1, all = n + SMOOTH + 1;
+    const double fine = 1.0 / ((double)NAPA_RESPONSE_STEPS * NAPA_RESPONSE_FINE);
+    double fall[CENTRE + 1]; /* the slopes, which the filter and info below want in full */
     for (int i = 0; i <= all; i++) {
         const double d = i * step;
         double light = 0, slope = 0, spread = 0;
@@ -100,23 +104,73 @@ static void edge_response_make(edge_response *r, double nx, double ny, double bl
             const double area = normal_area(z, &density), g1 = x * area + sd * density;
             light += sign * 0.5 * (x * g1 + blur * area), slope += sign * g1, spread += sign * area;
         }
-        r->at[CENTRE + i] = (response_at){1 - light, slope, 0, -0.5 * spread, 0};
-        r->at[CENTRE - i] = (response_at){light, slope, 0, 0.5 * spread, 0};
+        const float falls = (float)(slope * fine), spreads = (float)(0.5 * spread);
+        fall[i] = slope;
+        r->at[CENTRE + i] = (response_at){1, (float)(1 - light), (float)slope, falls, 0, -spreads, 0, 0};
+        r->at[CENTRE - i] = (response_at){1, (float)light, (float)slope, falls, 0, spreads, 0, 0};
     }
     double info = 0;
     for (int i = 0; i <= n + 1; i++) {
-        const response_at *s = &r->at[CENTRE + i];
-        const double h = 0.25 * (s[-SMOOTH].slope + 2 * s->slope + s[SMOOTH].slope);
-        r->at[CENTRE + i].filter = h; /* one statement each: at i = 0 both are the same entry */
-        r->at[CENTRE - i].filter = h;
-        info += (i ? 2 : 1) * h * s->slope;
+        const double h = 0.25 * (fall[i < SMOOTH ? SMOOTH - i : i - SMOOTH] + 2 * fall[i] + fall[i + SMOOTH]);
+        r->at[CENTRE + i].filter = (float)h; /* one statement each: at i = 0 both are the same entry */
+        r->at[CENTRE - i].filter = (float)h;
+        info += (i ? 2 : 1) * h * fall[i];
     }
     r->skew = p0, r->range = n * step, r->info = info * step * gain * gain;
     if (!(gain > 1)) return;
     for (int i = CENTRE - n - 1; i <= CENTRE + n + 1; i++) {
         response_at *e = &r->at[i];
-        const double lit = e->light > 0 ? e->light : 0;
-        if (gain * lit > 1) *e = (response_at){.light = 1};
-        else *e = (response_at){gain * lit, gain * e->slope, gain * e->filter, gain * e->spread, lit};
+        const float g = (float)gain, lit = e->light > 0 ? e->light : 0;
+        if (g * lit > 1) *e = (response_at){.one = 1, .light = 1};
+        else *e = (response_at){1, g * lit, g * e->slope, g * e->fall, g * e->filter, g * e->spread, lit, 0};
     }
 }
+
+/* Four floats at a time, for sums over pixels: the same operations in the same order on every platform. four_reading:
+ * (1, light, slope, v); four_columns: (filter, spread, lift, 0). */
+#if defined(NAPA_NEON64)
+typedef float32x4_t four_floats;
+static inline four_floats four_zero(void) { return vdupq_n_f32(0); }
+static inline four_floats four_add(four_floats a, four_floats b) { return vaddq_f32(a, b); }
+static inline four_floats four_add_scaled(four_floats sum, four_floats x, float k) {
+    return vaddq_f32(sum, vmulq_n_f32(x, k));
+}
+static inline void four_store(float *p, four_floats x) { vst1q_f32(p, x); }
+static inline four_floats four_reading(const response_at *e, float light, float v) {
+    return vsetq_lane_f32(v, vsetq_lane_f32(light, vld1q_f32((const float *)e), 1), 3);
+}
+static inline four_floats four_columns(const response_at *e) { return vld1q_f32((const float *)e + 4); }
+#elif defined(NAPA_SSE2)
+typedef __m128 four_floats;
+static inline four_floats four_zero(void) { return _mm_setzero_ps(); }
+static inline four_floats four_add(four_floats a, four_floats b) { return _mm_add_ps(a, b); }
+static inline four_floats four_add_scaled(four_floats sum, four_floats x, float k) {
+    return _mm_add_ps(sum, _mm_mul_ps(x, _mm_set1_ps(k)));
+}
+static inline void four_store(float *p, four_floats x) { _mm_storeu_ps(p, x); }
+static inline four_floats four_reading(const response_at *e, float light, float v) {
+    return _mm_movelh_ps(_mm_unpacklo_ps(_mm_load_ss(&e->one), _mm_set_ss(light)),
+                         _mm_unpacklo_ps(_mm_load_ss(&e->slope), _mm_set_ss(v)));
+}
+static inline four_floats four_columns(const response_at *e) { return _mm_loadu_ps((const float *)e + 4); }
+#else
+typedef struct {
+    float v[4];
+} four_floats;
+static inline four_floats four_zero(void) { return (four_floats){{0, 0, 0, 0}}; }
+static inline four_floats four_add(four_floats a, four_floats b) {
+    for (int k = 0; k < 4; k++) a.v[k] += b.v[k];
+    return a;
+}
+static inline four_floats four_add_scaled(four_floats sum, four_floats x, float k) {
+    for (int i = 0; i < 4; i++) sum.v[i] += x.v[i] * k;
+    return sum;
+}
+static inline void four_store(float *p, four_floats x) { memcpy(p, x.v, sizeof x.v); }
+static inline four_floats four_reading(const response_at *e, float light, float v) {
+    return (four_floats){{e->one, light, e->slope, v}};
+}
+static inline four_floats four_columns(const response_at *e) {
+    return (four_floats){{e->filter, e->spread, e->lift, e->unused}};
+}
+#endif

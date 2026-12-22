@@ -105,23 +105,30 @@ static int blur_shape_make(const double V[3], const edge_lines *ls, double s_px,
     return 1;
 }
 
+/* Frame point (x, y)'s distance from line l, in sds of the blur across it. */
+static double blur_distance(const blur_shape *b, int l, double x, double y) {
+    return b->z[l][0] * x + b->z[l][1] * y + b->z[l][2];
+}
+
 /* Light, 0 to 1, at frame point (x, y) under one node's Gaussian, added to *light, with its derivatives: J[0, 8) in G
  * and J[8, 11) in the Gaussian's covariance, and gx, gy in the point, per px. Each axis' lines within NAPA_BLUR_REACH
  * sds form a window; the picture is the colour before both windows, plus a step per line, plus at every grid corner
- * the second difference of the colours times the chance that correlated normals pass both its lines. */
-static void blur_light(const edge_frame *f, const edge_lines *ls, const blur_shape *b, double x, double y,
+ * the second difference of the colours times the chance that correlated normals pass both its lines. from: each axis'
+ * first line in its window, sought from the last point's, which is mostly the same. */
+static void blur_light(const edge_frame *f, const edge_lines *ls, const blur_shape *b, double x, double y, int from[2],
                        double *light, double J[11], double *gx, double *gy) {
     double z[EDGE_LINES], area[EDGE_LINES], density[EDGE_LINES], g[EDGE_LINES];
     const double reach = NAPA_BLUR_REACH;
-    int from[2], to[2];
-    /* The scan assumes an axis' nine lines do not cross near the tag, so z falls along them: lines past +reach come
-     * first and the first past -reach ends the window. */
+    int to[2];
+    /* The window starts after the last line past +reach and ends at the first past -reach. In sds, neighbouring lines
+     * of a steep tag can be out of order, so the scan goes on from where the search down stops. The result depends on
+     * where the search starts only past the point where an axis' lines meet, where no window describes the tag. */
     for (int axis = 0; axis < 2; axis++) {
-        int l = 9 * axis;
-        const int end = l + 9;
+        const int first = 9 * axis, end = first + 9;
+        int l = from[axis] < end ? from[axis] : end - 1;
+        while (l > first && blur_distance(b, l - 1, x, y) < reach) l--;
         for (from[axis] = l; l < end; l++) {
-            const double *k = b->z[l];
-            z[l] = k[0] * x + k[1] * y + k[2];
+            z[l] = blur_distance(b, l, x, y);
             if (z[l] >= reach) from[axis] = l + 1;
             else if (z[l] > -reach) area[l] = normal_area(z[l], &density[l]);
             else break;
@@ -178,15 +185,15 @@ static void blur_light(const edge_frame *f, const edge_lines *ls, const blur_sha
 }
 
 /* The light at a pixel, all nodes' mean, with its derivatives J[0, 11) as above, the covariance now the whole blur's:
- * turning or stretching the streak moves the nodes. */
+ * turning or stretching the streak moves the nodes. from: blur_light's. */
 static double blur_pixel_light(const edge_frame *f, const edge_lines *ls, const blur_shape *b, const blur_pixel *p,
-                               double J[11]) {
+                               int from[2], double J[11]) {
     double light = 0, stretch = 0, turn = 0;
     memset(J, 0, 11 * sizeof *J);
     for (int k = 0; k < b->nodes; k++) {
         const double t = b->t[k];
         double gx, gy;
-        blur_light(f, ls, b, p->x + b->dx[k], p->y + b->dy[k], &light, J, &gx, &gy);
+        blur_light(f, ls, b, p->x + b->dx[k], p->y + b->dy[k], from, &light, J, &gx, &gy);
         stretch += t * (b->ex * gx + b->ey * gy), turn += t * (b->ex * gy - b->ey * gx);
     }
     const double mean = 1.0 / b->nodes, ex = b->ex, ey = b->ey;
@@ -335,10 +342,10 @@ static NAPA_NOINLINE int fit_tag_blur(const edge_frame *init, const image_view *
         const blur_curve curve = blur_curve_make(range);
         if (!blur_shape_make(V, &ls, f.s, f.inv_s, every > 1 ? NAPA_BLUR_THIN_NODES : BLUR_NODES, &shape)) return 0;
         double batch[BLUR_BATCH][BLUR_PARAMS + 2];
-        int batched = 0;
+        int batched = 0, from[2] = {0, 9};
         for (int i = 0; i < n; i += every) {
             double *J = batch[batched];
-            const double light = blur_pixel_light(&f, &ls, &shape, &pixel[i], J);
+            const double light = blur_pixel_light(&f, &ls, &shape, &pixel[i], from, J);
             double slope, change;
             J[11] = 1, J[12] = blur_tone(light, &curve, &slope, &change), J[13] = contrast * change, slope *= contrast;
             for (int p = 0; p < 11; p++) J[p] *= slope;
