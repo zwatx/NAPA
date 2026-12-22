@@ -1,6 +1,6 @@
 # Tag edge fit benchmark report, 22 December
 
-This report measures `fit_tag_edges=True` at commit `c360a33`, merged to master after v1.0.0 and not yet released. The
+This report measures `fit_tag_edges=True` at commit `c360a33`, released in v1.1.0. The
 option is experimental, tag36h11 only and off by default. With it off, detections and corners are identical to v1.0.0
 on every laptop frame here. Raw data is in [`summary.json.gz`](summary.json.gz).
 

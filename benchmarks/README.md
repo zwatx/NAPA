@@ -131,7 +131,7 @@ The script prints summary tables and writes two files:
 
 ### Tag edge fit (22 December)
 
-The [22 December edge fit report](results/2026-12-22_tag_edge_fit/report.md) compares the unreleased
+The [22 December edge fit report](results/2026-12-22_tag_edge_fit/report.md) compares NAPA 1.1's
 `fit_tag_edges=True` option (`c360a33`, off by default) against NAPA 1.0. It finds the same tags and only changes
 corners.
 
