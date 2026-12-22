@@ -129,6 +129,23 @@ The script prints summary tables and writes two files:
 
 ## Latest results
 
+### Tag edge fit (22 December)
+
+The [22 December edge fit report](results/2026-12-22_tag_edge_fit/report.md) compares the unreleased
+`fit_tag_edges=True` option (`c360a33`, off by default) against NAPA 1.0. It finds the same tags and only changes
+corners.
+
+| Rendered frames | Tags | NAPA 1.0, median / p95 px | Edge fit, median / p95 px |
+| --- | ---: | ---: | ---: |
+| Public benchmark, all | 5,521 | 0.0165 / 0.0739 | 0.0075 / 0.0305 |
+| Overexposed | 312 | 0.0613 / 0.2708 | 0.0081 / 0.0312 |
+| Motion blur | 299 | 0.0160 / 0.1058 | 0.0109 / 0.0390 |
+| `vkapriltag` | 9,991 | 0.0188 / 0.0794 | 0.0092 / 0.0424 |
+| Small-tag range test | 900 | 0.0294 / 0.1074 | 0.0165 / 0.0998 |
+
+On one Raspberry Pi 5 core, mean frame time rises by 16% on FRC footage and 43% on robot-camera footage. Frames full
+of tags can take 4 to 6 times as long.
+
 ### v1.0.0 single-core x86 report (20 December)
 
 The [20 December v1.0.0 report](results/2026-12-20_v1_release/report.md) compares NAPA v1.0.0 (`2671c57`; timed on
