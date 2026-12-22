@@ -264,6 +264,15 @@ typedef struct {
     napa_detection from, to;
 } placed_read;
 
+typedef struct {
+    napa_detection from;
+    double start_corners[8];
+    double black, white, side_width;
+    napa_params decode_params;
+    int min_contrast, lin_box[4];
+    uint8_t curved, linear;
+} edge_fit_spec;
+
 struct napa_detector {
     family_layout fam;
     int threads;
@@ -398,6 +407,8 @@ struct napa_detector {
     size_t out_center_capacity, piece_center_capacity;
     placed_read *placed;
     size_t placed_n, placed_capacity;
+    edge_fit_spec *edge_specs;
+    size_t edge_spec_n, edge_spec_capacity;
     uint8_t *fates;
     size_t fate_capacity;
     first_fit_memo first_fits;

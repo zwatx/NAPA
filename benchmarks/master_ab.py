@@ -48,6 +48,7 @@ SETTINGS = {
     "min8": {"min_tag_px": 8},
     "min16": {"min_tag_px": 16},
     "min32": {"min_tag_px": 32},
+    "edges": {"fit_tag_edges": True},
 }
 # Per-frame counts the scorers name as wrong output.
 WRONG = (
@@ -192,6 +193,8 @@ def backend(build: Build, name: str, options: dict):
     def make(family: str, threads: int) -> cb.Backend:
         # The same options and record as master.make_napa, for a detector class that is not the checkout's own.
         kwargs = {"family": family, "max_detections": 1024, **options}
+        if family != "tag36h11":
+            kwargs.pop("fit_tag_edges", None)  # The detector refuses it for other families; they run without it.
         if "threads" in inspect.signature(build.detector).parameters:
             kwargs["threads"] = threads
         elif threads != 1:

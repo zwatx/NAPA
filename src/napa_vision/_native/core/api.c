@@ -710,6 +710,115 @@ static int gamma_fallback_pass(napa_detector *det, const image_view *view, const
     return n;
 }
 
+typedef struct {
+    int out_idx;
+    const edge_fit_spec *spec;
+} edge_fit_match;
+
+typedef struct {
+    napa_detector *det;
+    const image_view *view;
+    napa_detection *out;
+    const edge_fit_match *matches;
+} edge_fit_job;
+
+static int fit_tag_edges_one(napa_detector *det, const image_view *base_view, const edge_fit_spec *spec,
+                             napa_detection *slot) {
+    image_view v = *base_view;
+    napa_lens lin_lens;
+    const int ox = spec->linear ? spec->lin_box[0] : 0, oy = spec->linear ? spec->lin_box[1] : 0;
+    if (spec->linear) {
+        const int cw = spec->lin_box[2] - ox + 1, ch = spec->lin_box[3] - oy + 1;
+        const size_t need = (size_t)cw * (size_t)ch;
+        if (det->linear_capacity < need) {
+            uint8_t *buf = (uint8_t *)realloc(det->linear_frame, need);
+            if (buf == NULL) return 0;
+            det->linear_frame = buf, det->linear_capacity = need;
+        }
+        map_box(&v, spec->lin_box, det->linearize, det->linear_frame, cw);
+        v.frame_w = base_view->frame_w ? base_view->frame_w : base_view->w;
+        v.frame_h = base_view->frame_h ? base_view->frame_h : base_view->h;
+        v.p = det->linear_frame, v.w = cw, v.h = ch, v.stride = cw;
+        v.frame_x += ox, v.frame_y += oy;
+        if (base_view->lens != NULL) {
+            lin_lens = *base_view->lens;
+            lin_lens.cx -= ox, lin_lens.cy -= oy;
+            lin_lens.memo = NULL, lin_lens.replay = NULL;
+            v.lens = &lin_lens;
+        }
+    }
+    trial_scope trial;
+    begin_trial(det, &v, &trial);
+    napa_detection e = spec->from;
+    memcpy(e.corners, spec->start_corners, sizeof e.corners);
+    const decode_policy policy = {&spec->decode_params, &spec->decode_params, 0, 0, -1};
+    vec2 fitted[4];
+    if (fit_tag_edges(&det->fam, &trial.view, &e, spec->black, spec->white, spec->min_contrast, spec->side_width,
+                      spec->curved, fitted)) {
+        int near = 1;
+        if (spec->curved) {
+            for (int k = 0; k < 4; k++)
+                near &= vec_length(fitted[k].x - (spec->from.corners[2 * k] - ox),
+                                   fitted[k].y - (spec->from.corners[2 * k + 1] - oy)) <= NAPA_EDGE_MOVE_PX;
+        }
+        if (near && redecode_no_worse(det, &trial.view, &policy, fitted, 0, &e)) {
+            if (spec->linear) {
+                for (int k = 0; k < 4; k++) e.corners[2 * k] += ox, e.corners[2 * k + 1] += oy;
+            }
+            *slot = e;
+        }
+    }
+    end_trial(det, &trial);
+    return 1;
+}
+
+static void fit_tag_edges_worker(void *arg, int k, int worker) {
+    edge_fit_job *j = (edge_fit_job *)arg;
+    napa_detector *wd = thread_detector(j->det, worker);
+    fit_tag_edges_one(wd, j->view, j->matches[k].spec, &j->out[j->matches[k].out_idx]);
+}
+
+static const edge_fit_spec *find_edge_spec(const napa_detector *det, const napa_detection *d) {
+    for (int w = 0; w <= det->worker_count; w++) {
+        const napa_detector *src = w == 0 ? det : &det->workers[w - 1];
+        for (size_t i = 0; i < src->edge_spec_n; i++) {
+            const edge_fit_spec *s = &src->edge_specs[i];
+            if (s->from.id == d->id && s->from.hamming == d->hamming &&
+                !memcmp(s->from.corners, d->corners, sizeof d->corners))
+                return s;
+        }
+    }
+    return NULL;
+}
+
+static int fit_tag_edges_pass(napa_detector *det, const image_view *view, napa_detection *out, int n) {
+    size_t total = det->edge_spec_n;
+    for (int w = 0; w < det->worker_count; w++) total += det->workers[w].edge_spec_n;
+    if (total == 0) return 1;
+    edge_fit_match *matches = (edge_fit_match *)malloc((size_t)n * sizeof *matches);
+    if (matches == NULL) return 0;
+    int todo = 0;
+    for (int k = 0; k < n; k++) {
+        const edge_fit_spec *s = find_edge_spec(det, &out[k]);
+        if (s != NULL) matches[todo++] = (edge_fit_match){k, s};
+    }
+    int ok = 1;
+    /* !has_camera_gamma excludes spec->linear crops, so fit_tag_edges_one allocates nothing in workers. */
+    if (todo >= 2 && det->pool != NULL && !det->has_camera_gamma && det->worker_count == det->threads - 1) {
+        edge_fit_job job = {det, view, out, matches};
+        prepare_workers(det);
+        pool_run(det->pool, fit_tag_edges_worker, &job, todo);
+    } else {
+        for (int k = 0; k < todo; k++)
+            if (!fit_tag_edges_one(det, view, matches[k].spec, &out[matches[k].out_idx])) {
+                ok = 0;
+                break;
+            }
+    }
+    free(matches);
+    return ok;
+}
+
 static int replay_small_candidates(napa_detector *det, const image_view *view, const napa_params *params,
                                    napa_detection *out, int n, int max_out) {
     if (!det->recovery_count || n >= max_out) return n;
@@ -725,6 +834,7 @@ static int replay_small_candidates(napa_detector *det, const image_view *view, c
         candidate_fit fit;
         memcpy(fit.fine, saved->fine, sizeof fit.fine);
         fit.reach = saved->reach, fit.edge_w = saved->edge_w, fit.frame_sides = saved->frame_sides;
+        const size_t spec_before = det->edge_spec_n;
         candidate_outcome result;
         if (decode_and_refine(det, view, &policy, &fit, saved->fine, 0, &result) < 0) {
             n = -2;
@@ -732,11 +842,21 @@ static int replay_small_candidates(napa_detector *det, const image_view *view, c
         }
         if (result.decoded && result.refined == REFINE_ACCEPTED && result.d.hamming <= 2 &&
             !recovery_duplicate(out, n, &result.d)) {
+            if (det->edge_spec_n > spec_before) {
+                /* Re-decode while recovery_support is active so small-tag recovery guards still apply. */
+                const edge_fit_spec spec = det->edge_specs[--det->edge_spec_n];
+                if (!fit_tag_edges_one(det, view, &spec, &result.placed)) {
+                    n = -2;
+                    break;
+                }
+            }
             if (!note_placed(det, &result)) {
                 n = -2;
                 break;
             }
             out[n++] = result.d;
+        } else {
+            det->edge_spec_n = spec_before;
         }
     }
     det->recovery_support = NULL;
@@ -781,6 +901,7 @@ int napa_detect_options(napa_detector *det, const uint8_t *img, int width, int h
     n = fine_search_pass(det, img, width, height, stride, params, out, max_out, n, centred);
     det->align_corners = 0, det->fit_tag_edges = 0;
     substitute_placed(det, out, n);
+    if (n > 0 && edges && !fit_tag_edges_pass(det, &view, out, n)) n = -2;
     return n;
 }
 

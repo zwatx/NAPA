@@ -360,12 +360,27 @@ static void margin_box(const image_view *view, const vec2 quad[4], double margin
     box[1] = clamp_pixel(y0 - margin, view->h - 1), box[3] = clamp_pixel(y1 + margin + 1, view->h - 1);
 }
 
-static void map_box(const image_view *view, const int box[4], const uint8_t lut[256], uint8_t *dst, int stride) {
-    for (int y = box[1]; y <= box[3]; y++) {
-        const uint8_t *src = view->p + (size_t)y * view->stride + box[0];
-        uint8_t *row = dst + (size_t)(y - box[1]) * stride;
-        for (int x = 0; x <= box[2] - box[0]; x++) row[x] = lut[src[x]];
+/* row[x] = lut[src[x]] for x in [0, n). */
+static void map_row(const uint8_t *NAPA_RESTRICT src, const uint8_t lut[256], uint8_t *NAPA_RESTRICT row, int n) {
+    int x = 0;
+#ifdef NAPA_NEON64_LE
+    /* A quarter of the table at a time: an index past a quarter's end leaves the byte as the other quarters set it. */
+    uint8x16x4_t t[4];
+    for (int k = 0; k < 16; k++) t[k / 4].val[k % 4] = vld1q_u8(lut + 16 * k);
+    const uint8x16_t quarter = vdupq_n_u8(64);
+    for (; x + 16 <= n; x += 16) {
+        const uint8x16_t a = vld1q_u8(src + x), b = vsubq_u8(a, quarter), c = vsubq_u8(b, quarter);
+        const uint8x16_t low = vqtbx4q_u8(vqtbl4q_u8(t[0], a), t[1], b);
+        vst1q_u8(row + x, vqtbx4q_u8(vqtbx4q_u8(low, t[2], c), t[3], vsubq_u8(c, quarter)));
     }
+#endif
+    for (; x < n; x++) row[x] = lut[src[x]];
+}
+
+static void map_box(const image_view *view, const int box[4], const uint8_t lut[256], uint8_t *dst, int stride) {
+    for (int y = box[1]; y <= box[3]; y++)
+        map_row(view->p + (size_t)y * view->stride + box[0], lut, dst + (size_t)(y - box[1]) * stride,
+                box[2] - box[0] + 1);
 }
 
 static int make_gamma_crop(const image_view *view, const vec2 quad[4], double margin, const uint8_t lut[256],
@@ -671,9 +686,8 @@ static int polish_decoded_corners(napa_detector *det, const image_view *rview, c
 }
 
 static int tag_edges_eligible(const refined_quad *q, const border_correction *c, int provisional) {
-    return !c->near_frame && !c->accepted_curve && c->raw_curve_span < NAPA_CURVED_TAG_MIN &&
-           !q->weighed && !provisional && q->cell >= NAPA_EDGE_MIN_CELL_PX && q->side_widths_seen[1] > 0 &&
-           q->side_widths_seen[1] <= NAPA_CROSSING_CELLS * q->cell;
+    return !c->near_frame && !q->weighed && !provisional && q->cell >= NAPA_EDGE_MIN_CELL_PX &&
+           q->side_widths_seen[1] > 0 && q->side_widths_seen[1] <= NAPA_EDGE_MAX_CELLS * q->cell;
 }
 
 typedef struct {
@@ -1548,16 +1562,15 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
     image_view lin_view = *view;
     napa_lens lin_lens;
     candidate_fit fit_lin;
-    int lin_ix0 = 0, lin_iy0 = 0;
+    int lin_ix0 = 0, lin_iy0 = 0, lin_box[4] = {0};
     const image_view *rview = view;
     candidate_fit *rfit = fit;
     refine_attempt chosen;
     int try_linear = 0;
     if (det->has_camera_gamma && linear_contrast_enough(det->linearize, fit->lv.black, fit->lv.white, policy->params)) {
         const double cell = mean_cell_px(fit->fine, det->fam.width);
-        int box[4];
-        margin_box(view, fit->fine, NAPA_LINEAR_MARGIN_CELLS * cell + NAPA_LINEAR_MARGIN_PIXELS, box);
-        const int cw = box[2] - box[0] + 1, ch = box[3] - box[1] + 1;
+        margin_box(view, fit->fine, NAPA_LINEAR_MARGIN_CELLS * cell + NAPA_LINEAR_MARGIN_PIXELS, lin_box);
+        const int cw = lin_box[2] - lin_box[0] + 1, ch = lin_box[3] - lin_box[1] + 1;
         if (cw >= 8 && ch >= 8) {
             const size_t need = (size_t)cw * (size_t)ch;
             if (det->linear_capacity < need) {
@@ -1566,8 +1579,8 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
                 det->linear_frame = buf;
                 det->linear_capacity = need;
             }
-            lin_ix0 = box[0], lin_iy0 = box[1];
-            map_box(view, box, det->linearize, det->linear_frame, cw);
+            lin_ix0 = lin_box[0], lin_iy0 = lin_box[1];
+            map_box(view, lin_box, det->linearize, det->linear_frame, cw);
             lin_view.frame_w = view->frame_w ? view->frame_w : view->w;
             lin_view.frame_h = view->frame_h ? view->frame_h : view->h;
             lin_view.p = det->linear_frame, lin_view.w = cw, lin_view.h = ch, lin_view.stride = cw;
@@ -1674,16 +1687,33 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
             result->corners[2*k+1] = p.y;
         }
     }
+    edge_fit_spec spec;
+    int save_edge = 0;
     if (det->fit_tag_edges && tag_edges_eligible(&q, &correction, chosen.provisional)) {
-        vec2 fitted[4];
         napa_detection e = placed->id >= 0 ? *placed : *result;
-        trial_scope trial;
-        begin_trial(det, rview, &trial);
-        if (fit_tag_edges(&det->fam, &trial.view, &e, q.final_lv.black, q.final_lv.white, policy->params->min_contrast,
-                          fitted) &&
-            redecode_no_worse(det, &trial.view, policy, fitted, 0, &e))
-            *placed = e;
-        end_trial(det, &trial);
+        const napa_detection reported = e;
+        const int curved = correction.accepted_curve != 0;
+        if (curved && placed->id < 0) {
+            const int first = nearest_corner(q.finer, (vec2){e.corners[0], e.corners[1]});
+            for (int k = 0; k < 4; k++)
+                e.corners[2 * k] = q.finer[(first + k) & 3].x, e.corners[2 * k + 1] = q.finer[(first + k) & 3].y;
+        }
+        int clear = 1;
+        for (int k = 0; k < 8; k++) {
+            const double *at = (k < 4 ? reported.corners : e.corners) + 2 * (k & 3);
+            clear &= inside_frame(rview, (vec2){at[0], at[1]});
+        }
+        if (clear) {
+            save_edge = 1;
+            memcpy(spec.start_corners, e.corners, sizeof spec.start_corners);
+            spec.decode_params = *policy->decode_params;
+            spec.min_contrast = policy->params->min_contrast;
+            spec.black = q.final_lv.black, spec.white = q.final_lv.white;
+            spec.side_width = q.side_widths_seen[1];
+            spec.curved = (uint8_t)curved;
+            spec.linear = (uint8_t)(rview == &lin_view);
+            memcpy(spec.lin_box, lin_box, sizeof spec.lin_box);
+        }
     }
     if (rview == &lin_view) {
         /* Gamma disables decode-ahead and memoization, so the caller samples this crop before reuse. */
@@ -1699,6 +1729,17 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
             for (int k = 0; k < 4; k++)
                 placed->corners[2 * k] += lin_ix0, placed->corners[2 * k + 1] += lin_iy0;
         }
+    }
+    if (save_edge) {
+        spec.from = placed->id >= 0 ? *placed : *result;
+        if (det->edge_spec_n == det->edge_spec_capacity) {
+            edge_fit_spec *p = (edge_fit_spec *)grown(det->edge_specs, &det->edge_spec_capacity,
+                                                      det->edge_spec_capacity ? 2 * det->edge_spec_capacity : 64,
+                                                      sizeof *p);
+            if (p == NULL) return REFINE_NO_MEMORY;
+            det->edge_specs = p;
+        }
+        det->edge_specs[det->edge_spec_n++] = spec;
     }
     return REFINE_ACCEPTED;
 }

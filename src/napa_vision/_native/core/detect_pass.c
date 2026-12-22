@@ -995,7 +995,9 @@ static int decode_and_refine(napa_detector *det, const image_view *view, const d
         redecode_within_limits(det, policy, fit->early.hamming);
     candidate_fit early_fit;
     if (keep_early) early_fit = *fit;
+    const size_t edge_before = det->edge_spec_n;
     out->refined = refine_decoded_candidate(det, view, policy, fit, &out->d, &out->view, &out->weighed, &out->placed);
+    if (out->refined == REFINE_NO_MEMORY) return -2;
     if (keep_early && (out->refined == REFINE_DECODE_FAILED || out->refined == REFINE_FIT_FAILED)) {
         *fit = early_fit;
         out->d = fit->early, out->placed.id = -1;
@@ -1008,10 +1010,10 @@ static int decode_and_refine(napa_detector *det, const image_view *view, const d
         fit->early.hamming > ordinary + 2 && !fit->lv.all_border_dark &&
         !compact_search(policy->params) && policy->decode_params->max_hamming < det->fam.recommended_hamming &&
         (out->d.hamming > policy->decode_params->max_hamming || out->d.id != fit->early.id))
-        out->refined = REFINE_DECODE_FAILED;
+        out->refined = REFINE_DECODE_FAILED, det->edge_spec_n = edge_before;
     out->confirmed_one_bit = out->refined == REFINE_ACCEPTED &&
         small_tag_one_bit(det, policy->params, &fit->early) && out->d.id == fit->early.id;
-    return out->refined == REFINE_NO_MEMORY ? -2 : 0;
+    return 0;
 }
 
 static int first_fit_stage(napa_detector *det, const image_view *view_in, const pass_config *config, const component *comp,
@@ -1557,7 +1559,13 @@ static int detect_args_valid(const napa_detector *det, const uint8_t *img, int w
 static int detect_pass(napa_detector *det, const uint8_t *img, int width, int height, int stride, const napa_params *params,
                 napa_detection *out, int max_out, int found, int shadow) {
     det->touching_seen = 0;
-    if (!shadow && !det->fine.pass) det->blurred_count = 0, det->placed_n = 0;
+    if (!shadow && !det->fine.pass) {
+        det->blurred_count = 0, det->placed_n = 0;
+        if (!det->split_from_necks) {
+            det->edge_spec_n = 0;
+            for (int w = 0; w < det->worker_count; w++) det->workers[w].edge_spec_n = 0;
+        }
+    }
     if (width < 16 || height < 16) return found;
     const int split = params->split_touching == 1 && det->fam.piece_hamming >= 0;
     const int watch = params->split_touching == 2 && !shadow && det->fam.piece_hamming >= 0;

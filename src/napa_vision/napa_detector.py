@@ -314,19 +314,17 @@ class NapaDetector:
     their own picture after decoding. It mainly helps motion blur, costs time on every blurred tag, and has no check
     on a real camera; see the detection guide.
 
-    ``fit_tag_edges=True`` (experimental, tag36h11 only, off by default) re-fits each decoded tag's corners to all
-    its outer and interior edges at once, with one shift per tag axis of its edges toward the dark side for blur,
-    clipping and gamma. It keeps the ordinary corners whenever that fit would move a corner more than half a pixel,
-    leaves part of a side or an interior line unexplained (bowed sides from an uncalibrated lens, creases, uneven
-    cell sizes), puts a corner where the outer edges alone do not (a warped plate), puts the corners where the
-    interior lines alone do not (clutter in a narrow quiet zone), or has too few edge points left on one side or
-    axis to check it, and for tags it does not model: touching the frame, curved, cells under 3 pixels, even blur
-    over about a tenth of a cell, or most motion streaks over half a cell. With ``camera`` the tag's edges are
-    fitted in the lens' undistorted plane; without it, even mild lens distortion makes the corners slightly worse.
-    It never changes which tags are found or their IDs. On synthetic frames it mostly helps overexposed, small and
-    gamma-encoded blurred tags; on most real footage it moves few tags, and whether it improves them is not
-    established. A fitted tag costs about 0.2 ms on a Raspberry Pi 5; tags a first fit on a few edge points turns
-    away cost about a third of that.
+    ``fit_tag_edges=True`` (experimental, tag36h11 only, off by default) re-fits each decoded tag's corners after
+    ordinary refinement: to all its outer and interior cell edges, with blur and shift estimates per tag axis and
+    one clipped-white estimate, or, when the edges are wide or the white margin is cluttered, to the tag's whole
+    picture with a blur and tone model. It keeps the ordinary corners for tags touching the frame, uncertain reads,
+    reads made only after assuming a gamma, cells under 3 pixels and side edges over 3 cells wide, and whenever
+    each fit tried fails its checks: a corner moved too far for the edges' blur (at most 1 pixel by the edge fit,
+    1.5 by the whole-tag fit), sides or interior lines left unexplained, bowed or unsupported, or too few edge
+    points. With ``camera`` the edge fit runs in the lens' undistorted plane; leave the option off with an
+    uncalibrated distorting lens. It never changes which tags are found or their IDs. Every eligible tag pays,
+    fitted or refused: 0.1 to 0.2 ms per tag on real frames on a Raspberry Pi 5, and more on blurred gamma-encoded
+    tags. See the detection guide's Tag edge fit section.
 
     ``camera_gamma`` (experimental, tag36h11 only, unset by default) is the gamma of a camera that outputs
     gamma-encoded video, such as most USB and sRGB cameras. Corners are then refined in linear light, which removes

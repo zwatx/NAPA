@@ -16,6 +16,7 @@ EXPECTED_OUTPUT: dict[str, tuple[str, ...]] = {
         "786612 independent scalar samples, 90 independent projected samples passed",
         "14700 independent floor cases, 23700 regional values;",
         "600 connectivity cases",
+        "808 mapped rows match their table",
         "10000 profile/median/paired sampling cases passed",
         "40000 median network cases match the quickselect; 60000 expanded-index reads match a full scan",
     ),
@@ -58,10 +59,10 @@ EXPECTED_OUTPUT: dict[str, tuple[str, ...]] = {
         "240 fine-search atlases: 185 laid out (1092 windows, 56867 tiles match the whole frame), 50 over budget",
     ),
     "native_tag_edges.c": (
-        "tag edge fit: 587 templates, 4000 jacobian, 22000 normal, 3200 misfit, 1400 support, 200 agreement, "
-        "200 located, 5626 clearance, 100 axis, 247 screen, 200 lens ray, 240 estimator, 40 second-edge, "
-        "1484 guard, 25 kept, 2000 short, 12182 steep, 989 degenerate, 1 soft, 9 eligibility cases, "
-        "recovery and gates passed",
+        "tag edge fit: 587 templates, 140001 normal, 9988 eight, 8352 response, 200000 power, 8000 tone, "
+        "13200 blur light, 500 accumulate, 4000 sharpen, 8 settle, 4000 jacobian, 22000 normal, 2060 misfit, "
+        "1400 support, 200 agreement, 200 located, 200 lens ray, 4262 guard, 9 eligibility, 456 read, 6627 row, "
+        "14646 chord, 50 probe, 28 degenerate, 1 soft, 18 bowed, 300 small sharp cases, recovery and gates passed",
     ),
 }
 
