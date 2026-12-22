@@ -322,7 +322,7 @@ class NapaDetector:
     fit tried fails its checks: a corner moved more than 1 pixel by the edge fit or 1.5 by the whole-tag fit, sides
     or interior lines left unexplained, bowed or unsupported, or too few edge points. With ``camera`` the edge fit
     runs in the lens' undistorted plane; leave the option off with an uncalibrated distorting lens. It never changes
-    which tags are found or their IDs. Every eligible tag pays, fitted or refused: about 0.3 ms per tag on real
+    which tags are found or their IDs. Every eligible tag pays, fitted or refused: about 0.35 ms per tag on real
     frames on a Raspberry Pi 5, and more on blurred gamma-encoded tags. See the detection guide's Tag edge fit
     section.
 

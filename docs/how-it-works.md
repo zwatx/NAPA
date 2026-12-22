@@ -129,7 +129,7 @@ refuses can still go to the whole-tag fit, as described above. The checks:
   cannot be taken, or puts a corner behind the camera.
 - **Residual misfit**: the median residual of a quarter of an outer side exceeds 0.08 px, or that of an interior line's
   stations of one polarity exceeds 0.1 px, beyond three of its standard errors (pieces of fewer than four stations are
-  not judged).
+  not judged). Also checked early, at 1.5 times those limits.
 - **Border and cells disagree**: a corner lies further from an outer side's own line than 0.08 px plus four of their
   standard errors.
 - **Interior lines cannot tell or disagree**: the interior lines alone cannot locate each corner to a standard error of
