@@ -360,12 +360,27 @@ static void margin_box(const image_view *view, const vec2 quad[4], double margin
     box[1] = clamp_pixel(y0 - margin, view->h - 1), box[3] = clamp_pixel(y1 + margin + 1, view->h - 1);
 }
 
-static void map_box(const image_view *view, const int box[4], const uint8_t lut[256], uint8_t *dst, int stride) {
-    for (int y = box[1]; y <= box[3]; y++) {
-        const uint8_t *src = view->p + (size_t)y * view->stride + box[0];
-        uint8_t *row = dst + (size_t)(y - box[1]) * stride;
-        for (int x = 0; x <= box[2] - box[0]; x++) row[x] = lut[src[x]];
+/* row[x] = lut[src[x]] for x in [0, n). */
+static void map_row(const uint8_t *NAPA_RESTRICT src, const uint8_t lut[256], uint8_t *NAPA_RESTRICT row, int n) {
+    int x = 0;
+#ifdef NAPA_NEON64_LE
+    /* A quarter of the table at a time: an index past a quarter's end leaves the byte as the other quarters set it. */
+    uint8x16x4_t t[4];
+    for (int k = 0; k < 16; k++) t[k / 4].val[k % 4] = vld1q_u8(lut + 16 * k);
+    const uint8x16_t quarter = vdupq_n_u8(64);
+    for (; x + 16 <= n; x += 16) {
+        const uint8x16_t a = vld1q_u8(src + x), b = vsubq_u8(a, quarter), c = vsubq_u8(b, quarter);
+        const uint8x16_t low = vqtbx4q_u8(vqtbl4q_u8(t[0], a), t[1], b);
+        vst1q_u8(row + x, vqtbx4q_u8(vqtbx4q_u8(low, t[2], c), t[3], vsubq_u8(c, quarter)));
     }
+#endif
+    for (; x < n; x++) row[x] = lut[src[x]];
+}
+
+static void map_box(const image_view *view, const int box[4], const uint8_t lut[256], uint8_t *dst, int stride) {
+    for (int y = box[1]; y <= box[3]; y++)
+        map_row(view->p + (size_t)y * view->stride + box[0], lut, dst + (size_t)(y - box[1]) * stride,
+                box[2] - box[0] + 1);
 }
 
 static int make_gamma_crop(const image_view *view, const vec2 quad[4], double margin, const uint8_t lut[256],

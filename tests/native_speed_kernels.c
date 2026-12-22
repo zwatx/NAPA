@@ -571,6 +571,20 @@ static void independent_floors(void) {
 
 static uint32_t seed = 83;
 static uint32_t rnd(void) { return seed = seed * 1664525u + 1013904223u; }
+/* map_row's table lookups against one per pixel, for every row length to 100 at every offset in a word, with random
+ * tables; the bytes after the row stay as they were. */
+static int map_row_oracle(void) {
+    uint8_t lut[256], src[128], row[128];
+    for (int n = 0; n <= 100; n++)
+        for (int at = 0; at < 8; at++) {
+            for (int k = 0; k < 256; k++) lut[k] = (uint8_t)rnd();
+            for (int k = 0; k < 128; k++) src[k] = (uint8_t)(rnd() >> 8), row[k] = 7;
+            map_row(src + at, lut, row, n);
+            for (int k = 0; k < 128; k++)
+                if (row[k] != (k < n ? lut[src[at + k]] : 7)) return 0;
+        }
+    return 1;
+}
 int main(void) {
     int widths[] = {1,2,3,4,15,16,17,63,64,65,127,128,129,29999,30000};
     for (int caseid=0; caseid<600; caseid++) {
@@ -682,6 +696,7 @@ int main(void) {
         if (nearest_code(nd, c, max_bits, &d) != want || (want >= 0 && d != want_d)) return 17;
     }
     napa_destroy(nd);
+    if (!map_row_oracle()) return 18;
     independent_samples(has_avx2);
     independent_floors();
     light_plane_offdiag_parity();
@@ -692,6 +707,7 @@ int main(void) {
     neon64_quad_sampling_oracle();
 #endif
     puts("40000 median network cases match the quickselect; 60000 expanded-index reads match a full scan");
+    puts("808 mapped rows match their table");
     puts("600 connectivity cases, generic/hardware paths; 10000 profile/median/paired sampling cases passed");
     return 0;
 }

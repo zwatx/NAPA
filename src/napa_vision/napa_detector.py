@@ -318,13 +318,13 @@ class NapaDetector:
     ordinary refinement: to all its outer and interior cell edges, with blur and shift estimates per tag axis and
     one clipped-white estimate, or, when the edges are wide or the white margin is cluttered, to the tag's whole
     picture with a blur and tone model. It keeps the ordinary corners for tags touching the frame, uncertain reads,
-    reads made only after assuming a gamma, cells under 3 pixels and side edges over 3 cells wide, and whenever each
-    fit tried fails its checks: a corner moved more than 1 pixel by the edge fit or 1.5 by the whole-tag fit, sides
-    or interior lines left unexplained, bowed or unsupported, or too few edge points. With ``camera`` the edge fit
-    runs in the lens' undistorted plane; leave the option off with an uncalibrated distorting lens. It never changes
-    which tags are found or their IDs. Every eligible tag pays, fitted or refused: about 0.35 ms per tag on real
-    frames on a Raspberry Pi 5, and more on blurred gamma-encoded tags. See the detection guide's Tag edge fit
-    section.
+    reads made only after assuming a gamma, cells under 3 pixels and side edges over 3 cells wide, and whenever
+    each fit tried fails its checks: a corner moved too far for the edges' blur (at most 1 pixel by the edge fit,
+    1.5 by the whole-tag fit), sides or interior lines left unexplained, bowed or unsupported, or too few edge
+    points. With ``camera`` the edge fit runs in the lens' undistorted plane; leave the option off with an
+    uncalibrated distorting lens. It never changes which tags are found or their IDs. Every eligible tag pays,
+    fitted or refused: about 0.18 ms per tag on real frames on a Raspberry Pi 5, and more on blurred gamma-encoded
+    tags. See the detection guide's Tag edge fit section.
 
     ``camera_gamma`` (experimental, tag36h11 only, unset by default) is the gamma of a camera that outputs
     gamma-encoded video, such as most USB and sRGB cameras. Corners are then refined in linear light, which removes

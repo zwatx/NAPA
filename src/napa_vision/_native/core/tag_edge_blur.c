@@ -6,7 +6,8 @@
  * Unknowns: G (tag_edges.c), the blur's covariance in the image, the light and dark levels, and how far the camera's
  * tone curve bends between them. Blur is a uniform streak, what motion during the exposure leaves, over a round
  * Gaussian: the covariance's long axis gives the streak. No lens: callers leave out tags bent by a set lens or read as
- * curved. Scalar only, fixed counts and order; libm as tag_edges.c plus frexp (exact), and portable_exp for exp. */
+ * curved. Its light and the normal equations run four floats at a time (lanes.c), the rest is scalar doubles; fixed
+ * counts and order; libm as tag_edges.c, and portable_exp for exp. */
 
 #define NAPA_BLUR_OUTER 8          /* pixels per cell along an outer edge ... */
 #define NAPA_BLUR_INNER 4          /* ... and an interior one, in turn on it and either side of it */
@@ -16,10 +17,10 @@
 #define NAPA_BLUR_NODE_SD 2.5      /* streak length per node of its sum, in sds of the Gaussian */
 #define NAPA_BLUR_STREAK 1         /* least streak variance, over the Gaussian's: less is no streak */
 #define NAPA_BLUR_GAMMA (1 / 2.2)  /* the camera's encoding power, sRGB-like */
-#define NAPA_BLUR_REACH 3          /* sds from a line past which it is all one side (0.13%) */
-#define NAPA_BLUR_ROUND 0.15       /* correlation under which a grid corner's chance takes the series' first terms */
+#define NAPA_BLUR_REACH 2.6f       /* sds from a line past which it is all one side (0.5%) */
+#define NAPA_BLUR_ROUND 0.15f      /* correlation under which a grid corner's chance takes the series' first terms */
 #define NAPA_BLUR_TONE 6           /* largest log ratio of light to dark taken from the tone curve */
-#define NAPA_BLUR_RESIDUAL 0.1     /* largest rms residual, over the tag's contrast */
+#define NAPA_BLUR_RESIDUAL 0.085   /* largest rms residual, over the tag's contrast */
 #define NAPA_BLUR_MOVE_PX 1.5      /* largest corner move kept */
 #define NAPA_BLUR_THIN 5           /* the first rounds read one pixel in this many ... */
 #define NAPA_BLUR_THIN_NODES 4     /* ... with at most this many streak nodes ... */
@@ -28,42 +29,59 @@
                                     * there is refused */
 #define NAPA_BLUR_STRAY_PX 0.08    /* farthest the pixels near a line put its axis from its place, beyond their standard
                                     * errors (lines within the blur of it share the pull) */
+#define NAPA_BLUR_STRAY_SD 0.02    /* ... or this share of the blur's rms radius, a pixel's included, if farther */
 #define NAPA_BLUR_START_RANGE 2.0  /* tone range to start from: a camera's sRGB-like curve over a tag's levels */
 #define NAPA_BLUR_RANGE_STEP 2.0   /* largest tone range step */
+#define NAPA_BLUR_STRAIGHT 0.03    /* tone range under which the curve is its first-order bend */
+#define NAPA_BLUR_LEAST 0.03       /* least variance, a pixel's width included, a step leaves the blur, px^2 */
+#define NAPA_BLUR_PART 0.1        /* least part of a step taken before raising a direction instead */
 #define NAPA_BLUR_PIXEL (1.0 / 12) /* variance of a pixel's width, px^2 */
 
 enum {
     BLUR_PARAMS = 14, /* G 8, covariance xx, xy, yy, dark level, contrast, tone range */
     BLUR_NODES = 9,
-    BLUR_BATCH = 8, /* pixels per update of the normal equations */
-    BLUR_MAX_PIXELS = 4 * 8 * NAPA_BLUR_OUTER + 2 * 7 * 8 * NAPA_BLUR_INNER + 64,
+    BLUR_BATCH = 4, /* pixel fours per update of the normal equations */
+    BLUR_MAX_FOURS = (4 * 8 * NAPA_BLUR_OUTER + 2 * 7 * 8 * NAPA_BLUR_INNER + 64) / 4,
     BLUR_MIN_PIXELS = 150
 };
 
+/* Four pixels, neighbours along one edge where they can be: frame points and readings, and the tag lines they were
+ * placed on, -1 for a cell's centre. counts: 0 for the places the last four has no pixel for. */
 typedef struct {
-    double x, y, v; /* frame point and reading */
-    int line;       /* the tag line it was placed on, -1 for a cell's centre */
-} blur_pixel;
+    float x[4], y[4], v[4], counts[4];
+    int line[4];
+} blur_four;
 
 /* The blur a step works with: every line's sd across it, every grid corner's correlation of the two, and the streak's
  * nodes: count, its length and unit direction; and what blur_light needs of them, made once per step. */
 typedef struct {
-    double sd[EDGE_LINES], rho[9][9], rest[9][9]; /* rest = 1 / sqrt(1 - rho^2) */
-    double length, ex, ey, t[BLUR_NODES], dx[BLUR_NODES], dy[BLUR_NODES]; /* nodes' place on the streak, offsets */
+    float z[EDGE_LINES][3];      /* a frame point's distance from the line in its sds: z . (x, y, 1) */
+    float per_sd[EDGE_LINES];    /* 1 / sd */
+    float along[EDGE_LINES];     /* the line's axis' move per px of the line, over its sd */
+    float frame_sd[EDGE_LINES];  /* sd in frame units */
+    float n[EDGE_LINES][2];      /* unit normal */
+    float spread[EDGE_LINES][3]; /* a line's light derivative in the covariance, per z times density */
+    float rho[9][9], rest[9][9]; /* rest = 1 / sqrt(1 - rho^2) */
+    float corner[9][9][3];       /* a grid corner's derivative in the covariance, per joint density */
+    float t[BLUR_NODES], dx[BLUR_NODES], dy[BLUR_NODES]; /* nodes' place on the streak, offsets */
+    double length, ex, ey;
+    float reach[2]; /* NAPA_BLUR_REACH of the widest sds across each axis' lines, frame units */
+    unsigned steps[EDGE_LINES]; /* where the picture steps across a line: bit a + 1 for cell a, from -1, along it */
     int nodes;
-    double z[EDGE_LINES][3];      /* a frame point's distance from the line in its sds: z . (x, y, 1) */
-    double per_sd[EDGE_LINES];    /* 1 / sd */
-    double along[EDGE_LINES];     /* the line's axis' move per px of the line, over its sd */
-    double frame_sd[EDGE_LINES];  /* sd in frame units */
-    double spread[EDGE_LINES][3]; /* a line's light derivative in the covariance, per z times density */
-    double corner[9][9][3];       /* a grid corner's, per joint density */
 } blur_shape;
 
-static int blur_shape_make(const double V[3], const edge_lines *ls, double s_px, double inv_s, int most,
-                           blur_shape *b) {
+/* What the picture steps by across line l beside cells a (along the line, from -1): light past it less light before. */
+static int blur_step(const edge_frame *f, int l, int a) {
+    return l < 9 ? f->colour[a + 1][l + 1] - f->colour[a + 1][l] : f->colour[l - 8][a + 1] - f->colour[l - 9][a + 1];
+}
+
+/* The second difference of the colours about grid corner (i, j). */
+static int blur_turn(const edge_frame *f, int i, int j) { return blur_step(f, i, j) - blur_step(f, i, j - 1); }
+
+static int blur_shape_make(const double V[3], const edge_frame *f, const edge_lines *ls, int most, blur_shape *b) {
     const double half = 0.5 * (V[0] + V[2]), diff = 0.5 * (V[0] - V[2]), R = vec_length(diff, V[1]);
     const double round = half - R > NAPA_EDGE_START_BLUR ? half - R : NAPA_EDGE_START_BLUR, streak = half + R - round;
-    double W[3] = {V[0] + NAPA_BLUR_PIXEL, V[1], V[2] + NAPA_BLUR_PIXEL};
+    double W[3] = {V[0] + NAPA_BLUR_PIXEL, V[1], V[2] + NAPA_BLUR_PIXEL}, per_sd[EDGE_LINES];
     b->nodes = 1, b->length = 0, b->ex = 1, b->ey = 0;
     if (streak > NAPA_BLUR_STREAK * (round + NAPA_BLUR_PIXEL)) {
         const double c = sqrt(0.5 * (1 + diff / R)), s = sqrt(0.5 * (1 - diff / R));
@@ -79,203 +97,252 @@ static int blur_shape_make(const double V[3], const edge_lines *ls, double s_px,
         const double *m = ls->n[l], var = W[0] * m[0] * m[0] + 2 * W[1] * m[0] * m[1] + W[2] * m[1] * m[1];
         if (!(var > 0.02)) return 0;
         const double sd = sqrt(var), per = 1 / sd, half_vv = -0.5 * per * per;
-        b->sd[l] = sd, b->per_sd[l] = per, b->along[l] = ls->inv[l] * s_px * per, b->frame_sd[l] = sd * inv_s;
-        for (int k = 0; k < 3; k++) b->z[l][k] = m[k] * s_px * per;
-        b->spread[l][0] = half_vv * m[0] * m[0], b->spread[l][1] = 2 * half_vv * m[0] * m[1];
-        b->spread[l][2] = half_vv * m[1] * m[1];
+        per_sd[l] = per;
+        const float reach = (float)(NAPA_BLUR_REACH * sd * f->inv_s);
+        if (l % 9 == 0 || reach > b->reach[l / 9]) b->reach[l / 9] = reach;
+        b->steps[l] = 0;
+        for (int a = -1; a <= 8; a++) b->steps[l] |= (unsigned)(blur_step(f, l, a) != 0) << (a + 1);
+        b->per_sd[l] = (float)per, b->frame_sd[l] = (float)(sd * f->inv_s);
+        b->along[l] = (float)(ls->inv[l] * f->s * per);
+        for (int k = 0; k < 3; k++) b->z[l][k] = (float)(m[k] * f->s * per);
+        b->n[l][0] = (float)m[0], b->n[l][1] = (float)m[1];
+        b->spread[l][0] = (float)(half_vv * m[0] * m[0]), b->spread[l][1] = (float)(2 * half_vv * m[0] * m[1]);
+        b->spread[l][2] = (float)(half_vv * m[1] * m[1]);
     }
     for (int k = 0; k < b->nodes; k++) {
-        const double t = (k + 0.5) / b->nodes - 0.5, step = t * b->length * inv_s;
-        b->t[k] = t, b->dx[k] = step * b->ex, b->dy[k] = step * b->ey;
+        const double t = (k + 0.5) / b->nodes - 0.5, step = t * b->length * f->inv_s;
+        b->t[k] = (float)t, b->dx[k] = (float)(step * b->ex), b->dy[k] = (float)(step * b->ey);
     }
     for (int i = 0; i < 9; i++)
         for (int j = 0; j < 9; j++) {
-            const double *m = ls->n[i], *n = ls->n[9 + j];
+            if (!blur_turn(f, i, j)) continue;
+            const double *m = ls->n[i], *n = ls->n[9 + j], pi = per_sd[i], pj = per_sd[9 + j];
             const double cov = W[0] * m[0] * n[0] + W[1] * (m[0] * n[1] + m[1] * n[0]) + W[2] * m[1] * n[1];
-            const double rho = cov / (b->sd[i] * b->sd[9 + j]);
+            const double rho = cov * pi * pj;
             if (!(fabs(rho) < 0.95)) return 0;
-            b->rho[i][j] = rho, b->rest[i][j] = 1 / sqrt(1 - rho * rho);
+            b->rho[i][j] = (float)rho, b->rest[i][j] = (float)(1 / sqrt(1 - rho * rho));
             /* The derivative in a covariance is the joint density times half the second differences of position. */
-            const double mn = b->per_sd[i] * b->per_sd[9 + j], mm = -0.5 * rho * b->per_sd[i] * b->per_sd[i];
-            const double nn = -0.5 * rho * b->per_sd[9 + j] * b->per_sd[9 + j];
-            b->corner[i][j][0] = mn * m[0] * n[0] + mm * m[0] * m[0] + nn * n[0] * n[0];
-            b->corner[i][j][1] = mn * (m[0] * n[1] + m[1] * n[0]) + 2 * (mm * m[0] * m[1] + nn * n[0] * n[1]);
-            b->corner[i][j][2] = mn * m[1] * n[1] + mm * m[1] * m[1] + nn * n[1] * n[1];
+            const double mn = pi * pj, mm = -0.5 * rho * pi * pi, nn = -0.5 * rho * pj * pj;
+            b->corner[i][j][0] = (float)(mn * m[0] * n[0] + mm * m[0] * m[0] + nn * n[0] * n[0]);
+            b->corner[i][j][1] =
+                (float)(mn * (m[0] * n[1] + m[1] * n[0]) + 2 * (mm * m[0] * m[1] + nn * n[0] * n[1]));
+            b->corner[i][j][2] = (float)(mn * m[1] * n[1] + mm * m[1] * m[1] + nn * n[1] * n[1]);
         }
     return 1;
 }
 
-/* Frame point (x, y)'s distance from line l, in sds of the blur across it. */
-static double blur_distance(const blur_shape *b, int l, double x, double y) {
-    return b->z[l][0] * x + b->z[l][1] * y + b->z[l][2];
+/* Frame points (x, y)'s distances from line l, in sds of the blur across it. */
+static NAPA_FORCE_INLINE four_floats blur_distance(const blur_shape *b, int l, four_floats x, four_floats y) {
+    return four_add(four_add_scaled(four_scaled(x, b->z[l][0]), y, b->z[l][1]), four_all(b->z[l][2]));
 }
 
-/* Light, 0 to 1, at frame point (x, y) under one node's Gaussian, added to *light, with its derivatives: J[0, 8) in G
- * and J[8, 11) in the Gaussian's covariance, and gx, gy in the point, per px. Each axis' lines within NAPA_BLUR_REACH
- * sds form a window; the picture is the colour before both windows, plus a step per line, plus at every grid corner
- * the second difference of the colours times the chance that correlated normals pass both its lines. from: each axis'
- * first line in its window, sought from the last point's, which is mostly the same. */
-static void blur_light(const edge_frame *f, const edge_lines *ls, const blur_shape *b, double x, double y, int from[2],
-                       double *light, double J[11], double *gx, double *gy) {
-    double z[EDGE_LINES], area[EDGE_LINES], density[EDGE_LINES], g[EDGE_LINES];
-    const double reach = NAPA_BLUR_REACH;
-    int to[2];
-    /* The window starts after the last line past +reach and ends at the first past -reach. In sds, neighbouring lines
-     * of a steep tag can be out of order, so the scan goes on from where the search down stops. The result depends on
-     * where the search starts only past the point where an axis' lines meet, where no window describes the tag. */
+/* Where four pixels lie in the tag: per axis, the least and most of their cell coordinates, and cells per frame unit in
+ * x and in y at the first. */
+typedef struct {
+    float low[2], high[2], by[2][2];
+} blur_place;
+
+static NAPA_FORCE_INLINE void blur_find(const edge_frame *f, four_floats x, four_floats y, blur_place *at) {
+    float g[9], first[4];
+    for (int k = 0; k < 9; k++) g[k] = (float)f->G[k];
+    const four_floats inv = four_div(four_all(1), four_add_scaled(four_add_scaled(four_all(g[8]), x, g[6]), y, g[7]));
+    four_store(first, inv);
+    const float scale = 4 * first[0];
     for (int axis = 0; axis < 2; axis++) {
-        const int first = 9 * axis, end = first + 9;
-        int l = from[axis] < end ? from[axis] : end - 1;
-        while (l > first && blur_distance(b, l - 1, x, y) < reach) l--;
-        for (from[axis] = l; l < end; l++) {
-            z[l] = blur_distance(b, l, x, y);
-            if (z[l] >= reach) from[axis] = l + 1;
-            else if (z[l] > -reach) area[l] = normal_area(z[l], &density[l]);
-            else break;
+        const float *m = g + 3 * axis;
+        const four_floats t = four_mul(four_add_scaled(four_add_scaled(four_all(m[2]), x, m[0]), y, m[1]), inv);
+        four_store(first, t);
+        at->low[axis] = 4 * four_lowest(t) + 4, at->high[axis] = 4 * four_highest(t) + 4;
+        at->by[axis][0] = (m[0] - first[0] * g[6]) * scale, at->by[axis][1] = (m[1] - first[0] * g[7]) * scale;
+    }
+}
+
+/* Light, 0 to 1, at frame points (x, y), which lie as `at` says moved by (dx, dy), under one node's Gaussian, added to
+ * *light, with its derivatives: J[0, 8) in G and J[8, 11) in the Gaussian's covariance, and gx, gy in the point, per
+ * px, where there are more nodes. Each axis' lines within NAPA_BLUR_REACH sds of any of the points form a window; the
+ * picture is the colour before both windows, plus a step per line, plus at every grid corner the second difference of
+ * the colours times the chance that correlated normals pass both its lines. */
+static NAPA_FORCE_INLINE void blur_light(const edge_frame *f, const blur_shape *b, const blur_place *at, four_floats x,
+                                         four_floats y, float dx, float dy, four_floats *light, four_floats J[11],
+                                         four_floats *gx, four_floats *gy) {
+    four_floats z[EDGE_LINES], area[EDGE_LINES], density[EDGE_LINES], g[EDGE_LINES];
+    int from[2], to[2], lines[2][9], count[2] = {0, 0}; /* the lines of each window that the picture steps across */
+    for (int axis = 0; axis < 2; axis++) {
+        const float *by = at->by[axis], moved = by[0] * dx + by[1] * dy;
+        const float reach = b->reach[axis] * (float)vec_length(by[0], by[1]);
+        const float low = at->low[axis] + moved - reach, high = at->high[axis] + moved + reach;
+        /* Lines after `low` up to `high`. */
+        from[axis] = low < 0 ? 0 : low < 9 ? (int)low + 1 : 9, to[axis] = high < 0 ? 0 : high < 8 ? (int)high + 1 : 9;
+        if (from[axis] > to[axis]) from[axis] = to[axis];
+    }
+    for (int axis = 0; axis < 2; axis++) {
+        const unsigned beside = ((2u << (to[!axis] - from[!axis])) - 1) << from[!axis];
+        for (int l = 9 * axis + from[axis]; l < 9 * axis + to[axis]; l++) {
+            if (!(b->steps[l] & beside)) continue;
+            z[l] = blur_distance(b, l, x, y), area[l] = four_normal(z[l], &density[l]);
+            /* A window's line may lie far from three of its pixels, where powers of z outgrow any density but 0. */
+            density[l] = four_where(four_sub(four_all(NAPA_NORMAL_FAR), four_size(z[l])), density[l], four_zero());
+            lines[axis][count[axis]++] = l;
         }
-        to[axis] = l;
     }
-    const int u0 = from[0], v0 = from[1] - 9;
-    double sum = f->colour[v0][u0];
-    for (int l = from[0]; l < to[0]; l++) {
-        const double step = f->colour[v0][l + 1] - f->colour[v0][l];
-        sum += step * area[l], g[l] = step * density[l];
-    }
-    for (int l = from[1]; l < to[1]; l++) {
-        const double step = f->colour[l - 8][u0] - f->colour[l - 9][u0];
-        sum += step * area[l], g[l] = step * density[l];
-    }
-    for (int i = from[0]; i < to[0]; i++)
-        for (int l = from[1]; l < to[1]; l++) {
-            const int j = l - 9,
-                      c = f->colour[j + 1][i + 1] - f->colour[j + 1][i] - f->colour[j][i + 1] + f->colour[j][i];
+    const int u0 = from[0], v0 = from[1];
+    four_floats xx = J[8], xy = J[9], yy = J[10], sum = four_all(f->colour[v0][u0]);
+    for (int axis = 0; axis < 2; axis++)
+        for (int k = 0; k < count[axis]; k++) {
+            const int l = lines[axis][k];
+            const float step = (float)blur_step(f, l, (axis ? u0 : v0) - 1);
+            sum = four_add_scaled(sum, area[l], step), g[l] = four_scaled(density[l], step);
+        }
+    for (int ki = 0; ki < count[0]; ki++)
+        for (int kl = 0; kl < count[1]; kl++) {
+            const int i = lines[0][ki], l = lines[1][kl], j = l - 9, c = blur_turn(f, i, j);
             if (!c) continue;
             /* Phi2(p, q; r) = Phi(p) Phi(q) + phi(p) phi(q) (r + r^2 p q / 2 + r^3 (p^2 - 1) (q^2 - 1) / 6 + ...). */
-            const double p = z[i], q = z[l], r = b->rho[i][j], pq = p * q, both = density[i] * density[l];
-            double series = r * (1 + 0.5 * r * pq), given_p, given_q, peak;
-            if (fabs(r) < NAPA_BLUR_ROUND) {
-                given_p = area[l] - r * p * density[l], given_q = area[i] - r * q * density[i],
-                peak = both * (1 + r * pq);
+            const four_floats p = z[i], q = z[l], pq = four_mul(p, q), both = four_mul(density[i], density[l]);
+            const four_floats one = four_all(1);
+            const float r = b->rho[i][j];
+            four_floats series = four_scaled(four_add_scaled(one, pq, 0.5f * r), r), given_p, given_q, peak;
+            if (r < NAPA_BLUR_ROUND && r > -NAPA_BLUR_ROUND) {
+                given_p = four_sub(area[l], four_mul(four_scaled(p, r), density[l]));
+                given_q = four_sub(area[i], four_mul(four_scaled(q, r), density[i]));
+                peak = four_mul(both, four_add_scaled(one, pq, r));
             } else {
-                const double pp = p * p, qq = q * q, r3 = r * r * r;
-                double dens, unused;
-                series += r3 * ((pp - 1) * (qq - 1) / 6 + r * (pq * (pp - 3) * (qq - 3) / 24 +
-                                r * ((pp - 6) * pp + 3) * ((qq - 6) * qq + 3) / 120));
-                given_p = normal_area((q - r * p) * b->rest[i][j], &dens);
-                given_q = normal_area((p - r * q) * b->rest[i][j], &unused);
-                peak = density[i] * dens * b->rest[i][j];
+                const four_floats pp = four_mul(p, p), qq = four_mul(q, q);
+                const four_floats third = four_mul(four_sub(pp, one), four_sub(qq, one));
+                const four_floats fourth = four_mul(pq, four_mul(four_sub(pp, four_all(3)), four_sub(qq, four_all(3))));
+                const four_floats fifth = four_mul(four_add(four_mul(four_sub(pp, four_all(6)), pp), four_all(3)),
+                                                   four_add(four_mul(four_sub(qq, four_all(6)), qq), four_all(3)));
+                const float r3 = r * r * r, rest = b->rest[i][j];
+                four_floats dens, unused;
+                series = four_add_scaled(series, third, r3 * (1.0f / 6));
+                series = four_add_scaled(series, fourth, r3 * r * (1.0f / 24));
+                series = four_add_scaled(series, fifth, r3 * r * r * (1.0f / 120));
+                given_p = four_normal(four_scaled(four_sub(q, four_scaled(p, r)), rest), &dens);
+                given_q = four_normal(four_scaled(four_sub(p, four_scaled(q, r)), rest), &unused);
+                peak = four_scaled(four_mul(density[i], dens), rest);
             }
-            sum += c * (area[i] * area[l] + both * series);
-            g[i] += c * density[i] * given_p, g[l] += c * density[l] * given_q;
-            const double joint = c * peak, *k = b->corner[i][j];
-            J[8] += joint * k[0], J[9] += joint * k[1], J[10] += joint * k[2];
+            const float turn = (float)c, *k = b->corner[i][j];
+            sum = four_add_scaled(sum, four_add_mul(four_mul(area[i], area[l]), both, series), turn);
+            g[i] = four_add_scaled(g[i], four_mul(density[i], given_p), turn);
+            g[l] = four_add_scaled(g[l], four_mul(density[l], given_q), turn);
+            xx = four_add_scaled(xx, peak, turn * k[0]), xy = four_add_scaled(xy, peak, turn * k[1]);
+            yy = four_add_scaled(yy, peak, turn * k[2]);
         }
-    *light += sum, *gx = *gy = 0;
-    for (int axis = 0; axis < 2; axis++)
-        for (int l = from[axis]; l < to[axis]; l++) {
-            if (g[l] == 0) continue;
-            const double *m = ls->n[l], per_px = g[l] * b->per_sd[l], along = g[l] * b->along[l], zg = z[l] * g[l];
-            const double tau = (l - 9 * axis - 4) * 0.25, dist = z[l] * b->frame_sd[l];
-            const double a0 = (x - dist * m[0]) * along, a1 = (y - dist * m[1]) * along, *k = b->spread[l];
-            double *at = J + 3 * axis;
-            at[0] += a0, at[1] += a1, at[2] += along, J[6] -= tau * a0, J[7] -= tau * a1;
-            J[8] += zg * k[0], J[9] += zg * k[1], J[10] += zg * k[2];
-            *gx += per_px * m[0], *gy += per_px * m[1];
+    *light = four_add(*light, sum);
+    four_floats j6 = J[6], j7 = J[7], px = four_zero(), py = px;
+    for (int axis = 0; axis < 2; axis++) {
+        four_floats *to_axis = J + 3 * axis, j0 = to_axis[0], j1 = to_axis[1], j2 = to_axis[2];
+        for (int n = 0; n < count[axis]; n++) {
+            const int l = lines[axis][n];
+            const float *m = b->n[l], tau = (float)(l - 9 * axis - 4) * 0.25f, *k = b->spread[l];
+            const four_floats along = four_scaled(g[l], b->along[l]), zg = four_mul(z[l], g[l]);
+            const four_floats dist = four_scaled(z[l], b->frame_sd[l]);
+            const four_floats a0 = four_mul(four_sub(x, four_scaled(dist, m[0])), along);
+            const four_floats a1 = four_mul(four_sub(y, four_scaled(dist, m[1])), along);
+            j0 = four_add(j0, a0), j1 = four_add(j1, a1), j2 = four_add(j2, along);
+            j6 = four_add_scaled(j6, a0, -tau), j7 = four_add_scaled(j7, a1, -tau);
+            xx = four_add_scaled(xx, zg, k[0]), xy = four_add_scaled(xy, zg, k[1]), yy = four_add_scaled(yy, zg, k[2]);
+            if (b->nodes == 1) continue;
+            px = four_add_scaled(px, g[l], b->per_sd[l] * m[0]), py = four_add_scaled(py, g[l], b->per_sd[l] * m[1]);
         }
+        to_axis[0] = j0, to_axis[1] = j1, to_axis[2] = j2;
+    }
+    J[6] = j6, J[7] = j7, J[8] = xx, J[9] = xy, J[10] = yy, *gx = px, *gy = py;
 }
 
-/* The light at a pixel, all nodes' mean, with its derivatives J[0, 11) as above, the covariance now the whole blur's:
- * turning or stretching the streak moves the nodes. from: blur_light's. */
-static double blur_pixel_light(const edge_frame *f, const edge_lines *ls, const blur_shape *b, const blur_pixel *p,
-                               int from[2], double J[11]) {
-    double light = 0, stretch = 0, turn = 0;
-    memset(J, 0, 11 * sizeof *J);
+/* The light at four pixels, all nodes' mean, with its derivatives J[0, 11) as above, the covariance now the whole
+ * blur's: turning or stretching the streak moves the nodes. */
+static NAPA_FORCE_INLINE four_floats blur_pixel_light(const edge_frame *f, const blur_shape *b, const blur_four *p,
+                                                      four_floats J[11]) {
+    const four_floats x = four_load(p->x), y = four_load(p->y);
+    four_floats light = four_zero(), stretch = light, turn = light;
+    const float ex = (float)b->ex, ey = (float)b->ey;
+    for (int k = 0; k < 11; k++) J[k] = light;
+    blur_place at;
+    blur_find(f, x, y, &at);
     for (int k = 0; k < b->nodes; k++) {
-        const double t = b->t[k];
-        double gx, gy;
-        blur_light(f, ls, b, p->x + b->dx[k], p->y + b->dy[k], from, &light, J, &gx, &gy);
-        stretch += t * (b->ex * gx + b->ey * gy), turn += t * (b->ex * gy - b->ey * gx);
+        const float t = b->t[k];
+        four_floats gx, gy;
+        blur_light(f, b, &at, four_add(x, four_all(b->dx[k])), four_add(y, four_all(b->dy[k])), b->dx[k], b->dy[k],
+                   &light, J, &gx, &gy);
+        stretch = four_add_scaled(four_add_scaled(stretch, gx, t * ex), gy, t * ey);
+        turn = four_add_scaled(four_add_scaled(turn, gy, t * ex), gx, -t * ey);
     }
-    const double mean = 1.0 / b->nodes, ex = b->ex, ey = b->ey;
-    for (int k = 0; k < 11; k++) J[k] *= mean;
-    if (b->nodes > 1) {
-        /* Variance along the streak, across it (which widens the Gaussian and shortens the streak), and covariance. */
-        const double share = (ex * ex * J[8] + ex * ey * J[9] + ey * ey * J[10]) * mean * mean;
-        const double along = share + 6 * mean * stretch / b->length, across = J[8] + J[10] - along;
-        /* Turning the streak turns both the nodes' places and each node's share of its covariance. */
-        const double both = 12 * mean * turn / b->length +
-                            ((ex * ex - ey * ey) * J[9] + 2 * ex * ey * (J[10] - J[8])) * mean * mean;
-        J[8] = along * ex * ex + across * ey * ey - both * ex * ey;
-        J[9] = 2 * (along - across) * ex * ey + both * (ex * ex - ey * ey);
-        J[10] = along * ey * ey + across * ex * ex + both * ex * ey;
-    }
-    return light * mean;
+    if (b->nodes == 1) return light;
+    const float mean = 1.0f / (float)b->nodes, share = mean * mean;
+    for (int k = 0; k < 11; k++) J[k] = four_scaled(J[k], mean);
+    /* Variance along the streak, across it (which widens the Gaussian and shortens the streak), and covariance. Turning
+     * the streak turns both the nodes' places and each node's share of its covariance. */
+    const four_floats xx = J[8], xy = J[9], yy = J[10];
+    const four_floats shared = four_add_scaled(four_add_scaled(four_scaled(xx, ex * ex), xy, ex * ey), yy, ey * ey);
+    const four_floats along = four_add_scaled(four_scaled(shared, share), stretch, (float)(6 * mean / b->length));
+    const four_floats across = four_sub(four_add(xx, yy), along);
+    const four_floats turned = four_add_scaled(four_scaled(xy, ex * ex - ey * ey), four_sub(yy, xx), 2 * ex * ey);
+    const four_floats both = four_add_scaled(four_scaled(turned, share), turn, (float)(12 * mean / b->length));
+    J[8] = four_add_scaled(four_add_scaled(four_scaled(along, ex * ex), across, ey * ey), both, -ex * ey);
+    J[9] = four_add_scaled(four_scaled(four_sub(along, across), 2 * ex * ey), both, ex * ex - ey * ey);
+    J[10] = four_add_scaled(four_add_scaled(four_scaled(along, ey * ey), across, ex * ex), both, ex * ey);
+    return four_scaled(light, mean);
 }
 
 /* The reading, 0 at the tag's dark level to 1 at its light one, of light at t between them, through a camera that
  * encodes with a power of NAPA_BLUR_GAMMA and range the log of light over dark; 0 is a linear camera. Derivatives: in
  * t and in range. */
 typedef struct {
-    double range, a, top, inv; /* a = e^range - 1, top = e^(g range), inv = 1 / (top - 1) */
+    double range;
+    float a, top, inv; /* a = e^range - 1, top = e^(g range), inv = 1 / (top - 1) */
 } blur_curve;
 
 static blur_curve blur_curve_make(double range) {
     blur_curve c = {range, 0, 0, 0};
-    if (!(fabs(range) < 1e-3)) {
-        c.a = portable_exp(range) - 1, c.top = portable_exp(NAPA_BLUR_GAMMA * range), c.inv = 1 / (c.top - 1);
+    if (!(fabs(range) < NAPA_BLUR_STRAIGHT)) {
+        const double top = portable_exp(NAPA_BLUR_GAMMA * range);
+        c.a = (float)(portable_exp(range) - 1), c.top = (float)top, c.inv = (float)(1 / (top - 1));
     }
     return c;
 }
 
-/* base^NAPA_BLUR_GAMMA for base in [2^-10, 2^10): base = m 2^e with m in [1/2, 1) split into 16 bins at centres mc,
- * so base^g = (2^g)^e mc^g (1 + u)^g, u = m / mc - 1, |u| < 1/31, the last from six Taylor terms (error < 1e-11). */
-static double blur_power(double base) {
-    static const double two[21] = {
-        0.04282346827250386, 0.058683181916356644, 0.08041655612558948, 0.11019890687450265,
-        0.1510111805505559, 0.20693831997120268, 0.28357813054886566, 0.3886015704427298,
-        0.5325205447199813, 0.7297400528407231, 1.0, 1.3703509847201236,
-        1.8778618213234126, 2.5733297960188635, 3.526365019984085, 4.832357777617789,
-        6.622026239078486, 9.074500177563701, 12.435250254167354, 17.040657431039403,
-        23.35168169090314}; /* 2^(g e), e = -10 .. 10 */
-    static const double centre[16] = {
-        0.7400187297148711, 0.7600780900988577, 0.7795214465899569, 0.7983995578087201,
-        0.8167566402218457, 0.8346314863144993, 0.8520583489511501, 0.8690676489612487,
-        0.8856865472521608, 0.9019394118198826, 0.9178482023026284, 0.9334327891779346,
-        0.9487112206681907, 0.9636999474436658, 0.9784140129914488, 0.9928672158432672}; /* mc^g */
-    static const double per[16] = {
-        1.9393939393939394, 1.8285714285714285, 1.7297297297297298, 1.641025641025641,
-        1.5609756097560976, 1.4883720930232558, 1.4222222222222223, 1.3617021276595744,
-        1.3061224489795917, 1.2549019607843137, 1.2075471698113207, 1.1636363636363636,
-        1.1228070175438596, 1.0847457627118644, 1.0491803278688525, 1.0158730158730158}; /* 1 / mc */
-    int e;
-    const double m = frexp(base, &e);
-    const int k = (int)(32 * m) - 16;
-    const double u = m * per[k] - 1;
-    const double series =
-        1 + u * (0.45454545454545453 +
-                 u * (-0.12396694214876033 +
-                      u * (0.0638617580766341 +
-                           u * (-0.0406393005942217 + u * (0.02881695860317539 + u * -0.021831029244829842)))));
-    return two[e + 10] * centre[k] * series;
+/* base^NAPA_BLUR_GAMMA for base in [2^-10, 2^11): base = m 2^e with m in [1, 2), so base^g = 2^(g e) m^g, the last from
+ * a polynomial in m - 1.5 (error < 4e-7). */
+static NAPA_FORCE_INLINE four_floats blur_power(four_floats base) {
+    static const float two[21] = {
+        0.0428234683f, 0.0586831819f, 0.0804165561f, 0.110198907f, 0.151011181f, 0.20693832f, 0.283578131f,
+        0.38860157f, 0.532520545f, 0.729740053f, 1.0f, 1.37035098f, 1.87786182f, 2.5733298f, 3.52636502f, 4.83235778f,
+        6.62202624f, 9.07450018f, 12.4352503f, 17.0406574f, 23.3516817f}; /* 2^(g e), e = -10 .. 10 */
+    int32_t e[4];
+    const four_floats u = four_sub(four_split(base, e), four_all(1.5f));
+    const float power[4] = {two[e[0] + 10], two[e[1] + 10], two[e[2] + 10], two[e[3] + 10]};
+    four_floats s = four_add_scaled(four_all(0.00515290394f), u, -0.00267781803f);
+    s = four_add_mul(four_all(-0.00959150434f), s, u);
+    s = four_add_mul(four_all(0.0226751423f), s, u);
+    s = four_add_mul(four_all(-0.0662498814f), s, u);
+    s = four_add_mul(four_all(0.36435978f), s, u);
+    s = four_add_mul(four_all(1.2023793f), s, u);
+    return four_mul(s, four_load(power));
 }
 
-static double blur_tone(double t, const blur_curve *c, double *slope, double *change) {
-    const double g = NAPA_BLUR_GAMMA, range = c->range;
-    if (fabs(range) < 1e-3) {
-        const double k = 0.5 * (1 - g), curve = t * (1 - t);
-        *slope = 1 + k * range * (1 - 2 * t), *change = k * curve;
-        return t + k * range * curve;
+static NAPA_FORCE_INLINE four_floats blur_tone(four_floats t, const blur_curve *c, four_floats *slope,
+                                               four_floats *change) {
+    const float g = (float)NAPA_BLUR_GAMMA;
+    const four_floats one = four_all(1);
+    if (fabs(c->range) < NAPA_BLUR_STRAIGHT) {
+        const float k = 0.5f * (1 - g), bend = k * (float)c->range;
+        const four_floats curve = four_mul(t, four_sub(one, t));
+        *slope = four_add_scaled(one, four_add_scaled(one, t, -2), bend), *change = four_scaled(curve, k);
+        return four_add_scaled(t, curve, bend);
     }
-    const double a = c->a, base = 1 + a * (t > 0 ? t < 1 ? t : 1 : 0), top = c->top, inv = c->inv;
-    const double up = blur_power(base), rise = g * up / base * inv, out = (up - 1) * inv;
-    *slope = a * rise, *change = t * (a + 1) * rise - out * g * top * inv;
+    const float a = c->a, inv = c->inv;
+    const four_floats base = four_add_scaled(one, four_least(four_most(t, four_zero()), one), a), up = blur_power(base);
+    const four_floats rise = four_scaled(four_div(up, base), g * inv), out = four_scaled(four_sub(up, one), inv);
+    *slope = four_scaled(rise, a);
+    *change = four_add_scaled(four_scaled(four_mul(t, rise), a + 1), out, -g * c->top * inv);
     return out;
 }
 
 /* Pixels along every edge, on it and NAPA_BLUR_ASIDE_SD blur sds either side in turn (outer edges: on and inside), and
  * at the cells' centres. */
 static int blur_pixels(const edge_frame *f, const image_view *im, const edge_segment *seg, int nseg, const double V[3],
-                       blur_pixel *out) {
+                       blur_four *out) {
     int n = 0;
     for (int g = 0; g < nseg + 64; g++) {
         const int centre = g >= nseg, cell = g - nseg, outer = !centre && tag_edge_outer(seg[g].line);
@@ -298,22 +365,46 @@ static int blur_pixels(const edge_frame *f, const image_view *im, const edge_seg
             const double off = centre ? 0 : aside * (outer ? k % 3 == 1 : k % 3 - 1);
             const double px = floor(f->c0x + f->s * x + off * nx + 0.5), py = floor(f->c0y + f->s * y + off * ny + 0.5);
             if (!(px >= 0 && py >= 0 && px < im->w && py < im->h)) continue;
-            out[n++] = (blur_pixel){(px - f->c0x) * f->inv_s, (py - f->c0y) * f->inv_s,
-                                    im->p[(size_t)py * im->stride + (size_t)px], centre ? -1 : seg[g].line};
+            blur_four *to = &out[n / 4];
+            to->x[n % 4] = (float)((px - f->c0x) * f->inv_s), to->y[n % 4] = (float)((py - f->c0y) * f->inv_s);
+            to->v[n % 4] = im->p[(size_t)py * im->stride + (size_t)px];
+            to->counts[n % 4] = 1, to->line[n % 4] = centre ? -1 : seg[g].line, n++;
         }
+    }
+    for (int k = n; k % 4; k++) {
+        blur_four *to = &out[k / 4];
+        to->x[k % 4] = to->x[0], to->y[k % 4] = to->y[0], to->v[k % 4] = to->counts[k % 4] = 0, to->line[k % 4] = -1;
     }
     return n;
 }
 
-/* N += J J^T over a batch of pixels' rows J (14 derivatives, residual, 0), upper triangle in column pairs. Each sum
- * takes the pixels in their order, as one pixel at a time would, but stays in registers across the batch. */
-static void blur_accumulate(double N[BLUR_PARAMS][BLUR_PARAMS + 2], double J[][BLUR_PARAMS + 2], int count) {
-    for (int p = 0; p < BLUR_PARAMS; p++)
-        for (int q = p / 2; q < BLUR_PARAMS / 2 + 1; q++) {
-            double a = N[p][2 * q], b = N[p][2 * q + 1];
-            for (int k = 0; k < count; k++) a += J[k][p] * J[k][2 * q], b += J[k][p] * J[k][2 * q + 1];
-            N[p][2 * q] = a, N[p][2 * q + 1] = b;
+/* N += J J^T over a batch of fours' rows J (14 derivatives and the residual), upper triangle row by row. */
+static void blur_accumulate(four_floats *NAPA_RESTRICT N, four_floats J[BLUR_BATCH][BLUR_PARAMS + 1]) {
+    for (int p = 0; p < BLUR_PARAMS; p++) {
+        const four_floats a = J[0][p], b = J[1][p], c = J[2][p], d = J[3][p];
+        for (int q = p; q <= BLUR_PARAMS; q++, N++) {
+            const four_floats sum = four_add_mul(four_add_mul(*N, a, J[0][q]), b, J[1][q]);
+            *N = four_add_mul(four_add_mul(sum, c, J[2][q]), d, J[3][q]);
         }
+    }
+}
+
+/* Adds step to the blur covariance V, leaving every direction NAPA_BLUR_LEAST or more: the whole step, or the first of
+ * its half, quarter and eighth that does, else the whole step with the direction that falls short raised to it. A
+ * shorter step keeps the blur's shape, but from a V already at the limit it may lead nowhere. */
+static void blur_spread(double V[3], const double step[3]) {
+    const double least = NAPA_BLUR_LEAST - NAPA_BLUR_PIXEL;
+    for (double part = 1; part >= NAPA_BLUR_PART; part *= 0.5) {
+        const double xx = V[0] + part * step[0], xy = V[1] + part * step[1], yy = V[2] + part * step[2];
+        if (!(xx > least && yy > least && (xx - least) * (yy - least) > xy * xy)) continue;
+        V[0] = xx, V[1] = xy, V[2] = yy;
+        return;
+    }
+    const double xx = V[0] + step[0], xy = V[1] + step[1], yy = V[2] + step[2], half = 0.5 * (xx - yy);
+    const double mean = 0.5 * (xx + yy), apart = sqrt(half * half + xy * xy);
+    const double low = mean - apart > least ? mean - apart : least, high = mean + apart > least ? mean + apart : least;
+    const double turn = apart > 0 ? 0.5 * (high - low) / apart : 0;
+    V[0] = 0.5 * (high + low) + turn * half, V[1] = turn * xy, V[2] = 0.5 * (high + low) - turn * half;
 }
 
 /* Fitted corners of a tag whose frame f starts at the given corners, V the blur covariance to start from (px^2); 0 to
@@ -321,64 +412,73 @@ static void blur_accumulate(double N[BLUR_PARAMS][BLUR_PARAMS + 2], double J[][B
 static NAPA_NOINLINE int fit_tag_blur(const edge_frame *init, const image_view *im, const edge_segment *seg, int nseg,
                                       const napa_detection *d, double black, double white, const double start[3],
                                       vec2 fitted[4]) {
-    blur_pixel pixel[BLUR_MAX_PIXELS];
+    blur_four pixel[BLUR_MAX_FOURS];
     edge_frame f = *init;
     double V[3] = {start[0], start[1], start[2]}, dark = black, contrast = white - black, range = NAPA_BLUR_START_RANGE,
            rms = 0, scale = contrast; /* scale: the contrast rms was measured at */
     vec2 corner[4];
-    const int n = blur_pixels(&f, im, seg, nseg, V, pixel);
+    const int n = blur_pixels(&f, im, seg, nseg, V, pixel), fours = (n + 3) / 4;
     if (n < BLUR_MIN_PIXELS) return 0;
     double moved = HUGE_VAL, stray = 0; /* farthest a line lies from its place, px, beyond its standard errors */
     if (!tag_edge_corners(f.G, f.H, corner)) return 0;
-    int thin = 1; /* still in the rounds on one pixel in NAPA_BLUR_THIN */
+    int thin = 1; /* still in the rounds on one four in NAPA_BLUR_THIN */
     for (int round = 0; round < NAPA_BLUR_ROUNDS && !(moved <= NAPA_BLUR_SETTLED_PX); round++) {
-        double N[BLUR_PARAMS][BLUR_PARAMS + 2] = {{0}}, A[BLUR_PARAMS][BLUR_PARAMS + 1], step[BLUR_PARAMS], sum = 0;
-        double pull[EDGE_LINES] = {0}, hold[EDGE_LINES] = {0};
+        double A[BLUR_PARAMS][BLUR_PARAMS + 1], step[BLUR_PARAMS], pull[EDGE_LINES] = {0}, hold[EDGE_LINES] = {0};
         thin = thin && round < NAPA_BLUR_EARLY;
         const int every = thin ? NAPA_BLUR_THIN : 1;
         edge_lines ls;
         blur_shape shape;
         tag_edge_lines(f.G, &ls);
         const blur_curve curve = blur_curve_make(range);
-        if (!blur_shape_make(V, &ls, f.s, f.inv_s, every > 1 ? NAPA_BLUR_THIN_NODES : BLUR_NODES, &shape)) return 0;
-        double batch[BLUR_BATCH][BLUR_PARAMS + 2];
-        int batched = 0, from[2] = {0, 9};
-        for (int i = 0; i < n; i += every) {
-            double *J = batch[batched];
-            const double light = blur_pixel_light(&f, &ls, &shape, &pixel[i], from, J);
-            double slope, change;
-            J[11] = 1, J[12] = blur_tone(light, &curve, &slope, &change), J[13] = contrast * change, slope *= contrast;
-            for (int p = 0; p < 11; p++) J[p] *= slope;
-            J[14] = pixel[i].v - dark - contrast * J[12], J[15] = 0, sum += J[14] * J[14];
-            if (every == 1 && pixel[i].line >= 0) {
-                /* The reading's change per px that the line's axis moves toward its normal. */
-                const int l = pixel[i].line;
-                const double per_px = J[l < 9 ? 2 : 5] * shape.per_sd[l] / shape.along[l];
-                pull[l] += per_px * J[14], hold[l] += per_px * per_px;
+        if (!blur_shape_make(V, &f, &ls, every > 1 ? NAPA_BLUR_THIN_NODES : BLUR_NODES, &shape)) return 0;
+        four_floats N[(BLUR_PARAMS * (BLUR_PARAMS + 3)) / 2], batch[BLUR_BATCH][BLUR_PARAMS + 1];
+        four_floats squares = four_zero(), read = squares;
+        for (int k = 0; k < (BLUR_PARAMS * (BLUR_PARAMS + 3)) / 2; k++) N[k] = squares;
+        int batched = 0;
+        for (int i = 0; i < fours; i += every) {
+            const blur_four *p = &pixel[i];
+            four_floats *J = batch[batched], slope, change;
+            const four_floats counts = four_load(p->counts), light = blur_pixel_light(&f, &shape, p, J);
+            const four_floats tone = blur_tone(light, &curve, &slope, &change);
+            const four_floats scaled = four_mul(four_scaled(slope, (float)contrast), counts);
+            for (int k = 0; k < 11; k++) J[k] = four_mul(J[k], scaled);
+            J[11] = counts, J[12] = four_mul(tone, counts);
+            J[13] = four_mul(four_scaled(change, (float)contrast), counts);
+            const four_floats above = four_sub(four_load(p->v), four_all((float)dark));
+            const four_floats off = four_sub(above, four_scaled(tone, (float)contrast));
+            J[14] = four_mul(off, counts), squares = four_add_mul(squares, J[14], J[14]), read = four_add(read, counts);
+            if (every == 1) {
+                /* The reading's change per px that each pixel's line's axis moves toward its normal. */
+                float across[2][4], left[4];
+                four_store(across[0], J[2]), four_store(across[1], J[5]), four_store(left, J[14]);
+                for (int k = 0; k < 4; k++) {
+                    const int l = p->line[k];
+                    if (l < 0) continue;
+                    const double per_px = (double)across[l >= 9][k] / (ls.inv[l] * f.s);
+                    pull[l] += per_px * left[k], hold[l] += per_px * per_px;
+                }
             }
-            if (++batched == BLUR_BATCH || i + every >= n) blur_accumulate(N, batch, batched), batched = 0;
+            if (++batched < BLUR_BATCH && i + every < fours) continue;
+            if (batched < BLUR_BATCH) memset(batch[batched], 0, sizeof batch[0] * (size_t)(BLUR_BATCH - batched));
+            blur_accumulate(N, batch), batched = 0;
         }
-        rms = sqrt(sum * every / n), scale = contrast;
+        rms = sqrt(four_total(squares) / four_total(read)), scale = contrast;
         stray = 0;
         for (int l = 0; l < EDGE_LINES; l++) {
             if (!(hold[l] > 0)) continue;
             const double off = fabs(pull[l]) / hold[l] - NAPA_EDGE_MISFIT_SE * rms / sqrt(hold[l]);
             if (off > stray) stray = off;
         }
-        for (int p = 0; p < BLUR_PARAMS; p++) {
-            for (int q = 0; q <= BLUR_PARAMS; q++) A[p][q] = q < p ? N[q][p] : N[p][q];
+        for (int p = 0, at = 0; p < BLUR_PARAMS; p++) {
+            for (int q = p; q <= BLUR_PARAMS; q++, at++) {
+                A[p][q] = four_total(N[at]);
+                if (q < BLUR_PARAMS) A[q][p] = A[p][q];
+            }
             A[p][p] *= 1 + 1e-9;
         }
         if (!solve_linear(&A[0][0], BLUR_PARAMS, step)) return 0;
         for (int p = 0; p < 8; p++) f.G[p] += step[p];
-        /* As much of the covariance's step as leaves it positive. */
-        for (double part = 1; part > 0.05; part *= 0.5) {
-            const double xx = V[0] + part * step[8], xy = V[1] + part * step[9], yy = V[2] + part * step[10];
-            if (!(xx > -0.07 && yy > -0.07 && (xx + NAPA_BLUR_PIXEL) * (yy + NAPA_BLUR_PIXEL) - xy * xy > 0.001))
-                continue;
-            V[0] = xx, V[1] = xy, V[2] = yy;
-            break;
-        }
+        blur_spread(V, &step[8]);
         const double tone = step[13] < NAPA_BLUR_RANGE_STEP ? step[13] : NAPA_BLUR_RANGE_STEP;
         dark += step[11], contrast += step[12], range += tone > -NAPA_BLUR_RANGE_STEP ? tone : -NAPA_BLUR_RANGE_STEP;
         range = range < NAPA_BLUR_TONE ? range > -NAPA_BLUR_TONE ? range : -NAPA_BLUR_TONE : NAPA_BLUR_TONE;
@@ -395,7 +495,9 @@ static NAPA_NOINLINE int fit_tag_blur(const edge_frame *init, const image_view *
     }
     /* rms, scale and stray describe the corners before the last full round's step, which moved none of them past
      * NAPA_BLUR_SETTLED_PX: one more pass over the pixels to measure them after it would cost about 40% more. */
-    if (!(moved <= NAPA_BLUR_SETTLED_PX) || !(rms <= NAPA_BLUR_RESIDUAL * scale) || !(stray <= NAPA_BLUR_STRAY_PX))
+    const double wide = NAPA_BLUR_STRAY_SD * sqrt(V[0] + V[2] + 2 * NAPA_BLUR_PIXEL);
+    const double astray = wide > NAPA_BLUR_STRAY_PX ? wide : NAPA_BLUR_STRAY_PX;
+    if (!(moved <= NAPA_BLUR_SETTLED_PX) || !(rms <= NAPA_BLUR_RESIDUAL * scale) || !(stray <= astray))
         return 0;
     for (int k = 0; k < 4; k++) {
         fitted[k] = (vec2){f.c0x + f.s * corner[k].x, f.c0y + f.s * corner[k].y};
@@ -409,7 +511,7 @@ static NAPA_NOINLINE int fit_tag_blur(const edge_frame *init, const image_view *
  * failed) and widest edge, and the ordinary sides' edge width, px. Probes along two side directions leave the
  * covariance's third direction loosely held: one far wider than the edges measured starts from the ordinary sides'
  * round blur instead, and the cross term is clamped to keep it positive definite (refusing those instead loses
- * near-diagonal streaks: motion-blur max 0.061 -> 0.068 px). */
+ * near-diagonal streaks). */
 static void blur_start(const double cov[3], double widest, double width, double V[3]) {
     for (int k = 0; k < 3; k++) V[k] = cov[k] / NAPA_EDGE_WIDTH_VARIANCE;
     const double most = 0.95 * sqrt(fabs(V[0] * V[2])), cap = 4 * widest * widest / NAPA_EDGE_WIDTH_VARIANCE;
@@ -451,7 +553,7 @@ static NAPA_NOINLINE int fit_tag_edges(const family_layout *L, const image_view 
     tag_edge_template(L, d->id, f.colour);
     const int nseg = tag_edge_segments(f.colour, seg);
     const double cell = 0.25 * f.s; /* 2 s: the mean side, px (in the lens' plane with a lens, about px near the tag) */
-    const int probed = tag_edge_width_model(&f, im, black, white, cov);
+    const int probed = tag_edge_width_model(&f, im, black, white, width, cov);
     if (probed) {
         /* Edge widths across the centre lines u = 4 and v = 4, at the tag centre. */
         for (int k = 0; k < 2; k++) {

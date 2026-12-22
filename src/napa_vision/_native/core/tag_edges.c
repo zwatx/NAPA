@@ -13,9 +13,9 @@
  * corners' centre c0 and half mean side s, tag t = (u - 4) / 4 for cells u, v in 0..8, and the shifts b_u (lines
  * u = c) and b_v (lines v = c), px. Residual of an edge point p on tag line L: k * (l.p) / |(l0, l1)| - sigma * b with
  * l = G^T L, k the pixels per frame unit across the line at p (s without a lens) and sigma +1 when the dark cell lies
- * at the larger tag coordinate. The pixel sums run four floats at a time, the same operations on every platform, the
- * rest is scalar doubles; fixed counts and order; stack only, about 85 KB on the deepest path (a
- * pass inside fit_tag_lines); libm: sqrt, fabs, floor and ceil, all exact or correctly rounded. */
+ * at the larger tag coordinate. The pixel sums run four floats at a time (lanes.c), the rest is scalar doubles; fixed
+ * counts and order; stack only, about 65 KB on the deepest path (a pass inside fit_tag_lines); libm: sqrt, fabs,
+ * floor and ceil, all exact or correctly rounded. */
 
 #define NAPA_EDGE_PROBE_BLUR 0.35   /* px^2 of a probed width's variance that is the pixel's and probe's, not blur */
 #define NAPA_EDGE_START_BLUR 0.02   /* least blur variance to start from, px^2 */
@@ -27,18 +27,23 @@
 #define NAPA_EDGE_LINES_CELLS 0.5   /* widest edge, in cells, measured edge by edge ... */
 #define NAPA_EDGE_BLUR_CELLS 0.3    /* ... and past this the whole picture may be fitted where the edges are refused */
 #define NAPA_EDGE_PASSES 4          /* passes on a subset of rows before the one on all of them */
-#define NAPA_EDGE_COARSE_ROWS 24    /* rows per mean side, about, that those passes read */
+#define NAPA_EDGE_COARSE_ROWS 12    /* rows per mean side, about, that those passes read ... */
+#define NAPA_EDGE_COARSE_CLIPPED_ROWS 24 /* ... and under clipped light, whose gain is harder to tell */
 #define NAPA_EDGE_SETTLED_SD 2.5    /* an edge's reach: blur sds, plus half a pixel's extent across it, ... */
 #define NAPA_EDGE_SETTLED_PX 0.1    /* ... plus this, px */
 #define NAPA_EDGE_LEVEL_PX 4        /* levels are read out to this far past the reach, px */
 #define NAPA_EDGE_BOW_PX 0.035      /* largest bow of the outer sides (tag_edge_straight) ... */
-#define NAPA_EDGE_BOW_SE 2.5        /* ... beyond this many of its standard errors */
-#define NAPA_RESPONSE_SAME 0.05     /* change in an edge's skew under which the last response table still serves */
+#define NAPA_EDGE_BOW_SE 2.3        /* ... beyond this many of its standard errors */
+#define NAPA_RESPONSE_SAME 0.05     /* change in an edge's skew under which the last response table still serves, ... */
+#define NAPA_RESPONSE_SAME_PACE 0.004 /* ... and in the px across it from one pixel of a row to the next */
 #define NAPA_EDGE_MARGIN 0.4        /* reaches past the last kept pixel that the white margin is checked for clutter */
 #define NAPA_EDGE_CLUTTERED 0.25    /* share of a segment's rows with clutter in the white margin that refuses it */
+#define NAPA_EDGE_FALL 0.01         /* a keep line falling less than this per pixel does not end a row */
+#define NAPA_EDGE_FAR 1e5           /* pixels: past any row's end */
 #define NAPA_EDGE_LEVEL_ROWS 8      /* a station's levels are pooled over its neighbours within this many rows */
-#define NAPA_EDGE_STATION_ROWS 8    /* most rows read per station: longer edges skip rows */
-#define NAPA_EDGE_BLIND 0.3         /* least filter-slope sum of a station, over what its rows give unclipped */
+#define NAPA_EDGE_STATION_ROWS 32   /* most rows read per station: longer edges skip rows */
+#define NAPA_EDGE_BLIND 0.3         /* least filter-slope sum of a station, over what its rows give unclipped ... */
+#define NAPA_EDGE_BLIND_CLIPPED 0.2 /* ... and under clipped light, where some rows' pixels all lie on the flat */
 #define NAPA_EDGE_NEAR_PX 0.5       /* stations this near their predicted place feed the blur equations */
 #define NAPA_EDGE_AGREE_SE 3.0      /* NAPA_EDGE_AGREE_PX's allowance, in the interior lines' standard errors */
 #define NAPA_EDGE_SUPPORT_PX 0.08   /* NAPA_EDGE_SUPPORT_SE's allowance, px */
@@ -55,28 +60,33 @@
 #define NAPA_EDGE_STEP 0.5          /* profile step, px */
 #define NAPA_EDGE_PROBE_CELLS 0.9   /* width probe half-length, up to NAPA_EDGE_PROBE_PX */
 #define NAPA_EDGE_PROBE_PX 16.0     /* holds edges blurred over 20 px; longer probes only cost */
-#define NAPA_EDGE_MIN_PROBES 6      /* of the 16 width probes across each axis: fewer do not say how wide it is */
+#define NAPA_EDGE_PROBE_SPAN 2.0    /* ... and up to this many ordinary edge widths, ... */
+#define NAPA_EDGE_PROBE_LEAST 5.0   /* ... if that is over this, px */
+#define NAPA_EDGE_MIN_PROBES 3      /* of the 8 width probes across each axis: fewer do not say how wide it is */
 #define NAPA_EDGE_PROBE_WIDTHS 3    /* cap on a probe's width, in half-lengths: a near-flat profile gives a huge one */
 #define NAPA_EDGE_WIDTH_FLOOR 0.01  /* px^2: floor of the squared widths' robust scale. Where one axis' probes agree
                                      * exactly, a smaller one weighs the other axis' below the ridge: width 0 */
 #define NAPA_EDGE_MIN_WIDTH 0.5     /* floor of the predicted edge width, px */
-#define NAPA_EDGE_OUTER_CAP 64      /* stations per outer side: corner precision goes as their root count; fewer
+#define NAPA_EDGE_OUTER_CAP 32      /* stations per outer side: corner precision goes as their root count; fewer
                                      * lean the fit toward the interior lines, which the agreement gate checks it by */
-#define NAPA_EDGE_INNER_CAP 4       /* stations per cell of an interior segment: the outer sides carry the corners */
+#define NAPA_EDGE_INNER_CAP 2       /* stations per cell of an interior segment: the outer sides carry the corners */
 #define NAPA_EDGE_END_PX 0.1        /* segment end margin past the reach: junction blur and corner rounding */
 #define NAPA_EDGE_MIN_DELTA 10.0    /* grey levels between a profile's light and dark levels, at least */
 #define NAPA_EDGE_MAX_OFFSET_PX 1.0 /* farthest edge point from its station, px, beyond the chord's settled reach */
 #define NAPA_EDGE_WEIGHT_CAP 3.0    /* largest station weight, in median weights: a few steep profiles do not lead */
-#define NAPA_EDGE_PRIOR_ROOT 0.5    /* prior rows' weight 0.25 */
+#define NAPA_EDGE_PRIOR_ROOT 0.25   /* prior rows' weight 0.0625, an outer station's being about 1 */
 #define NAPA_EDGE_SIGMA_FLOOR 0.03  /* px: robust scales under it are rendering noise, not the edge's */
+#define NAPA_EDGE_BOW_FLOOR 0.02    /* ... in the last pass' test for bowed sides, where a station joins many rows */
+#define NAPA_EDGE_SUPPORT_FLOOR 0.015 /* ... and in tag_edge_supported, over one side's own line */
 #define NAPA_EDGE_HUBER 1.5         /* Huber and Tukey (95% efficient) cut-offs, in robust scales */
 #define NAPA_EDGE_TUKEY 4.685
-#define NAPA_EDGE_MOVE_PX 1.0       /* largest corner move kept */
+#define NAPA_EDGE_MOVE_PX 1.0       /* largest corner move kept under clipped light or with a lens ... */
+#define NAPA_EDGE_MOVE_WIDTHS 0.4   /* ... and else in widths of the widest edge: blur sets how far off they are */
 #define NAPA_EDGE_LOCATE_PX 0.5     /* largest standard error of a corner the interior lines alone put there */
 #define NAPA_EDGE_MAX_INSET 0.5     /* largest shift, in edge widths across that axis */
-#define NAPA_EDGE_OUTER_MISFIT_PX 0.08 /* median residual of a quarter of an outer side, px */
+#define NAPA_EDGE_OUTER_MISFIT_PX 0.08 /* residual of most of a quarter of an outer side, px */
 #define NAPA_EDGE_INNER_MISFIT_PX 0.10 /* ... of an interior line's stations of one polarity */
-#define NAPA_EDGE_MISFIT_SE 3.0        /* ... beyond this many standard errors of that median */
+#define NAPA_EDGE_MISFIT_SE 2.7        /* ... beyond this many standard errors of their median */
 #define NAPA_EDGE_SUPPORT_SE 4.0    /* largest corner offset from an outer side's own line, in its standard errors */
 #define NAPA_EDGE_AGREE_PX 0.14     /* largest corner distance from where the interior lines alone put it */
 
@@ -85,8 +95,11 @@ enum {
     EDGE_MAX_SEGMENTS = 144,
     EDGE_MAX_SAMPLES = 256, /* a multiple of 4: profile_fixed stores four at a time */
     EDGE_MAX_STATIONS = 4 * NAPA_EDGE_OUTER_CAP + 2 * 7 * 8 * NAPA_EDGE_INNER_CAP,
-    EDGE_PROBES = 32,
-    EDGE_MIN_PIECE = 4, /* stations of a piece judged by tag_edge_explained */
+    EDGE_LINE_STATIONS = NAPA_EDGE_OUTER_CAP > 8 * NAPA_EDGE_INNER_CAP ? NAPA_EDGE_OUTER_CAP : 8 * NAPA_EDGE_INNER_CAP,
+    EDGE_PROBES = 16,
+    EDGE_MIN_PIECE = 2, /* stations of a piece judged by tag_edge_explained */
+    EDGE_TOGETHER = 16, /* rows measured step by step together ... */
+    EDGE_STRIP = 384, /* ... of at most this many pixels, less 8 */
     EDGE_PARAMS = 10,
     EDGE_PRIORS = 8 /* two outer lines through each given corner */
 };
@@ -151,6 +164,15 @@ static void adjugate3(const double m[9], double a[9]) {
 
 /* Whether a line carries an outer side of the tag. */
 static int tag_edge_outer(int line) { return line % 9 == 0 || line % 9 == 8; }
+
+/* The outer sides' segments and the interior ones at least `cells` long, into out; returns how many. A pass on few rows
+ * spends more on a segment of one cell than its row or two tell. */
+static int tag_edge_longer(const edge_segment *seg, int nseg, int cells, edge_segment *out) {
+    int n = 0;
+    for (int g = 0; g < nseg; g++)
+        if (tag_edge_outer(seg[g].line) || seg[g].a1 - seg[g].a0 >= cells) out[n++] = seg[g];
+    return n;
+}
 
 /* l = G^T L for line u = c or v = c. */
 static void tag_edge_line(const double G[9], int line, double l[3]) {
@@ -274,8 +296,8 @@ static int tag_edge_samples(const image_view *im, double x, double y, double dx,
 
 /* The last sample of a profile before it crosses level mid, when it does so exactly once, light to dark (a clean edge
  * with nothing else in reach); else -1. Samples are integers: mid in their unit. */
-static int tag_edge_one_crossing(const int64_t *v, int K, double mid) {
-    const int64_t level = (int64_t)ceil(mid); /* v >= mid */
+static int tag_edge_one_crossing(const uint32_t *v, int K, double mid) {
+    const uint32_t level = (uint32_t)ceil(mid); /* v >= mid */
     int n = 0, at = 0, above = v[0] >= level;
     for (int j = 0; j + 1 < K; j++) {
         const int next = v[j + 1] >= level, cross = above != next;
@@ -321,16 +343,18 @@ static double tag_edge_median(double *a, int n) {
     return 0.5 * (lower + upper);
 }
 
-/* Blur covariance (a, b, c) with width^2 = a nx^2 + 2 b nx ny + c ny^2, from 8 profiles per outer side, one cell
+/* Blur covariance (a, b, c) with width^2 = a nx^2 + 2 b nx ny + c ny^2, from 4 profiles per outer side, one cell
  * deep, width = tag contrast / steepest slope; 3 Huber-reweighted least-squares passes. Profiles that cross the
  * tag's mid level more than once (a narrow quiet zone, an occluder) are left out. Where opposite sides blur unlike, the
  * form can go negative in between the two side directions; it is only asked for directions near those. */
-static int tag_edge_width_model(const edge_frame *f, const image_view *im, double black, double white, double cov[3]) {
+static int tag_edge_width_model(const edge_frame *f, const image_view *im, double black, double white, double width,
+                                double cov[3]) {
     static const int outer[4] = {0, 8, 9, 17};
     double row[EDGE_PROBES][3], w2[EDGE_PROBES], wt[EDGE_PROBES], res[EDGE_PROBES], scratch[EDGE_PROBES];
     uint32_t prof[EDGE_MAX_SAMPLES];
-    int64_t v[EDGE_MAX_SAMPLES];
-    const double delta = white - black, mid = 0.5 * (white + black);
+    const double delta = white - black, mid = 0.5 * (white + black), wide = NAPA_EDGE_PROBE_SPAN * width;
+    const double least = wide > NAPA_EDGE_PROBE_LEAST ? wide : NAPA_EDGE_PROBE_LEAST;
+    const double most = least < NAPA_EDGE_PROBE_PX ? least : NAPA_EDGE_PROBE_PX;
     int m = 0, across[2] = {0, 0};
     for (int i = 0; i < 4; i++) {
         const int line = outer[i], c = line % 9;
@@ -339,22 +363,21 @@ static int tag_edge_width_model(const edge_frame *f, const image_view *im, doubl
         tag_edge_line(f->G, line, l);
         tag_edge_line(f->G, line + (c == 0 ? 1 : -1), li);
         const double N = vec_length(l[0], l[1]), Ni = vec_length(li[0], li[1]);
-        for (int j = 0; j < 8; j++) {
+        for (int j = 0; j < EDGE_PROBES / 4; j++) {
             double x, y;
             edge_ray r;
-            tag_edge_on_line(f->H, line, 0.5 + j, &x, &y);
+            tag_edge_on_line(f->H, line, 1 + 2 * j, &x, &y);
             if (!tag_edge_ray(f, x, y, sigma * l[0] / N, sigma * l[1] / N, &r)) continue;
             double half = NAPA_EDGE_PROBE_CELLS * r.k * fabs(li[0] * x + li[1] * y + li[2]) / Ni;
             if (!(half >= 0)) continue; /* a degenerate frame: NaN */
-            if (half > NAPA_EDGE_PROBE_PX) half = NAPA_EDGE_PROBE_PX;
+            if (half > most) half = most;
             const int nh = (int)floor(half / NAPA_EDGE_STEP), K = 2 * nh + 1;
             const double back = nh * NAPA_EDGE_STEP;
             if (!tag_edge_samples(im, r.p.x - back * r.nx, r.p.y - back * r.ny, r.nx, r.ny, K, prof)) continue;
-            for (int k = 0; k < K; k++) v[k] = prof[k];
-            if (tag_edge_one_crossing(v, K, mid * 16777216.0) < 0) continue;
+            if (tag_edge_one_crossing(prof, K, mid * 16777216.0) < 0) continue;
             int64_t g = 0;
             for (int k = 1; k + 1 < K; k++)
-                if (v[k - 1] - v[k + 1] > g) g = v[k - 1] - v[k + 1];
+                if ((int64_t)prof[k - 1] - prof[k + 1] > g) g = (int64_t)prof[k - 1] - prof[k + 1];
             /* One crossing makes the slope there positive. */
             double w = delta / (g * (1.0 / 16777216.0) / (2 * NAPA_EDGE_STEP));
             if (w > NAPA_EDGE_PROBE_WIDTHS * half) w = NAPA_EDGE_PROBE_WIDTHS * half;
@@ -434,10 +457,9 @@ static const vec2 *tag_edge_node(const edge_grid *grid, int line, int along) {
 
 /* A segment in the image: its start p, unit tangent t toward cell a1 and unit normal n of its chord, toward the dark
  * side, its length, and the edge's departure from the chord, bow a (length - a) px at a, the lens'. Past settled px the
- * response is flat. A pixel a along t and y past the edge
- * along n belongs to side 0 (dark, y > 0) or 1 (light) and counts while keep[side][k] . (a, y, 1) >= 0 for k = 0..2:
- * clear of the edges that cross the segment at its two ends and of the next parallel one. The white margin counts as
- * deep as the border beside it. */
+ * response is flat. A pixel a along t and y past the edge along n belongs to side 0 (dark, y > 0) or 1 (light) and
+ * counts while keep[side][k] . (a, y, 1) >= 0 for k = 0..2: clear of the edges that cross the segment at its two ends
+ * and of the next parallel one. The white margin counts as deep as the border beside it. */
 typedef struct {
     vec2 p, t, n;
     double length, settled, bow, keep[2][3][3];
@@ -449,7 +471,8 @@ static int tag_edge_chord(const edge_frame *f, const edge_grid *grid, const edge
     const vec2 q[2] = {*tag_edge_node(grid, s->line, s->a0), *tag_edge_node(grid, s->line, s->a1)};
     c->p = q[0], c->length = vec_length(q[1].x - q[0].x, q[1].y - q[0].y);
     if (!(c->length > 2)) return 0;
-    c->t = (vec2){(q[1].x - q[0].x) / c->length, (q[1].y - q[0].y) / c->length};
+    const double inv_length = 1 / c->length;
+    c->t = (vec2){(q[1].x - q[0].x) * inv_length, (q[1].y - q[0].y) * inv_length};
     const double settled = NAPA_EDGE_SETTLED_SD * sd + 0.5 * (fabs(c->t.x) + fabs(c->t.y)) + NAPA_EDGE_SETTLED_PX;
     const double end = settled + NAPA_EDGE_END_PX;
     if (!(c->length > 2 * end)) return 0;
@@ -468,7 +491,8 @@ static int tag_edge_chord(const edge_frame *f, const edge_grid *grid, const edge
             along[k] = dx * c->t.x + dy * c->t.y, across[k] = dx * c->n.x + dy * c->n.y;
             if (!(sign * across[k] > 0)) return 0;
         }
-        const double lean0 = along[0] / across[0], lean1 = along[1] / across[1];
+        const double inv = 1 / (across[0] * across[1]);
+        const double lean0 = along[0] * across[1] * inv, lean1 = along[1] * across[0] * inv;
         const double end0 = end * sqrt(1 + lean0 * lean0), end1 = end * sqrt(1 + lean1 * lean1);
         const double run = c->length + along[1] - along[0]; /* the next parallel edge's length along the chord */
         if (!(run > 0)) return 0;
@@ -492,34 +516,28 @@ static int tag_edge_chord(const edge_frame *f, const edge_grid *grid, const edge
     return 1;
 }
 
-/* Sums over the pixels of one station's rows. place, slope, spread and lift: that column of the response times each
- * pixel's (1, light, slope, reading); places and lifts: spread, and lift, times the response's (filter, spread, lift).
- * along: the rows' place sums of the slope times their crossing's position along the edge. level and count: the
- * readings past the response, per side (0 dark, 1 light). */
+/* Sums over the pixels of one station's rows. place, tilt, blur and gain: of the response's entries of those names;
+ * the _by ones, of each row's times the px its pixels lie past their entries; along, of its place sums times its
+ * crossing's position along the edge; read, of its weights times the readings. level and count: the readings past the
+ * response, per side (0 dark, 1 light). */
 typedef struct {
-    four_floats place, slope, spread, lift, spreads, lifts;
-    double along;
+    four_floats place, place_by, along, read, tilt, tilt_by, blur, blur_by, gain, gain_by;
     int level[2], count[2];
     int blocked, cluttered; /* rows that met the wrong colour past the response; with something in the white margin */
 } edge_sums;
 
-/* How far a row's walk to one side of the edge may go, in pixels from the crossing: limit[k][0] a + limit[k][1] for a
- * row crossing at `a` along the chord, where keep[side][k] falls on the way; where it does not (falls[k] 0), the first
- * pixel, `off` pixels from the crossing, is kept while limit[k][0] a + limit[k][1] + limit[k][2] off >= 0. */
-typedef struct {
-    double limit[3][3], clutter; /* clutter: pixels past limit[2] that the white margin is checked to */
-    int falls[3], step;          /* step: toward the side, +1 or -1 pixel */
-} edge_reach;
-
-/* What the rows of a segment share. Pixels are stride apart, size in a row; the next one lies pace px further across
- * the edge. settled, range and farthest are in pixels of the row from the crossing. */
+/* What the rows of a segment share. Distances are in pixels of the row, each pace px further across the edge than the
+ * last, from its crossing; side 0 is the dark one and 1 the light. limit: how far rows crossing at a along the chord
+ * may go toward either side for each keep[side][k] of the chord, slope a + limit: two rows' dark and light sides. */
 typedef struct {
     const edge_response *q;
-    edge_reach reach[2];
-    ptrdiff_t stride;
-    int size, outer, sums; /* sums: 0 of the edge's place, 1 of the blur too, 2 of the gain too */
-    int dark, light, clean; /* a reading above dark is not dark, one under light not light, one under clean clutter */
-    double pace, settled, range, farthest;
+    four_floats slope[3], limit[3];
+    float settled, range, farthest, clutter; /* clutter: pixels past limit 2 that the white margin is checked to */
+    float by_step; /* px across the edge per table entry */
+    uint64_t dark, light, clean; /* in every byte: a dark pixel reads under dark, a light one light or more; the white
+                                  * margin reads clean or more */
+    int last, outer, reach, back; /* the last pixel; reach: pixels a row reads to either side of its crossing, at most;
+                                   * back: the dark side is the row's first pixels' */
 } edge_walk;
 
 /* What the stations of a pass share: the edges' shift per tag axis (the px they lie toward their dark side), blur
@@ -529,103 +547,163 @@ typedef struct {
     int every;
 } edge_pass;
 
-/* The reach of rows whose next pixel lies da further along chord c and dn nearer the dark side, of an edge `shift` px
- * from the chord toward that side; the rest of t (stride, size, outer, sums) is the caller's. */
+/* A grey level in every byte: pixels at or over it are those at or over x. */
+static uint64_t tag_edge_level(double x) {
+    const double up = ceil(x);
+    return UINT64_C(0x0101010101010101) * (uint64_t)(up > 0 ? up < 255 ? up : 255 : 0);
+}
+
+/* The rows whose next pixel lies da further along chord c and dn nearer the dark side, of an edge `shift` px from the
+ * chord toward that side; the rows' own fields are the caller's. */
 static void tag_edge_walk(const edge_chord *c, const edge_response *q, const edge_pass *pass, double shift, double dn,
                           double da, edge_walk *t) {
-    const double pace = fabs(dn), inv = 1 / pace;
-    t->q = q, t->pace = pace;
-    t->dark = (int)floor(pass->mid), t->light = (int)ceil(pass->mid), t->clean = (int)ceil(pass->clean);
-    t->settled = c->settled * inv, t->range = q->range * inv, t->farthest = (c->settled + NAPA_EDGE_LEVEL_PX) * inv;
-    for (int side = 0; side < 2; side++) {
-        edge_reach *to = &t->reach[side];
-        to->step = (dn > 0) == (side == 0) ? 1 : -1;
-        for (int k = 0; k < 3; k++) {
-            const double *h = c->keep[side][k], turn = to->step * (h[0] * da + h[1] * dn);
-            to->falls[k] = turn < -1e-9;
-            const double unit = to->falls[k] ? -1 / turn : 1;
-            to->limit[k][0] = h[0] * unit, to->limit[k][1] = (h[1] * shift + h[2]) * unit, to->limit[k][2] = turn;
-            if (k == 2) to->clutter = NAPA_EDGE_MARGIN * c->settled * unit;
+    const double inv = 1 / dn;
+    t->q = q, t->dark = tag_edge_level(floor(pass->mid) + 1), t->light = tag_edge_level(pass->mid);
+    t->clean = tag_edge_level(pass->clean), t->by_step = (float)(q->pace / NAPA_RESPONSE_STEPS);
+    t->settled = (float)(c->settled * inv), t->range = (float)(q->range * inv);
+    t->farthest = (float)((c->settled + NAPA_EDGE_LEVEL_PX) * inv);
+    t->reach = (int)(t->farthest + (t->settled > t->range ? t->settled : t->range)) + 2;
+    float slope[2], limit[2];
+    for (int k = 0; k < 3; k++) {
+        for (int side = 0; side < 2; side++) {
+            /* Where a keep line falls on the way out, its value at the crossing over its fall per pixel; where it does
+             * not, no limit if that value is positive and none kept if it is not. */
+            const double *h = c->keep[side][k], turn = (side ? -1 : 1) * (h[0] * da + h[1] * dn);
+            const double unit = turn < -NAPA_EDGE_FALL ? -1 / turn : NAPA_EDGE_FAR;
+            slope[side] = (float)(h[0] * unit), limit[side] = (float)((h[1] * shift + h[2]) * unit);
+            if (k == 2) t->clutter = (float)(NAPA_EDGE_MARGIN * c->settled * unit);
         }
+        t->slope[k] = four_of(slope[0], slope[1], slope[0], slope[1]);
+        t->limit[k] = four_of(limit[0], limit[1], limit[0], limit[1]);
     }
 }
 
-/* Adds one pixel row, which the edge crosses at pixel `cross`, `a` along the chord. Each side is walked outward from
- * the edge, to `farthest` at most, until a pixel is not kept or, past the response, has the other side's colour. */
-static void tag_edge_row(const edge_walk *t, const uint8_t *row, double cross, double a, edge_sums *s) {
-    if (!(cross >= 0 && cross < t->size - 1)) return; /* the edge crosses this row outside the image */
-    const int below = (int)cross;
-    four_floats place = four_zero(), slope = place, spread = place, lift = place, spreads = place, lifts = place;
-    for (int side = 0; side < 2; side++) {
-        const edge_reach *to = &t->reach[side];
-        const int step = to->step, first = below + (step > 0), room = step > 0 ? t->size - first : first + 1;
-        const double off = step * (first - cross); /* pixels from the crossing to the first */
-        double steps = t->farthest, ahead = t->size;
-        int kept = 1;
-        for (int k = 0; k < 3; k++) {
-            const double *m = to->limit[k], at = m[0] * a + m[1];
-            if (to->falls[k]) steps = at < steps ? at : steps;
-            /* The clutter scan may begin past the next parallel edge, by `clutter`, but not past the segment's ends. */
-            kept &= to->falls[k] ? k == 2 || at >= off : at + m[2] * off >= 0;
-            if (k == 2 && to->falls[k]) ahead = at + to->clutter - off;
-        }
-        steps -= off;
-        const uint8_t *p = row + first * t->stride;
-        const ptrdiff_t next = step * t->stride;
-        const double past = t->settled - off; /* flat: the first pixel past the response */
-        const int flat = past < 0 ? 0 : past < room ? (int)past + 1 : room;
-        if (side && t->outer) {
-            /* Whatever stands in the white margin darkens the pixels before it too: stop clear of it. */
-            const double far = t->farthest + past, scan = far < ahead ? far : ahead;
-            const int last = !(kept && scan >= 0) ? 0 : scan < room ? (int)scan + 1 : room;
-            for (int i = flat; i < last; i++) {
-                if (p[i * next] >= t->clean) continue;
-                const double end = i - t->settled; /* pixels to there */
-                if (end < steps) steps = end;
-                s->cluttered++, s->blocked += off + end < 0.5 * t->settled;
-                break;
-            }
-        }
-        if (!(kept && steps >= 0)) continue;
-        int n = steps < room ? (int)steps + 1 : room, i = flat, level = 0;
-        for (; i < n; i++) {
-            const int v = p[i * next];
-            if (side ? v < t->light : v > t->dark) {
-                s->blocked++, n = i;
-                break;
-            }
-            level += v;
-        }
-        if (i > flat) s->level[side] += level, s->count[side] += i - flat;
-        const double reach = t->range - off;
-        if (!(reach > 0)) continue;
-        if (reach < n - 1) n = (int)reach + 1;
-        const double unit = (side ? -t->pace : t->pace) * NAPA_RESPONSE_STEPS * NAPA_RESPONSE_FINE;
-        const int half = NAPA_RESPONSE_FINE / 2;
-        const unsigned further = (unsigned)(int)unit; /* unsigned: places are positive, and wrap down for the light */
-        unsigned at = (unsigned)((int)(off * unit) + half);
-        at += NAPA_RESPONSE_HALF_PX * NAPA_RESPONSE_STEPS * NAPA_RESPONSE_FINE;
-        for (i = 0; i < n; i++, at += further) {
-            const response_at *e = &t->q->at[at / NAPA_RESPONSE_FINE];
-            const float light = e->light - (float)((int)(at % NAPA_RESPONSE_FINE) - half) * e->fall;
-            const four_floats x = four_reading(e, light, p[i * next]);
-            place = four_add_scaled(place, x, e->filter);
-            if (!t->sums) continue;
-            const four_floats columns = four_columns(e);
-            slope = four_add_scaled(slope, x, e->slope), spread = four_add_scaled(spread, x, e->spread);
-            spreads = four_add_scaled(spreads, columns, e->spread);
-            if (t->sums < 2) continue;
-            lift = four_add_scaled(lift, x, e->lift), lifts = four_add_scaled(lifts, columns, e->lift);
-        }
+/* A few rows' places and extents: each one's crossing pixel, below, part, how far past it toward the last pixel, and
+ * a, along the chord; and, at 2 k + side for row k, pixels counted outward from the crossing: kept, before the first
+ * past the response, and in its table; and the limits themselves, for the scan of the white margin. */
+typedef struct {
+    int32_t below[EDGE_TOGETHER], kept[2 * EDGE_TOGETHER], flat[2 * EDGE_TOGETHER], in[2 * EDGE_TOGETHER];
+    float part[EDGE_TOGETHER], a[EDGE_TOGETHER], ends[2 * EDGE_TOGETHER], beside[2 * EDGE_TOGETHER];
+} edge_reach;
+
+/* The m rows' extents from below, part and a. */
+static NAPA_FORCE_INLINE void tag_edge_extents(const edge_walk *t, edge_reach *r, int m) {
+    if (m & 1) r->part[m] = r->part[m - 1], r->a[m] = r->a[m - 1];
+    for (int k = 0; k < m; k += 2) {
+        /* A side's first pixel lies part, or 1 - part, from the crossing: rest is what that leaves of a pixel, so that
+         * the side's pixels within x are the whole part of x + rest. */
+        const float p0 = r->part[k], p1 = r->part[k + 1], q0 = 1 - p0, q1 = 1 - p1;
+        const four_floats rest = t->back ? four_of(q0, p0, q1, p1) : four_of(p0, q0, p1, q1);
+        const four_floats a = four_of(r->a[k], r->a[k], r->a[k + 1], r->a[k + 1]);
+        const four_floats ends =
+            four_least(four_add_mul(t->limit[0], t->slope[0], a), four_add_mul(t->limit[1], t->slope[1], a));
+        const four_floats beside = four_add_mul(t->limit[2], t->slope[2], a);
+        /* Not under -1, which is as good as none, nor NaN: neither converts to an integer. */
+        const four_floats steps =
+            four_most(four_least(four_all(t->farthest), four_least(ends, beside)), four_all(-1));
+        four_ints(&r->kept[2 * k], four_add(steps, rest));
+        four_ints(&r->flat[2 * k], four_add(four_all(t->settled), rest));
+        four_ints(&r->in[2 * k], four_add(four_all(t->range), rest));
+        four_store(&r->ends[2 * k], ends), four_store(&r->beside[2 * k], beside);
     }
-    float sum[4];
-    four_store(sum, place);
-    s->place = four_add(s->place, place), s->along += a * sum[2];
-    if (!t->sums) return;
-    s->slope = four_add(s->slope, slope), s->spread = four_add(s->spread, spread);
-    s->spreads = four_add(s->spreads, spreads);
-    if (t->sums < 2) return;
-    s->lift = four_add(s->lift, lift), s->lifts = four_add(s->lifts, lifts);
+}
+
+/* Walks row k, its crossing's pixel at `middle`, outward on either side of the edge, to `farthest` at most, until a
+ * pixel is not kept or, past the response, has the other side's colour: its levels there go to s, and in becomes the
+ * pixels to sum. inside: every pixel it may look at is in the image. */
+static NAPA_FORCE_INLINE void tag_edge_levels(const edge_walk *t, const uint8_t *middle, edge_reach *r, int k,
+                                              int inside, edge_sums *s) {
+    const int below = r->below[k];
+    for (int side = 0; side < 2; side++) {
+        const int up = side == t->back; /* the side's pixels run up the row, from the one after the crossing's */
+        const int room = up ? t->last - below : below + 1; /* pixels to the image's border */
+        const uint8_t *p = middle + up;
+        int n = r->kept[2 * k + side], from = r->flat[2 * k + side];
+        if (!inside) n = n < room ? n : room, from = from < room ? from : room;
+        if (side && t->outer) {
+            const float part = up ? 1 - r->part[k] : r->part[k]; /* from the crossing to the first pixel */
+            /* Whatever stands in the white margin darkens the pixels before it too: stop clear of it. */
+            const float all = t->farthest + t->settled, near = r->beside[2 * k + 1] + t->clutter;
+            const float scan = (all < near ? all : near) + (1 - part);
+            int last = r->ends[2 * k + 1] >= part && scan > 0 ? (int)scan : 0;
+            if (last > room) last = room;
+            for (int i = from; i < last; i += 8) {
+                const int left = last - i < 8 ? last - i : 8;
+                uint64_t dirty = ~eight_reach(eight_pixels(up ? p + i : p - i - 7), t->clean) & NAPA_BYTES_HIGH;
+                dirty = up ? dirty << 8 * (8 - left) : dirty >> 8 * (8 - left);
+                if (!dirty) continue;
+                const int at = i + (up ? (napa_ctz64(dirty) >> 3) - (8 - left) : (napa_clz64(dirty) >> 3) - (8 - left));
+                const float stop = (float)at - t->settled; /* pixels to there */
+                const int before = stop >= 0 ? (int)stop + 1 : 0;
+                n = before < n ? before : n;
+                s->cluttered++, s->blocked += part + stop < 0.5f * t->settled;
+                break;
+            }
+        }
+        if (n > from) {
+            const int few = n - from; /* at most NAPA_EDGE_LEVEL_PX over 0.7, rounded up */
+            const uint64_t v = eight_pixels(up ? p + from : p - from - 7);
+            const uint64_t wrong = side ? ~eight_reach(v, t->light) & NAPA_BYTES_HIGH : eight_reach(v, t->dark);
+            const int right = up ? napa_ctz64(wrong | UINT64_C(1) << (8 * few + 7)) >> 3
+                                 : napa_clz64(wrong | UINT64_C(1) << (63 - 8 * few)) >> 3;
+            s->blocked += right < few, n = from + right;
+            s->level[side] += eight_sum(up ? v << 8 << 8 * (7 - right) : v >> 8 >> 8 * (7 - right));
+            s->count[side] += right;
+        }
+        n = n > 0 ? n : 0;
+        r->in[2 * k + side] = n < r->in[2 * k + side] ? n : r->in[2 * k + side];
+    }
+}
+
+/* Adds row k's pixels in the response to s: every one's entry is NAPA_RESPONSE_STEPS past the one before, and all lie
+ * `by` px short of their entries. sums: 0 for the edge's place, 1 for the blur too, 2 for the gain too. */
+static NAPA_FORCE_INLINE void tag_edge_add(const edge_walk *t, const uint8_t *middle, const edge_reach *r, int k,
+                                           int sums, edge_sums *s) {
+    const edge_response *q = t->q;
+    const int back = t->back, dark = r->in[2 * k], light = r->in[2 * k + 1], n = dark + light;
+    /* Toward the dark side: the crossing's place past the light side's first pixel. */
+    const float part = back ? 1 - r->part[k] : r->part[k], fine = part * NAPA_RESPONSE_STEPS;
+    const int phase = (int)fine < NAPA_RESPONSE_STEPS ? (int)fine : NAPA_RESPONSE_STEPS - 1;
+    const float by = (fine - (float)phase - 0.5f) * t->by_step;
+    int e = RESPONSE_CENTRE - 1 - phase - NAPA_RESPONSE_STEPS * (light - 1);
+    const int next = back ? -1 : 1;
+    const uint8_t *p = middle + back - (light - 1) * next;
+    four_floats place = four_zero(), read = place, tilt = place, blur = place, gain = place;
+    for (int i = 0; i < n; i++, e += NAPA_RESPONSE_STEPS, p += next) {
+        read = four_add_scaled(read, four_load(q->weight[e]), *p);
+        place = four_add(place, four_load(q->place[e]));
+        if (sums) tilt = four_add(tilt, four_load(q->tilt[e])), blur = four_add(blur, four_load(q->blur[e]));
+        if (sums > 1) gain = four_add(gain, four_load(q->gain[e]));
+    }
+    s->read = four_add(s->read, read), s->place = four_add(s->place, place);
+    s->place_by = four_add_scaled(s->place_by, place, by), s->along = four_add_scaled(s->along, place, r->a[k]);
+    if (!sums) return;
+    s->tilt = four_add(s->tilt, tilt), s->tilt_by = four_add_scaled(s->tilt_by, tilt, by);
+    s->blur = four_add(s->blur, blur), s->blur_by = four_add_scaled(s->blur_by, blur, by);
+    if (sums > 1) s->gain = four_add(s->gain, gain), s->gain_by = four_add_scaled(s->gain_by, gain, by);
+}
+
+/* Pixels lo to hi of m rows of the image, as rows of consecutive pixels, row k's pixel lo at at[k]: in the image where
+ * they lie so there, else in strip, where pixels outside the image read 0. Pixel 0 of the first row is at `row`, of
+ * each next one `down` on; a row's `size` pixels lie `across` apart, and the image holds `beside` rows from it. */
+static void tag_edge_strip(const uint8_t *row, ptrdiff_t down, ptrdiff_t across, int m, int lo, int hi, int size,
+                           int beside, uint8_t strip[EDGE_TOGETHER * EDGE_STRIP], const uint8_t *at[EDGE_TOGETHER]) {
+    if (across == 1 && lo >= 0 && hi < size) {
+        for (int k = 0; k < m; k++) at[k] = row + k * down + lo;
+        return;
+    }
+    /* Columns side by side turn eight by eight. */
+    const int turned = down == 1 && lo >= 0 && lo + (hi - lo + 8) / 8 * 8 <= size && beside >= (m + 7) / 8 * 8;
+    for (int k = 0; k < m; k++) at[k] = strip + k * EDGE_STRIP;
+    if (turned) {
+        for (int k = 0; k < m; k += 8)
+            for (int i = lo; i <= hi; i += 8)
+                eight_turn(row + k + i * across, across, strip + k * EDGE_STRIP + (i - lo), EDGE_STRIP);
+        return;
+    }
+    for (int k = 0; k < m; k++)
+        for (int i = lo; i <= hi; i++)
+            strip[k * EDGE_STRIP + (i - lo)] = i >= 0 && i < size ? row[k * down + i * across] : 0;
 }
 
 /* Normal equations for the blur variance along one tag axis and the clipped light's gain (s and g below), each run's
@@ -645,15 +723,17 @@ typedef struct {
  * within NAPA_EDGE_LEVEL_ROWS. blur, when not NULL, receives the run's equations. Returns the stations measured. */
 static int tag_edge_stations(const edge_frame *f, const edge_grid *grid, const image_view *im, const edge_segment *s,
                              const edge_pass *pass, edge_response *q, edge_blur *blur, edge_run *run, edge_row *out) {
-    edge_sums sums[NAPA_EDGE_OUTER_CAP];
+    edge_sums sums[EDGE_LINE_STATIONS];
     const int axis = s->line >= 9, outer = tag_edge_outer(s->line);
     edge_chord c;
     run->line = s->line, run->seen = run->planned = run->cluttered = 0;
     if (!tag_edge_chord(f, grid, s, sqrt(pass->blur[axis]), &c)) return 0;
     const double settled = c.settled;
     const double skew = fabs(c.n.x) < fabs(c.n.y) ? fabs(c.n.x) : fabs(c.n.y);
-    if (!(fabs(q->skew - skew) <= NAPA_RESPONSE_SAME))
-        edge_response_make(q, c.n.x, c.n.y, pass->blur[axis], pass->gain);
+    const double pace = fabs(c.n.x) < fabs(c.n.y) ? fabs(c.n.y) : fabs(c.n.x);
+    const int sums_of = blur == NULL ? 0 : pass->gain > 1 ? 2 : 1;
+    if (!(fabs(q->skew - skew) <= NAPA_RESPONSE_SAME && fabs(q->pace - pace) <= NAPA_RESPONSE_SAME_PACE))
+        edge_response_make(q, c.n.x, c.n.y, pass->blur[axis], pass->gain, sums_of);
     const int by_row = fabs(c.n.x) >= fabs(c.n.y);
     const double dn = by_row ? c.n.x : c.n.y, rn = by_row ? c.n.y : c.n.x;
     const double da = by_row ? c.t.x : c.t.y, ra = by_row ? c.t.y : c.t.x;
@@ -669,22 +749,50 @@ static int tag_edge_stations(const edge_frame *f, const edge_grid *grid, const i
     const int join = (taken + cap - 1) / cap, count = (taken + join - 1) / join;
     const double shift = pass->shift[axis], bow = c.bow;
     run->seen = taken;
+    const ptrdiff_t across = by_row ? 1 : (ptrdiff_t)im->stride, down = by_row ? (ptrdiff_t)im->stride : 1;
     edge_walk walk;
-    tag_edge_walk(&c, q, pass, shift, dn, da, &walk);
-    walk.stride = by_row ? 1 : (ptrdiff_t)im->stride, walk.size = size, walk.outer = outer;
-    walk.sums = blur == NULL ? 0 : pass->gain > 1 ? 2 : 1;
+    walk.back = dn < 0, walk.last = size - 1, walk.outer = outer;
+    tag_edge_walk(&c, q, pass, shift, pace, walk.back ? -da : da, &walk);
     memset(sums, 0, sizeof(edge_sums) * (size_t)count);
-    const double inv_ra = 1 / ra, inv_dn = 1 / dn;
-    for (int k = 0; k < taken; k++) {
-        const int j = first + (span - 1) % every / 2 + k * every;
-        const double at = (j - r) * inv_ra, y = shift + bow * at * (c.length - at);
-        const double cross = p + (y - (j - r) * rn) * inv_dn;
-        tag_edge_row(&walk, im->p + (by_row ? (size_t)j * im->stride : (size_t)j), cross,
-                     (cross - p) * da + (j - r) * ra, &sums[k / join]);
+    /* A few rows at a time through each step in turn: one row's steps wait on each other, the next rows' do not. */
+    const double inv_ra = 1 / ra, inv_dn = 1 / dn, inv_length = 1 / c.length;
+    const int begin = first + (span - 1) % every / 2;
+    uint8_t strip[EDGE_TOGETHER * EDGE_STRIP];
+    const uint8_t *middle[EDGE_TOGETHER]; /* each row's crossing's pixel */
+    for (int k0 = 0; k0 < taken; k0 += EDGE_TOGETHER) {
+        edge_reach reach;
+        const int m = taken - k0 < EDGE_TOGETHER ? taken - k0 : EDGE_TOGETHER, j0 = begin + k0 * every;
+        int lo = size, hi = -1, seen = 0; /* seen: a bit for each row that the edge crosses in the image */
+        for (int k = 0; k < m; k++) {
+            const double off = j0 + k * every - r, at = off * inv_ra, y = shift + bow * at * (c.length - at);
+            const double cross = p + (y - off * rn) * inv_dn;
+            const int in = cross >= 0 && cross < size - 1, below = in ? (int)cross : 0;
+            reach.below[k] = below, reach.part[k] = in ? (float)(cross - below) : 0;
+            reach.a[k] = in ? (float)((cross - p) * da + off * ra) : 0, seen |= in << k;
+            if (in) lo = below < lo ? below : lo, hi = below > hi ? below : hi;
+        }
+        if (!seen) continue;
+        tag_edge_extents(&walk, &reach, m);
+        lo -= walk.reach + 8, hi += walk.reach + 8; /* read eight at a time */
+        if (hi - lo + 8 > EDGE_STRIP) return 0;
+        const int inside = lo >= 0 && hi < size;
+        tag_edge_strip(im->p + j0 * down, every * down, across, m, lo, hi, size, rows - j0, strip, middle);
+        for (int k = 0; k < m; k++) {
+            if (seen >> k & 1) {
+                middle[k] += reach.below[k] - lo;
+                tag_edge_levels(&walk, middle[k], &reach, k, inside, &sums[(k0 + k) / join]);
+            } else middle[k] += 8, reach.in[2 * k] = reach.in[2 * k + 1] = 0;
+        }
+        if (sums_of == 0)
+            for (int k = 0; k < m; k++) tag_edge_add(&walk, middle[k], &reach, k, 0, &sums[(k0 + k) / join]);
+        else if (sums_of == 1)
+            for (int k = 0; k < m; k++) tag_edge_add(&walk, middle[k], &reach, k, 1, &sums[(k0 + k) / join]);
+        else
+            for (int k = 0; k < m; k++) tag_edge_add(&walk, middle[k], &reach, k, 2, &sums[(k0 + k) / join]);
     }
-    const double least = NAPA_EDGE_BLIND * q->info * join / fabs(dn);
+    const double least = (pass->gain > 1 ? NAPA_EDGE_BLIND_CLIPPED : NAPA_EDGE_BLIND) * q->info * join / fabs(dn);
     const int near = (NAPA_EDGE_LEVEL_ROWS + every * join - 1) / (every * join);
-    int level_to[NAPA_EDGE_OUTER_CAP + 1][2], count_to[NAPA_EDGE_OUTER_CAP + 1][2]; /* sums over the stations before */
+    int level_to[EDGE_LINE_STATIONS + 1][2], count_to[EDGE_LINE_STATIONS + 1][2]; /* sums over the stations before */
     memset(level_to[0], 0, sizeof level_to[0]), memset(count_to[0], 0, sizeof count_to[0]);
     for (int k = 0; k < count; k++)
         for (int side = 0; side < 2; side++) {
@@ -696,8 +804,8 @@ static int tag_edge_stations(const edge_frame *f, const edge_grid *grid, const i
     for (int k = 0; k < count; k++) {
         const edge_sums *u = &sums[k];
         run->cluttered += u->cluttered;
-        float at[4]; /* the place sums of 1, light, slope and reading */
-        four_store(at, u->place);
+        float at[4], by[4], along[4], read[4]; /* at: the place sums of 1, light and slope */
+        four_store(at, u->place), four_store(by, u->place_by), four_store(along, u->along), four_store(read, u->read);
         if (!(at[2] > least)) continue;
         const int from = k > near ? k - near : 0, to = k + near < count ? k + near + 1 : count;
         const int seen[2] = {count_to[to][0] - count_to[from][0], count_to[to][1] - count_to[from][1]};
@@ -706,23 +814,26 @@ static int tag_edge_stations(const edge_frame *f, const edge_grid *grid, const i
             continue;
         }
         run->planned++;
-        const double dark = (double)(level_to[to][0] - level_to[from][0]) / seen[0];
-        const double delta = (double)(level_to[to][1] - level_to[from][1]) / seen[1] - dark;
+        const double inv_seen = 1 / ((double)seen[0] * seen[1]);
+        const double low = (double)(level_to[to][0] - level_to[from][0]) * seen[1];
+        const double high = (double)(level_to[to][1] - level_to[from][1]) * seen[0];
+        const double dark = low * inv_seen, delta = (high - low) * inv_seen;
         if (!(delta >= pass->min_delta) || 2 * u->blocked > join) continue;
-        const double slope = at[2], left = at[3] - dark * at[0] - delta * at[1], off = left / (delta * slope);
+        const double slope = at[2], left = read[0] - dark * at[0] - delta * ((double)at[1] + by[2]);
+        const double per = 1 / (delta * slope), off = left * per;
         if (!(fabs(off) <= NAPA_EDGE_MAX_OFFSET_PX + settled)) continue;
-        const double a = u->along / slope, y = off + shift + bow * a * (c.length - a);
+        const double a = along[2] * (delta * per), y = off + shift + bow * a * (c.length - a);
         if (blur != NULL && fabs(off) < NAPA_EDGE_NEAR_PX) {
-            float m[3][4], ss[4], gg[4]; /* the slope's, spread's and lift's sums, as at's */
-            four_store(m[0], u->slope), four_store(m[1], u->spread), four_store(m[2], u->lift);
-            four_store(ss, u->spreads), four_store(gg, u->lifts);
-            const double t = a / c.length - 0.5, dd = delta * delta, w = dd * m[0][2];
-            const double rt = delta * (m[0][3] - dark * m[0][0] - delta * m[0][1]);
-            const double rs = delta * (m[1][3] - dark * m[1][0] - delta * m[1][1]);
-            const double rg = delta * (m[2][3] - dark * m[2][0] - delta * m[2][1]);
-            const double sp = dd * m[1][2], gp = dd * m[2][2];
+            float m[3][4], m_by[3][4]; /* the slope's, spread's and lift's sums, as at's */
+            four_store(m[0], u->tilt), four_store(m[1], u->blur), four_store(m[2], u->gain);
+            four_store(m_by[0], u->tilt_by), four_store(m_by[1], u->blur_by), four_store(m_by[2], u->gain_by);
+            const double t = a * inv_length - 0.5, dd = delta * delta, w = dd * m[0][2];
+            double pull[3];
+            for (int g = 0; g < 3; g++)
+                pull[g] = delta * (read[1 + g] - dark * m[g][0] - delta * ((double)m[g][1] + m_by[g][2]));
+            const double rt = pull[0], rs = pull[1], rg = pull[2], sp = dd * m[1][2], gp = dd * m[2][2];
             e[0] += w, e[1] += w * t, e[2] += w * t * t, e[3] += sp, e[4] += sp * t, e[5] += gp;
-            e[6] += gp * t, e[7] += dd * ss[1], e[8] += dd * gg[2], e[9] += dd * gg[1], e[10] += rt;
+            e[6] += gp * t, e[7] += dd * m[1][3], e[8] += dd * m[2][3], e[9] += dd * m[0][3], e[10] += rt;
             e[11] += rt * t, e[12] += rs, e[13] += rg, scatter += rt * rt / w;
         }
         edge_row *o = &out[n];
@@ -777,10 +888,10 @@ static void tag_edge_pattern(int line, double coeff[6], int at[6]) {
 
 /* Robust scale of residuals z about zero, the fit's centre: 1.4826 median abs(z), floored; absz receives abs(z),
  * reordered. */
-static double tag_edge_scale(const double *z, int n, double *absz) {
+static double tag_edge_scale(const double *z, int n, double floor, double *absz) {
     for (int i = 0; i < n; i++) absz[i] = fabs(z[i]);
     const double sigma = 1.4826 * tag_edge_median(absz, n);
-    return sigma > NAPA_EDGE_SIGMA_FLOOR ? sigma : NAPA_EDGE_SIGMA_FLOOR;
+    return sigma > floor ? sigma : floor;
 }
 
 /* The Huber and Tukey cut-offs at robust scale sigma, and the Tukey one's inverse: one division per scale, not per
@@ -821,18 +932,24 @@ static void tag_edge_normal(const edge_lines *ls, const double inset[2], const e
     static const int tri[4] = {0, 4, 7, 9}; /* upper-triangle row starts of a 4x4 */
     double M[EDGE_LINES][14] = {{0}};     /* sum w u u^T (upper), then sum w u r */
     const edge_cuts cuts = tag_edge_cuts(sigma);
-    for (int i = 0; i < nall; i++) {
-        if (!outer && tag_edge_outer(rows[i].line)) continue;
-        double u[4];
-        const double r = tag_edge_terms(ls, inset, &rows[i], u), omega = rows[i].root * rows[i].root;
-        const double wi = i < n ? omega * tag_edge_robust(fabs(r) * rows[i].root, &cuts, tukey) : omega;
-        double *m = M[rows[i].line];
-        if (i < n) w[i] = wi;
-        for (int p = 0, k = 0; p < 4; p++) {
-            const double wu = wi * u[p];
-            for (int q = p; q < 4; q++) m[k++] += wu * u[q];
-            m[10 + p] += wu * r;
+    for (int i = 0, next; i < nall; i = next) {
+        /* One line's rows, or a prior row, at a time: the sums stay in registers. */
+        const int line = rows[i].line;
+        double *m = M[line], s00 = 0, s01 = 0, s02 = 0, s03 = 0, s11 = 0, s12 = 0, s13 = 0, s22 = 0, s23 = 0, s33 = 0;
+        double r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+        for (next = i; next < nall && rows[next].line == line; next++) {
+            if (!outer && tag_edge_outer(line)) continue;
+            double u[4];
+            const double r = tag_edge_terms(ls, inset, &rows[next], u), omega = rows[next].root * rows[next].root;
+            const double wi = next < n ? omega * tag_edge_robust(fabs(r) * rows[next].root, &cuts, tukey) : omega;
+            const double w0 = wi * u[0], w1 = wi * u[1], w2 = wi * u[2], w3 = wi * u[3];
+            if (next < n) w[next] = wi;
+            s00 += w0 * u[0], s01 += w0 * u[1], s02 += w0 * u[2], s03 += w0 * u[3], r0 += w0 * r;
+            s11 += w1 * u[1], s12 += w1 * u[2], s13 += w1 * u[3], r1 += w1 * r;
+            s22 += w2 * u[2], s23 += w2 * u[3], r2 += w2 * r, s33 += w3 * u[3], r3 += w3 * r;
         }
+        const double sum[14] = {s00, s01, s02, s03, s11, s12, s13, s22, s23, s33, r0, r1, r2, r3};
+        for (int k = 0; k < 14; k++) m[k] += sum[k];
     }
     memset(A, 0, sizeof(double) * EDGE_PARAMS * (EDGE_PARAMS + 1));
     for (int line = 0; line < EDGE_LINES; line++) {
@@ -853,15 +970,15 @@ static void tag_edge_normal(const edge_lines *ls, const double inset[2], const e
         for (int q = 0; q < p; q++) A[p][q] = A[q][p];
 }
 
-/* Whether the fit explains its stations piece by piece: each quarter of an outer side, and each interior line's
- * stations of one polarity, has a median residual within its tolerance plus NAPA_EDGE_MISFIT_SE standard errors of
- * zero (a median's, 1.2533 sigma / sqrt(count), at unit weight). Stations the robust weights dropped count: an occluder
- * drops a few of a piece, but cells of uneven width, a shift that varies over the tag, a crease, a lens or clutter
- * beside a side move whole pieces, which the weights would hide. z holds the stations' weighted residuals; pieces
- * under EDGE_MIN_PIECE stations are not judged. A line's rows are contiguous: stations are planned segment by
- * segment, and segments line by line. */
+/* Whether the fit explains its stations piece by piece: no quarter of an outer side, and no interior line's stations of
+ * one polarity, lies mostly to one side past its tolerance plus NAPA_EDGE_MISFIT_SE standard errors (a median's, 1.2533
+ * sigma / sqrt(count), at unit weight). Half a piece may: that can be one dirty or misprinted cell. Stations the robust
+ * weights dropped count: an occluder drops a few of a piece, but cells of uneven width, a shift that varies over the
+ * tag, a crease, a lens or clutter beside a side move whole pieces, which the weights would hide. z holds the stations'
+ * weighted residuals; pieces under EDGE_MIN_PIECE stations are not judged. A line's rows are contiguous: stations are
+ * planned segment by segment, and segments line by line. */
 static int tag_edge_explained(const edge_row *rows, int n, const double *z, double sigma, double margin) {
-    double piece[4][NAPA_EDGE_OUTER_CAP]; /* no line has more stations of one polarity */
+    double piece[4][EDGE_LINE_STATIONS]; /* no line has more stations of one polarity */
     for (int i0 = 0, i1 = 0; i0 < n; i0 = i1) {
         const int line = rows[i0].line, outer = tag_edge_outer(line);
         int count[4] = {0};
@@ -874,8 +991,10 @@ static int tag_edge_explained(const edge_row *rows, int n, const double *z, doub
             const int m = count[p];
             if (m < EDGE_MIN_PIECE) continue;
             const double tolerance = outer ? NAPA_EDGE_OUTER_MISFIT_PX : NAPA_EDGE_INNER_MISFIT_PX;
-            const double bound = tolerance + NAPA_EDGE_MISFIT_SE * 1.2533 * sigma / sqrt(m);
-            if (!(fabs(tag_edge_median(piece[p], m)) <= margin * bound)) return 0;
+            const double bound = margin * (tolerance + NAPA_EDGE_MISFIT_SE * 1.2533 * sigma / sqrt(m));
+            int above = 0, below = 0;
+            for (int k = 0; k < m; k++) above += !(piece[p][k] <= bound), below += !(piece[p][k] >= -bound);
+            if (2 * above > m || 2 * below > m) return 0;
         }
     }
     return 1;
@@ -937,7 +1056,7 @@ static int tag_edge_supported(const edge_row *rows, int n, const double *z, doub
         if (!(det > 0)) return 0;
         const double e0 = (m11 * g0 - m01 * g1) / det, e1 = (m00 * g1 - m01 * g0) / det;
         for (int k = 0; k < m; k++) off[k] = z[kept[k]] - rows[kept[k]].root * (e0 + (e1 - e0) * at[k]);
-        const double own = tag_edge_scale(off, m, off);
+        const double own = tag_edge_scale(off, m, NAPA_EDGE_SUPPORT_FLOOR, off);
         const double bound = NAPA_EDGE_SUPPORT_SE * own / sqrt(det);
         if (!(fabs(e0) <= NAPA_EDGE_SUPPORT_PX + bound * sqrt(m11)) ||
             !(fabs(e1) <= NAPA_EDGE_SUPPORT_PX + bound * sqrt(m00)))
@@ -966,7 +1085,8 @@ static int tag_edge_solve(edge_frame *f, const edge_row *rows, int n, int last, 
         const int tukey = last && step_no;
         tag_edge_lines(f->G, &ls);
         tag_edge_scaled_residuals(&ls, inset, rows, n, z);
-        tag_edge_normal(&ls, inset, rows, n, n + EDGE_PRIORS, tag_edge_scale(z, n, w), tukey, 1, w, A);
+        const double sigma_r = tag_edge_scale(z, n, NAPA_EDGE_SIGMA_FLOOR, w);
+        tag_edge_normal(&ls, inset, rows, n, n + EDGE_PRIORS, sigma_r, tukey, 1, w, A);
         if (!tag_edge_step(A, step)) return 0;
         for (int p = 0; p < 8; p++) f->G[p] += step[p];
         inset[0] += step[8], inset[1] += step[9];
@@ -1070,7 +1190,7 @@ static int tag_edge_measure(const edge_frame *f, const image_view *im, const edg
     if (blur != NULL) memset(blur, 0, 2 * sizeof *blur);
     for (int g = 0; g < nseg; g++) {
         const int axis = seg[g].line >= 9;
-        if (g == 0 || axis != (seg[g - 1].line >= 9)) response.skew = -1;
+        if (g == 0 || axis != (seg[g - 1].line >= 9)) response.skew = response.pace = -1;
         n += tag_edge_stations(f, &grid, im, &seg[g], pass, &response, blur ? &blur[axis] : NULL, &run[g], &rows[n]);
     }
     return n;
@@ -1121,10 +1241,10 @@ static int tag_edge_straight(const edge_row *rows, int n, const double *z, doubl
                                       NAPA_EDGE_BOW_SE * NAPA_EDGE_BOW_SE * sigma * sigma * sides);
 }
 
-/* Fitted corners from the points on the tag's edges, or 0: a fit that runs off
- * or misfits, is far moved, shifts past half its axis' edge width, lost half the stations of an outer side or of an
- * axis' interior lines, leaves stations unexplained, puts a corner where the outer sides' own stations do not, or
- * whose interior lines alone cannot locate the corners or put them elsewhere, or a lens that cannot map the tag. */
+/* Fitted corners from the points on the tag's edges, or 0: a fit that runs off or misfits, is far moved,
+ * shifts past half its axis' edge width, lost half the stations of an outer side or of an axis' interior lines, leaves
+ * stations unexplained, puts a corner where the outer sides' own stations do not, or whose interior lines alone cannot
+ * locate the corners or put them elsewhere, or a lens that cannot map the tag. */
 static NAPA_NOINLINE int fit_tag_lines(const edge_frame *init, const vec2 norm[4], const image_view *im,
                                        const edge_segment *seg, int nseg, const napa_detection *d, double black,
                                        double white, const double axis[2], double min_delta, int *whole,
@@ -1142,25 +1262,24 @@ static NAPA_NOINLINE int fit_tag_lines(const edge_frame *init, const vec2 norm[4
         pass.blur[k] = v > NAPA_EDGE_START_BLUR ? v : NAPA_EDGE_START_BLUR;
     }
     edge_blur blur[2];
+    edge_segment some[EDGE_MAX_SEGMENTS]; /* those the passes before the last read */
+    const int clipped = white >= NAPA_EDGE_CLIPPED;
     /* 2 s: the mean side, px. A lens' plane can stretch it without bound; a spacing past any image is one row. */
-    const double spacing = 2 * f.s / NAPA_EDGE_COARSE_ROWS;
+    const double spacing = 2 * f.s / (clipped ? NAPA_EDGE_COARSE_CLIPPED_ROWS : NAPA_EDGE_COARSE_ROWS);
     const int coarse = spacing < NAPA_MAX_SIDE ? (int)spacing : NAPA_MAX_SIDE;
-    if (white >= NAPA_EDGE_CLIPPED) {
+    if (clipped) {
         /* Clipped light hides how far true white lies above it, and starting far from it the steps below stall: of a
          * few gains, the one that leaves the outer edges' blur equations the least scatter. Each gain starts from
          * NAPA_EDGE_START_BLUR, not the probed blur: a clipped edge reads wider than its blur, and the winner's blur
          * equations then set the blur afresh. */
         static const double gains[] = {1.2, 1.5, 1.9, 2.5};
         edge_pass trial = pass, best = pass;
-        edge_segment outer_seg[EDGE_MAX_SEGMENTS];
         double least = HUGE_VAL;
-        int outer = 0;
-        for (int g = 0; g < nseg; g++)
-            if (tag_edge_outer(seg[g].line)) outer_seg[outer++] = seg[g];
+        const int outer = tag_edge_longer(seg, nseg, 9, some);
         trial.every = coarse > 1 ? coarse : 1;
         for (int k = -1; k < (int)(sizeof gains / sizeof *gains); k++) {
             if (k >= 0) trial.gain = gains[k], trial.blur[0] = trial.blur[1] = NAPA_EDGE_START_BLUR;
-            tag_edge_measure(&f, im, outer_seg, outer, &trial, blur, run, rows);
+            tag_edge_measure(&f, im, some, outer, &trial, blur, run, rows);
             const double weight = blur[0].weight + blur[1].weight;
             if (!(weight > 0)) continue;
             const double scatter = (blur[0].scatter + blur[1].scatter) / weight;
@@ -1169,12 +1288,14 @@ static NAPA_NOINLINE int fit_tag_lines(const edge_frame *init, const vec2 norm[4
         pass.gain = best.gain, pass.blur[0] = best.blur[0], pass.blur[1] = best.blur[1];
     }
     int n = 0;
+    const int nsome = tag_edge_longer(seg, nseg, clipped ? 1 : 2, some);
     for (int left = NAPA_EDGE_PASSES; left >= 0; left--) {
+        const int nread = left ? nsome : nseg;
         pass.every = left && coarse > 1 ? coarse : 1;
         pass.shift[0] = inset[0], pass.shift[1] = inset[1];
-        n = tag_edge_measure(&f, im, seg, nseg, &pass, left ? blur : NULL, run, rows);
+        n = tag_edge_measure(&f, im, left ? some : seg, nread, &pass, left ? blur : NULL, run, rows);
         if (n < EDGE_PARAMS) return 0;
-        for (int g = 0; g < nseg; g++)
+        for (int g = 0; g < nread; g++)
             if (run[g].cluttered > NAPA_EDGE_CLUTTERED * run[g].seen) return *whole = 1, 0;
         tag_edge_weigh(rows, n, norm, f.s, z);
         const int last = !left;
@@ -1186,26 +1307,28 @@ static NAPA_NOINLINE int fit_tag_lines(const edge_frame *init, const vec2 norm[4
             edge_lines ls;
             tag_edge_lines(f.G, &ls);
             tag_edge_scaled_residuals(&ls, inset, rows, n, z);
-            const double sigma_r = tag_edge_scale(z, n, w);
+            const double sigma_r = tag_edge_scale(z, n, NAPA_EDGE_SIGMA_FLOOR, w);
             if (!tag_edge_straight(rows, n, z, sigma_r, NAPA_EDGE_EARLY_BOW)) return *whole = 0, 0;
             if (!tag_edge_explained(rows, n, z, sigma_r, NAPA_EDGE_EARLY_MISFIT)) return 0;
         }
     }
     if (!(fabs(inset[0]) <= NAPA_EDGE_MAX_INSET * axis[0]) || !(fabs(inset[1]) <= NAPA_EDGE_MAX_INSET * axis[1]))
         return 0;
+    const double share = NAPA_EDGE_MOVE_WIDTHS * (axis[0] > axis[1] ? axis[0] : axis[1]);
+    const double farthest = clipped || f.lens != NULL || share > NAPA_EDGE_MOVE_PX ? NAPA_EDGE_MOVE_PX : share;
     for (int k = 0; k < 4; k++) {
         if (!tag_edge_pixel(&f, corner[k].x, corner[k].y, &fitted[k], NULL)) return 0;
-        if (!(vec_length(fitted[k].x - d->corners[2 * k], fitted[k].y - d->corners[2 * k + 1]) <= NAPA_EDGE_MOVE_PX))
-            return 0;
+        if (!(vec_length(fitted[k].x - d->corners[2 * k], fitted[k].y - d->corners[2 * k + 1]) <= farthest)) return 0;
     }
     /* The final residuals and their robust scale, which the misfit and support tests and the interior lines' equations
      * (final Tukey weights, stations only) share. */
     edge_lines ls;
     tag_edge_lines(f.G, &ls);
     tag_edge_scaled_residuals(&ls, inset, rows, n, z);
-    const double sigma_r = tag_edge_scale(z, n, w);
+    const double own = tag_edge_scale(z, n, NAPA_EDGE_BOW_FLOOR, w);
+    const double sigma_r = own > NAPA_EDGE_SIGMA_FLOOR ? own : NAPA_EDGE_SIGMA_FLOOR;
     if (!tag_edge_covered(run, nseg, rows, n, z, sigma_r)) return 0;
-    if (!tag_edge_straight(rows, n, z, sigma_r, 1)) return *whole = 0, 0;
+    if (!tag_edge_straight(rows, n, z, own, 1)) return *whole = 0, 0;
     if (!tag_edge_explained(rows, n, z, sigma_r, 1)) return 0;
     if (!tag_edge_supported(rows, n, z, sigma_r, corner)) return 0;
     tag_edge_normal(&ls, inset, rows, n, n, sigma_r, 1, 0, w, A);

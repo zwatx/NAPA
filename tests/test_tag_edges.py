@@ -234,7 +234,7 @@ def _over_shifted(across: int, along_sd: float = 0.7, gain: float = 3) -> np.nda
         # Clipping so strong the shift passes half the edge width: the edge is no longer a blurred step.
         (lambda: _render(7, _tag_corners(150, 17), sigma=0.7, gain=4), {}),
         # The shift of one axis alone passes half that axis' edge width.
-        (lambda: _over_shifted(0), {}),
+        (lambda: _over_shifted(90, along_sd=0.8, gain=3.5), {}),
         # Interior cell boundaries up to 0.08 cell off the grid (as in the ICRA 2020 renders): whole interior lines sit
         # off the fitted ones, which the shifts would otherwise absorb.
         (lambda: _render(99, _tag_corners(150, 0, 0), bounds=_UNEVEN), {}),
@@ -255,7 +255,7 @@ def _over_shifted(across: int, along_sd: float = 0.7, gain: float = 3) -> np.nda
         "bowed-sides",
         "mildly-bowed-sides",
         "over-clipped",
-        "over-shifted-across",
+        "over-shifted-down",
         "uneven-cells",
         "lightly-bowed-sides",
         "small",
@@ -281,10 +281,12 @@ def test_untrusted_fits_keep_the_ordinary_corners(make, options: dict) -> None:
     [
         # Edges 0.6 cell wide, too wide to measure one by one: the whole tag is fitted (measured 0.028 -> 0.0073 px).
         (lambda: (_render(44, _tag_corners(100, 14), sigma=2.5), _tag_corners(100, 14)), {}, 0.01),
-        # Clipped by 3 and blurred more along one axis (0.194 -> 0.0041 px).
-        (lambda: (_over_shifted(90), _tag_corners(150, 17)), {}, 0.006),
+        # Clipped by 2.5 and blurred more along one axis (0.193 -> 0.0057 px).
+        (lambda: (_over_shifted(0, gain=2.5), _tag_corners(150, 17)), {}, 0.008),
         # A long gamma-encoded streak (0.134 -> 0.081 px).
         (lambda: streaked_scene(200, 0, 0.8, 0, 2.2), {"min_tag_px": 22}, 0.1),
+        # Another, the lines straying 0.083 px of a blur of sd 5.4 px (1.136 -> 0.043 px).
+        (lambda: streaked_scene(184, 30, 0.8, 0, 2.2), {}, 0.06),
         # A quiet zone of 0.2 cell over a 3 px checker: rows that reach the clutter are cut short (0.158 -> 0.0144 px).
         (lambda: (_render(262, _tag_corners(110, 7), sigma=0.7, quiet=0.2), _tag_corners(110, 7)), {}, 0.02),
         # With 0.27 cell of it (0.323 -> 0.0041 px).
@@ -297,7 +299,14 @@ def test_untrusted_fits_keep_the_ordinary_corners(make, options: dict) -> None:
             0.006,
         ),
     ],
-    ids=["wide-edges", "over-shifted-down", "gamma-streak", "cluttered-quiet-zone", "slightly-cluttered-quiet-zone"],
+    ids=[
+        "wide-edges",
+        "over-shifted-across",
+        "gamma-streak",
+        "stray-gamma-streak",
+        "cluttered-quiet-zone",
+        "slightly-cluttered-quiet-zone",
+    ],
 )
 def test_hard_tags_are_fitted_onto_their_corners(make, options: dict, bound: float) -> None:
     image, truth = make()
@@ -459,16 +468,16 @@ def test_lattice_reads_are_fitted() -> None:
 
 
 def test_small_recovery_reads_are_fitted() -> None:
-    # A 30 px tag under min_tag_px with two payload and two border cells inverted: only the recover_small_tags replay
+    # A 36 px tag under min_tag_px with two payload and two border cells inverted: only the recover_small_tags replay
     # reads it, with both bits corrected, and its read is fitted like every other pass's while keeping the recovery
     # guards intact.
     pattern = np.full((10, 10), 255, np.uint8)
     pattern[1:9, 1:9] = cv2.aruco.generateImageMarker(DICTIONARY, 226, 8, borderBits=1)
-    for row, column in [(6, 4), (4, 6), (8, 3), (1, 8)]:
+    for row, column in [(3, 3), (5, 6), (8, 5), (1, 2)]:
         pattern[row, column] ^= 255
-    truth = _tag_corners(30, 10, 0.2)
+    truth = _tag_corners(36, 10, 0.2)
     image = _render(226, truth, sigma=0.4, gain=0.5, pattern=pattern)
-    options = {"min_tag_px": 64, "max_hamming": 2}
+    options = {"min_tag_px": 96, "max_hamming": 2}
     with closing(NapaDetector(**options)) as plain:
         assert plain.detect(image) == []
     options |= {"recover_small_tags": True}
@@ -479,12 +488,12 @@ def test_small_recovery_reads_are_fitted() -> None:
         off, on = off_detector.detect(image), on_detector.detect(image)
     assert [(d.tag_id, d.hamming) for d in off] == [(d.tag_id, d.hamming) for d in on] == [(226, 2)]
     assert not np.array_equal(on[0].corners, off[0].corners)
-    assert _errors(on[0], truth).max() < 0.7 * _errors(off[0], truth).max()  # measured 0.034 -> 0.022 px
+    assert _errors(on[0], truth).max() < 0.4 * _errors(off[0], truth).max()  # measured 0.0518 -> 0.0177 px
 
-    # One bright pixel on the border drops the fitted corners below the guarded recovery border count (25 vs 26 dark
-    # cells), so the recovery guard must reject the edge fit and keep the ordinary corners.
+    # One bright pixel on the border leaves the fitted corners one dark border cell short of what a recovery needs, so
+    # the recovery guard must reject the edge fit and keep the ordinary corners.
     guarded = image.copy()
-    guarded[165, 230] = 82
+    guarded[176, 230] = 82
     with (
         closing(NapaDetector(**options)) as off_detector,
         closing(NapaDetector(fit_tag_edges=True, **options)) as on_detector,
@@ -532,7 +541,7 @@ def test_shadow_and_fine_search_recoveries_are_fitted() -> None:
 
     # A tag whose quiet zone bridges to a nearby dark bar on the coarse grid, so only fine_search recovers it.
     corners = _tag_corners(32, 0, 0.0)
-    fine_img = _render(33, corners, sigma=0.5, gain=1.6)
+    fine_img = _render(33, corners, sigma=0.5)
     x1 = int(np.ceil(corners[:, 0].max()))
     y0, y1 = int(np.floor(corners[:, 1].min())), int(np.ceil(corners[:, 1].max()))
     fine_img[y0:y1, x1 + 1 : x1 + 13] = 20
@@ -604,9 +613,10 @@ def test_max_detections_cap_keeps_identical_fitted_corners() -> None:
     ("macro", "value", "documented"),
     [
         ("NAPA_EDGE_MOVE_PX", 1.0, "more than 1 px"),
+        ("NAPA_EDGE_MOVE_WIDTHS", 0.4, "more than 0.4 of the widest edge's width"),
         ("NAPA_EDGE_MAX_INSET", 0.5, "half an edge width"),
-        ("NAPA_EDGE_OUTER_MISFIT_PX", 0.08, "exceeds 0.08 px"),
-        ("NAPA_EDGE_INNER_MISFIT_PX", 0.10, "0.1 px"),
+        ("NAPA_EDGE_OUTER_MISFIT_PX", 0.08, "more than 0.08 px off to one side"),
+        ("NAPA_EDGE_INNER_MISFIT_PX", 0.10, "more than 0.1 px"),
         ("NAPA_EDGE_SUPPORT_PX", 0.08, "0.08 px plus four"),
         ("NAPA_EDGE_SUPPORT_SE", 4, "four of their standard errors"),
         ("NAPA_EDGE_AGREE_PX", 0.14, "0.14 px"),
@@ -616,8 +626,9 @@ def test_max_detections_cap_keeps_identical_fitted_corners() -> None:
         ("NAPA_EDGE_BOW_PX", 0.035, "bow past 0.035 px"),
         ("NAPA_EDGE_CLUTTERED", 0.25, "more than a quarter of the rows"),
         ("NAPA_BLUR_SETTLED_PX", 0.2, "over 0.2 px"),
-        ("NAPA_BLUR_RESIDUAL", 0.1, "10% of the tag's contrast"),
+        ("NAPA_BLUR_RESIDUAL", 0.085, "8.5% of the tag's contrast"),
         ("NAPA_BLUR_STRAY_PX", 0.08, "strays more than 0.08 px"),
+        ("NAPA_BLUR_STRAY_SD", 0.02, "2% of the blur's rms radius"),
         ("NAPA_BLUR_MOVE_PX", 1.5, "more than 1.5 px"),
     ],
 )
