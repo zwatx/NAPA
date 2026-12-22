@@ -360,12 +360,12 @@ Real-camera accuracy is unmeasured. On 637 real tags it moved 8 by up to 0.5 px,
 ### Tag edge fit
 
 Experimental and off by default. Try `fit_tag_edges=True` when corner precision matters more than time, especially on
-overexposed, blurred or motion-streaked tags. Leave it off with an uncalibrated lens, or when about 0.35 ms per decoded
+overexposed, blurred or motion-streaked tags. Leave it off with an uncalibrated lens, or when about 0.2 ms per decoded
 tag on a Raspberry Pi 5 is too much. Gains on real footage are not established, because there is no ground truth.
 
 `fit_tag_edges=True` re-fits each eligible decoded tag's corners after ordinary refinement. Width probes across the
 outer sides measure edge blur per direction. When the widest edge is at most 0.5 cell, an edge-by-edge fit measures
-stations along every outer and interior cell edge the decoded code predicts (up to 64 per outer side and 4 per cell of
+stations along every outer and interior cell edge the decoded code predicts (up to 32 per outer side and 2 per cell of
 an interior edge), estimates blur per axis and the clipped white level between passes, and fits one homography plus one
 shift per tag axis toward the dark side to absorb what the blur model misses. Where the probes fail, the edges are wider
 than 0.3 cell or the white margin is cluttered, and the edge fit is not run or does not hold, a whole-tag fit runs
@@ -390,36 +390,37 @@ If you measure the printed square for `tag_size_m`, the ordinary corners match i
 Across 17 rendered scenarios (including blur, motion blur, overexposure, underexposure, noise, JPEG, uneven light, steep
 angle and small tags) at 640x480, 1280x720 and 1920x1080 (50 frames each, `min_tag_px=16`), the fit improved both median
 and 95th-percentile corner error in every scenario. Against exact truth on a 16x16 supersampled renderer, overall corner
-error (median / p95 / max) fell from 0.0079 / 0.0498 / 0.851 px to 0.0026 / 0.0142 / 0.083 px; on a 4x4 supersampled
-renderer, whose corner truth carries quarter-pixel steps, it fell from 0.0098 / 0.0549 / 0.873 px to 0.0044 / 0.0205 /
-0.216 px. On the fine renderer, p95 fell from 0.236 to 0.0097 px on overexposed tags, 0.0735 to 0.0264 px on motion blur
-(max 0.851 to 0.061 px), 0.0307 to 0.0142 px on blur, 0.0474 to 0.0084 px on small tags, 0.0563 to 0.0254 px on noise,
+error (median / p95 / max) fell from 0.0079 / 0.0498 / 0.851 px to 0.0025 / 0.0140 / 0.094 px; on a 4x4 supersampled
+renderer, whose corner truth carries quarter-pixel steps, it fell from 0.0098 / 0.0549 / 0.873 px to 0.0044 / 0.0204 /
+0.216 px. On the fine renderer, p95 fell from 0.236 to 0.0098 px on overexposed tags, 0.0735 to 0.0270 px on motion blur
+(max 0.851 to 0.069 px), 0.0307 to 0.0140 px on blur, 0.0474 to 0.0081 px on small tags, 0.0563 to 0.0254 px on noise,
 0.0574 to 0.0241 px on underexposed tags and 0.0176 to 0.0016 px on noise-free frames. Through a calibrated barrel lens
-(`k1` -0.02 to -0.22), rendered tags landed with worst corner errors of 0.006 to 0.015 px; without `camera`, the
-straightness check refused 4 of 6 rendered tags whose sides bow about 0.16 px and all 6 at about 0.3 px; its limit
-widens with image noise. Gains are smaller when cells are misprinted: a 30 px tag at half contrast with four misprinted
-cells improved only from 0.034 to 0.022 px. Artwork whose cells are all uneven makes it worse: on 2,785 rendered reads
-of the ICRA 2020 tags (cells 4% narrow to 12% wide), the checks refused all but 44, and those 44 went from a median
-worst corner of 0.07 to 0.22 px.
+(`k1` -0.02 to -0.22), rendered tags landed with worst corner errors of 0.004 to 0.026 px; without `camera`, the
+straightness check refused all 6 rendered tags whose sides bow about 0.16 px and all 6 at about 0.28 px; its limit
+widens with image noise. Dirty or misprinted cells cost some of the gain: over 351 rendered tags read with one to three
+wrong payload cells, the fit was kept on seven in ten, and the median worst corner fell from 0.0129 to 0.0093 px.
+Artwork whose cells are all uneven makes it worse: on 2,785 rendered reads of the ICRA 2020 tags (cells 4% narrow to 12%
+wide), the checks refused all but 23, and those 23 went from a median worst corner of 0.06 to 0.30 px.
 
 On real footage there is no ground truth. Across 671 reads over 14 sets of frames (FRC, robot cameras, GoPro, printed
-boards, public datasets and two sets of rendered tag artwork), the fit moved 88 reads (13%). It moved 35 of 38 (median
-0.03, max 0.28 px) and 12 of 12 (median 0.016, max 0.043 px) on two printed-board sets, 9 of 50 on GoPro footage (median
-0.37, max 0.54 px, all outward), 6 of 19 (median 0.15, max 0.49 px) and 4 of 16 (median 0.35, max 0.42 px) on two FRC
-sets, 8 of 18 on an industrial camera (median 0.37, max 0.61 px, all inward), 6 of 6 (median 0.04 px) and 4 of 19
-(median 0.05 px) on two other sets, 4 of 256 (median 0.38, max 0.53 px) on one of the two rendered sets, and none on the
-other 5. As a self-consistency check on real FRC competition frames shrunk to half size, 130 tags fitted at both scales
-agreed between scales to a median 0.021 px (p95 0.065 px), compared with 0.062 px (p95 0.199 px) for ordinary corners;
-at a third of the size (47 tags), 0.024 px (p95 0.079 px) against 0.056 px (p95 0.262 px). At full size the fit moved
-corners outward by a median 0.065 px. This suggests, but does not prove, that fitted corners are closer to the truth on
-real footage.
+boards, public datasets and two sets of rendered tag artwork), the fit moved 74 reads (11%). It moved 35 of 38 (median
+0.03, max 0.29 px) and 12 of 12 (median 0.016, max 0.036 px) on two printed-board sets, 4 of 19 (median 0.22, max 0.36
+px) and 4 of 16 (median 0.36, max 0.44 px) on two FRC sets, 8 of 50 on GoPro footage (median 0.37, max 0.52 px), 6 of 6
+(median 0.04 px) and 5 of 19 (median 0.06 px) on two other sets, and none on the other 7.
+
+As a check that needs no truth, real FRC competition frames were shrunk to half and a third of their size and each tag's
+corners compared with those found at full size. Of the tags fitted at both sizes, 133 agreed at half size to a median
+worst corner of 0.033 px (p95 0.104 px), compared with 0.091 px (p95 0.285 px) for ordinary corners; at a third of the
+size (48 tags), 0.040 px (p95 0.100 px) against 0.094 px (p95 0.254 px). Agreement does not rule out an error both sizes
+share, and tags fitted at one size only are not in it. At full size the fit moved corners outward by a median 0.07 px.
+This suggests, but does not prove, that fitted corners are closer to the truth on real footage.
 
 Every eligible decoded tag pays the fitting cost whether kept or refused. On one core of a Raspberry Pi 5, that added
-about 0.35 ms per tag on real FRC and robot-camera frames (frame time 1.6 times as long), about 0.25 ms per tag on clean
-rendered 640x480 frames (2.2 times), and about 0.65 ms per tag on gamma-encoded motion-streaked tags (2 times). The
-worst case seen was busy benchmark frames full of tags whose white clips: frame time about 7 times as long on one core
-(4.5 times with four threads), with nearly every one of those tags refused. A plate warped too little for the checks to
-notice still biases the corners. Test on your footage before relying on it.
+0.1 to 0.2 ms per decoded tag on real FRC, robot-camera and GoPro frames (frame time 1.2 to 1.5 times as long), about
+0.15 ms per tag on clean rendered frames (1.5 to 2 times), and about 0.23 ms per tag on gamma-encoded motion-streaked
+tags (1.3 times). The worst case seen was busy benchmark frames full of tags whose white clips: frame time about 5.8
+times as long on one core (3.7 times with four threads), with nearly every one of those tags refused. A plate warped too
+little for the checks to notice still biases the corners. Test on your footage before relying on it.
 
 ### Camera gamma
 

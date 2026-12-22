@@ -323,7 +323,7 @@ class NapaDetector:
     1.5 by the whole-tag fit), sides or interior lines left unexplained, bowed or unsupported, or too few edge
     points. With ``camera`` the edge fit runs in the lens' undistorted plane; leave the option off with an
     uncalibrated distorting lens. It never changes which tags are found or their IDs. Every eligible tag pays,
-    fitted or refused: about 0.18 ms per tag on real frames on a Raspberry Pi 5, and more on blurred gamma-encoded
+    fitted or refused: 0.1 to 0.2 ms per tag on real frames on a Raspberry Pi 5, and more on blurred gamma-encoded
     tags. See the detection guide's Tag edge fit section.
 
     ``camera_gamma`` (experimental, tag36h11 only, unset by default) is the gamma of a camera that outputs
