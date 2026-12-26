@@ -34,6 +34,10 @@ static NAPA_NOINLINE void gray_rows_ssse3(const gray_job *job, int y0, int y1) {
         uint8_t *d = job->dst + (size_t)y * job->dst_stride;
         int x = 0;
         if (!job->colour) {
+            if (step == 1) {
+                memmove(d, s, (size_t)w); /* a caller may convert in place */
+                continue;
+            }
             if (step == 2) {
                 for (; x + 16 <= safe_end; x += 16) {
                     const __m128i a = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(s + 2 * x)), p2);
@@ -94,6 +98,10 @@ static void gray_rows(void *arg, int k, int worker) {
         uint8_t *d = job->dst + (size_t)y * job->dst_stride;
         int x = 0;
         if (!job->colour) {
+            if (step == 1) {
+                memmove(d, s, (size_t)w); /* a caller may convert in place */
+                continue;
+            }
 #ifdef NAPA_NEON
             if (step == 2)
                 for (; x + 16 <= vector_end; x += 16) vst1q_u8(d + x, vld2q_u8(s + 2 * x).val[0]);
@@ -144,7 +152,11 @@ int napa_gray_from_pixels(napa_detector *det, const uint8_t *src, int width, int
     if (pixel_bytes < 1 || pixel_bytes > 4 || (colour && pixel_bytes < 3) || dst_stride < width) return -1;
     if (stride < (width - 1) * pixel_bytes + (colour ? 3 : 1)) return -1;
     const size_t pixels = (size_t)width * height;
-    const int chunks = colour && det != NULL && pool_for(det, pixels) ? det->threads * 2 : 1;
+    int chunks = colour && det != NULL && pool_for(det, pixels) ? det->threads * 2 : 1;
+#ifdef NAPA_LINUX_AARCH64
+    /* Past L3 (~2 MB on Pi 5), two cores saturate LPDDR4X; more cores thrash DRAM for worse latency and CPU. */
+    if (chunks > 2 && pixels * (size_t)(pixel_bytes + 1) >= (2u << 20)) chunks = 2;
+#endif
     gray_job job = {src, dst, width, height, stride, dst_stride, pixel_bytes, colour != 0, chunks, det != NULL && det->ssse3};
     pool_run(chunks > 1 ? det->pool : NULL, gray_rows, &job, chunks);
     return 0;
@@ -713,6 +725,7 @@ static int gamma_fallback_pass(napa_detector *det, const image_view *view, const
 typedef struct {
     int out_idx;
     const edge_fit_spec *spec;
+    double weight;
 } edge_fit_match;
 
 typedef struct {
@@ -720,6 +733,7 @@ typedef struct {
     const image_view *view;
     napa_detection *out;
     const edge_fit_match *matches;
+    int failed;
 } edge_fit_job;
 
 static int fit_tag_edges_one(napa_detector *det, const image_view *base_view, const edge_fit_spec *spec,
@@ -775,7 +789,26 @@ static int fit_tag_edges_one(napa_detector *det, const image_view *base_view, co
 static void fit_tag_edges_worker(void *arg, int k, int worker) {
     edge_fit_job *j = (edge_fit_job *)arg;
     napa_detector *wd = thread_detector(j->det, worker);
-    fit_tag_edges_one(wd, j->view, j->matches[k].spec, &j->out[j->matches[k].out_idx]);
+    if (!fit_tag_edges_one(wd, j->view, j->matches[k].spec, &j->out[j->matches[k].out_idx])) {
+        napa_mutex_lock(&j->det->pool->lock);
+        j->failed = 1;
+        napa_mutex_unlock(&j->det->pool->lock);
+    }
+}
+
+static double edge_fit_weight(const edge_fit_spec *s) {
+    const double *c = s->start_corners;
+    const double d0 = vec_length(c[2] - c[0], c[3] - c[1]);
+    const double d1 = vec_length(c[4] - c[2], c[5] - c[3]);
+    const double side = 0.5 * (d0 + d1);
+    /* Wide-edge tags may invoke the whole-tag blur solver; schedule them first to limit tail skew. */
+    const double blur_boost = !s->curved && side > 0 && s->side_width > 0.08 * side ? 1e6 : 0.0;
+    return blur_boost + side + 8.0 * s->side_width;
+}
+
+static int edge_fit_match_desc(const void *a, const void *b) {
+    const double wa = ((const edge_fit_match *)a)->weight, wb = ((const edge_fit_match *)b)->weight;
+    return (wb > wa) - (wb < wa);
 }
 
 static const edge_fit_spec *find_edge_spec(const napa_detector *det, const napa_detection *d) {
@@ -795,19 +828,24 @@ static int fit_tag_edges_pass(napa_detector *det, const image_view *view, napa_d
     size_t total = det->edge_spec_n;
     for (int w = 0; w < det->worker_count; w++) total += det->workers[w].edge_spec_n;
     if (total == 0) return 1;
-    edge_fit_match *matches = (edge_fit_match *)malloc((size_t)n * sizeof *matches);
+    edge_fit_match stack_matches[64];
+    edge_fit_match *matches = n <= 64 ? stack_matches : (edge_fit_match *)malloc((size_t)n * sizeof *matches);
     if (matches == NULL) return 0;
     int todo = 0;
     for (int k = 0; k < n; k++) {
         const edge_fit_spec *s = find_edge_spec(det, &out[k]);
-        if (s != NULL) matches[todo++] = (edge_fit_match){k, s};
+        if (s != NULL) matches[todo++] = (edge_fit_match){k, s, 0.0};
     }
     int ok = 1;
-    /* !has_camera_gamma excludes spec->linear crops, so fit_tag_edges_one allocates nothing in workers. */
-    if (todo >= 2 && det->pool != NULL && !det->has_camera_gamma && det->worker_count == det->threads - 1) {
-        edge_fit_job job = {det, view, out, matches};
+    if (todo >= 2 && det->pool != NULL && det->worker_count == det->threads - 1) {
+        if (todo > det->threads) {
+            for (int k = 0; k < todo; k++) matches[k].weight = edge_fit_weight(matches[k].spec);
+            qsort(matches, (size_t)todo, sizeof *matches, edge_fit_match_desc);
+        }
+        edge_fit_job job = {det, view, out, matches, 0};
         prepare_workers(det);
         pool_run(det->pool, fit_tag_edges_worker, &job, todo);
+        ok = !job.failed;
     } else {
         for (int k = 0; k < todo; k++)
             if (!fit_tag_edges_one(det, view, matches[k].spec, &out[matches[k].out_idx])) {
@@ -815,7 +853,7 @@ static int fit_tag_edges_pass(napa_detector *det, const image_view *view, napa_d
                 break;
             }
     }
-    free(matches);
+    if (matches != stack_matches) free(matches);
     return ok;
 }
 

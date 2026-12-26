@@ -54,6 +54,11 @@ typedef struct napa_pool {
     void *ctx;
     struct napa_pool_worker { struct napa_pool *pool; int id; } arg[NAPA_MAX_THREADS];
     int jobs, next, done, stop;
+#if defined(_WIN32)
+    volatile LONG busy;
+#else
+    int busy;
+#endif
     unsigned generation;
 } napa_pool;
 
@@ -63,6 +68,20 @@ typedef struct napa_pool {
 #if defined(NAPA_ATOMIC_POOL) && defined(NAPA_LINUX_AARCH64) && defined(__aarch64__)
 #define NAPA_POOL_SPIN 1
 #endif
+
+static int pool_busy(const napa_pool *pool) {
+#ifdef NAPA_ATOMIC_POOL
+    return pool != NULL && __atomic_load_n(&pool->busy, __ATOMIC_RELAXED) != 0;
+#elif defined(_WIN32)
+    return pool != NULL && InterlockedCompareExchange(&((napa_pool *)pool)->busy, 0, 0) != 0;
+#else
+    if (pool == NULL) return 0;
+    napa_mutex_lock(&((napa_pool *)pool)->lock);
+    const int b = pool->busy;
+    napa_mutex_unlock(&((napa_pool *)pool)->lock);
+    return b != 0;
+#endif
+}
 
 #ifdef NAPA_ATOMIC_POOL
 static int pool_claim(napa_pool *pool) {
@@ -190,7 +209,15 @@ static void pool_run(napa_pool *pool, void (*fn)(void *, int, int), void *ctx, i
         for (int i = 0; i < n; i++) fn(ctx, i, 0);
         return;
     }
+#ifdef NAPA_ATOMIC_POOL
+    __atomic_store_n(&pool->busy, 1, __ATOMIC_RELAXED);
+#elif defined(_WIN32)
+    InterlockedExchange(&pool->busy, 1);
+#endif
     napa_mutex_lock(&pool->lock);
+#if !defined(NAPA_ATOMIC_POOL) && !defined(_WIN32)
+    pool->busy = 1;
+#endif
     pool->fn = fn, pool->ctx = ctx;
     pool->jobs = n, pool->next = 0, pool->done = 0;
     pool->generation++;
@@ -219,7 +246,15 @@ static void pool_run(napa_pool *pool, void (*fn)(void *, int, int), void *ctx, i
             napa_cond_wait(&pool->done_cond, &pool->lock);
         }
     }
+#if !defined(NAPA_ATOMIC_POOL) && !defined(_WIN32)
+    pool->busy = 0;
+#endif
     napa_mutex_unlock(&pool->lock);
+#ifdef NAPA_ATOMIC_POOL
+    __atomic_store_n(&pool->busy, 0, __ATOMIC_RELAXED);
+#elif defined(_WIN32)
+    InterlockedExchange(&pool->busy, 0);
+#endif
     napa_mutex_unlock(&pool->owner);
 }
 

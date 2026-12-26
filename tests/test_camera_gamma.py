@@ -694,3 +694,28 @@ def test_gamma_refined_corners_on_resolved_clipped_tag() -> None:
     (hit,) = NapaDetector(min_tag_px=8, camera_gamma=2.2).detect(frame)
     assert (hit.tag_id, hit.hamming) == (460, 0)
     assert np.linalg.norm(hit.corners - truth, axis=1).max() < 1.5
+
+
+@pytest.mark.parametrize("fit_tag_edges", [False, True])
+def test_gamma_threaded_matches_single_thread_on_multi_tag_and_touching_grid(fit_tag_edges: bool) -> None:
+    # Parallel decode-ahead and fit_tag_edges under camera_gamma must keep worker linearization,
+    # corner-touching checks, and edge-fit output bit-identical across thread counts.
+    tiles = [streaked_scene(72, 20 + 15 * i, 0.7, 10 + 7 * i, 2.2)[0][120:360, 200:440] for i in range(6)]
+    canvas = np.full((600, 900), 220, dtype=np.uint8)
+    for idx, tile in enumerate(tiles):
+        r, c = divmod(idx, 3)
+        h, w = tile.shape
+        canvas[20 + r * 280 : 20 + r * 280 + h, 20 + c * 280 : 20 + c * 280 + w] = tile
+    grid, _ = _aprilgrid(list(range(100, 109)), columns=3, tag_px=64, angle_deg=12.0, size=(640, 480))
+    grid_gamma = encode_gamma(cv2.GaussianBlur(grid.astype(np.float64) / 255.0, (0, 0), 0.7), 2.2)
+
+    for frame in (canvas, grid_gamma):
+        ref = _detect(frame, min_tag_px=22, camera_gamma=2.2, fit_tag_edges=fit_tag_edges, threads=1)
+        assert len(ref) >= 6
+        for threads in (2, 4):
+            got = _detect(frame, min_tag_px=22, camera_gamma=2.2, fit_tag_edges=fit_tag_edges, threads=threads)
+            assert [(o.tag_id, o.hamming, o.decision_margin) for o in got] == [
+                (o.tag_id, o.hamming, o.decision_margin) for o in ref
+            ]
+            for a, b in zip(got, ref, strict=True):
+                np.testing.assert_array_equal(a.corners, b.corners)

@@ -597,8 +597,15 @@ class NapaDetector:
             round(float(sharpening) * 100),
             2 if split_touching == "auto" else int(split_touching),
         )
+        self._params_ref = ctypes.byref(self._params)
+        self._max_detections = max_detections
         self._results = (_Detection * max_detections)()
         self._rows = np.ctypeslib.as_array(self._results)
+        self._corners_all = self._rows["corners"].reshape(max_detections, 4, 2)
+        self._ids_all = self._rows["id"]
+        self._hamming_all = self._rows["hamming"]
+        self._margin_all = self._rows["decision_margin"]
+        self._gray_buf: np.ndarray | None = None
         self.min_tag_px = min_tag_px
         self.max_hamming = max_hamming
         self.split_touching = split_touching
@@ -614,7 +621,8 @@ class NapaDetector:
         self.regrow_small_tags = regrow_small_tags
         self.fine_search = fine_search
         self.camera = camera
-        self._camera_size = getattr(camera, "image_size", None)
+        camera_size = getattr(camera, "image_size", None)
+        self._camera_size = None if camera_size is None else tuple(camera_size)
         self.threads = threads
         self.work_budget = work_budget
         self.work_budget_cut = 0
@@ -629,24 +637,39 @@ class NapaDetector:
         """
         if not self._finalizer.alive:
             raise RuntimeError("NapaDetector.detect() called after close()")
-        gray = _grayscale(image, self._handle)
-        if self._camera_size is not None and (gray.shape[1], gray.shape[0]) != tuple(self._camera_size):
+        if (
+            type(image) is np.ndarray
+            and image.dtype == np.uint8
+            and image.ndim == 2
+            and image.strides[1] == 1
+            and image.shape[1] <= image.strides[0] <= _MAX_STRIDE
+            and image.shape[0] <= _MAX_SIDE
+            and image.shape[1] <= _MAX_SIDE
+        ):
+            gray = image
+        else:
+            arr = image if type(image) is np.ndarray else np.asarray(image)
+            gray = _grayscale(arr, self._handle, out=self._gray_buf)
+            if gray is not arr and gray.size and gray.flags.writeable and gray.flags.c_contiguous:
+                self._gray_buf = gray
+        height, width = gray.shape
+        if self._camera_size is not None and (width, height) != self._camera_size:
             raise ValueError(
                 f"camera calibration was measured at {self._camera_size[0]}x{self._camera_size[1]}, "
-                f"not {gray.shape[1]}x{gray.shape[0]}"
+                f"not {width}x{height}"
             )
         self.work_budget_cut = 0
-        if gray.shape[0] < 16 or gray.shape[1] < 16:
+        if height < 16 or width < 16:
             return []
         count = self._detect(
             self._handle,
             gray.ctypes.data,
-            gray.shape[1],
-            gray.shape[0],
+            width,
+            height,
             gray.strides[0],
-            ctypes.byref(self._params),
+            self._params_ref,
             self._results,
-            len(self._results),
+            self._max_detections,
             *self._extra_args,
         )
         if count == -2:
@@ -655,7 +678,7 @@ class NapaDetector:
             raise RuntimeError(f"the native detector rejected the frame or settings (status {count})")
         if self._budget_cut is not None:
             self.work_budget_cut = self._budget_cut(self._handle)
-        if count == len(self._results):
+        if count == self._max_detections:
             warnings.warn(
                 f"a frame filled all {count} results (max_detections), so any further tags in it were dropped; "
                 "pass a larger max_detections to keep them",
@@ -664,25 +687,39 @@ class NapaDetector:
             )
         if count == 0:
             return []
-        rows = self._rows[:count]
-        corners = rows["corners"].reshape(count, 4, 2).copy()
+        corners = self._corners_all[:count].copy()
+        ids = self._ids_all[:count].tolist()
+        hammings = self._hamming_all[:count].tolist()
+        margins = self._margin_all[:count].tolist()
+        family = self.family
+        if self.soft_decode:
+            return [
+                FiducialImageObservation(
+                    tag_id,
+                    tag_corners,
+                    hamming=None if hamming < 0 else hamming,
+                    decision_margin=margin,
+                    family=family,
+                    soft_decoded=hamming < 0,
+                )
+                for tag_id, tag_corners, hamming, margin in zip(ids, corners, hammings, margins, strict=True)
+            ]
         return [
             FiducialImageObservation(
                 tag_id,
                 tag_corners,
-                hamming=None if self.soft_decode and hamming < 0 else hamming,
+                hamming=hamming,
                 decision_margin=margin,
-                family=self.family,
-                soft_decoded=self.soft_decode and hamming < 0,
+                family=family,
+                soft_decoded=False,
             )
-            for tag_id, tag_corners, hamming, margin in zip(
-                rows["id"].tolist(), corners, rows["hamming"].tolist(), rows["decision_margin"].tolist(), strict=True
-            )
+            for tag_id, tag_corners, hamming, margin in zip(ids, corners, hammings, margins, strict=True)
         ]
 
     def close(self) -> None:
         """Release native buffers now instead of at garbage collection."""
 
+        self._gray_buf = None
         self._finalizer()
 
     def __enter__(self) -> NapaDetector:
@@ -803,55 +840,76 @@ def estimate_camera_gamma(
     return CameraGammaEstimate(crossing(np.arange(used)), low, high, used, tags, means)
 
 
-def _grayscale(image: np.ndarray, handle: ctypes.c_void_p | None = None) -> np.ndarray:
+def _grayscale(
+    image: np.ndarray, handle: ctypes.c_void_p | None = None, *, out: np.ndarray | None = None
+) -> np.ndarray:
     """A uint8 greyscale frame with contiguous rows: grey as given, BGR(A) converted with OpenCV's BGR2GRAY values.
 
     Strided greyscale views, such as the luma of a YUYV frame (``frame[..., 0]``; ``frame[..., 1]`` for UYVY), are
     copied natively. ``handle`` lends a detector's threads to large colour frames.
     """
 
-    image = np.asarray(image)
+    if type(image) is not np.ndarray:
+        image = np.asarray(image)
     if image.dtype != np.uint8:
         raise ValueError("AprilTag detection requires an 8-bit image")
-    colour = image.ndim == 3 and image.shape[2] in {3, 4}
-    if image.ndim != 2 and not colour:
+    ndim = image.ndim
+    shape = image.shape
+    colour = ndim == 3 and (shape[2] == 3 or shape[2] == 4)
+    if ndim != 2 and not colour:
         raise ValueError("AprilTag detection requires a grayscale, BGR, or BGRA image")
-    height, width = image.shape[:2]
+    height, width = shape[0], shape[1]
     if height > _MAX_SIDE or width > _MAX_SIDE:
         raise ValueError(f"frames larger than {_MAX_SIDE} pixels per side are not supported")
     if height == 0 or width == 0:
         return np.empty((height, width), dtype=np.uint8)
     if colour:
-        return _native_gray(image, colour=True, handle=handle)
-    if image.strides[1] != 1 or not image.shape[1] <= image.strides[0] <= _MAX_STRIDE:
-        return _native_gray(image, colour=False, handle=handle)
+        return _native_gray(image, colour=True, handle=handle, out=out)
+    strides = image.strides
+    if strides[1] != 1 or not width <= strides[0] <= _MAX_STRIDE:
+        return _native_gray(image, colour=False, handle=handle, out=out)
     return image
 
 
-def _native_gray(image: np.ndarray, *, colour: bool, handle: ctypes.c_void_p | None) -> np.ndarray:
+def _native_gray(
+    image: np.ndarray, *, colour: bool, handle: ctypes.c_void_p | None, out: np.ndarray | None = None
+) -> np.ndarray:
     """Greyscale through napa_gray_from_pixels, for views it can read in place; anything else is copied first."""
 
-    height, width = image.shape[:2]
+    height, width = image.shape[0], image.shape[1]
     try:
         library = _library()
     except NativeLibraryError:
         library = None
     if library is None or not hasattr(library, "napa_gray_from_pixels"):
         return _bgr_to_gray(image) if colour else np.ascontiguousarray(image)
-    step = image.strides[1]
+    strides = image.strides
+    step = strides[1]
     readable = (
-        0 < image.strides[0] <= _MAX_STRIDE
-        and step in ((3, 4) if colour else (1, 2, 3, 4))
-        and (not colour or image.strides[2] == 1)
-        and image.strides[0] >= (width - 1) * step + (3 if colour else 1)
+        0 < strides[0] <= _MAX_STRIDE
+        and (step == 3 or step == 4 if colour else 1 <= step <= 4)
+        and (not colour or strides[2] == 1)
+        and strides[0] >= (width - 1) * step + (3 if colour else 1)
     )
     if not readable:
         # Copy even a view NumPy marks contiguous: its singleton axes may still carry arbitrary strides.
         image = np.array(image, copy=True, order="C")
-        step = image.strides[1]
-    gray = np.empty((height, width), np.uint8)
+        strides = image.strides
+        step = strides[1]
+    if (
+        out is not None
+        and out is not image
+        and image.base is not out
+        and out.shape == (height, width)
+        and out.dtype == np.uint8
+        and out.flags.c_contiguous
+        and out.flags.writeable
+    ):
+        gray = out
+    else:
+        gray = np.empty((height, width), np.uint8)
     status = library.napa_gray_from_pixels(
-        handle, image.ctypes.data, width, height, image.strides[0], step, int(colour), gray.ctypes.data, width
+        handle, image.ctypes.data, width, height, strides[0], step, int(colour), gray.ctypes.data, width
     )
     if status != 0:
         raise RuntimeError(f"napa_gray_from_pixels failed with status {status}")

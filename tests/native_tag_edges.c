@@ -33,6 +33,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+/* One pass over the first nseg segments: stations into rows, runs into run, and, when blur is not NULL, its equations
+ * per tag axis. Returns the stations measured. */
+static int tag_edge_measure(const edge_frame *f, const image_view *im, const edge_segment *seg, int nseg,
+                            const edge_pass *pass, edge_blur blur[2], edge_run *run, edge_row *rows) {
+    edge_grid grid;
+    tag_edge_grid(f, &grid);
+    return tag_edge_measure_grid(f, &grid, im, seg, nseg, pass, blur, run, rows);
+}
+
 static const uint64_t seed = 0x9e3779b97f4a7c15ull; /* checks with bounds on measured errors start from it */
 static uint64_t state = 0x9e3779b97f4a7c15ull;
 static double uniform(double lo, double hi) {
@@ -2599,6 +2608,95 @@ static void check_recovery(const family_layout *L) {
     assert(st.fits == 0);
 }
 
+/* tag_edge_gain_search and edge_gain_resp_make against the five-call tag_edge_measure reference: bit-identical
+ * response tables, per-trial scatter and weight, and chosen (gain, blur) across orientations, sizes, coarse steps,
+ * symmetric and asymmetric initial blurs, and both unlensed and lensed frames. */
+static int check_gain_search(const family_layout *L) {
+    static const double gains[5] = {1.0, 1.2, 1.5, 1.9, 2.5};
+    int cases = 0;
+    for (int trial = 0; trial < 200; trial++) {
+        const double ang = uniform(-3.2, 3.2), nx = cos(ang), ny = sin(ang);
+        const double blur_v = uniform(NAPA_EDGE_MIN_BLUR, 3.0);
+        edge_response_base base;
+        edge_response_base_make(&base, nx, ny, blur_v);
+        for (int g = 0; g < 5; g++, cases++) {
+            edge_response want;
+            edge_response_make(&want, nx, ny, blur_v, gains[g], 1);
+            edge_gain_resp got;
+            edge_gain_resp_make(&got, &base, gains[g]);
+            assert(got.clipped == (gains[g] > 1) && base.pace == want.pace && base.range == want.range);
+            assert(memcmp(&got.info, &want.info, sizeof got.info) == 0);
+            for (int i = -1 - base.n; i <= base.n; i++) {
+                const int e = RESPONSE_CENTRE + i, ph = e & (NAPA_RESPONSE_STEPS - 1), sl = e / NAPA_RESPONSE_STEPS;
+                const float *w = want.weight[e], *p = want.place[e];
+                assert(memcmp(&got.w0[ph][sl], &w[0], sizeof(float)) == 0);
+                assert(memcmp(&got.w1[ph][sl], &w[1], sizeof(float)) == 0);
+                const float l_prod = got.lit[ph][sl] * got.w0[ph][sl];
+                assert(memcmp(&l_prod, &p[1], sizeof(float)) == 0);
+            }
+        }
+    }
+    enum { W = 240 };
+    static uint8_t img[W * W];
+    static edge_row rows[EDGE_MAX_STATIONS];
+    static const double ux[4] = {-1, 1, 1, -1}, uy[4] = {-1, -1, 1, 1};
+    const image_view im = {img, W, W, W, 0, NULL, 0, 0, 0, 0, 0, 0, 0};
+    const uint64_t saved = state;
+    int picked_gt1 = 0, picked_eq1 = 0;
+    state = seed ^ 0x51a7u;
+    for (int trial = 0; trial < 40; trial++, cases++) {
+        const int id = (int)uniform(0, L->ncodes);
+        const double sigma = uniform(0.1, 1.8), gain = trial % 5 == 0 ? 1.0 : uniform(1.1, 2.8);
+        const double side = uniform(48, 150), turn = uniform(-3.2, 3.2), c = cos(turn), s = sin(turn);
+        double H[9], q[8];
+        vec2 sq[4], norm[4];
+        for (int k = 0; k < 4; k++) {
+            const double x = 0.5 * side * (ux[k] + uniform(-0.2, 0.2)), y = 0.5 * side * (uy[k] + uniform(-0.2, 0.2));
+            sq[k] = (vec2){W / 2 + c * x - s * y, W / 2 + s * x + c * y};
+            q[2 * k] = sq[k].x, q[2 * k + 1] = sq[k].y;
+        }
+        cell_map(sq, H);
+        render_tag(L, id, H, img, W, W, sigma, sigma, gain);
+        edge_frame f;
+        edge_segment seg[EDGE_MAX_SEGMENTS], outer_seg[EDGE_MAX_SEGMENTS];
+        assert(tag_edge_frame(q, &f, norm));
+        f.lens = NULL;
+        tag_edge_template(L, id, f.colour);
+        const int nseg = tag_edge_segments(f.colour, seg);
+        const int outer = tag_edge_longer(seg, nseg, 9, outer_seg);
+        const double black = 30 * gain, white = fmin(230 * gain, 255);
+        const double b0 = trial & 1 ? NAPA_EDGE_START_BLUR : uniform(0.05, 1.5);
+        const double b1 = trial & 2 ? NAPA_EDGE_START_BLUR : uniform(0.05, 1.5);
+        edge_pass p_want = {{0, 0}, {b0, b1}, 1, 10, 0.5 * (black + white), black + NAPA_EDGE_CLEAN * (white - black), 1};
+        edge_pass p_got = p_want;
+        const int coarse = 1 + trial % 4;
+        edge_pass tr = p_want, best = p_want;
+        tr.every = coarse;
+        double least = HUGE_VAL;
+        edge_run run[EDGE_MAX_SEGMENTS];
+        edge_blur blur[2];
+        for (int k = 0; k < 5; k++) {
+            if (k > 0) tr.gain = gains[k], tr.blur[0] = tr.blur[1] = NAPA_EDGE_START_BLUR;
+            tag_edge_measure(&f, &im, outer_seg, outer, &tr, blur, run, rows);
+            const double wt = blur[0].weight + blur[1].weight;
+            if (!(wt > 0)) continue;
+            const double sc = (blur[0].scatter + blur[1].scatter) / wt;
+            if (sc < least) least = sc, best = tr;
+        }
+        p_want.gain = best.gain, p_want.blur[0] = best.blur[0], p_want.blur[1] = best.blur[1];
+        edge_grid grid;
+        tag_edge_grid(&f, &grid);
+        tag_edge_gain_search(&f, &grid, &im, outer_seg, outer, &p_got, coarse);
+        assert(memcmp(&p_got.gain, &p_want.gain, sizeof p_got.gain) == 0);
+        assert(memcmp(p_got.blur, p_want.blur, sizeof p_got.blur) == 0);
+        picked_gt1 += p_got.gain > 1;
+        picked_eq1 += p_got.gain == 1;
+    }
+    state = saved;
+    assert(picked_gt1 > 10 && picked_eq1 > 3);
+    return cases;
+}
+
 int main(void) {
     napa_detector *det = napa_create();
     assert(det != NULL);
@@ -2618,15 +2716,15 @@ int main(void) {
     const int degenerate = check_degenerate(L) + check_image_border(L) + check_curved_whole(L) + check_curved_near(L);
     const int probes = check_width_probes(L) + check_width_scale(L) + check_lens_straight(L) + check_min_contrast(L) +
                        check_lens_unmapped(L) + check_lens_stretch(L) + check_fresh_table(L);
-    const int soft = check_soft_candidates(L), bowed = check_lens_bow(L);
+    const int soft = check_soft_candidates(L), bowed = check_lens_bow(L), gain_s = check_gain_search(L);
     check_recovery(L);
     napa_destroy(det);
     printf("tag edge fit: %d templates, %d normal, %d eight, %d response, %d power, %d tone, %d blur light, "
            "%d accumulate, %d sharpen, %d settle, %d jacobian, %d normal, %d misfit, %d support, %d agreement, "
            "%d located, %d lens ray, %d guard, %d eligibility, %d read, %d row, %d chord, %d probe, %d degenerate, "
-           "%d soft, %d bowed, %d small sharp cases, recovery and gates passed\n",
+           "%d soft, %d bowed, %d small sharp, %d gain search cases, recovery and gates passed\n",
            templates, area, eight, response, power, tone, light, accumulate, sharpen, settle, jacobian, normal, misfit,
            support, agreement, located, rays, guards, eligibility, reads, crossed, chords, probes, degenerate, soft,
-           bowed, sharp);
+           bowed, sharp, gain_s);
     return 0;
 }

@@ -67,9 +67,9 @@ static NAPA_FORCE_INLINE void boundary_windows(const label_context *ctx, int lw,
 
 static NAPA_FORCE_INLINE int index_pair(const label_context *ctx, int lw, int lh, int factor, const uint64_t *up,
                                         const uint64_t *top, const uint64_t *bot, int has_bottom, int words, int y,
-                                        uint16_t *edges, uint64_t *ft, uint64_t *fb,
+                                        uint16_t *edges, uint64_t *ft, uint64_t *fb, uint64_t *fj,
                                         uint64_t *junction, int *top_runs, int *has_junc, const int hw) {
-    uint64_t carry = 0, ct = 0, cb = 0, any_junc = 0;
+    uint64_t carry = 0, ct = 0, cb = 0, cj = 0, any_junc = 0;
     int count = 0, n_top = 0, boundary = 0;
     for (int w = 0; w < words; w++) {
         const uint64_t t = top[w], b = has_bottom ? bot[w] : 0, x = t | b;
@@ -83,11 +83,14 @@ static NAPA_FORCE_INLINE int index_pair(const label_context *ctx, int lw, int lh
                 if (!(boundary & 2)) {
                     boundary = (int)(up[w] >> 63);
                     junction[w] = 0;
+                    fj[w] = cj;
                 } else {
                     const uint64_t jw = boundary_word(ctx, lw, lh, factor, up, top, w, y, &boundary);
                     junction[w] = jw;
                     any_junc |= jw;
+                    fj[w] = cj | jw;
                 }
+                cj = 0;
             }
             continue;
         }
@@ -127,10 +130,13 @@ static NAPA_FORCE_INLINE int index_pair(const label_context *ctx, int lw, int lh
             const uint64_t jw = boundary_word(ctx, lw, lh, factor, up, top, w, y, &boundary);
             junction[w] = jw;
             any_junc |= jw;
+            sum = x + (jw & x), v = sum + cj;
+            cj = (uint64_t)((sum < x) | (v < sum));
+            fj[w] = (v | jw) & ~x;
         }
     }
     ft[words] = ct, fb[words] = cb;
-    if (up) junction[words] = 0;
+    if (up) junction[words] = 0, fj[words] = cj;
     *top_runs = n_top + (int)ct;
     *has_junc = any_junc != 0;
     return count;
@@ -185,10 +191,10 @@ static NAPA_FORCE_INLINE int label_row_pair(const label_context *ctx, int lw, in
     const int words = (lw + 63) / 64, stride = words + 1;
     const uint64_t *top = ctx->level_bits + (size_t)y * stride, *bot = top + stride;
     const uint64_t *up = prank ? top - stride : NULL;
-    uint64_t *junction = ctx->scratch->row_bits, *ft = scratch[0], *fb = scratch[1];
+    uint64_t *junction = ctx->scratch->row_bits, *ft = scratch[0], *fb = scratch[1], *fj = scratch[2];
     uint16_t *edge = ctx->scratch->row_edges;
     int top_runs, has_junc = 0;
-    int ne = index_pair(ctx, lw, lh, factor, up, top, bot, has_bottom, words, y, edge, ft, fb, junction, &top_runs, &has_junc, 0);
+    int ne = index_pair(ctx, lw, lh, factor, up, top, bot, has_bottom, words, y, edge, ft, fb, fj, junction, &top_runs, &has_junc, 0);
     if (ne >= 0) {
         int bottom_slot = n + top_runs;
         if (ne & 1) edge[ne++] = (uint16_t)lw;
@@ -205,11 +211,12 @@ static NAPA_FORCE_INLINE int label_row_pair(const label_context *ctx, int lw, in
         } else {
             for (int k = 0; k < ne; k += 2) {
                 const int x0 = edge[k], end = edge[k + 1], x1 = end - 1;
-                const int top_bit = (int)((ft[end >> 6] >> (end & 63)) & 1);
-                const int bottom_bit = (int)((fb[end >> 6] >> (end & 63)) & 1);
+                const int wi = end >> 6, bi = end & 63;
+                const int top_bit = (int)((ft[wi] >> bi) & 1);
+                const int bottom_bit = (int)((fb[wi] >> bi) & 1);
                 const int id = top_bit ? n++ : bottom_slot++;
                 R[id] = (napa_run){(uint16_t)x0, (uint16_t)x1, (uint16_t)y, (uint16_t)(top_bit | bottom_bit << 1)};
-                P[id] = top_bit ? join_above(ctx, id, id, &prank, junction) : id;
+                P[id] = ((fj[wi] >> bi) & 1) ? join_above(ctx, id, id, &prank, junction) : id;
                 rank[k / 2] = (row_link){(uint16_t)x0, (uint16_t)x1, P[id]};
             }
         }
@@ -315,9 +322,9 @@ static NAPA_NOINLINE int label_row_pair_fallback_neon(
 static NAPA_FORCE_INLINE int index_pair_neon_both(
     const label_context *ctx, int lw, int lh, int factor, const uint64_t *up,
     const uint64_t *top, const uint64_t *bot, int words, int y,
-    uint16_t *edges, uint64_t *ft, uint64_t *fb,
+    uint16_t *edges, uint64_t *ft, uint64_t *fb, uint64_t *fj,
     uint64_t *junction, uint64_t *mask, int32_t *prefix, int *top_runs, int *has_junc) {
-    uint64_t carry = 0, ct = 0, cb = 0, any_junc = 0;
+    uint64_t carry = 0, ct = 0, cb = 0, cj = 0, any_junc = 0;
     int count = 0, n_top = 0, boundary = 0;
     const uint16x8_t v8 = vdupq_n_u16(8);
     for (int w = 0; w < words; w++) {
@@ -332,11 +339,14 @@ static NAPA_FORCE_INLINE int index_pair_neon_both(
             if (!(boundary & 2)) {
                 boundary = (int)(up[w] >> 63);
                 junction[w] = 0;
+                fj[w] = cj;
             } else {
                 const uint64_t jw = boundary_word(ctx, lw, lh, factor, up, top, w, y, &boundary);
                 junction[w] = jw;
                 any_junc |= jw;
+                fj[w] = cj | jw;
             }
+            cj = 0;
             continue;
         }
         const uint64_t diff = t ^ b;
@@ -400,9 +410,12 @@ static NAPA_FORCE_INLINE int index_pair_neon_both(
         const uint64_t jw = boundary_word(ctx, lw, lh, factor, up, top, w, y, &boundary);
         junction[w] = jw;
         any_junc |= jw;
+        sum = x + (jw & x), v = sum + cj;
+        cj = (uint64_t)((sum < x) | (v < sum));
+        fj[w] = (v | jw) & ~x;
     }
     if (!LINK_CURSOR) mask[words] = 0, prefix[words] = count;
-    ft[words] = ct, fb[words] = cb;
+    ft[words] = ct, fb[words] = cb, fj[words] = cj;
     junction[words] = 0;
     *top_runs = n_top + (int)ct;
     *has_junc = any_junc != 0;
@@ -420,14 +433,14 @@ static NAPA_NOINLINE int label_row_pair_neon(
     const int words = (lw + 63) / 64, stride = words + 1;
     const uint64_t *top = ctx->level_bits + (size_t)y * stride, *bot = top + stride;
     const uint64_t *up = prank ? top - stride : NULL;
-    uint64_t *junction = ctx->scratch->row_bits, *ft = scratch[0], *fb = scratch[1];
+    uint64_t *junction = ctx->scratch->row_bits, *ft = scratch[0], *fb = scratch[1], *fj = scratch[2];
     uint16_t *edge = ctx->scratch->row_edges;
     int top_runs, has_junc = 0;
     int ne;
     if (has_bottom && up) {
-        ne = index_pair_neon_both(ctx, lw, lh, factor, up, top, bot, words, y, edge, ft, fb, junction, mask, prefix, &top_runs, &has_junc);
+        ne = index_pair_neon_both(ctx, lw, lh, factor, up, top, bot, words, y, edge, ft, fb, fj, junction, mask, prefix, &top_runs, &has_junc);
     } else {
-        ne = index_pair(ctx, lw, lh, factor, up, top, bot, has_bottom, words, y, edge, ft, fb, junction, &top_runs, &has_junc, 0);
+        ne = index_pair(ctx, lw, lh, factor, up, top, bot, has_bottom, words, y, edge, ft, fb, fj, junction, &top_runs, &has_junc, 0);
         if (!LINK_CURSOR && ne >= 0) index_edges(top, has_bottom ? bot : top, words, mask, prefix, 0);
     }
     if (ne < 0) {
@@ -438,7 +451,6 @@ static NAPA_NOINLINE int label_row_pair_neon(
     int bottom_slot = n + top_runs;
     if (ne & 1) edge[ne++] = (uint16_t)lw;
     const uint64_t y_high = (uint64_t)(uint16_t)y << 32;
-    const uint64_t y_top_high = y_high | (UINT64_C(1) << 48);
     if (!prank || !has_junc) {
         for (int k = 0; k < ne; k += 2) {
             uint32_t pair_e;
@@ -460,22 +472,14 @@ static NAPA_NOINLINE int label_row_pair_neon(
             memcpy(&pair_e, edge + k, 4);
             const uint32_t span = pair_e - 0x00010000u;
             const int x0 = (int)(pair_e & 0xffffu), end = (int)(pair_e >> 16);
-            const int top_bit = (int)((ft[end >> 6] >> (end & 63)) & 1);
-            const int bottom_bit = (int)((fb[end >> 6] >> (end & 63)) & 1);
-            if (!top_bit) {
-                const int id = bottom_slot++;
-                const uint64_t r64 = (uint64_t)span | y_high | ((uint64_t)bottom_bit << 49);
-                const uint64_t lk64 = (uint64_t)span | ((uint64_t)(uint32_t)id << 32);
-                memcpy(&R[id], &r64, 8);
-                P[id] = id;
-                memcpy(&rank[k >> 1], &lk64, 8);
-                continue;
-            }
-            const int id = n++;
-            const uint64_t r64 = (uint64_t)span | y_top_high | ((uint64_t)bottom_bit << 49);
+            const int wi = end >> 6, bi = end & 63;
+            const int top_bit = (int)((ft[wi] >> bi) & 1);
+            const int bottom_bit = (int)((fb[wi] >> bi) & 1);
+            const int id = top_bit ? n++ : bottom_slot++;
+            const uint64_t r64 = (uint64_t)span | y_high | ((uint64_t)(top_bit | (bottom_bit << 1)) << 48);
             memcpy(&R[id], &r64, 8);
             int parent = id;
-            if (bits_any(junction, x0, end)) {
+            if ((fj[wi] >> bi) & 1) {
                 const row_link *link;
                 if (LINK_CURSOR) {
                     while (above->x1 + 1 < x0) above++;
@@ -519,9 +523,9 @@ NAPA_TARGET("popcnt") static NAPA_NOINLINE int label_row_pair_fallback_x86(
 static NAPA_FORCE_INLINE int index_pair_both(
     const label_context *ctx, int lw, int lh, int factor, const uint64_t *up,
     const uint64_t *top, const uint64_t *bot, int words, int y,
-    uint16_t *edges, uint64_t *ft, uint64_t *fb,
+    uint16_t *edges, uint64_t *ft, uint64_t *fb, uint64_t *fj,
     uint64_t *junction, uint64_t *mask, int32_t *prefix, int *top_runs, int *has_junc) {
-    uint64_t carry = 0, ct = 0, cb = 0, any_junc = 0;
+    uint64_t carry = 0, ct = 0, cb = 0, cj = 0, any_junc = 0;
     int count = 0, n_top = 0, boundary = 0;
     const __m128i v8 = _mm_set1_epi16(8);
     for (int w = 0; w < words; w++) {
@@ -541,11 +545,14 @@ static NAPA_FORCE_INLINE int index_pair_both(
             if (!(boundary & 2)) {
                 boundary = (int)(up[w] >> 63);
                 junction[w] = 0;
+                fj[w] = cj;
             } else {
                 const uint64_t jw = boundary_word(ctx, lw, lh, factor, up, top, w, y, &boundary);
                 junction[w] = jw;
                 any_junc |= jw;
+                fj[w] = cj | jw;
             }
+            cj = 0;
             continue;
         }
         const uint64_t diff = t ^ b;
@@ -609,10 +616,13 @@ static NAPA_FORCE_INLINE int index_pair_both(
         const uint64_t jw = boundary_word(ctx, lw, lh, factor, up, top, w, y, &boundary);
         junction[w] = jw;
         any_junc |= jw;
+        sum = x + (jw & x), v = sum + cj;
+        cj = (uint64_t)((sum < x) | (v < sum));
+        fj[w] = (v | jw) & ~x;
     }
     mask[words] = 0;
     prefix[words] = count;
-    ft[words] = ct, fb[words] = cb;
+    ft[words] = ct, fb[words] = cb, fj[words] = cj;
     junction[words] = 0;
     *top_runs = n_top + (int)ct;
     *has_junc = any_junc != 0;
@@ -622,18 +632,18 @@ static NAPA_FORCE_INLINE int index_pair_both(
 NAPA_TARGET("popcnt") static NAPA_NOINLINE int index_pair_x86_both(
     const label_context *ctx, int lw, int lh, int factor, const uint64_t *up,
     const uint64_t *top, const uint64_t *bot, int words, int y,
-    uint16_t *edges, uint64_t *ft, uint64_t *fb,
+    uint16_t *edges, uint64_t *ft, uint64_t *fb, uint64_t *fj,
     uint64_t *junction, uint64_t *mask, int32_t *prefix, int *top_runs, int *has_junc) {
-    return index_pair_both(ctx, lw, lh, factor, up, top, bot, words, y, edges, ft, fb, junction, mask, prefix, top_runs, has_junc);
+    return index_pair_both(ctx, lw, lh, factor, up, top, bot, words, y, edges, ft, fb, fj, junction, mask, prefix, top_runs, has_junc);
 }
 
 #ifndef NAPA_MSVC
 NAPA_TARGET("popcnt,bmi2") static NAPA_NOINLINE int index_pair_x86_both_bmi2(
     const label_context *ctx, int lw, int lh, int factor, const uint64_t *up,
     const uint64_t *top, const uint64_t *bot, int words, int y,
-    uint16_t *edges, uint64_t *ft, uint64_t *fb,
+    uint16_t *edges, uint64_t *ft, uint64_t *fb, uint64_t *fj,
     uint64_t *junction, uint64_t *mask, int32_t *prefix, int *top_runs, int *has_junc) {
-    return index_pair_both(ctx, lw, lh, factor, up, top, bot, words, y, edges, ft, fb, junction, mask, prefix, top_runs, has_junc);
+    return index_pair_both(ctx, lw, lh, factor, up, top, bot, words, y, edges, ft, fb, fj, junction, mask, prefix, top_runs, has_junc);
 }
 #endif
 
@@ -648,20 +658,20 @@ static NAPA_FORCE_INLINE int label_row_pair_x86_impl(
     const int words = (lw + 63) / 64, stride = words + 1;
     const uint64_t *top = ctx->level_bits + (size_t)y * stride, *bot = top + stride;
     const uint64_t *up = prank ? top - stride : NULL;
-    uint64_t *junction = ctx->scratch->row_bits, *ft = scratch[0], *fb = scratch[1];
+    uint64_t *junction = ctx->scratch->row_bits, *ft = scratch[0], *fb = scratch[1], *fj = scratch[2];
     uint16_t *edge = ctx->scratch->row_edges;
     int top_runs, has_junc = 0;
     int ne;
     if (has_bottom && up) {
 #ifndef NAPA_MSVC
-        if (bmi2) ne = index_pair_x86_both_bmi2(ctx, lw, lh, factor, up, top, bot, words, y, edge, ft, fb, junction, mask, prefix, &top_runs, &has_junc);
+        if (bmi2) ne = index_pair_x86_both_bmi2(ctx, lw, lh, factor, up, top, bot, words, y, edge, ft, fb, fj, junction, mask, prefix, &top_runs, &has_junc);
         else
 #else
         (void)bmi2;
 #endif
-            ne = index_pair_x86_both(ctx, lw, lh, factor, up, top, bot, words, y, edge, ft, fb, junction, mask, prefix, &top_runs, &has_junc);
+            ne = index_pair_x86_both(ctx, lw, lh, factor, up, top, bot, words, y, edge, ft, fb, fj, junction, mask, prefix, &top_runs, &has_junc);
     } else {
-        ne = index_pair(ctx, lw, lh, factor, up, top, bot, has_bottom, words, y, edge, ft, fb, junction, &top_runs, &has_junc, 1);
+        ne = index_pair(ctx, lw, lh, factor, up, top, bot, has_bottom, words, y, edge, ft, fb, fj, junction, &top_runs, &has_junc, 1);
         if (ne >= 0) index_edges(top, has_bottom ? bot : top, words, mask, prefix, 1);
     }
     if (ne < 0) {
@@ -673,7 +683,6 @@ static NAPA_FORCE_INLINE int label_row_pair_x86_impl(
     if (ne & 1) edge[ne++] = (uint16_t)lw;
     const uint16_t y16 = (uint16_t)y;
     const uint64_t y_high = (uint64_t)y16 << 32;
-    const uint64_t y_top_high = y_high | (UINT64_C(1) << 48);
     if (!prank || !has_junc) {
         for (int k = 0; k < ne; k += 2) {
             uint32_t pair_e;
@@ -695,22 +704,14 @@ static NAPA_FORCE_INLINE int label_row_pair_x86_impl(
             memcpy(&pair_e, edge + k, 4);
             const uint32_t span = pair_e - 0x00010000u;
             const int x0 = (int)(pair_e & 0xffffu), end = (int)(pair_e >> 16);
-            const int top_bit = (int)((ft[end >> 6] >> (end & 63)) & 1);
-            const int bottom_bit = (int)((fb[end >> 6] >> (end & 63)) & 1);
-            if (!top_bit) {
-                const int id = bottom_slot++;
-                const uint64_t r64 = (uint64_t)span | y_high | ((uint64_t)bottom_bit << 49);
-                const uint64_t lk64 = (uint64_t)span | ((uint64_t)(uint32_t)id << 32);
-                memcpy(&R[id], &r64, 8);
-                P[id] = id;
-                memcpy(&rank[k >> 1], &lk64, 8);
-                continue;
-            }
-            const int id = n++;
-            const uint64_t r64 = (uint64_t)span | y_top_high | ((uint64_t)bottom_bit << 49);
+            const int wi = end >> 6, bi = end & 63;
+            const int top_bit = (int)((ft[wi] >> bi) & 1);
+            const int bottom_bit = (int)((fb[wi] >> bi) & 1);
+            const int id = top_bit ? n++ : bottom_slot++;
+            const uint64_t r64 = (uint64_t)span | y_high | ((uint64_t)(top_bit | (bottom_bit << 1)) << 48);
             memcpy(&R[id], &r64, 8);
             int parent = id;
-            if (bits_any(junction, x0, end)) {
+            if ((fj[wi] >> bi) & 1) {
                 const row_link *link = above + (edges_before(pmask, pprefix, x0, 1) >> 1);
                 if (link[1].x0 > end) {
                     parent = link->parent;

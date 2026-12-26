@@ -130,3 +130,50 @@ def test_narrow_tall_frame_threaded() -> None:
             assert detector.detect(image) == []
         finally:
             detector.close()
+
+
+def test_listed_pair_box_assembly_matches_serial() -> None:
+    # Exercise the listed 8-byte pair_box + tail packing and SIMD skip_unsized_boxes screen
+    # on a dense 1080p scene with oversized clutter, multi-prong shapes, and tags across thread counts.
+    height, width = 1080, 1920
+    image = np.full((height, width), 240, dtype=np.uint8)
+    image[10 : height - 10, 10:26] = 20
+    image[10 : height - 10, width - 26 : width - 10] = 20
+    for x in range(40, width - 40, 6):
+        image[20 : height - 20, x : x + 2] = 25
+    for y in (300, 600, 900):
+        image[y : y + 4, 40 : width - 40] = 25
+    for y in range(64, height - 64, 32):
+        for k in range(8):
+            x0 = 100 + k * 210
+            image[y - 24 : y + 24, x0 : x0 + 60] = 240
+            image[y - 14 : y + 6, x0 + 4 : x0 + 10] = 20
+            image[y - 14 : y + 6, x0 + 24 : x0 + 30] = 20
+            image[y + 2 : y + 8, x0 + 4 : x0 + 30] = 20
+    placements = [
+        (120, 160, 4),
+        (244, 320, 5),
+        (252, 520, 4),
+        (380, 720, 6),
+        (500, 200, 5),
+        (508, 420, 4),
+        (516, 640, 3),
+        (632, 860, 5),
+        (756, 1080, 4),
+        (764, 1300, 6),
+        (890, 1520, 5),
+        (180, 1400, 4),
+    ]
+    for idx, (y, x, cell) in enumerate(placements):
+        tile = tag_image(idx + 1, cell_px=cell)
+        side = tile.shape[0]
+        image[y - 10 : y + side + 10, x - 10 : x + side + 10] = 245
+        image[y : y + side, x : x + side] = tile
+
+    for min_tag_px in (22, 16, 8):
+        with NapaDetector(min_tag_px=min_tag_px, max_detections=256, threads=1) as serial:
+            expected = _results(serial, image)
+        assert len(expected) >= 10
+        for threads in (2, 3, 4, 8):
+            with NapaDetector(min_tag_px=min_tag_px, max_detections=256, threads=threads) as threaded:
+                assert _results(threaded, image) == expected

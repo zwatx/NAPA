@@ -15,6 +15,8 @@ typedef struct {
     int hits[512];
     int worker[512]; /* the thread that ran each index */
     long long sum;
+    napa_pool *pool;
+    int saw_idle;
     napa_mutex_t lock;
 } tally;
 
@@ -22,10 +24,12 @@ static void count(void *ctx, int index, int worker) {
     tally *t = (tally *)ctx;
     t->hits[index]++; /* each index is owned by exactly one runner: no race if the pool is right */
     t->worker[index] = worker;
+    const int idle = t->pool != NULL && !pool_busy(t->pool);
     volatile long long spin = 0;
     for (int k = 0; k < (index * 7919) % 2000; k++) spin += k; /* uneven work */
     napa_mutex_lock(&t->lock);
     t->sum += index;
+    t->saw_idle += idle;
     napa_mutex_unlock(&t->lock);
 }
 
@@ -167,11 +171,13 @@ int main(void) {
     for (int workers = 0; workers <= 7; workers++) {
         napa_pool *pool = workers ? pool_create(workers) : NULL;
         assert(workers == 0 || (pool != NULL && pool->workers == workers));
+        assert(!pool_busy(pool));
         for (int round = 0; round < 300; round++) {
             int n = (round * 37) % 300;
             memset(t.hits, 0, sizeof t.hits);
-            t.sum = 0;
+            t.sum = 0, t.saw_idle = 0, t.pool = n > 1 ? pool : NULL;
             pool_run(pool, count, &t, n);
+            assert(!pool_busy(pool) && t.saw_idle == 0);
             for (int i = 0; i < 512; i++) assert(t.hits[i] == (i < n));
             for (int i = 0; i < n; i++) assert(t.worker[i] >= 0 && t.worker[i] <= workers);
             assert(t.sum == (long long)n * (n - 1) / 2);
@@ -188,7 +194,9 @@ int main(void) {
         assert(det->threads == k && (k == 1 ? det->pool == NULL : det->pool->workers == k - 1));
         assert(det->worker_count == k - 1); /* one detector per pool thread, for decoding ahead */
         memset(t.hits, 0, sizeof t.hits);
+        t.pool = det->pool, t.saw_idle = 0;
         pool_run(det->pool, count, &t, 64);
+        assert(!pool_busy(det->pool) && t.saw_idle == 0);
         for (int i = 0; i < 64; i++) assert(t.hits[i] == 1);
     }
     assert(napa_set_threads(det, 3) == 0 && napa_set_threads(det, 3) == 0 && det->pool->workers == 2);

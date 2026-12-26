@@ -521,6 +521,11 @@ static int tag_edge_chord(const edge_frame *f, const edge_grid *grid, const edge
  * crossing's position along the edge; read, of its weights times the readings. level and count: the readings past the
  * response, per side (0 dark, 1 light). */
 typedef struct {
+    int level[2], count[2];
+    int blocked, cluttered; /* rows that met the wrong colour past the response; with something in the white margin */
+} edge_level_sums;
+
+typedef struct {
     four_floats place, place_by, along, read, tilt, tilt_by, blur, blur_by, gain, gain_by;
     int level[2], count[2];
     int blocked, cluttered; /* rows that met the wrong colour past the response; with something in the white margin */
@@ -555,12 +560,12 @@ static uint64_t tag_edge_level(double x) {
 
 /* The rows whose next pixel lies da further along chord c and dn nearer the dark side, of an edge `shift` px from the
  * chord toward that side; the rows' own fields are the caller's. */
-static void tag_edge_walk(const edge_chord *c, const edge_response *q, const edge_pass *pass, double shift, double dn,
-                          double da, edge_walk *t) {
+static void tag_edge_walk_at(const edge_chord *c, const edge_response *q, double pace, double range,
+                             const edge_pass *pass, double shift, double dn, double da, edge_walk *t) {
     const double inv = 1 / dn;
     t->q = q, t->dark = tag_edge_level(floor(pass->mid) + 1), t->light = tag_edge_level(pass->mid);
-    t->clean = tag_edge_level(pass->clean), t->by_step = (float)(q->pace / NAPA_RESPONSE_STEPS);
-    t->settled = (float)(c->settled * inv), t->range = (float)(q->range * inv);
+    t->clean = tag_edge_level(pass->clean), t->by_step = (float)(pace / NAPA_RESPONSE_STEPS);
+    t->settled = (float)(c->settled * inv), t->range = (float)(range * inv);
     t->farthest = (float)((c->settled + NAPA_EDGE_LEVEL_PX) * inv);
     t->reach = (int)(t->farthest + (t->settled > t->range ? t->settled : t->range)) + 2;
     float slope[2], limit[2];
@@ -576,6 +581,11 @@ static void tag_edge_walk(const edge_chord *c, const edge_response *q, const edg
         t->slope[k] = four_of(slope[0], slope[1], slope[0], slope[1]);
         t->limit[k] = four_of(limit[0], limit[1], limit[0], limit[1]);
     }
+}
+
+static void tag_edge_walk(const edge_chord *c, const edge_response *q, const edge_pass *pass, double shift, double dn,
+                          double da, edge_walk *t) {
+    tag_edge_walk_at(c, q, q->pace, q->range, pass, shift, dn, da, t);
 }
 
 /* A few rows' places and extents: each one's crossing pixel, below, part, how far past it toward the last pixel, and
@@ -611,8 +621,9 @@ static NAPA_FORCE_INLINE void tag_edge_extents(const edge_walk *t, edge_reach *r
 /* Walks row k, its crossing's pixel at `middle`, outward on either side of the edge, to `farthest` at most, until a
  * pixel is not kept or, past the response, has the other side's colour: its levels there go to s, and in becomes the
  * pixels to sum. inside: every pixel it may look at is in the image. */
-static NAPA_FORCE_INLINE void tag_edge_levels(const edge_walk *t, const uint8_t *middle, edge_reach *r, int k,
-                                              int inside, edge_sums *s) {
+static NAPA_FORCE_INLINE void tag_edge_levels_into(const edge_walk *t, const uint8_t *middle, edge_reach *r, int k,
+                                                   int inside, int level[2], int count[2], int *blocked,
+                                                   int *cluttered) {
     const int below = r->below[k];
     for (int side = 0; side < 2; side++) {
         const int up = side == t->back; /* the side's pixels run up the row, from the one after the crossing's */
@@ -636,7 +647,7 @@ static NAPA_FORCE_INLINE void tag_edge_levels(const edge_walk *t, const uint8_t 
                 const float stop = (float)at - t->settled; /* pixels to there */
                 const int before = stop >= 0 ? (int)stop + 1 : 0;
                 n = before < n ? before : n;
-                s->cluttered++, s->blocked += part + stop < 0.5f * t->settled;
+                (*cluttered)++, *blocked += part + stop < 0.5f * t->settled;
                 break;
             }
         }
@@ -646,13 +657,18 @@ static NAPA_FORCE_INLINE void tag_edge_levels(const edge_walk *t, const uint8_t 
             const uint64_t wrong = side ? ~eight_reach(v, t->light) & NAPA_BYTES_HIGH : eight_reach(v, t->dark);
             const int right = up ? napa_ctz64(wrong | UINT64_C(1) << (8 * few + 7)) >> 3
                                  : napa_clz64(wrong | UINT64_C(1) << (63 - 8 * few)) >> 3;
-            s->blocked += right < few, n = from + right;
-            s->level[side] += eight_sum(up ? v << 8 << 8 * (7 - right) : v >> 8 >> 8 * (7 - right));
-            s->count[side] += right;
+            *blocked += right < few, n = from + right;
+            level[side] += eight_sum(up ? v << 8 << 8 * (7 - right) : v >> 8 >> 8 * (7 - right));
+            count[side] += right;
         }
         n = n > 0 ? n : 0;
         r->in[2 * k + side] = n < r->in[2 * k + side] ? n : r->in[2 * k + side];
     }
+}
+
+static NAPA_FORCE_INLINE void tag_edge_levels(const edge_walk *t, const uint8_t *middle, edge_reach *r, int k,
+                                              int inside, edge_sums *s) {
+    tag_edge_levels_into(t, middle, r, k, inside, s->level, s->count, &s->blocked, &s->cluttered);
 }
 
 /* Adds row k's pixels in the response to s: every one's entry is NAPA_RESPONSE_STEPS past the one before, and all lie
@@ -1179,19 +1195,236 @@ static void tag_edge_weigh(edge_row *rows, int n, const vec2 norm[4], double s, 
     }
 }
 
-/* One pass over the first nseg segments: stations into rows, runs into run, and, when blur is not NULL, its equations
- * per tag axis. Returns the stations measured. */
-static int tag_edge_measure(const edge_frame *f, const image_view *im, const edge_segment *seg, int nseg,
-                            const edge_pass *pass, edge_blur blur[2], edge_run *run, edge_row *rows) {
-    edge_grid grid;
+/* Station sums for one trial of the clipped-light gain search (place and tilt only; levels are shared). */
+typedef struct {
+    float place[3], tilt[3];
+    float place_by2, along2, tilt_by2, read0, read1;
+} edge_gain_sums;
+
+/* Evaluates ntrials gains sharing the same blur variance on one outer segment, accumulating each trial's scatter and
+ * weight into scatter_acc[t] and weight_acc[t]. Bit-identical to calling tag_edge_stations once per trial. */
+static NAPA_NOINLINE void tag_edge_gain_segment(const edge_frame *f, const edge_grid *grid, const image_view *im,
+                                                const edge_segment *s, const edge_pass *pass, double blur_v,
+                                                const double *gains, int ntrials, edge_response_base *base,
+                                                edge_gain_resp *gr, double *scatter_acc, double *weight_acc) {
+    edge_chord c;
+    if (!tag_edge_chord(f, grid, s, sqrt(blur_v), &c)) return;
+    const double settled = c.settled;
+    const double skew = fabs(c.n.x) < fabs(c.n.y) ? fabs(c.n.x) : fabs(c.n.y);
+    const double pace = fabs(c.n.x) < fabs(c.n.y) ? fabs(c.n.y) : fabs(c.n.x);
+    if (!(fabs(base->skew - skew) <= NAPA_RESPONSE_SAME && fabs(base->pace - pace) <= NAPA_RESPONSE_SAME_PACE)) {
+        edge_response_base_make(base, c.n.x, c.n.y, blur_v);
+        for (int t = 0; t < ntrials; t++) edge_gain_resp_make(&gr[t], base, gains[t]);
+    }
+    const int by_row = fabs(c.n.x) >= fabs(c.n.y);
+    const double dn = by_row ? c.n.x : c.n.y, rn = by_row ? c.n.y : c.n.x;
+    const double da = by_row ? c.t.x : c.t.y, ra = by_row ? c.t.y : c.t.x;
+    const double p = by_row ? c.p.x : c.p.y, r = by_row ? c.p.y : c.p.x;
+    const int size = by_row ? im->w : im->h, rows = by_row ? im->h : im->w;
+    const double r0 = r + (ra > 0 ? c.from : c.to) * ra, r1 = r + (ra > 0 ? c.to : c.from) * ra;
+    if (!(r1 >= 0 && r0 <= rows - 1)) return;
+    const int first = r0 > 0 ? (int)ceil(r0) : 0, last = r1 < rows - 1 ? (int)floor(r1) : rows - 1;
+    const int cap = NAPA_EDGE_OUTER_CAP, span = last - first + 1;
+    if (span < 1) return;
+    const int wide = (span + NAPA_EDGE_STATION_ROWS * cap - 1) / (NAPA_EDGE_STATION_ROWS * cap);
+    const int every = wide > pass->every ? wide : pass->every, taken = (span + every - 1) / every;
+    const int join = (taken + cap - 1) / cap, count = (taken + join - 1) / join;
+    const double bow = c.bow;
+    const ptrdiff_t across = by_row ? 1 : (ptrdiff_t)im->stride, down = by_row ? (ptrdiff_t)im->stride : 1;
+    edge_walk walk;
+    walk.back = dn < 0, walk.last = size - 1, walk.outer = 1;
+    tag_edge_walk_at(&c, NULL, base->pace, base->range, pass, 0, pace, walk.back ? -da : da, &walk);
+    edge_level_sums lsums[NAPA_EDGE_OUTER_CAP];
+    edge_gain_sums gsums[5][NAPA_EDGE_OUTER_CAP];
+    memset(lsums, 0, (size_t)count * sizeof lsums[0]);
+    for (int t = 0; t < ntrials; t++) memset(gsums[t], 0, (size_t)count * sizeof gsums[t][0]);
+    const double inv_ra = 1 / ra, inv_dn = 1 / dn, inv_length = 1 / c.length;
+    const int begin = first + (span - 1) % every / 2;
+    const int back = walk.back, next = back ? -1 : 1;
+    uint8_t strip[EDGE_TOGETHER * EDGE_STRIP];
+    const uint8_t *middle[EDGE_TOGETHER];
+    for (int k0 = 0; k0 < taken; k0 += EDGE_TOGETHER) {
+        edge_reach reach;
+        const int m = taken - k0 < EDGE_TOGETHER ? taken - k0 : EDGE_TOGETHER, j0 = begin + k0 * every;
+        int lo = size, hi = -1, seen = 0;
+        for (int k = 0; k < m; k++) {
+            const double off = j0 + k * every - r, at = off * inv_ra, y = bow * at * (c.length - at);
+            const double cross = p + (y - off * rn) * inv_dn;
+            const int in = cross >= 0 && cross < size - 1, below = in ? (int)cross : 0;
+            reach.below[k] = below, reach.part[k] = in ? (float)(cross - below) : 0;
+            reach.a[k] = in ? (float)((cross - p) * da + off * ra) : 0, seen |= in << k;
+            if (in) lo = below < lo ? below : lo, hi = below > hi ? below : hi;
+        }
+        if (!seen) continue;
+        tag_edge_extents(&walk, &reach, m);
+        lo -= walk.reach + 8, hi += walk.reach + 8;
+        if (hi - lo + 8 > EDGE_STRIP) return;
+        const int inside = lo >= 0 && hi < size;
+        tag_edge_strip(im->p + j0 * down, every * down, across, m, lo, hi, size, rows - j0, strip, middle);
+        int st = k0 / join, rem = k0 % join;
+        for (int k = 0; k < m; k++) {
+            if (seen >> k & 1) {
+                middle[k] += reach.below[k] - lo;
+                tag_edge_levels_into(&walk, middle[k], &reach, k, inside, lsums[st].level, lsums[st].count,
+                                     &lsums[st].blocked, &lsums[st].cluttered);
+                const int dark = reach.in[2 * k], light = reach.in[2 * k + 1], nr = dark + light;
+                if (nr > 0) {
+                    const float part = back ? 1 - reach.part[k] : reach.part[k], fine = part * NAPA_RESPONSE_STEPS;
+                    const int phase = (int)fine < NAPA_RESPONSE_STEPS ? (int)fine : NAPA_RESPONSE_STEPS - 1;
+                    const float by = (fine - (float)phase - 0.5f) * walk.by_step, ak = reach.a[k];
+                    const int ph = (NAPA_RESPONSE_STEPS - 1) - phase;
+                    const int slot0 = (RESPONSE_CENTRE / NAPA_RESPONSE_STEPS) - light;
+                    const uint8_t *p0 = middle[k] + back - (light - 1) * next;
+                    float pxf[RESPONSE_SLOTS];
+                    if (next == 1) {
+                        for (int i = 0; i < nr; i++) pxf[i] = (float)p0[i];
+                    } else {
+                        for (int i = 0; i < nr; i++) pxf[i] = (float)p0[-i];
+                    }
+                    for (int t = 0; t < ntrials; t++) {
+                        edge_gain_resp *gt = &gr[t];
+                        const float *w0 = gt->w0[ph] + slot0, *w1 = gt->w1[ph] + slot0;
+                        float rd0 = 0, rd1 = 0;
+                        for (int i = 0; i < nr; i++) rd0 += w0[i] * pxf[i], rd1 += w1[i] * pxf[i];
+                        if (gt->c_light[ph] != light || gt->c_dark[ph] != dark) {
+                            const float *lp = gt->lit[ph] + slot0;
+                            four_floats pl = four_zero(), ti = pl;
+                            for (int i = 0; i < nr; i++) {
+                                const four_floats row = four_of(1, lp[i], w1[i], 0);
+                                pl = four_add(pl, four_scaled(row, w0[i]));
+                                ti = four_add(ti, four_scaled(row, w1[i]));
+                            }
+                            gt->c_place[ph] = pl, gt->c_tilt[ph] = ti;
+                            gt->c_light[ph] = (int16_t)light, gt->c_dark[ph] = (int16_t)dark;
+                        }
+                        edge_gain_sums *gs = &gsums[t][st];
+                        float plv[4], tiv[4];
+                        four_store(plv, gt->c_place[ph]), four_store(tiv, gt->c_tilt[ph]);
+                        gs->read0 += rd0, gs->read1 += rd1;
+                        gs->place[0] += plv[0], gs->place[1] += plv[1], gs->place[2] += plv[2];
+                        gs->place_by2 += plv[2] * by;
+                        gs->along2 += plv[2] * ak;
+                        gs->tilt[0] += tiv[0], gs->tilt[1] += tiv[1], gs->tilt[2] += tiv[2];
+                        gs->tilt_by2 += tiv[2] * by;
+                    }
+                }
+            }
+            if (++rem == join) rem = 0, st++;
+        }
+    }
+    const int near = (NAPA_EDGE_LEVEL_ROWS + every * join - 1) / (every * join);
+    int level_to[NAPA_EDGE_OUTER_CAP + 1][2], count_to[NAPA_EDGE_OUTER_CAP + 1][2];
+    level_to[0][0] = level_to[0][1] = count_to[0][0] = count_to[0][1] = 0;
+    for (int k = 0; k < count; k++)
+        for (int side = 0; side < 2; side++) {
+            level_to[k + 1][side] = level_to[k][side] + lsums[k].level[side];
+            count_to[k + 1][side] = count_to[k][side] + lsums[k].count[side];
+        }
+    double dark_k[NAPA_EDGE_OUTER_CAP], delta_k[NAPA_EDGE_OUTER_CAP];
+    int valid_k[NAPA_EDGE_OUTER_CAP];
+    for (int k = 0; k < count; k++) {
+        const int from = k > near ? k - near : 0, to = k + near < count ? k + near + 1 : count;
+        const int seen[2] = {count_to[to][0] - count_to[from][0], count_to[to][1] - count_to[from][1]};
+        if (seen[0] < 2 || seen[1] < 2 || 2 * lsums[k].blocked > join) {
+            valid_k[k] = 0;
+            continue;
+        }
+        const double inv_seen = 1 / ((double)seen[0] * seen[1]);
+        const double low = (double)(level_to[to][0] - level_to[from][0]) * seen[1];
+        const double high = (double)(level_to[to][1] - level_to[from][1]) * seen[0];
+        dark_k[k] = low * inv_seen, delta_k[k] = (high - low) * inv_seen;
+        valid_k[k] = delta_k[k] >= pass->min_delta;
+    }
+    const double scale_least = (double)join / fabs(dn);
+    for (int t = 0; t < ntrials; t++) {
+        const double least = (gr[t].clipped ? NAPA_EDGE_BLIND_CLIPPED : NAPA_EDGE_BLIND) * gr[t].info * scale_least;
+        double e0 = 0, e1 = 0, e2 = 0, e10 = 0, e11 = 0, scatter = 0;
+        int nt = 0;
+        for (int k = 0; k < count; k++) {
+            if (!valid_k[k]) continue;
+            const edge_gain_sums *gs = &gsums[t][k];
+            if (!(gs->place[2] > least)) continue;
+            const double dark = dark_k[k], delta = delta_k[k];
+            const double slope = gs->place[2];
+            const double left = gs->read0 - dark * gs->place[0] - delta * ((double)gs->place[1] + gs->place_by2);
+            const double per = 1 / (delta * slope), off = left * per;
+            if (!(fabs(off) <= NAPA_EDGE_MAX_OFFSET_PX + settled)) continue;
+            const double a = gs->along2 * (delta * per), y = off + bow * a * (c.length - a);
+            if (fabs(off) < NAPA_EDGE_NEAR_PX) {
+                const double tt = a * inv_length - 0.5, dd = delta * delta, w = dd * gs->tilt[2];
+                const double rt =
+                    delta * (gs->read1 - dark * gs->tilt[0] - delta * ((double)gs->tilt[1] + gs->tilt_by2));
+                e0 += w, e1 += w * tt, e2 += w * tt * tt, e10 += rt, e11 += rt * tt, scatter += rt * rt / w;
+            }
+            const double px = c.p.x + a * c.t.x + y * c.n.x, py = c.p.y + a * c.t.y + y * c.n.y;
+            if (f->lens == NULL) {
+                const double X = (px - f->c0x) * f->inv_s, Y = (py - f->c0y) * f->inv_s;
+                if (f->G[6] * X + f->G[7] * Y + f->G[8] > 0) nt++;
+            } else {
+                edge_row dummy;
+                if (tag_edge_place(f, px, py, s->line, s->sigma, &dummy)) nt++;
+            }
+        }
+        const double det = e0 * e2 - e1 * e1;
+        if (nt >= EDGE_MIN_PIECE && det > 1e-6 * e0 * e0) {
+            const double left = (e10 * (e2 * e10 - e1 * e11) + e11 * (e0 * e11 - e1 * e10)) / det;
+            scatter_acc[t] += scatter - left, weight_acc[t] += e0;
+        }
+    }
+}
+
+/* Clipped-light gain search over the outer segments in one shared strip/levels pass per blur variance. */
+static NAPA_NOINLINE void tag_edge_gain_search(const edge_frame *f, const edge_grid *grid, const image_view *im,
+                                               const edge_segment *outer_seg, int outer, edge_pass *pass, int coarse) {
+    static const double gains[5] = {1.0, 1.2, 1.5, 1.9, 2.5};
+    edge_pass trial = *pass;
+    trial.every = coarse > 1 ? coarse : 1;
+    edge_response_base base_start, base_k0;
+    edge_gain_resp gr[5];
+    double s_acc[5][2] = {{0}}, w_acc[5][2] = {{0}};
+    for (int g = 0; g < outer; g++) {
+        const int axis = outer_seg[g].line >= 9;
+        if (g == 0 || axis != (outer_seg[g - 1].line >= 9)) {
+            base_start.skew = base_start.pace = -1;
+            base_k0.skew = base_k0.pace = -1;
+        }
+        if (pass->blur[axis] == NAPA_EDGE_START_BLUR) {
+            double sa[5] = {0}, wa[5] = {0};
+            tag_edge_gain_segment(f, grid, im, &outer_seg[g], &trial, NAPA_EDGE_START_BLUR, gains, 5, &base_start, gr,
+                                  sa, wa);
+            for (int t = 0; t < 5; t++) s_acc[t][axis] += sa[t], w_acc[t][axis] += wa[t];
+        } else {
+            double sa0 = 0, wa0 = 0, sa[4] = {0}, wa[4] = {0};
+            tag_edge_gain_segment(f, grid, im, &outer_seg[g], &trial, pass->blur[axis], gains, 1, &base_k0, &gr[0],
+                                  &sa0, &wa0);
+            s_acc[0][axis] += sa0, w_acc[0][axis] += wa0;
+            tag_edge_gain_segment(f, grid, im, &outer_seg[g], &trial, NAPA_EDGE_START_BLUR, gains + 1, 4, &base_start,
+                                  gr + 1, sa, wa);
+            for (int t = 0; t < 4; t++) s_acc[t + 1][axis] += sa[t], w_acc[t + 1][axis] += wa[t];
+        }
+    }
+    double least = HUGE_VAL;
+    int best_t = -1;
+    for (int t = 0; t < 5; t++) {
+        const double weight = w_acc[t][0] + w_acc[t][1];
+        if (!(weight > 0)) continue;
+        const double scatter = (s_acc[t][0] + s_acc[t][1]) / weight;
+        if (scatter < least) least = scatter, best_t = t;
+    }
+    if (best_t > 0) pass->gain = gains[best_t], pass->blur[0] = pass->blur[1] = NAPA_EDGE_START_BLUR;
+}
+
+/* One pass over the first nseg segments with a prebuilt grid. */
+static NAPA_NOINLINE int tag_edge_measure_grid(const edge_frame *f, const edge_grid *grid, const image_view *im,
+                                               const edge_segment *seg, int nseg, const edge_pass *pass,
+                                               edge_blur blur[2], edge_run *run, edge_row *rows) {
     edge_response response; /* one table at a time: segments come axis by axis, and each axis has its own blur */
     int n = 0;
-    tag_edge_grid(f, &grid);
     if (blur != NULL) memset(blur, 0, 2 * sizeof *blur);
     for (int g = 0; g < nseg; g++) {
         const int axis = seg[g].line >= 9;
         if (g == 0 || axis != (seg[g - 1].line >= 9)) response.skew = response.pace = -1;
-        n += tag_edge_stations(f, &grid, im, &seg[g], pass, &response, blur ? &blur[axis] : NULL, &run[g], &rows[n]);
+        n += tag_edge_stations(f, grid, im, &seg[g], pass, &response, blur ? &blur[axis] : NULL, &run[g], &rows[n]);
     }
     return n;
 }
@@ -1267,25 +1500,17 @@ static NAPA_NOINLINE int fit_tag_lines(const edge_frame *init, const vec2 norm[4
     /* 2 s: the mean side, px. A lens' plane can stretch it without bound; a spacing past any image is one row. */
     const double spacing = 2 * f.s / (clipped ? NAPA_EDGE_COARSE_CLIPPED_ROWS : NAPA_EDGE_COARSE_ROWS);
     const int coarse = spacing < NAPA_MAX_SIDE ? (int)spacing : NAPA_MAX_SIDE;
+    edge_grid grid;
+    int has_grid = 0;
     if (clipped) {
         /* Clipped light hides how far true white lies above it, and starting far from it the steps below stall: of a
          * few gains, the one that leaves the outer edges' blur equations the least scatter. Each gain starts from
          * NAPA_EDGE_START_BLUR, not the probed blur: a clipped edge reads wider than its blur, and the winner's blur
          * equations then set the blur afresh. */
-        static const double gains[] = {1.2, 1.5, 1.9, 2.5};
-        edge_pass trial = pass, best = pass;
-        double least = HUGE_VAL;
         const int outer = tag_edge_longer(seg, nseg, 9, some);
-        trial.every = coarse > 1 ? coarse : 1;
-        for (int k = -1; k < (int)(sizeof gains / sizeof *gains); k++) {
-            if (k >= 0) trial.gain = gains[k], trial.blur[0] = trial.blur[1] = NAPA_EDGE_START_BLUR;
-            tag_edge_measure(&f, im, some, outer, &trial, blur, run, rows);
-            const double weight = blur[0].weight + blur[1].weight;
-            if (!(weight > 0)) continue;
-            const double scatter = (blur[0].scatter + blur[1].scatter) / weight;
-            if (scatter < least) least = scatter, best = trial;
-        }
-        pass.gain = best.gain, pass.blur[0] = best.blur[0], pass.blur[1] = best.blur[1];
+        tag_edge_grid(&f, &grid);
+        has_grid = 1;
+        tag_edge_gain_search(&f, &grid, im, some, outer, &pass, coarse);
     }
     int n = 0;
     const int nsome = tag_edge_longer(seg, nseg, clipped ? 1 : 2, some);
@@ -1293,7 +1518,9 @@ static NAPA_NOINLINE int fit_tag_lines(const edge_frame *init, const vec2 norm[4
         const int nread = left ? nsome : nseg;
         pass.every = left && coarse > 1 ? coarse : 1;
         pass.shift[0] = inset[0], pass.shift[1] = inset[1];
-        n = tag_edge_measure(&f, im, left ? some : seg, nread, &pass, left ? blur : NULL, run, rows);
+        if (!has_grid) tag_edge_grid(&f, &grid);
+        has_grid = 0;
+        n = tag_edge_measure_grid(&f, &grid, im, left ? some : seg, nread, &pass, left ? blur : NULL, run, rows);
         if (n < EDGE_PARAMS) return 0;
         for (int g = 0; g < nread; g++)
             if (run[g].cluttered > NAPA_EDGE_CLUTTERED * run[g].seen) return *whole = 1, 0;

@@ -421,5 +421,5 @@ struct napa_detector {
 #endif
 
 static napa_pool *pool_for(const napa_detector *det, size_t samples) {
-    return samples >= NAPA_THREAD_MIN_SAMPLES ? det->pool : NULL;
+    return samples >= NAPA_THREAD_MIN_SAMPLES && !pool_busy(det->pool) ? det->pool : NULL;
 }
