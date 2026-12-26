@@ -177,3 +177,28 @@ def test_listed_pair_box_assembly_matches_serial() -> None:
         for threads in (2, 3, 4, 8):
             with NapaDetector(min_tag_px=min_tag_px, max_detections=256, threads=threads) as threaded:
                 assert _results(threaded, image) == expected
+
+
+def test_changing_sizes_and_concurrent_color_frames() -> None:
+    # Two concurrent detectors switching between large (>= 2 MiB, probing gray_bw/place_bw/rake_cap)
+    # and small frames plus runtime thread-count changes must match serial detection exactly.
+    large = _busy_frame(seed=13, size=(1920, 1080))
+    medium = _busy_frame(seed=19, size=(1280, 960))
+    small = medium[:360, :480].copy()
+    large_bgr = np.repeat(large[:, :, None], 3, axis=2)
+    frames = [large, large_bgr, small, medium, large, large_bgr, small, large]
+    with NapaDetector(min_tag_px=16, max_detections=256, threads=1) as serial:
+        expected = [_results(serial, frame) for frame in frames]
+    assert len(expected[0]) >= 5
+
+    def worker(seed: int) -> None:
+        with NapaDetector(min_tag_px=16, max_detections=256, threads=4) as detector:
+            for round_idx in range(3):
+                if round_idx == 2:
+                    assert detector._library.napa_set_threads(detector._handle, 3 if seed == 0 else 8) == 0
+                for idx, frame in enumerate(frames):
+                    assert _results(detector, frame) == expected[idx]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for future in [pool.submit(worker, s) for s in range(2)]:
+            future.result()

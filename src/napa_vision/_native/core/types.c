@@ -273,9 +273,16 @@ typedef struct {
     uint8_t curved, linear;
 } edge_fit_spec;
 
+typedef struct {
+    int cap, state, step, wins, slow, mem_bound;
+    uint64_t hi_work, hi_ns;
+} napa_bw_probe;
+
 struct napa_detector {
     family_layout fam;
     int threads;
+    int rake_cap, rake_cool, rake_low;
+    napa_bw_probe gray_bw, place_bw;
     napa_pool *pool;
     struct napa_band *bands;
     uint32_t (*floor_hist)[64];
@@ -422,4 +429,54 @@ struct napa_detector {
 
 static napa_pool *pool_for(const napa_detector *det, size_t samples) {
     return samples >= NAPA_THREAD_MIN_SAMPLES && !pool_busy(det->pool) ? det->pool : NULL;
+}
+
+/* Working sets above 2 MiB spill small shared caches; probe whether fewer threads hold wall time. */
+#define NAPA_BW_MIN_BYTES ((size_t)2u << 20)
+/* Uses of a choice (a frame can make several) before it is measured again: one made while other programs were busy
+ * must not last. */
+#define NAPA_BW_KEEP_USES 256
+
+static int bw_pick_threads(int threads, napa_bw_probe *p, int min_cap) {
+    if (threads <= min_cap) return threads;
+    if (p->cap <= 0 || p->cap > threads || (p->state == 2 && ++p->step > NAPA_BW_KEEP_USES)) {
+        memset(p, 0, sizeof *p);
+        p->cap = threads;
+    }
+    if (p->state == 1 && (p->step & 1) && p->cap > min_cap) return p->cap - 1;
+    return p->cap;
+}
+
+/* Interleaved per-pair median probe: immune to single-frame OS preemptions.
+ * When slow_ns_per_2w > 0, sets p->mem_bound only if both samples ran >= 80 us at >= slow_ns_per_2w/2 ns/work,
+ * separating genuine DRAM saturation from short wake-up-dominated copies on high-bandwidth CPUs. */
+static void bw_record(napa_bw_probe *p, uint64_t work, uint64_t elapsed_ns,
+                      int warmup, int pairs, double tol, int min_cap, uint64_t slow_ns_per_2w) {
+    if (p->state == 2 || work == 0 || elapsed_ns == 0) return;
+    if (p->state == 0) {
+        if (++p->step >= warmup) p->state = 1, p->step = 0;
+        return;
+    }
+    if ((p->step & 1) == 0) {
+        p->hi_work = work, p->hi_ns = elapsed_ns;
+        p->step++;
+        return;
+    }
+    const double lo_rate = (double)elapsed_ns * (double)p->hi_work;
+    const double hi_rate = (double)p->hi_ns * (double)work * tol;
+    if (lo_rate <= hi_rate) p->wins++;
+    if (slow_ns_per_2w && p->hi_ns >= 80000ULL && elapsed_ns >= 80000ULL &&
+        p->hi_ns * 2 >= p->hi_work * slow_ns_per_2w && elapsed_ns * 2 >= work * slow_ns_per_2w)
+        p->slow++;
+    if (++p->step < pairs * 2) return;
+    const int won = p->wins * 2 >= pairs;
+    const int was_slow = p->slow * 2 >= pairs;
+    p->wins = p->slow = p->step = 0;
+    if (won && p->cap > min_cap) {
+        p->cap--;
+        if (was_slow) p->mem_bound = 1;
+        if (p->cap <= min_cap) p->state = 2;
+    } else {
+        p->state = 2;
+    }
 }

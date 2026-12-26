@@ -26,6 +26,7 @@ typedef CONDITION_VARIABLE napa_cond_t;
 #define napa_cond_broadcast(c) WakeAllConditionVariable(c)
 #else
 #include <pthread.h>
+#include <time.h>
 typedef pthread_t napa_thread_t;
 typedef pthread_mutex_t napa_mutex_t;
 typedef pthread_cond_t napa_cond_t;
@@ -49,17 +50,18 @@ typedef struct napa_pool {
     napa_thread_t thread[NAPA_MAX_THREADS];
     napa_mutex_t lock;
     napa_mutex_t owner;
-    napa_cond_t work, done_cond, progress;
+    napa_cond_t work, park, done_cond, progress;
     void (*fn)(void *ctx, int index, int worker);
     void *ctx;
     struct napa_pool_worker { struct napa_pool *pool; int id; } arg[NAPA_MAX_THREADS];
-    int jobs, next, done, stop;
+    int jobs, next, done, stop, active_helpers;
 #if defined(_WIN32)
     volatile LONG busy;
 #else
     int busy;
 #endif
-    unsigned generation;
+    uint32_t parked_mask;
+    uint64_t generation;
 } napa_pool;
 
 #if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
@@ -80,6 +82,23 @@ static int pool_busy(const napa_pool *pool) {
     const int b = pool->busy;
     napa_mutex_unlock(&((napa_pool *)pool)->lock);
     return b != 0;
+#endif
+}
+
+static uint64_t napa_mono_ns(void) {
+#if defined(_WIN32)
+    LARGE_INTEGER freq, now;
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart == 0) return 0;
+    QueryPerformanceCounter(&now);
+    return (uint64_t)(now.QuadPart / freq.QuadPart) * 1000000000ULL +
+        (uint64_t)(now.QuadPart % freq.QuadPart) * 1000000000ULL / (uint64_t)freq.QuadPart;
+#elif defined(CLOCK_MONOTONIC)
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    return 0;
+#else
+    return 0;
 #endif
 }
 
@@ -136,10 +155,18 @@ static void *pool_worker(void *arg) {
 #endif
     napa_pool *pool = ((struct napa_pool_worker *)arg)->pool;
     const int id = ((struct napa_pool_worker *)arg)->id;
-    unsigned seen = 0;
+    uint64_t seen = 0;
     napa_mutex_lock(&pool->lock);
     for (;;) {
-        while (!pool->stop && pool->generation == seen) napa_cond_wait(&pool->work, &pool->lock);
+        while (!pool->stop && (pool->generation == seen || id > pool->active_helpers)) {
+            if (pool->active_helpers > 0 && id > pool->active_helpers) {
+                pool->parked_mask |= 1u << id;
+                napa_cond_wait(&pool->park, &pool->lock);
+                pool->parked_mask &= ~(1u << id);
+            } else {
+                napa_cond_wait(&pool->work, &pool->lock);
+            }
+        }
         if (pool->stop) break;
         seen = pool->generation;
         pool_drain(pool, id);
@@ -153,6 +180,7 @@ static void pool_destroy(napa_pool *pool) {
     napa_mutex_lock(&pool->lock);
     pool->stop = 1;
     napa_cond_broadcast(&pool->work);
+    if (pool->parked_mask) napa_cond_broadcast(&pool->park);
     napa_mutex_unlock(&pool->lock);
     for (int i = 0; i < pool->workers; i++) {
 #if defined(_WIN32)
@@ -163,6 +191,7 @@ static void pool_destroy(napa_pool *pool) {
 #endif
     }
     napa_cond_destroy(&pool->work);
+    napa_cond_destroy(&pool->park);
     napa_cond_destroy(&pool->done_cond);
     napa_cond_destroy(&pool->progress);
     napa_mutex_destroy(&pool->lock);
@@ -177,10 +206,12 @@ static napa_pool *pool_create(int workers) {
     if (napa_mutex_init(&pool->lock) == 0) ready++;
     if (ready == 1 && napa_mutex_init(&pool->owner) == 0) ready++;
     if (ready == 2 && napa_cond_init(&pool->work) == 0) ready++;
-    if (ready == 3 && napa_cond_init(&pool->done_cond) == 0) ready++;
-    if (ready == 4 && napa_cond_init(&pool->progress) == 0) ready++;
-    if (ready < 5) {
-        if (ready > 3) napa_cond_destroy(&pool->done_cond);
+    if (ready == 3 && napa_cond_init(&pool->park) == 0) ready++;
+    if (ready == 4 && napa_cond_init(&pool->done_cond) == 0) ready++;
+    if (ready == 5 && napa_cond_init(&pool->progress) == 0) ready++;
+    if (ready < 6) {
+        if (ready > 4) napa_cond_destroy(&pool->done_cond);
+        if (ready > 3) napa_cond_destroy(&pool->park);
         if (ready > 2) napa_cond_destroy(&pool->work);
         if (ready > 1) napa_mutex_destroy(&pool->owner);
         if (ready > 0) napa_mutex_destroy(&pool->lock);
@@ -204,8 +235,14 @@ static napa_pool *pool_create(int workers) {
     return pool;
 }
 
-static void pool_run(napa_pool *pool, void (*fn)(void *, int, int), void *ctx, int n) {
-    if (pool == NULL || n <= 1 || !napa_mutex_trylock(&pool->owner)) {
+static void pool_wake_active(napa_pool *pool) {
+    napa_cond_broadcast(&pool->work);
+    const uint32_t need_mask = (2u << pool->active_helpers) - 1u;
+    if (pool->parked_mask & need_mask) napa_cond_broadcast(&pool->park);
+}
+
+static void pool_run_max(napa_pool *pool, void (*fn)(void *, int, int), void *ctx, int n, int max_threads) {
+    if (pool == NULL || n <= 1 || max_threads <= 1 || !napa_mutex_trylock(&pool->owner)) {
         for (int i = 0; i < n; i++) fn(ctx, i, 0);
         return;
     }
@@ -218,10 +255,13 @@ static void pool_run(napa_pool *pool, void (*fn)(void *, int, int), void *ctx, i
 #if !defined(NAPA_ATOMIC_POOL) && !defined(_WIN32)
     pool->busy = 1;
 #endif
+    int cap = max_threads - 1;
+    if (cap > pool->workers) cap = pool->workers;
     pool->fn = fn, pool->ctx = ctx;
     pool->jobs = n, pool->next = 0, pool->done = 0;
+    pool->active_helpers = cap;
     pool->generation++;
-    napa_cond_broadcast(&pool->work);
+    pool_wake_active(pool);
     for (;;) {
         pool_drain(pool, 0);
         if (pool->done == pool->jobs) break;
@@ -246,6 +286,7 @@ static void pool_run(napa_pool *pool, void (*fn)(void *, int, int), void *ctx, i
             napa_cond_wait(&pool->done_cond, &pool->lock);
         }
     }
+    pool->active_helpers = 0;
 #if !defined(NAPA_ATOMIC_POOL) && !defined(_WIN32)
     pool->busy = 0;
 #endif
@@ -256,6 +297,10 @@ static void pool_run(napa_pool *pool, void (*fn)(void *, int, int), void *ctx, i
     InterlockedExchange(&pool->busy, 0);
 #endif
     napa_mutex_unlock(&pool->owner);
+}
+
+static void pool_run(napa_pool *pool, void (*fn)(void *, int, int), void *ctx, int n) {
+    pool_run_max(pool, fn, ctx, n, NAPA_MAX_THREADS);
 }
 
 static void pool_mark(napa_pool *pool, int *flag) {
@@ -270,12 +315,21 @@ static void pool_mark(napa_pool *pool, int *flag) {
 }
 
 /* Only safe for flags set by lower indices of the same job; waiting on higher indices can deadlock. */
-static void pool_await(napa_pool *pool, const int *flags, int from, int to) {
+static void pool_await_timed(napa_pool *pool, const int *flags, int from, int to, uint64_t *wait_ns) {
     if (pool == NULL) return;
     napa_mutex_lock(&pool->lock);
+    uint64_t t0 = 0;
     for (int i = from; i < to; i++)
-        while (!flags[i]) napa_cond_wait(&pool->progress, &pool->lock);
+        while (!flags[i]) {
+            if (wait_ns && !t0) t0 = napa_mono_ns();
+            napa_cond_wait(&pool->progress, &pool->lock);
+        }
+    if (t0) *wait_ns += napa_mono_ns() - t0;
     napa_mutex_unlock(&pool->lock);
+}
+
+static void pool_await(napa_pool *pool, const int *flags, int from, int to) {
+    pool_await_timed(pool, flags, from, to, NULL);
 }
 
 static int pool_extend(napa_pool *pool, const void *ctx, int n) {
@@ -288,9 +342,9 @@ static int pool_extend(napa_pool *pool, const void *ctx, int n) {
 #else
         pool->jobs += n;
 #endif
-        /* Bump generation so workers already asleep on the previous generation wake up. */
+        /* Bump generation and wake only helpers allowed by active_helpers. */
         pool->generation++;
-        napa_cond_broadcast(&pool->work);
+        pool_wake_active(pool);
         napa_cond_broadcast(&pool->done_cond);
     }
     napa_mutex_unlock(&pool->lock);

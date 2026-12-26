@@ -12,6 +12,7 @@ typedef struct {
     int lw, lh, factor, shadow;
     const int *first, *need;
     const uint8_t *tile_mask;
+    uint64_t wait_ns;
 } band_job;
 
 static int arena_reserve(band_arena *a, size_t runs) {
@@ -138,7 +139,7 @@ static void rake_band_job(void *arg, int i, int worker) {
         }
         return;
     }
-    pool_await(det->pool, det->rake_done, job->first[i - 1], job->need[i - 1]);
+    pool_await_timed(det->pool, det->rake_done, job->first[i - 1], job->need[i - 1], &job->wait_ns);
     band_label(arg, i - 1, worker);
 }
 
@@ -153,7 +154,20 @@ static int threshold_fine_rows(napa_detector *det, int lw, int lh) {
 
 static int threshold_banded(napa_detector *det, int lw, int lh, int factor, int shadow, const uint8_t *tile_mask) {
     const int tw = (lw + TILE - 1) / TILE, th = (lh + TILE - 1) / TILE;
-    int bands = det->threads * BANDS_PER_THREAD;
+    int active_t = det->threads;
+    int rake_adapt = 0;
+    const size_t ws_band = det->rake_deferred
+        ? (size_t)det->rake_width * lh * (size_t)det->rake_s + (size_t)lw * lh
+        : 2 * (size_t)lw * lh;
+    if (det->rake_deferred) {
+        rake_adapt = det->threads > 2 && ws_band >= NAPA_BW_MIN_BYTES;
+        if (rake_adapt && det->rake_cap >= 2 && det->rake_cap < det->threads) active_t = det->rake_cap;
+    } else if (!tile_mask && !shadow && det->threads > 2 && ws_band >= NAPA_BW_MIN_BYTES &&
+               det->place_bw.state == 2 && det->place_bw.mem_bound &&
+               det->place_bw.cap > 0 && det->place_bw.cap + 1 < det->threads) {
+        active_t = det->place_bw.cap + 1;
+    }
+    int bands = active_t * BANDS_PER_THREAD;
     if (bands > th / MIN_BAND_TILE_ROWS) bands = th / MIN_BAND_TILE_ROWS;
     if (bands < 2) return tile_mask ? threshold_fine_rows(det, lw, lh) : threshold_rows(det, lw, lh, factor, 0, shadow);
     if (bands > det->band_count) {
@@ -175,11 +189,11 @@ static int threshold_banded(napa_detector *det, int lw, int lh, int factor, int 
         napa_band *b = &det->bands[k];
         b->ty0 = edge[k], b->ty1 = edge[k + 1];
     }
-    for (int w = 0; w < det->threads; w++) {
+    for (int w = 0; w < active_t; w++) {
         det->band_arenas[w].used = 0;
         if (scratch_reserve(&det->band_arenas[w].scratch, (size_t)lw, (size_t)4 * tw) != 0) return -1;
     }
-    band_job job = {det, lw, lh, factor, shadow, NULL, NULL, tile_mask};
+    band_job job = {det, lw, lh, factor, shadow, NULL, NULL, tile_mask, 0};
     if (det->rake_deferred) {
         const int chunks = (lh + RAKE_CHUNK - 1) / RAKE_CHUNK;
         int first[NAPA_MAX_THREADS * BANDS_PER_THREAD], need[NAPA_MAX_THREADS * BANDS_PER_THREAD];
@@ -192,9 +206,25 @@ static int threshold_banded(napa_detector *det, int lw, int lh, int factor, int 
             need[k] = r1 < lh ? (r1 + RAKE_CHUNK - 1) / RAKE_CHUNK : chunks;
         }
         job.first = first, job.need = need;
-        pool_run(det->pool, rake_band_job, &job, bands + 1);
+        const uint64_t t0 = rake_adapt ? napa_mono_ns() : 0;
+        pool_run_max(det->pool, rake_band_job, &job, bands + 1, active_t);
+        if (t0) {
+            const uint64_t wall = napa_mono_ns() - t0;
+            if (wall > 0) {
+                if (active_t > 3 && job.wait_ns * 2 >= wall) {
+                    det->rake_cap = active_t - 1, det->rake_cool = 0, det->rake_low = 0;
+                } else if (active_t == 3 && job.wait_ns >= wall) {
+                    if (++det->rake_low >= 2) det->rake_cap = 2, det->rake_cool = 0, det->rake_low = 0;
+                } else {
+                    det->rake_low = 0;
+                    if (active_t < det->threads && job.wait_ns * 10 < wall) {
+                        if (++det->rake_cool >= 8) det->rake_cap = active_t + 1, det->rake_cool = 0;
+                    } else det->rake_cool = 0;
+                }
+            }
+        }
         det->rake_deferred = 0;
-    } else pool_run(det->pool, band_label, &job, bands);
+    } else pool_run_max(det->pool, band_label, &job, bands, active_t);
 
     int n = 0;
     det->diag_n = det->neck_n = 0;
@@ -203,7 +233,13 @@ static int threshold_banded(napa_detector *det, int lw, int lh, int factor, int 
         det->bands[k].offset = n;
         n += det->bands[k].n;
     }
-    pool_run(n >= PARALLEL_PLACE_RUNS ? det->pool : NULL, band_place, &job, bands - 1);
+    const int par_place = n >= PARALLEL_PLACE_RUNS && det->pool != NULL;
+    const int place_probe = par_place && det->threads > 2 && ws_band >= NAPA_BW_MIN_BYTES;
+    int place_t = place_probe ? bw_pick_threads(det->threads, &det->place_bw, 2) : active_t;
+    const uint64_t pt0 = (place_probe && det->place_bw.state != 2) ? napa_mono_ns() : 0;
+    pool_run_max(par_place ? det->pool : NULL, band_place, &job, bands - 1, place_t);
+    /* 3/2 = 1.5 ns/run (~16 GB/s for 24 B/run): only mark mem_bound when genuinely bandwidth-limited. */
+    if (pt0) bw_record(&det->place_bw, (uint64_t)(n - det->bands[0].n), napa_mono_ns() - pt0, 2, 3, 1.02, 2, 3);
     n = 0;
     label_context ctx = label_context_for(det);
     for (int k = 0; k < bands; k++) {
