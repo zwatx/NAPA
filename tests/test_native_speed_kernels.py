@@ -36,6 +36,7 @@ EXPECTED_OUTPUT: dict[str, tuple[str, ...]] = {
     "native_pool.c": (
         "2400 pool jobs at 1-8 threads, 16 thread settings, 800 contended jobs passed",
         "4032 banded labelling cases match the serial pass",
+        "180 partial-start banded labelling cases match the serial pass",
     ),
     "native_band_kernels.c": (
         "20480 exact dark-bit cases, 13608 exact tile-extrema rows passed",
@@ -45,6 +46,7 @@ EXPECTED_OUTPUT: dict[str, tuple[str, ...]] = {
         "20000 row-pair runs match their pixels",
         "30120 tone fits, blurs and sweeps match the one-fit definition",
         "40000 outline quads match the definition",
+        "colour-to-gray pixels match exact Q15",
     ),
     "native_box_rake.c": ("6000 box_rake cases match the block-mean definition",),
     "native_extrema_cache.c": ("14 recovery cases at 1 and 4 threads match fresh thresholds, 24 saved levels reused",),

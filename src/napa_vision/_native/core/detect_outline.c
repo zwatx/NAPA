@@ -333,17 +333,17 @@ static NAPA_NOINLINE void rough_pick(const component *comp, int undersized_whole
                 const int32x4_t g3 = vbslq_s32(vcltq_u32(vandq_u32(vsubq_u32(i3, vs), m15), vspan),
                                                vmlsl_s16(vmull_s16(x3v, vey), y3v, vex), neg_inf);
                 const int32_t best = vmaxvq_s32(vmaxq_s32(vmaxq_s32(g0, g1), vmaxq_s32(g2, g3)));
-                if (best > cur) {
-                    const int32x4_t vb = vdupq_n_s32(best);
-                    const uint32x4_t m0 = vandq_u32(vceqq_s32(g0, vb), bw);
-                    const uint32x4_t m1 = vshlq_n_u32(vandq_u32(vceqq_s32(g1, vb), bw), 4);
-                    const uint32x4_t m2 = vshlq_n_u32(vandq_u32(vceqq_s32(g2, vb), bw), 8);
-                    const uint32x4_t m3 = vshlq_n_u32(vandq_u32(vceqq_s32(g3, vb), bw), 12);
-                    const uint32_t eq = vaddvq_u32(vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3)));
-                    const uint32_t rot = (eq | (eq << 16)) >> start;
-                    idx[v] = (int)((start + (uint32_t)napa_ctz64(rot)) & 15u);
-                    moved = 1;
-                }
+                const int32x4_t vb = vdupq_n_s32(best);
+                const uint32x4_t m0 = vandq_u32(vceqq_s32(g0, vb), bw);
+                const uint32x4_t m1 = vshlq_n_u32(vandq_u32(vceqq_s32(g1, vb), bw), 4);
+                const uint32x4_t m2 = vshlq_n_u32(vandq_u32(vceqq_s32(g2, vb), bw), 8);
+                const uint32x4_t m3 = vshlq_n_u32(vandq_u32(vceqq_s32(g3, vb), bw), 12);
+                const uint32_t eq = vaddvq_u32(vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3)));
+                const uint32_t rot = (eq | (eq << 16)) >> start;
+                const int next_idx = (int)((start + (uint32_t)napa_ctz64(rot)) & 15u);
+                const int better = best > cur;
+                idx[v] = better ? next_idx : idx[v];
+                moved |= better;
             }
         }
     }
