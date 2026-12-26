@@ -251,27 +251,53 @@ static NAPA_FORCE_INLINE void undo_border_bias(napa_detector *det, const image_v
     }
 }
 
+static NAPA_NOINLINE void resolve_deferred_alt(const image_view *rview, const vec2 in[4], double reach,
+                                               int min_contrast, double cells, edge_levels *lv, vec2 alternate[4]) {
+    if (!lv->alt_deferred) return;
+    if (lv->model_pending) {
+        refresh_edge_light(rview, in, lv, 0);
+        lv->model_pending = 0;
+    }
+    if (!lv->has_model) {
+        lv->alt_deferred = 0;
+        return;
+    }
+    if (alternate == NULL) return;
+    edge_levels eager = *lv;
+    eager.defer_alt = 0;
+    eager.alt_deferred = 0;
+    vec2 ordinary[4];
+    double width = 0;
+    fit_sides_alternate(rview, in, ordinary, reach, reach, min_contrast, NAPA_FINAL_POINTS,
+                        &width, &eager, cells, alternate, NULL, NULL, NULL, NULL, NULL);
+    lv->alt_deferred = 0;
+}
+
 static NAPA_FORCE_INLINE void accept_alternative_fit(napa_detector *det, const image_view *rview, const decode_policy *policy,
-                                                    refined_quad *q, const border_correction *c) {
+                                                    const candidate_fit *fit, refined_quad *q, const border_correction *c) {
+    if (q->cut || c->corrected_border || q->final_lv.white >= NAPA_CLIP_WHITE || q->final_lv.black <= NAPA_CLIP_BLACK)
+        return;
+    if (q->lv.alt_deferred)
+        resolve_deferred_alt(rview, fit->fine, fit->reach, policy->params->min_contrast, det->fam.cells,
+                             &q->lv, q->alternative);
     wind_positive(q->alternative);
     double alternate_move = 0;
     for (int k = 0; k < 4; k++) alternate_move += fabs(q->alternative[k].x - q->finer[k].x) + fabs(q->alternative[k].y - q->finer[k].y);
-    if (!q->cut && alternate_move > NAPA_MOVED_PX && q->final_lv.white < NAPA_CLIP_WHITE && q->final_lv.black > NAPA_CLIP_BLACK) {
+    if (alternate_move > NAPA_MOVED_PX) {
         napa_detection refined;
         double alternative_border[4];
         if (c->edge_shift != 0) grow_quad(q->alternative, c->edge_shift, q->alternative);
         if (decode_quad(det, rview, q->alternative, policy->decode_params, 0, &refined, alternative_border, NULL,
                         &q->final_lv.compact) &&
             refined.id == q->d.id && redecode_within_limits(det, policy, refined.hamming)) {
-            double border_sum = 0;
-            for (int k = 0; k < 4; k++) border_sum += alternative_border[k];
-            if (!c->corrected_border || border_sum <= c->accepted_border_level) { q->d = refined; q->accepted_blur = 1; }
+            q->d = refined;
+            q->accepted_blur = 1;
         }
     }
 }
 
 static void correct_border_geometry(napa_detector *det, const image_view *rview, const decode_policy *policy,
-                                    refined_quad *q, border_correction *c) {
+                                    const candidate_fit *fit, refined_quad *q, border_correction *c) {
     c->corrected_border = 0;
     c->accepted_clip = 0;
     c->edge_shift = 0;
@@ -279,7 +305,7 @@ static void correct_border_geometry(napa_detector *det, const image_view *rview,
     const int bad = shift_white_sides(det, rview, policy, q, c);
     repair_white_corners(det, rview, policy, q, c, bad);
     undo_border_bias(det, rview, policy, q, c);
-    accept_alternative_fit(det, rview, policy, q, c);
+    accept_alternative_fit(det, rview, policy, fit, q, c);
 }
 
 static int redecode_no_worse(napa_detector *det, const image_view *rview, const decode_policy *policy, vec2 quad[4],
@@ -759,34 +785,40 @@ static int read_refined_quad(napa_detector *det, const image_view *rview, const 
         decoded = 0;
     *pending = decoded && repair && att->q.d.hamming > policy->decode_params->max_hamming;
     if (*pending) decoded = 0;
-    if ((!decoded || (undersized && att->q.d.hamming > 0)) && !att->fit.frame_sides && att->q.lv.has_model) {
-        vec2 alt_q[4];
-        memcpy(alt_q, att->q.alternative, sizeof alt_q);
-        int alternative_ok = rview->invert || fit_independent_alternate(rview, att->fit.fine, alt_q,
-                                    att->fit.reach, policy->params->min_contrast, cells, &att->q.lv);
-        if (alternative_ok) {
-            wind_positive(alt_q);
-            double move = 0;
-            for (int k = 0; k < 4; k++)
-                move += fabs(alt_q[k].x - att->q.finer[k].x) + fabs(alt_q[k].y - att->q.finer[k].y);
-            napa_detection alt_d;
-            double alt_side[4];
-            edge_levels alt_lv = att->q.final_lv;
-            uint64_t alt_code = 0;
-            if (move > NAPA_MOVED_PX &&
-                decode_sampled_quad(det, rview, alt_q, policy->decode_params, 0, &alt_d, alt_side, &alt_lv,
-                                    &alt_code, prior, &fit_in->lv, support, SAMPLE_CALLER_LIMIT, weigh,
-                                    &fit_in->lv.compact) &&
-                alt_d.id == att->fit.early.id && (weigh || redecode_within_limits(det, policy, alt_d.hamming)) &&
-                (!decoded || alt_d.hamming < att->q.d.hamming)) {
-                att->q.d = alt_d;
-                memcpy(att->q.side_level, alt_side, sizeof alt_side);
-                att->q.final_lv = alt_lv;
-                att->code = alt_code;
-                att->q.accepted_blur = 1;
-                memcpy(att->q.finer, alt_q, sizeof att->q.finer);
-                memcpy(att->q.alternative, alt_q, sizeof att->q.alternative);
-                decoded = 1;
+    if ((!decoded || (undersized && att->q.d.hamming > 0)) && !att->fit.frame_sides) {
+        if (att->q.lv.alt_deferred)
+            resolve_deferred_alt(rview, att->fit.fine, att->fit.reach, policy->params->min_contrast, cells,
+                                 &att->q.lv, rview->invert ? att->q.alternative : NULL);
+        if (att->q.lv.has_model) {
+            vec2 alt_q[4];
+            memcpy(alt_q, att->q.alternative, sizeof alt_q);
+            int alternative_ok = rview->invert || fit_independent_alternate(rview, att->fit.fine, alt_q,
+                                        att->fit.reach, policy->params->min_contrast, cells, &att->q.lv);
+            if (alternative_ok) {
+                wind_positive(alt_q);
+                double move = 0;
+                for (int k = 0; k < 4; k++)
+                    move += fabs(alt_q[k].x - att->q.finer[k].x) + fabs(alt_q[k].y - att->q.finer[k].y);
+                napa_detection alt_d;
+                double alt_side[4];
+                edge_levels alt_lv = att->q.final_lv;
+                uint64_t alt_code = 0;
+                if (move > NAPA_MOVED_PX &&
+                    decode_sampled_quad(det, rview, alt_q, policy->decode_params, 0, &alt_d, alt_side, &alt_lv,
+                                        &alt_code, prior, &fit_in->lv, support, SAMPLE_CALLER_LIMIT, weigh,
+                                        &fit_in->lv.compact) &&
+                    alt_d.id == att->fit.early.id && (weigh || redecode_within_limits(det, policy, alt_d.hamming)) &&
+                    (!decoded || alt_d.hamming < att->q.d.hamming)) {
+                    att->q.d = alt_d;
+                    memcpy(att->q.side_level, alt_side, sizeof alt_side);
+                    att->q.final_lv = alt_lv;
+                    att->code = alt_code;
+                    att->q.accepted_blur = 1;
+                    memcpy(att->q.finer, alt_q, sizeof att->q.finer);
+                    memcpy(att->q.alternative, alt_q, sizeof att->q.alternative);
+                    att->q.lv.alt_deferred = 0;
+                    decoded = 1;
+                }
             }
         }
     }
@@ -810,6 +842,7 @@ static int read_refined_quad(napa_detector *det, const image_view *rview, const 
             att->code = ccode;
             memcpy(att->q.finer, rep, sizeof att->q.finer);
             memcpy(att->q.alternative, rep, sizeof att->q.alternative);
+            att->q.lv.alt_deferred = 0;
             memcpy(att->q.curved, rep, sizeof att->q.curved);
             att->q.lens_ok = 0;
             att->second = centred[1];
@@ -848,6 +881,8 @@ static void refine_view_attempt(napa_detector *det, const image_view *rview, con
     const int undersized = policy->bit_limit >= 0;
     const int read_centred = undersized || att->q.cell < NAPA_SMALL_CELL_PX;
     if (ok) {
+        att->q.lv.defer_alt = att->q.lv.white >= NAPA_CLIP_WHITE || att->q.lv.black <= NAPA_CLIP_BLACK;
+        att->q.lv.alt_deferred = 0;
         if (read_centred)
             ok = fit_sides_alternate_centred(rview, att->fit.fine, att->q.finer, att->fit.reach, att->fit.reach,
                                              policy->params->min_contrast, NAPA_FINAL_POINTS, &att->q.edge_w,
@@ -922,7 +957,7 @@ static NAPA_NOINLINE int wider_profile_read(napa_detector *det, const image_view
         better.id = -1;
         r->cut = 0;
         border_correction correction;
-        correct_border_geometry(det, &trial.view, policy, r, &correction);
+        correct_border_geometry(det, &trial.view, policy, &retry.fit, r, &correction);
         select_curve_geometry(det, &trial.view, policy, r, &correction);
         if (polish_decoded_corners(det, &trial.view, policy, r, &correction, linearize, &better) < 0) kept = -2;
         else *placed = better.id >= 0 ? better : r->d;
@@ -1504,7 +1539,7 @@ static NAPA_NOINLINE refinement_result refine_gamma_fallback(napa_detector *det,
     refined_quad q = att.q;
     q.cut = 0;
     border_correction correction;
-    correct_border_geometry(det, &trial.view, policy, &q, &correction);
+    correct_border_geometry(det, &trial.view, policy, &att.fit, &q, &correction);
     select_curve_geometry(det, &trial.view, policy, &q, &correction);
     const int polished = polish_decoded_corners(det, &trial.view, policy, &q, &correction, 0, NULL);
     end_trial(det, &trial);
@@ -1641,7 +1676,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
         memcpy(q.finer, extended, sizeof q.finer);
     }
     border_correction correction;
-    correct_border_geometry(det, rview, policy, &q, &correction);
+    correct_border_geometry(det, rview, policy, &chosen.fit, &q, &correction);
     select_curve_geometry(det, rview, policy, &q, &correction);
     if (polish_decoded_corners(det, rview, policy, &q, &correction, rview != &lin_view && !widened, placed) < 0)
         return REFINE_NO_MEMORY;
@@ -1716,7 +1751,7 @@ static refinement_result refine_decoded_candidate(napa_detector *det, const imag
         }
     }
     if (rview == &lin_view) {
-        /* Gamma disables decode-ahead and memoization, so the caller samples this crop before reuse. */
+        /* decode_and_refine evaluates corners_touch immediately so linear_frame can be reused safely. */
         *result_view = lin_view;
         result_view->lens = NULL;
         for (int k = 0; k < 4; k++) {

@@ -318,7 +318,7 @@ static memo_job memo_job_for(napa_detector *det, const pass_config *config, cons
 
 static int level_budget(const napa_detector *det, const pass_config *config, const candidate_level *level) {
     return det->fam.is_tag36h11 && !config->shadow && !config->split && !config->shaped && !level->redo &&
-        !det->fine.pass ?
+        !det->fine.pass && !det->has_camera_gamma ?
         det->work_budget : 0;
 }
 
@@ -518,6 +518,50 @@ static NAPA_FORCE_INLINE void box_add_run(blob_box *b, const napa_run *r, uint16
 #endif
 }
 
+static NAPA_FORCE_INLINE void pair_box_init(pair_box *pb, const napa_run *r) {
+    const uint16_t y = r->y, rows = r->rows;
+    const uint16_t miny = (uint16_t)(y + !(rows & 1)), maxy = (uint16_t)(y + (rows >> 1));
+#ifdef NAPA_SSE2
+    pb->minx = (uint16_t)(r->x0 ^ 0x7fff), pb->maxx = (uint16_t)(r->x1 ^ 0x8000);
+    pb->miny = (uint16_t)(miny ^ 0x8000), pb->maxy = (uint16_t)(maxy ^ 0x8000);
+#elif defined(NAPA_NEON64_LE)
+    const uint64_t b64 = (uint64_t)(uint16_t)(r->x0 ^ 0xffff) | ((uint64_t)r->x1 << 16) |
+                         ((uint64_t)miny << 32) | ((uint64_t)maxy << 48);
+    memcpy(pb, &b64, 8);
+#elif defined(NAPA_NEON)
+    pb->minx = (uint16_t)(r->x0 ^ 0xffff), pb->maxx = r->x1, pb->miny = miny, pb->maxy = maxy;
+#else
+    pb->minx = r->x0, pb->maxx = r->x1, pb->miny = miny, pb->maxy = maxy;
+#endif
+}
+
+static NAPA_FORCE_INLINE void pair_box_add(pair_box *pb, const napa_run *r) {
+#ifdef NAPA_SSE2
+    const __m128i bias = _mm_setr_epi16(0x7fff, -32768, -32768, -32768, 0, 0, 0, 0);
+    const __m128i mask01 = _mm_setr_epi16(-1, -1, 0, 0, 0, 0, 0, 0);
+    const __m128i mask3 = _mm_setr_epi16(0, 0, 0, -1, 0, 0, 0, 0);
+    __m128i rv = _mm_loadl_epi64((const __m128i *)r);
+    __m128i maxy_v = _mm_add_epi16(_mm_slli_si128(rv, 2), _mm_srli_epi16(rv, 1));
+    __m128i v = _mm_xor_si128(_mm_or_si128(_mm_and_si128(rv, mask01), _mm_and_si128(maxy_v, mask3)), bias);
+    __m128i cur = _mm_loadl_epi64((const __m128i *)pb);
+    _mm_storel_epi64((__m128i *)pb, _mm_max_epi16(cur, v));
+#elif defined(NAPA_NEON)
+    static const uint16_t inv0_arr[4] = {0xffff, 0, 0, 0};
+    static const uint16_t mask01_arr[4] = {0xffff, 0xffff, 0, 0};
+    static const uint16_t mask3_arr[4] = {0, 0, 0, 0xffff};
+    const uint16x4_t rv = vld1_u16(&r->x0);
+    const uint16x4_t maxy_v = vadd_u16(vext_u16(rv, rv, 3), vshr_n_u16(rv, 1));
+    const uint16x4_t v = veor_u16(vbsl_u16(vld1_u16(mask01_arr), rv, vand_u16(maxy_v, vld1_u16(mask3_arr))),
+                                  vld1_u16(inv0_arr));
+    vst1_u16(&pb->minx, vmax_u16(vld1_u16(&pb->minx), v));
+#else
+    const uint16_t maxy = (uint16_t)(r->y + (r->rows >> 1));
+    pb->minx = r->x0 < pb->minx ? r->x0 : pb->minx;
+    pb->maxx = r->x1 > pb->maxx ? r->x1 : pb->maxx;
+    pb->maxy = maxy > pb->maxy ? maxy : pb->maxy;
+#endif
+}
+
 static int assemble_level_candidates(napa_detector *det, const pass_config *config, const pass_outputs *outputs,
                                      candidate_level *level) {
     level->contours_deferred = level->extremes_deferred = 0;
@@ -535,22 +579,22 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     const int compact_paired = paired && !listed;
     pair_box *PB = (pair_box *)(void *)B;
     int32_t *next_run = det->cand_runs;
+    /* Pack 8-byte pair_box and 4-byte run-list tail inside the 12-byte-per-run boxes buffer. */
+    int32_t *tail = (int32_t *)((uint8_t *)(void *)B + (size_t)nruns * sizeof(pair_box));
     if (listed) {
         for (int i = 0; i < nruns; i++) {
-            const uint16_t miny = (uint16_t)(R[i].y + !(R[i].rows & 1)), maxy = (uint16_t)(R[i].y + (R[i].rows >> 1));
+            const int32_t pi = P[i];
             int32_t r;
-            if (P[i] == i) {
+            if (pi == i) {
                 r = nroots++;
-                B[r].count = i, det->slot[r] = i;
-                B[r].minx = R[i].x0, B[r].maxx = R[i].x1;
-                B[r].miny = miny, B[r].maxy = maxy;
+                tail[r] = i, det->slot[r] = i;
+                pair_box_init(&PB[r], &R[i]);
             } else {
-                r = -P[P[i]] - 1;
-                const int32_t tail = B[r].count;
-                next_run[tail] = i, B[r].count = i;
-                box_add_run(&B[r], &R[i], maxy);
+                r = P[pi];
+                next_run[tail[r]] = i, tail[r] = i;
+                pair_box_add(&PB[r], &R[i]);
             }
-            P[i] = -r - 1;
+            P[i] = r;
         }
     } else if (compact_paired) {
 #ifdef NAPA_SSE2
@@ -667,7 +711,7 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
     for (int i = 0; i < nroots;) {
         int block_end = nroots;
 #if defined(NAPA_NEON64) || defined(NAPA_SSE2)
-        if (compact_paired && !fine) {
+        if (paired && !fine) {
             i = skip_unsized_boxes(PB, i, nroots, min_m1, check_max, max_m1);
             if (i >= nroots) break;
             if (nroots - i > BOX_LANES) block_end = i + BOX_LANES;
@@ -675,7 +719,8 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
 #endif
         for (; i < block_end; i++) {
             int first_run = 0, t_minx, t_maxx, t_miny, t_maxy;
-            if (compact_paired) {
+            if (paired) {
+                first_run = listed ? det->slot[i] : 0;
 #ifdef NAPA_SSE2
                 t_minx = PB[i].minx ^ 0x7fff, t_maxx = PB[i].maxx ^ 0x8000;
                 t_miny = PB[i].miny ^ 0x8000, t_maxy = PB[i].maxy ^ 0x8000;
@@ -686,7 +731,6 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
                 t_minx = PB[i].minx, t_maxx = PB[i].maxx, t_miny = PB[i].miny, t_maxy = PB[i].maxy;
 #endif
             } else {
-                first_run = listed ? det->slot[i] : 0;
                 det->slot[i] = -1;
                 if (B[i].count < 0) continue;
                 t_minx = B[i].minx, t_maxx = B[i].maxx, t_miny = B[i].miny, t_maxy = B[i].maxy;
@@ -731,8 +775,10 @@ static int assemble_level_candidates(napa_detector *det, const pass_config *conf
             c->work.rows.y = c->work.rows.pair_y = -1;
             c->minx = t_minx, c->maxx = t_maxx, c->miny = t_miny, c->maxy = t_maxy;
             if (listed) {
-                next_run[B[i].count] = B[i].count;
+                next_run[tail[i]] = tail[i];
                 c->work.rows.x0 = first_run;
+                level->ncand++;
+                continue;
             }
             if (compact_paired && level->ncand == 0) {
                 if (use_slot16) memset(slot16, -1, (size_t)nroots * sizeof(int16_t));
@@ -978,7 +1024,7 @@ static int decode_initial_candidate(napa_detector *det, const image_view *view, 
 static int decode_and_refine(napa_detector *det, const image_view *view, const decode_policy *policy, candidate_fit *fit,
                              const vec2 rough[4], double regrow_extent, candidate_outcome *out) {
     out->view = *view;
-    out->weighed = 0, out->kept_early = 0, out->placed.id = -1;
+    out->weighed = 0, out->kept_early = 0, out->touching = -1, out->placed.id = -1;
     out->decoded = decode_initial_candidate(det, view, policy, fit, rough, regrow_extent);
     if (out->decoded < 0) return -2;
     if (!out->decoded) return 0;
@@ -998,6 +1044,10 @@ static int decode_and_refine(napa_detector *det, const image_view *view, const d
     const size_t edge_before = det->edge_spec_n;
     out->refined = refine_decoded_candidate(det, view, policy, fit, &out->d, &out->view, &out->weighed, &out->placed);
     if (out->refined == REFINE_NO_MEMORY) return -2;
+    if (out->refined == REFINE_ACCEPTED && det->has_camera_gamma && out->view.p == det->linear_frame) {
+        out->touching = corners_touch(&out->view, &out->d, det->fam.cells);
+        out->view = *view;
+    }
     if (keep_early && (out->refined == REFINE_DECODE_FAILED || out->refined == REFINE_FIT_FAILED)) {
         *fit = early_fit;
         out->d = fit->early, out->placed.id = -1;
@@ -1457,7 +1507,8 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         if (piece) {
             *candidate_fate = extended_shape ? CANDIDATE_ROUGH_REJECTED : CANDIDATE_DECODED;
             if (d.hamming > det->fam.piece_hamming || already_found_footprint(det->piece_out, det->piece_centers, outputs->piece_found, &d)) continue;
-            if (!outputs->necks && !outputs->touching) outputs->touching = corners_touch(&outcome->view, &d, cells);
+            if (!outputs->necks && !outputs->touching)
+                outputs->touching = outcome->touching >= 0 ? outcome->touching : corners_touch(&outcome->view, &d, cells);
             if (!append_extra(&det->piece_out, &det->piece_out_capacity, &det->piece_centers, &det->piece_center_capacity,
                               &outputs->piece_found, &d)) return -2;
             continue;
@@ -1474,7 +1525,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
         }
         *candidate_fate = CANDIDATE_DECODED;
         if ((config->split || config->watch) && !outputs->necks && !outputs->touching)
-            outputs->touching = corners_touch(&outcome->view, &d, cells);
+            outputs->touching = outcome->touching >= 0 ? outcome->touching : corners_touch(&outcome->view, &d, cells);
         if (outputs->found < outputs->max_out) {
             if (!save_center(&det->out_centers, &det->out_center_capacity, outputs->found, &d)) return -2;
             outputs->out[outputs->found] = d;

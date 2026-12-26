@@ -359,6 +359,15 @@ static void check_alternate_retake(void) {
                                alt, NULL, NULL, NULL, NULL, NULL));
     assert(fabs(plain[0].y - 48) < 0.01 && fabs(plain[1].y - 48) < 0.01);
     assert(fabs(alt[0].y - 48) < 0.25 && alt[1].y < 47.5);
+
+    vec2 plain_d[4], alt_d[4];
+    edge_levels lv_d = lv;
+    lv_d.defer_alt = 1;
+    double width_d = 0;
+    assert(fit_sides_alternate(&im, square, plain_d, 9.5, 9.5, 4, NAPA_FINAL_POINTS, &width_d, &lv_d, 8,
+                               alt_d, NULL, NULL, NULL, NULL, NULL));
+    assert(lv_d.alt_deferred && memcmp(plain_d, plain, sizeof plain) == 0 && width_d == width);
+    assert(memcmp(alt_d, plain_d, sizeof plain_d) == 0);
 }
 
 /* Positive central differences allow alternating high and low samples.
