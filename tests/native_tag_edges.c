@@ -1093,6 +1093,30 @@ static int check_weigh(void) {
         assert(p->x == norm[k / 2].x && p->y == norm[k / 2].y && p->root == NAPA_EDGE_PRIOR_ROOT && p->k == 70);
         assert(p->line == lines[k] && p->sigma == 0);
     }
+    /* Exercise tag_edge_median across odd/even lengths, ties, all-equal, sorted, reversed, and random inputs. */
+    const uint64_t saved = state;
+    for (int trial = 0; trial < 80; trial++) {
+        const int n = trial < 10 ? trial + 1 : 1 + (int)uniform(0, EDGE_MAX_STATIONS);
+        double a[EDGE_MAX_STATIONS], ref[EDGE_MAX_STATIONS];
+        for (int i = 0; i < n; i++) {
+            double v = trial % 5 == 0 ? 3.5
+                     : trial % 5 == 1 ? (double)(i % 3)
+                     : trial % 5 == 2 ? (double)i
+                     : trial % 5 == 3 ? (double)(n - i)
+                                      : uniform(-10, 10);
+            a[i] = ref[i] = v;
+        }
+        for (int i = 1; i < n; i++) {
+            const double x = ref[i];
+            int j = i;
+            while (j > 0 && ref[j - 1] > x) ref[j] = ref[j - 1], j--;
+            ref[j] = x;
+        }
+        const double expected = (n & 1) ? ref[n / 2] : 0.5 * (ref[n / 2 - 1] + ref[n / 2]);
+        const double got_med = tag_edge_median(a, n);
+        assert(memcmp(&got_med, &expected, sizeof got_med) == 0);
+    }
+    state = saved;
     return 13;
 }
 
@@ -2059,7 +2083,7 @@ static int check_reads(const family_layout *L) {
             edge_grid grid;
             tag_edge_grid(&f, &grid);
             for (int k = 0; k < 2; k++) {
-                edge_response r;
+                edge_resp_fast r;
                 r.skew = r.pace = -1, memset(&blur[k], 0, sizeof blur[k]);
                 n[k] = tag_edge_stations(&f, &grid, &im[k], &seg[g], &pass, &r, &blur[k], &run[k], rows[k]);
             }
@@ -2083,6 +2107,7 @@ static int check_reads(const family_layout *L) {
 static int check_rows(const family_layout *L) {
     enum { W = 320 };
     static edge_response q;
+    static edge_resp_fast qf;
     static uint8_t img[W * W];
     const uint64_t saved = state;
     double worst = 0;
@@ -2101,6 +2126,9 @@ static int check_rows(const family_layout *L) {
         const int sums = trial % 3;
         if (!tag_edge_chord(&f, &grid, s, sqrt(blur), &c)) continue;
         edge_response_make(&q, c.n.x, c.n.y, blur, gain, sums);
+        edge_resp_fast_make(&qf, c.n.x, c.n.y, blur, gain, sums);
+        assert(qf.range == q.range && qf.skew == q.skew && qf.pace == q.pace &&
+               memcmp(&qf.info, &q.info, sizeof q.info) == 0);
         const int by_row = fabs(c.n.x) >= fabs(c.n.y), outer = tag_edge_outer(s->line);
         const double dn = by_row ? c.n.x : c.n.y, da = by_row ? c.t.x : c.t.y;
         const edge_pass pass = {.mid = uniform(90, 130), .clean = uniform(140, 170)};
@@ -2136,6 +2164,17 @@ static int check_rows(const family_layout *L) {
         lo -= walk.reach + 8, hi += walk.reach + 8;
         assert(hi - lo + 8 <= EDGE_STRIP);
         const int inside = lo >= 0 && hi < W;
+        /* Verify tight strip + batched levels (poisoning strip2 with 0xA5 to catch any unread-range bug). */
+        uint8_t strip2[EDGE_TOGETHER * EDGE_STRIP];
+        const uint8_t *middle2[EDGE_TOGETHER];
+        edge_reach reach2 = reach;
+        edge_sums got2[EDGE_TOGETHER];
+        memset(strip2, 0xA5, sizeof strip2);
+        memset(got2, 0, sizeof got2);
+        const int seen = (1 << m) - 1;
+        tag_edge_strip_rows(turned ? img + j0 : img + j0 * W, turned ? 1 : W, turned ? W : 1, m, lo, hi, W,
+                            (trial & 8) ? 0 : W - j0, &walk, &reach2, seen, strip2, middle2);
+        tag_edge_levels_loop(&walk, middle2, &reach2, m, lo, seen, walk.back, outer, inside, 0, 0, 1, got2);
         tag_edge_strip(turned ? img + j0 : img + j0 * W, turned ? 1 : W, turned ? W : 1, m, lo, hi, W, W - j0, strip,
                        middle);
         for (int k = 0; k < m; k++) {
@@ -2145,7 +2184,30 @@ static int check_rows(const family_layout *L) {
             middle[k] += reach.below[k] - lo;
             assert(*middle[k] == row[reach.below[k]]);
             tag_edge_levels(&walk, middle[k], &reach, k, inside, &got);
+            assert(reach.in[2 * k] == reach2.in[2 * k] && reach.in[2 * k + 1] == reach2.in[2 * k + 1]);
+            assert(got.level[0] == got2[k].level[0] && got.level[1] == got2[k].level[1] &&
+                   got.count[0] == got2[k].count[0] && got.count[1] == got2[k].count[1] &&
+                   got.blocked == got2[k].blocked && got.cluttered == got2[k].cluttered);
+            edge_sums fast = got;
             tag_edge_add(&walk, middle[k], &reach, k, sums, &got);
+            tag_edge_add(&walk, middle2[k], &reach2, k, sums, &got2[k]);
+            assert(!memcmp(&got, &got2[k], sizeof got));
+            tag_edge_add_fast(&walk, &qf, middle[k], &reach, k, sums, &fast);
+            float gp[4], fp[4], gr[4], fr[4];
+            four_store(gp, got.place), four_store(fp, fast.place);
+            four_store(gr, got.read), four_store(fr, fast.read);
+            assert(!memcmp(gp, fp, sizeof gp) && !memcmp(&got.place_by, &fast.place_by, sizeof got.place_by) &&
+                   !memcmp(&got.along, &fast.along, sizeof got.along));
+            if (sums == 0) assert(!memcmp(&gr[0], &fr[0], sizeof gr[0]));
+            else {
+                assert(!memcmp(gr, fr, sizeof gr) && !memcmp(&got.tilt, &fast.tilt, sizeof got.tilt) &&
+                       !memcmp(&got.tilt_by, &fast.tilt_by, sizeof got.tilt_by) &&
+                       !memcmp(&got.blur, &fast.blur, sizeof got.blur) &&
+                       !memcmp(&got.blur_by, &fast.blur_by, sizeof got.blur_by));
+                if (sums > 1)
+                    assert(!memcmp(&got.gain, &fast.gain, sizeof got.gain) &&
+                           !memcmp(&got.gain_by, &fast.gain_by, sizeof got.gain_by));
+            }
             double want[4][4] = {{0}}, read[4] = {0}, margin = HUGE_VAL;
             int level[2] = {0, 0}, count[2] = {0, 0}, stop = 0, dirty = 0;
             for (int side = 0; side < 2; side++) {
@@ -2619,6 +2681,8 @@ static int check_gain_search(const family_layout *L) {
         const double blur_v = uniform(NAPA_EDGE_MIN_BLUR, 3.0);
         edge_response_base base;
         edge_response_base_make(&base, nx, ny, blur_v);
+        edge_gain_resp4 got4;
+        edge_gain_resp4_make(&got4, &base, gains + 1);
         for (int g = 0; g < 5; g++, cases++) {
             edge_response want;
             edge_response_make(&want, nx, ny, blur_v, gains[g], 1);
@@ -2626,6 +2690,7 @@ static int check_gain_search(const family_layout *L) {
             edge_gain_resp_make(&got, &base, gains[g]);
             assert(got.clipped == (gains[g] > 1) && base.pace == want.pace && base.range == want.range);
             assert(memcmp(&got.info, &want.info, sizeof got.info) == 0);
+            if (g > 0) assert(memcmp(&got4.info[g - 1], &want.info, sizeof got4.info[0]) == 0);
             for (int i = -1 - base.n; i <= base.n; i++) {
                 const int e = RESPONSE_CENTRE + i, ph = e & (NAPA_RESPONSE_STEPS - 1), sl = e / NAPA_RESPONSE_STEPS;
                 const float *w = want.weight[e], *p = want.place[e];
@@ -2633,6 +2698,11 @@ static int check_gain_search(const family_layout *L) {
                 assert(memcmp(&got.w1[ph][sl], &w[1], sizeof(float)) == 0);
                 const float l_prod = got.lit[ph][sl] * got.w0[ph][sl];
                 assert(memcmp(&l_prod, &p[1], sizeof(float)) == 0);
+                if (g > 0) {
+                    assert(memcmp(&got4.w[ph][sl][0][g - 1], &w[0], sizeof(float)) == 0);
+                    assert(memcmp(&got4.w[ph][sl][1][g - 1], &w[1], sizeof(float)) == 0);
+                    assert(memcmp(&got4.lit[ph][sl][g - 1], &got.lit[ph][sl], sizeof(float)) == 0);
+                }
             }
         }
     }

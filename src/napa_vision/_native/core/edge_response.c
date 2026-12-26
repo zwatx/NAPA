@@ -35,7 +35,18 @@ typedef struct {
     int clipped;
 } edge_gain_resp;
 
-static NAPA_NOINLINE void edge_response_base_make(edge_response_base *b, double nx, double ny, double blur) {
+/* Compact response table for four clipped gain trials (all > 1, 4-wide by trial and grouped by phase), with filter and
+ * slope interleaved for paired loads, plus a lazy per-phase cache of pixel-independent place/tilt sums. */
+typedef struct {
+    float w[NAPA_RESPONSE_STEPS][RESPONSE_SLOTS][2][4];
+    float lit[NAPA_RESPONSE_STEPS][RESPONSE_SLOTS][4];
+    int16_t c_light[NAPA_RESPONSE_STEPS], c_dark[NAPA_RESPONSE_STEPS];
+    four_floats c_place[3][NAPA_RESPONSE_STEPS], c_tilt[3][NAPA_RESPONSE_STEPS];
+    double info[4];
+} edge_gain_resp4;
+
+static NAPA_FORCE_INLINE void edge_response_core(edge_response_base *b, float *spread, double nx, double ny,
+                                                 double blur) {
     double p = fabs(nx), q = fabs(ny);
     if (p < q) {
         const double swap = p;
@@ -44,15 +55,17 @@ static NAPA_NOINLINE void edge_response_base_make(edge_response_base *b, double 
     b->skew = q, b->pace = p;
     if (q < NAPA_RESPONSE_SKEW) q = NAPA_RESPONSE_SKEW;
     const double sd = sqrt(blur), step = p / NAPA_RESPONSE_STEPS, inv = 1 / sd, k = 1 / (p * q);
-    const double span = NAPA_RESPONSE_SMOOTH / step;
+    const double span = NAPA_RESPONSE_SMOOTH / step; /* the filter's smoothing in entries, between two of them */
     const int smooth = (int)span + 1;
     const float back = (float)(smooth - span);
     double range = 0.5 * (p + q) + NAPA_RESPONSE_TAILS * sd;
     const double most = (RESPONSE_CENTRE - smooth - 8) * step;
     if (range > most) range = most;
-    const int n = (int)(range / step) + 1, all = n + smooth + 1;
+    const int n = (int)(range / step) + 1, all = n + smooth + 1; /* entries 0 .. n either side of the edge are read */
+    /* The trapezoid's corners lie half a pixel of the row, HALF entries, and q / 2 to either side of its middle, so two
+     * runs of places serve all four. */
     enum { HALF = NAPA_RESPONSE_STEPS / 2 };
-    float over[2][RESPONSE_CENTRE + 2 * HALF + 4], under[2][RESPONSE_CENTRE + 2 * HALF + 4];
+    float over[3][RESPONSE_CENTRE + 2 * HALF + 4], under[3][RESPONSE_CENTRE + 2 * HALF + 4]; /* from entry -HALF up */
     static const float four_steps[4] = {0.5f, 1.5f, 2.5f, 3.5f};
     for (int i = -HALF; i <= all + HALF; i += 4)
         for (int side = 0; side < 2; side++) {
@@ -65,14 +78,15 @@ static NAPA_NOINLINE void edge_response_base_make(edge_response_base *b, double 
             float(*to)[RESPONSE_CENTRE + 2 * HALF + 4] = side ? under : over;
             four_store(to[0] + (i + HALF), four_scaled(twice_g2, (float)(0.5 * k)));
             four_store(to[1] + (i + HALF), four_scaled(g1, (float)k));
+            if (spread != NULL) four_store(to[2] + (i + HALF), four_scaled(area, (float)(0.5 * k)));
         }
-    for (int i = 0; i <= all; i += 4) {
-        float *const to[2] = {b->light, b->slope};
-        for (int c = 0; c < 2; c++) {
+    const int nc = spread != NULL ? 3 : 2;
+    float *const to[3] = {b->light, b->slope, spread};
+    for (int i = 0; i <= all; i += 4)
+        for (int c = 0; c < nc; c++) {
             const four_floats rise = four_sub(four_load(over[c] + i + 2 * HALF), four_load(under[c] + i + 2 * HALF));
             four_store(to[c] + i, four_sub(rise, four_sub(four_load(over[c] + i), four_load(under[c] + i))));
         }
-    }
     double info = 0;
     for (int i = 0; i <= n; i++) {
         float ends = 0;
@@ -85,6 +99,10 @@ static NAPA_NOINLINE void edge_response_base_make(edge_response_base *b, double 
         info += 2 * (double)b->filter[i] * b->slope[i];
     }
     b->n = n, b->range = n * step, b->info_base = info * step;
+}
+
+static NAPA_NOINLINE void edge_response_base_make(edge_response_base *b, double nx, double ny, double blur) {
+    edge_response_core(b, NULL, nx, ny, blur);
 }
 
 static void edge_gain_resp_make(edge_gain_resp *r, const edge_response_base *b, double gain) {
@@ -101,6 +119,68 @@ static void edge_gain_resp_make(edge_gain_resp *r, const edge_response_base *b, 
         r->w0[ph][slot] = scale * b->filter[j];
         r->w1[ph][slot] = scale * b->slope[j];
         r->lit[ph][slot] = l;
+    }
+}
+
+/* Phase-grouped response table for tag_edge_stations: direct place vectors for sums == 0 (where lane 0 is filter), or
+ * weight + lit with a lazy per-phase cache of pixel-independent sums for sums > 0. */
+typedef struct {
+    union {
+        float place[NAPA_RESPONSE_STEPS][RESPONSE_SLOTS][4];
+        float weight[NAPA_RESPONSE_STEPS][RESPONSE_SLOTS][4];
+    } u;
+    float lit[NAPA_RESPONSE_STEPS][RESPONSE_SLOTS];
+    int16_t c_light[NAPA_RESPONSE_STEPS], c_dark[NAPA_RESPONSE_STEPS];
+    four_floats c_place[NAPA_RESPONSE_STEPS], c_tilt[NAPA_RESPONSE_STEPS];
+    four_floats c_blur[NAPA_RESPONSE_STEPS], c_gain[NAPA_RESPONSE_STEPS];
+    double range, info, skew, pace;
+} edge_resp_fast;
+
+static NAPA_NOINLINE void edge_resp_fast_make(edge_resp_fast *r, double nx, double ny, double blur, double gain,
+                                              int sums) {
+    edge_response_base b;
+    float spread[RESPONSE_CENTRE + 4];
+    if (sums == 0) edge_response_core(&b, NULL, nx, ny, blur);
+    else edge_response_core(&b, spread, nx, ny, blur);
+    const int n = b.n;
+    const float g = (float)gain;
+    r->range = b.range, r->info = b.info_base * gain * gain, r->skew = b.skew, r->pace = b.pace;
+    if (sums != 0)
+        for (int p = 0; p < NAPA_RESPONSE_STEPS; p++) r->c_light[p] = -1, r->c_dark[p] = -1;
+    for (int i = -1 - n; i <= n; i++) {
+        const int j = i < 0 ? -1 - i : i, e = RESPONSE_CENTRE + i;
+        const int ph = e & (NAPA_RESPONSE_STEPS - 1), slot = e / NAPA_RESPONSE_STEPS;
+        const float lit = i < 0 ? b.light[j] : 1 - b.light[j], up = lit > 0 ? lit : 0;
+        const int clips = gain > 1 && g * up > 1;
+        const float l = clips ? 1 : gain > 1 ? g * up : lit, scale = clips ? 0 : g;
+        const float f = scale * b.filter[j], s = scale * b.slope[j];
+        if (sums == 0) {
+            four_store(r->u.place[ph][slot], four_scaled(four_of(1, l, s, 0), f));
+        } else {
+            const float v = scale * (i < 0 ? spread[j] : -spread[j]);
+            const float u = clips || !(gain > 1) ? 0 : up;
+            r->lit[ph][slot] = l;
+            four_store(r->u.weight[ph][slot], four_of(f, s, v, u));
+        }
+    }
+}
+
+static void edge_gain_resp4_make(edge_gain_resp4 *r, const edge_response_base *b, const double gains[4]) {
+    const int n = b->n;
+    const four_floats g = four_of((float)gains[0], (float)gains[1], (float)gains[2], (float)gains[3]);
+    const four_floats one = four_all(1), zero = four_zero();
+    for (int t = 0; t < 4; t++) r->info[t] = b->info_base * gains[t] * gains[t];
+    for (int p = 0; p < NAPA_RESPONSE_STEPS; p++) r->c_light[p] = -1, r->c_dark[p] = -1;
+    for (int i = -1 - n; i <= n; i++) {
+        const int j = i < 0 ? -1 - i : i, e = RESPONSE_CENTRE + i;
+        const int ph = e & (NAPA_RESPONSE_STEPS - 1), slot = e / NAPA_RESPONSE_STEPS;
+        const float lit = i < 0 ? b->light[j] : 1 - b->light[j], up = lit > 0 ? lit : 0;
+        const four_floats gu = four_scaled(g, up);
+        const four_floats clips = four_sub(gu, one);
+        const four_floats scale = four_where(clips, zero, g);
+        four_store(r->w[ph][slot][0], four_scaled(scale, b->filter[j]));
+        four_store(r->w[ph][slot][1], four_scaled(scale, b->slope[j]));
+        four_store(r->lit[ph][slot], four_where(clips, one, gu));
     }
 }
 
@@ -122,67 +202,19 @@ typedef struct {
 /* For an edge with unit normal (nx, ny) under Gaussian blur of variance `blur`, px^2. The square pixel's profile
  * across the edge is a trapezoid; the light is its double integral against the normal distribution, a second
  * difference of G2(x) = integral of G1, G1 of the distribution. sums as edge_walk's: which products to make. */
-static void edge_response_make(edge_response *r, double nx, double ny, double blur, double gain, int sums) {
-    double p = fabs(nx), q = fabs(ny);
-    if (p < q) {
-        const double swap = p;
-        p = q, q = swap;
-    }
-    r->skew = q, r->pace = p;
-    if (q < NAPA_RESPONSE_SKEW) q = NAPA_RESPONSE_SKEW;
-    const double sd = sqrt(blur), step = p / NAPA_RESPONSE_STEPS, inv = 1 / sd, k = 1 / (p * q);
-    const double span = NAPA_RESPONSE_SMOOTH / step; /* the filter's smoothing in entries, between two of them */
-    const int smooth = (int)span + 1;
-    const float back = (float)(smooth - span);
-    double range = 0.5 * (p + q) + NAPA_RESPONSE_TAILS * sd;
-    const double most = (RESPONSE_CENTRE - smooth - 8) * step;
-    if (range > most) range = most;
-    const int n = (int)(range / step) + 1, all = n + smooth + 1; /* entries 0 .. n either side of the edge are read */
-    float light[RESPONSE_CENTRE + 4], slope[RESPONSE_CENTRE + 4], spread[RESPONSE_CENTRE + 4],
-        filter[RESPONSE_CENTRE + 4];
-    /* The trapezoid's corners lie half a pixel of the row, HALF entries, and q / 2 to either side of its middle, so two
-     * runs of places serve all four. */
-    enum { HALF = NAPA_RESPONSE_STEPS / 2 };
-    float over[3][RESPONSE_CENTRE + 2 * HALF + 4], under[3][RESPONSE_CENTRE + 2 * HALF + 4]; /* from entry -HALF up */
-    static const float four_steps[4] = {0.5f, 1.5f, 2.5f, 3.5f};
-    for (int i = -HALF; i <= all + HALF; i += 4)
-        for (int side = 0; side < 2; side++) {
-            const four_floats d = four_scaled(four_add(four_all((float)i), four_load(four_steps)), (float)step);
-            const four_floats x = four_add(d, four_all((float)(side ? -0.5 * q : 0.5 * q)));
-            four_floats density;
-            const four_floats area = four_normal(four_scaled(x, (float)inv), &density);
-            const four_floats g1 = four_add_scaled(four_mul(x, area), density, (float)sd);
-            const four_floats twice_g2 = four_add_scaled(four_mul(x, g1), area, (float)blur);
-            float(*to)[RESPONSE_CENTRE + 2 * HALF + 4] = side ? under : over;
-            four_store(to[0] + (i + HALF), four_scaled(twice_g2, (float)(0.5 * k)));
-            four_store(to[1] + (i + HALF), four_scaled(g1, (float)k));
-            four_store(to[2] + (i + HALF), four_scaled(area, (float)(0.5 * k)));
-        }
-    for (int i = 0; i <= all; i += 4) {
-        float *const to[3] = {light, slope, spread};
-        for (int c = 0; c < 3; c++) {
-            const four_floats rise = four_sub(four_load(over[c] + i + 2 * HALF), four_load(under[c] + i + 2 * HALF));
-            four_store(to[c] + i, four_sub(rise, four_sub(four_load(over[c] + i), four_load(under[c] + i))));
-        }
-    }
-    double info = 0;
-    for (int i = 0; i <= n; i++) {
-        float ends = 0;
-        for (int side = -1; side < 2; side += 2) {
-            const int far = i + side * smooth, near = far - side;
-            const float at_far = slope[far < 0 ? -1 - far : far], at_near = slope[near < 0 ? -1 - near : near];
-            ends += at_far + back * (at_near - at_far);
-        }
-        filter[i] = 0.25f * (ends + 2 * slope[i]);
-        info += 2 * (double)filter[i] * slope[i];
-    }
-    r->range = n * step, r->info = info * step * gain * gain;
+static inline void edge_response_make(edge_response *r, double nx, double ny, double blur, double gain, int sums) {
+    edge_response_base b;
+    float spread[RESPONSE_CENTRE + 4];
+    edge_response_core(&b, spread, nx, ny, blur);
+    const int n = b.n;
+    const float g = (float)gain;
+    r->range = b.range, r->info = b.info_base * gain * gain, r->skew = b.skew, r->pace = b.pace;
     for (int i = -1 - n; i <= n; i++) {
         const int j = i < 0 ? -1 - i : i, e = RESPONSE_CENTRE + i;
-        const float g = (float)gain, lit = i < 0 ? light[j] : 1 - light[j], up = lit > 0 ? lit : 0;
+        const float lit = i < 0 ? b.light[j] : 1 - b.light[j], up = lit > 0 ? lit : 0;
         const int clips = gain > 1 && g * up > 1;
         const float l = clips ? 1 : gain > 1 ? g * up : lit, scale = clips ? 0 : g;
-        const float f = scale * filter[j], s = scale * slope[j], v = scale * (i < 0 ? spread[j] : -spread[j]);
+        const float f = scale * b.filter[j], s = scale * b.slope[j], v = scale * (i < 0 ? spread[j] : -spread[j]);
         const float u = clips || !(gain > 1) ? 0 : up;
         const four_floats row = four_of(1, l, s, 0);
         four_store(r->weight[e], four_of(f, s, v, u)), four_store(r->place[e], four_scaled(row, f));

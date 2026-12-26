@@ -541,9 +541,12 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     double white_sum = 0, black_sum = 0;
     int white_n = 0, black_n = 0;
     for (int k = 0; k < L->nbits; k++) {
-        double v = grid[L->cell[k]] - thr;
-        if (v > 0) white_sum += v, white_n++;
-        else black_sum -= v, black_n++;
+        const double v = grid[L->cell[k]] - thr;
+        const int pos = v > 0;
+        white_sum += pos ? v : 0.0;
+        black_sum -= pos ? 0.0 : v;
+        white_n += pos;
+        black_n += !pos;
     }
     double wm = white_n ? white_sum / white_n : 0, bm = black_n ? black_sum / black_n : 0;
     out->decision_margin = (float)(wm < bm ? wm : bm);

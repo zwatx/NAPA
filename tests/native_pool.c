@@ -7,6 +7,12 @@
 #ifdef NDEBUG
 #error "The pool checks require assertions"
 #endif
+#ifndef NAPA_YIELD_MIN_PIXELS
+#define NAPA_YIELD_MIN_PIXELS 1
+#endif
+#ifndef NAPA_YIELD_PAR_GATHER_PIXELS
+#define NAPA_YIELD_PAR_GATHER_PIXELS 1
+#endif
 #include "../src/napa_vision/_native/napa_core.c"
 #include <assert.h>
 #include <stdio.h>
@@ -113,6 +119,88 @@ static void check_banded_labels(void) {
     assert(single_above && single_below && joined);
     printf("%ld banded labelling cases match the serial pass (%ld row-pair band boundaries: %ld joined, %ld kept "
            "single rows above, %ld below)\n", cases, boundaries, joined, single_above, single_below);
+}
+
+typedef struct {
+    napa_pool *pool;
+    int saw_done_at_zero;
+} others_done_job;
+
+static void others_done_work(void *ctx, int index, int worker) {
+    (void)worker;
+    others_done_job *j = (others_done_job *)ctx;
+    if (index == 0) {
+        const uint64_t t0 = napa_mono_ns();
+        for (;;) {
+            if (pool_others_done(j->pool)) {
+                j->saw_done_at_zero = 1;
+                break;
+            }
+            if (t0 != 0 && napa_mono_ns() - t0 > 500000000ULL) break;
+        }
+    } else {
+        volatile int s = 0;
+        for (int k = 0; k < 200; k++) s += k;
+    }
+}
+
+/* Partial-start threshold_banded_from (used when sample_next_level yields mid-frame) matches the serial pass
+ * for both multi-band and bands < 2 fallback tails, and pool_others_done becomes true once peers finish. */
+static void check_partial_banded_labels(void) {
+    napa_pool *pool = pool_create(3);
+    assert(pool != NULL);
+    for (int round = 0; round < 32; round++) {
+        others_done_job j = {pool, 0};
+        pool_run(pool, others_done_work, &j, 8);
+        assert(j.saw_done_at_zero == 1);
+    }
+    pool_destroy(pool);
+
+    static const int sizes[][2] = {{320, 320}, {385, 257}, {640, 160}};
+    static const int starts[] = {0, 4, 12, 24, 36};
+    long cases = 0;
+    for (int s = 0; s < (int)(sizeof sizes / sizeof sizes[0]); s++) {
+        const int w = sizes[s][0], h = sizes[s][1], tw = (w + 3) / 4, th = (h + 3) / 4;
+        const size_t pixels = (size_t)w * h;
+        for (int mode = 0; mode < 4; mode++)
+            for (int kind = 0; kind < 3; kind++) {
+                const int shadow = kind == 1;
+                napa_detector *det = napa_create();
+                assert(det != NULL && ensure_buffers(det, pixels, (size_t)tw * th, (size_t)w, pixels / 2 + (size_t)h + 1) == 0);
+                fill_level(det->level, w, h, mode);
+                det->floors = (uint8_t *)malloc(1);
+                assert(det->floors != NULL);
+                det->floors[0] = 8;
+                det->floor_cols = det->floor_rows = det->floor_uniform = 1;
+                det->level_half = kind == 2;
+                const int n = threshold_rows(det, w, h, 1, 0, shadow);
+                assert(n > 0);
+                napa_run *runs = (napa_run *)malloc((size_t)n * sizeof(napa_run));
+                int32_t *roots = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+                assert(runs != NULL && roots != NULL);
+                memcpy(runs, det->runs, (size_t)n * sizeof(napa_run));
+                for (int i = 0; i < n; i++) roots[i] = find_root(det->parent, i);
+                assert(napa_set_threads(det, 4) == 0);
+                for (int si = 0; si < (int)(sizeof starts / sizeof starts[0]); si++) {
+                    const int start_ty = starts[si] < th ? starts[si] : th - 2;
+                    label_context ctx = label_context_for(det);
+                    det->diag_n = det->neck_n = 0;
+                    const int prefix = start_ty > 0 ? threshold_context(&ctx, NULL, w, h, 1, 0, shadow, 0, start_ty, 0) : 0;
+                    assert(prefix >= 0);
+                    const int got = threshold_banded_from(det, w, h, 1, shadow, NULL, start_ty, prefix, 1);
+                    assert(got == n);
+                    for (int i = 0; i < n; i++) {
+                        const napa_run *a = &det->runs[i], *b = &runs[i];
+                        assert(a->x0 == b->x0 && a->x1 == b->x1 && a->y == b->y && (shadow || a->rows == b->rows));
+                        assert(find_root(det->parent, i) == roots[i]);
+                    }
+                    cases++;
+                }
+                free(runs), free(roots);
+                napa_destroy(det);
+            }
+    }
+    printf("%ld partial-start banded labelling cases match the serial pass\n", cases);
 }
 
 /* Two threads driving one pool at once (a detector misused from two threads): neither may hang, and each
@@ -264,6 +352,50 @@ static void check_bw_probe(void) {
     assert(p.state == 2 && p.cap == 2 && p.mem_bound == 1);
 }
 
+/* End-to-end forced cooperative yield parity: with NAPA_YIELD_MIN_PIXELS=1, multi-level detection triggers
+ * sample_next_level bail-out + finish_next_level seam joins and must match 1-thread output bit-for-bit. */
+static void check_forced_yield_e2e(void) {
+    static const int dims[][2] = {{320, 240}, {640, 480}};
+    static const int mins[] = {16, 8};
+    uint32_t rng = 0x51a7c3d1u;
+    int checks = 0;
+    for (int d = 0; d < 2; d++) {
+        const int w = dims[d][0], h = dims[d][1];
+        uint8_t *img = (uint8_t *)malloc((size_t)w * (size_t)h);
+        assert(img != NULL);
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                rng = rng * 1664525u + 1013904223u;
+                const int blk = (((x / 20) ^ (y / 20)) & 1) ? 210 : 35;
+                const int noise = (int)((rng >> 26) & 31) - 16;
+                int v = blk + noise;
+                img[(size_t)y * (size_t)w + (size_t)x] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+            }
+        napa_detector *ref_det = napa_create();
+        napa_detector *par_det = napa_create();
+        assert(ref_det != NULL && par_det != NULL);
+        for (int mi = 0; mi < 2; mi++) {
+            napa_params p = {mins[mi], 2, 10, NAPA_DEFAULT_MIN_BORDER_CELLS, 25, 0};
+            napa_detection ref_out[32], par_out[32];
+            const int ref_n = napa_detect(ref_det, img, w, h, w, &p, ref_out, 32);
+            assert(ref_n >= 0);
+            for (int th = 2; th <= 4; th += 2) {
+                assert(napa_set_threads(par_det, th) == 0);
+                for (int r = 0; r < 3; r++) {
+                    const int par_n = napa_detect(par_det, img, w, h, w, &p, par_out, 32);
+                    assert(par_n == ref_n);
+                    if (ref_n > 0) assert(memcmp(ref_out, par_out, (size_t)ref_n * sizeof ref_out[0]) == 0);
+                    checks++;
+                }
+            }
+        }
+        napa_destroy(ref_det);
+        napa_destroy(par_det);
+        free(img);
+    }
+    printf("%d forced-yield end-to-end multi-thread detections matched serial\n", checks);
+}
+
 int main(void) {
     static tally t;
     napa_mutex_init(&t.lock);
@@ -307,5 +439,7 @@ int main(void) {
     check_pool_caps_and_extend();
     check_bw_probe();
     check_banded_labels();
+    check_partial_banded_labels();
+    check_forced_yield_e2e();
     return 0;
 }

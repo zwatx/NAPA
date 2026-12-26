@@ -6,6 +6,9 @@
 #define NAPA_GRAY_B 3735u
 #define NAPA_GRAY_G 19235u
 #define NAPA_GRAY_R 9798u
+typedef char napa_gray_split_check[(NAPA_GRAY_B == 128u * 29u + 23u &&
+                                    NAPA_GRAY_G == 128u * 150u + 35u &&
+                                    NAPA_GRAY_R == 128u * 76u + 70u) ? 1 : -1];
 
 typedef struct {
     const uint8_t *src;
@@ -114,6 +117,15 @@ static void gray_rows(void *arg, int k, int worker) {
             continue;
         }
 #ifdef NAPA_NEON
+        /* Exact Q15 split: (3735, 19235, 9798) = 128*(29, 150, 76) + (23, 35, 70).
+         * H + (L >> 7) <= 255*255 + 255 = 65280 fits in uint16_t, and vrshrn_n_u16(..., 8)
+         * computes (H + (L >> 7) + 128) >> 8 == (128*H + L + 16384) >> 15 with zero rounding error. */
+        const uint8x8_t w_bh = vdup_n_u8(29), w_gh = vdup_n_u8(150), w_rh = vdup_n_u8(76);
+        const uint8x8_t w_bl = vdup_n_u8(23), w_gl = vdup_n_u8(35), w_rl = vdup_n_u8(70);
+#ifdef NAPA_NEON64
+        const uint8x16_t q_bh = vdupq_n_u8(29), q_gh = vdupq_n_u8(150), q_rh = vdupq_n_u8(76);
+        const uint8x16_t q_bl = vdupq_n_u8(23), q_gl = vdupq_n_u8(35), q_rl = vdupq_n_u8(70);
+#endif
         for (; x + 16 <= vector_end; x += 16) {
             uint8x16_t b, g, r;
             if (step == 3) {
@@ -123,20 +135,34 @@ static void gray_rows(void *arg, int k, int worker) {
                 uint8x16x4_t p = vld4q_u8(s + 4 * x);
                 b = p.val[0], g = p.val[1], r = p.val[2];
             }
-            uint16x8_t parts[3][2] = {{vmovl_u8(vget_low_u8(b)), vmovl_u8(vget_high_u8(b))},
-                                      {vmovl_u8(vget_low_u8(g)), vmovl_u8(vget_high_u8(g))},
-                                      {vmovl_u8(vget_low_u8(r)), vmovl_u8(vget_high_u8(r))}};
-            uint16x8_t half[2];
-            for (int h = 0; h < 2; h++) {
-                uint32x4_t lo = vmull_n_u16(vget_low_u16(parts[0][h]), NAPA_GRAY_B);
-                uint32x4_t hi = vmull_n_u16(vget_high_u16(parts[0][h]), NAPA_GRAY_B);
-                lo = vmlal_n_u16(lo, vget_low_u16(parts[1][h]), NAPA_GRAY_G);
-                hi = vmlal_n_u16(hi, vget_high_u16(parts[1][h]), NAPA_GRAY_G);
-                lo = vmlal_n_u16(lo, vget_low_u16(parts[2][h]), NAPA_GRAY_R);
-                hi = vmlal_n_u16(hi, vget_high_u16(parts[2][h]), NAPA_GRAY_R);
-                half[h] = vcombine_u16(vrshrn_n_u32(lo, 15), vrshrn_n_u32(hi, 15));
-            }
-            vst1q_u8(d + x, vcombine_u8(vmovn_u16(half[0]), vmovn_u16(half[1])));
+            const uint8x8_t b0 = vget_low_u8(b), g0 = vget_low_u8(g), r0 = vget_low_u8(r);
+            uint16x8_t h0 = vmull_u8(g0, w_gh);
+            h0 = vmlal_u8(h0, r0, w_rh);
+            h0 = vmlal_u8(h0, b0, w_bh);
+            uint16x8_t l0 = vmull_u8(r0, w_rl);
+            l0 = vmlal_u8(l0, g0, w_gl);
+            l0 = vmlal_u8(l0, b0, w_bl);
+            h0 = vsraq_n_u16(h0, l0, 7);
+#ifdef NAPA_NEON64
+            uint16x8_t h1 = vmull_high_u8(g, q_gh);
+            h1 = vmlal_high_u8(h1, r, q_rh);
+            h1 = vmlal_high_u8(h1, b, q_bh);
+            uint16x8_t l1 = vmull_high_u8(r, q_rl);
+            l1 = vmlal_high_u8(l1, g, q_gl);
+            l1 = vmlal_high_u8(l1, b, q_bl);
+            h1 = vsraq_n_u16(h1, l1, 7);
+            vst1q_u8(d + x, vrshrn_high_n_u16(vrshrn_n_u16(h0, 8), h1, 8));
+#else
+            const uint8x8_t b1 = vget_high_u8(b), g1 = vget_high_u8(g), r1 = vget_high_u8(r);
+            uint16x8_t h1 = vmull_u8(g1, w_gh);
+            h1 = vmlal_u8(h1, r1, w_rh);
+            h1 = vmlal_u8(h1, b1, w_bh);
+            uint16x8_t l1 = vmull_u8(r1, w_rl);
+            l1 = vmlal_u8(l1, g1, w_gl);
+            l1 = vmlal_u8(l1, b1, w_bl);
+            h1 = vsraq_n_u16(h1, l1, 7);
+            vst1q_u8(d + x, vcombine_u8(vrshrn_n_u16(h0, 8), vrshrn_n_u16(h1, 8)));
+#endif
         }
 #endif
         for (; x < w; x++) {

@@ -186,9 +186,15 @@ static NAPA_FORCE_INLINE four_floats four_normal(four_floats z, four_floats *den
 #define NAPA_BYTES_HIGH UINT64_C(0x8080808080808080)
 
 static NAPA_FORCE_INLINE uint64_t eight_pixels(const uint8_t *p) {
+#if defined(NAPA_NEON64_LE) || defined(NAPA_SSE2)
+    uint64_t v;
+    memcpy(&v, p, sizeof v);
+    return v;
+#else
     uint64_t v = 0;
     for (int k = 0; k < 8; k++) v |= (uint64_t)p[k] << 8 * k;
     return v;
+#endif
 }
 
 /* The high bit of every pixel of v at or over a level, 0 to 255, given in every byte of `levels`. */
