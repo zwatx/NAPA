@@ -132,13 +132,17 @@ def _rotation_matrices(vectors: np.ndarray) -> np.ndarray:
     """``exp([v]x)`` for each row of an ``(N, 3)`` array, by Rodrigues' formula with stable small-angle terms."""
 
     vectors = np.asarray(vectors, dtype=np.float64).reshape(-1, 3)
-    angles = np.linalg.norm(vectors, axis=1)
+    angles = np.sqrt((vectors * vectors).sum(axis=1))
     small = angles < 1e-4
-    safe = np.where(small, 1.0, angles)
-    first = np.where(small, 1.0 - angles**2 / 6.0, np.sin(safe) / safe)[:, None, None]
-    second = np.where(small, 0.5 - angles**2 / 24.0, (1.0 - np.cos(safe)) / (safe * safe))[:, None, None]
+    any_small = small.any()
+    safe = np.where(small, 1.0, angles) if any_small else angles
+    first = np.sin(safe) / safe
+    second = (1.0 - np.cos(safe)) / (safe * safe)
+    if any_small:
+        first = np.where(small, 1.0 - angles**2 / 6.0, first)
+        second = np.where(small, 0.5 - angles**2 / 24.0, second)
     skew = _skew(vectors)
-    return np.eye(3) + first * skew + second * skew @ skew
+    return np.eye(3) + first[:, None, None] * skew + second[:, None, None] * skew @ skew
 
 
 def pose_difference(transform: np.ndarray, other: np.ndarray) -> np.ndarray:
@@ -378,12 +382,13 @@ def _mixtures(transforms: np.ndarray, covariances: np.ndarray, weights: np.ndarr
     if transforms.shape[1] > 1:
         offsets = pose_difference(transforms[:, :1], transforms[:, 1:])
         covariance += np.swapaxes(offsets * weights[:, 1:, None], 1, 2) @ offsets
-    if not np.all(np.isfinite(covariance)) or not np.all(np.isfinite(transforms)):
+    if not np.isfinite(covariance).all() or not np.isfinite(transforms).all():
         raise ValueError("covariance must be a finite 6x6 array")
-    summaries = _frozen(cap_correlations(covariance))
+    np.einsum("nii->ni", covariance)[...] *= 1.0 + CORRELATION_SLACK  # as cap_correlations, in place
+    covariance.setflags(write=False)
     transforms, covariances, weights = _frozen(transforms), _frozen(covariances), _frozen(weights)
     poses = []
-    for index, summary in enumerate(summaries):
+    for index, summary in enumerate(covariance):
         pose = object.__new__(PoseWithCovariance)
         object.__setattr__(pose, "transform", transforms[index, 0])
         object.__setattr__(pose, "covariance", summary)
@@ -407,6 +412,18 @@ def mixture_pose(components: Sequence[Component]) -> PoseWithCovariance:
         np.asarray(covariances, dtype=np.float64)[None],
         np.asarray(weights, dtype=np.float64)[None],
     )[0]
+
+
+def _inverse_mixture(components: _Components) -> PoseWithCovariance:
+    """The inverse of the components' ``mixture_pose``, without summarizing them before the inversion too."""
+
+    transforms, covariances, weights = components
+    # As the skipped summary would, before multiplying infinities.
+    if not np.isfinite(covariances).all() or not np.isfinite(transforms).all():
+        raise ValueError("covariance must be a finite 6x6 array")
+    covariances = _propagate(_inverse_jacobians(transforms), covariances)
+    weights = weights / weights.sum()
+    return _mixtures(_invert_transforms(transforms)[None], covariances[None], weights[None])[0]
 
 
 def _camera_points(
@@ -462,13 +479,18 @@ def _reprojection_terms(
 def _covariances_from_jacobians(jacobians: np.ndarray, corner_noise_px: float) -> tuple[np.ndarray, np.ndarray]:
     """Stacked covariances and whether each is defined (the corners constrain all six degrees of freedom)."""
 
-    finite = np.all(np.isfinite(jacobians), axis=(1, 2))
-    clean = np.where(finite[:, None, None], jacobians, 0.0)
-    information = np.swapaxes(clean, 1, 2) @ clean
-    finite &= np.all(np.isfinite(information), axis=(1, 2))
-    eigenvalues, eigenvectors = np.linalg.eigh(np.where(finite[:, None, None], information, np.eye(6)))
+    finite = np.isfinite(jacobians).all(axis=(1, 2))
+    if not finite.all():
+        jacobians = np.where(finite[:, None, None], jacobians, 0.0)
+    information = jacobians.transpose(0, 2, 1) @ jacobians
+    finite &= np.isfinite(information).all(axis=(1, 2))
+    if not finite.all():
+        information = np.where(finite[:, None, None], information, np.eye(6))
+    eigenvalues, eigenvectors = np.linalg.eigh(information)
     valid = finite & (eigenvalues[:, 0] > 1e-12 * eigenvalues[:, -1])
-    scale = corner_noise_px * corner_noise_px / np.where(valid[:, None], eigenvalues, 1.0)
+    if not valid.all():
+        eigenvalues = np.where(valid[:, None], eigenvalues, 1.0)
+    scale = corner_noise_px * corner_noise_px / eigenvalues
     return (eigenvectors * scale[:, None, :]) @ eigenvectors.transpose(0, 2, 1), valid
 
 
@@ -557,6 +579,33 @@ def mirror_path_pose(
     single unrefined mirror candidate misjudges. Returns ``None`` when the covariance is undefined.
     """
 
+    components = _mirror_path(
+        camera_from_points,
+        mirror,
+        points,
+        image_points,
+        camera_matrix,
+        distortion_coefficients,
+        corner_noise_px,
+        opencv_from_camera,
+        iterations,
+    )
+    return None if components is None else mixture_pose(list(zip(*components, strict=True)))
+
+
+def _mirror_path(
+    camera_from_points: np.ndarray,
+    mirror: np.ndarray,
+    points: np.ndarray,
+    image_points: np.ndarray,
+    camera_matrix: np.ndarray,
+    distortion_coefficients: np.ndarray,
+    corner_noise_px: float,
+    opencv_from_camera: np.ndarray | None = None,
+    iterations: int = 3,
+) -> _Components | None:
+    """The weighted poses that ``mirror_path_pose`` summarizes."""
+
     intrinsics = (camera_matrix, distortion_coefficients)
     targets = np.asarray(image_points, dtype=np.float64).reshape(-1)
     start = np.asarray(camera_from_points, dtype=np.float64)
@@ -569,14 +618,14 @@ def mirror_path_pose(
         return None
     linear = linears[0]
     if angle < 1e-9:
-        return mixture_pose([(start, linear, 1.0)])
+        return _Components(start[None], linears, np.ones(1))
     axis_variance = float(direction[3:] @ linear[3:, 3:] @ direction[3:]) / (angle * angle)
     start_ssr, mirror_ssr = np.sum((projected - targets.reshape(1, -1, 2)) ** 2, axis=(1, 2))
     if (
         angle > MIRROR_SKIP_SIGMAS * math.sqrt(axis_variance)
         and mirror_ssr - start_ssr > MIRROR_SKIP_SSR * corner_noise_px * corner_noise_px
     ):
-        return mixture_pose([(start, linear, 1.0)])
+        return _Components(start[None], linears, np.ones(1))
     axis = direction[3:] / angle
     _, _, frame = np.linalg.svd(axis.reshape(1, 3))
     free = np.zeros((6, 5))
@@ -615,7 +664,7 @@ def mirror_path_pose(
     poses[:, :3, 3] = start[:3, 3] + steps[:, None] * direction[:3]
     errors, residuals, jacobians = squared_errors(poses)
     if not np.isfinite(errors[0]):
-        return mixture_pose([(start, linear, 1.0)])
+        return _Components(start[None], linears, np.ones(1))
     active = (steps != 0.0) & np.isfinite(errors)
     for _ in range(iterations):
         if not active.any():
@@ -643,7 +692,7 @@ def mirror_path_pose(
     if not valid[0]:
         return None
     weights = likelihood_weights(errors[usable], corner_noise_px, MIRROR_PATH_TEMPERING)
-    return _mixtures(poses[usable][valid][None], covariances[valid][None], weights[valid][None])[0]
+    return _Components(poses[usable][valid], covariances[valid], weights[valid])
 
 
 def center_angle_covariances(

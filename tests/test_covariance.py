@@ -7,6 +7,7 @@ import math
 import pickle
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import cv2
@@ -23,9 +24,13 @@ from napa_vision import (
     TagAngleSolver,
     VisionProcessor,
     camera_pose_covariance,
+    solvers,
 )
 from napa_vision.covariance import (
     CORRELATION_SLACK,
+    _Components,
+    _inverse_mixture,
+    _pair_mixtures,
     _rotation_matrices,
     center_angle_covariances,
     mirror_path_pose,
@@ -360,6 +365,7 @@ def test_planar_covariance_matches_full_svd_for_large_layouts(monkeypatch, tag_c
     svd = np.linalg.svd
     with monkeypatch.context() as patch:
         patch.setattr(np.linalg, "svd", lambda matrix, **kwargs: svd(matrix, full_matrices=True))
+        solvers._cached_plane.cache_clear()
         baseline = solver.solve(observations, [], CAMERA, TAG_SIZE_M, wall)
         assert baseline is not None and baseline.covariance_0 is not None
         np.testing.assert_allclose(current_covariance, baseline.covariance_0, rtol=1e-10, atol=1e-12)
@@ -558,7 +564,7 @@ def test_covariances_are_computed_only_when_read(monkeypatch: pytest.MonkeyPatch
         calls["angles"] += 1
         return angles(*args, **kwargs)
 
-    for name in ("reprojection_covariances", "_reprojection_fit", "mirror_path_pose"):
+    for name in ("reprojection_covariances", "_reprojection_fit", "_mirror_path"):
         monkeypatch.setattr(solvers, name, counted(getattr(solvers, name)))
     monkeypatch.setattr(solvers, "center_angle_covariances", counted_angles)
     observations = [FiducialImageObservation(tag_id, _project(FIELD_TO_CAMERA, tag_id)) for tag_id in LAYOUT]
@@ -608,6 +614,142 @@ def test_deferred_covariances_ignore_later_changes_to_their_inputs() -> None:
     assert all(single.covariance_0 is not None and np.all(np.isfinite(single.covariance_0)) for single in singles)
     for single, expected in zip(singles, expected_singles, strict=True):
         assert single.covariance_0 == pytest.approx(expected)
+
+
+def test_editing_the_layout_in_place_moves_the_next_pose() -> None:
+    layout = {tag_id: transform.copy() for tag_id, transform in LAYOUT.items()}
+    observations = [FiducialImageObservation(tag_id, _project(FIELD_TO_CAMERA, tag_id)) for tag_id in LAYOUT]
+    solver = CameraPoseSolver()
+    before = solver.solve(observations, [], CAMERA, TAG_SIZE_M, layout)
+    assert before is not None and before.covariance_0 is not None
+    shift = np.array([0.5, -0.25, 0.1])
+    for transform in layout.values():
+        transform[:3, 3] += shift
+    after = solver.solve(observations, [], CAMERA, TAG_SIZE_M, layout)
+    assert after is not None
+    assert after.field_to_camera_0[:3, 3] == pytest.approx(before.field_to_camera_0[:3, 3] + shift, abs=1e-4)
+
+    layout[1][0, 0] = 5.0
+    with pytest.raises(ValueError, match=r"tag_layout\[1\] must be a finite rigid 4x4 transform"):
+        solver.solve(observations, [], CAMERA, TAG_SIZE_M, layout)
+
+
+@pytest.mark.parametrize("tag_count", [1, 2])
+def test_writing_to_results_leaves_the_layout_caches_alone(tag_count: int) -> None:
+    wall = _wall([5.0, 0.2, 0.8], [5.0, -0.2, 0.8])
+    observations = [
+        FiducialImageObservation(
+            tag_id,
+            project_field_tag(HEAD_ON, wall[tag_id], TAG_SIZE_M, CAMERA.calibration_matrix, np.zeros(5)),
+        )
+        for tag_id in list(wall)[:tag_count]
+    ]
+
+    def solve():
+        singles = SingleTagPoseSolver().solve_many(observations, CAMERA, TAG_SIZE_M)
+        pose = CameraPoseSolver().solve(observations, singles, CAMERA, TAG_SIZE_M, wall)
+        assert pose is not None
+        return pose, singles
+
+    pose, singles = solve()
+    expected = pose.field_to_camera_0.copy(), pose.covariance_0.copy()
+    for array in (pose.field_to_camera_0, pose.field_to_camera_1, singles[0].pose_0_rvec, singles[0].pose_0_tvec):
+        if array is not None:
+            array[...] = np.nan
+    again, _ = solve()
+    np.testing.assert_array_equal(again.field_to_camera_0, expected[0])
+    np.testing.assert_array_equal(again.covariance_0, expected[1])
+
+
+def test_layout_caches_are_read_only_and_bounded() -> None:
+    wall = _wall([5.0, 0.2, 0.8])
+    for cached in (solvers._field_tag(wall, 1, TAG_SIZE_M), solvers._cached_plane(np.eye(3).tobytes())):
+        assert cached is not None and not any(array.flags.writeable for array in cached)
+    assert solvers._checked_field_tag.cache_info().maxsize == 1024
+    assert solvers._cached_plane.cache_info().maxsize == 64
+    # True equals 1.0, but it is no tag size, and the entry for 1.0 must not hide that.
+    solvers._field_tag(wall, 1, 1.0)
+    with pytest.raises(ValueError, match="tag_size_m"):
+        solvers._field_tag(wall, 1, True)
+    with pytest.raises(ValueError, match="tag_layout"):  # the same bytes in another shape
+        solvers._field_tag({1: wall[1].reshape(2, 8)}, 1, 1.0)
+
+
+@pytest.mark.parametrize("bad", [1e200, math.nan])
+def test_a_rotation_without_a_value_is_not_in_front(bad: float) -> None:
+    rvec, tvec = np.array([[0.0], [bad], [0.0]]), np.array([[0.0], [0.0], [10.0]])
+    assert not solvers._tag_in_front(solvers.tag_object_points(TAG_SIZE_M), rvec, tvec)
+
+
+def test_an_overflowed_covariance_is_refused_before_it_is_inverted(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Multiplying infinities adds a RuntimeWarning on some platforms, so check that it is never reached.
+    monkeypatch.setattr("napa_vision.covariance._propagate", lambda *_: pytest.fail("propagated infinities"))
+    overflowed = _Components(np.eye(4)[None], np.full((1, 6, 6), np.inf), np.ones(1))
+    with pytest.raises(ValueError, match="finite 6x6"):
+        _inverse_mixture(overflowed)
+
+
+def test_mirror_of_a_wall_does_not_depend_on_how_its_points_are_stored() -> None:
+    wall = _wall([5.0, 0.2, 0.8], [5.0, -0.2, 0.8])
+    aside = transform_matrix([2.0, 2.0, 0.6], [0.0, 0.0, -0.6])
+    camera = CAMERA.calibration_matrix, CAMERA.distortion_coefficients
+    observations = [
+        FiducialImageObservation(tag_id, project_field_tag(aside, tag, TAG_SIZE_M, *camera))
+        for tag_id, tag in wall.items()
+    ]
+    solver = CameraPoseSolver()
+    points, pixels = solver._multi_points(observations, TAG_SIZE_M, wall)
+    candidate = solver._generic_candidate(points, pixels, CAMERA)
+    assert candidate is not None
+    expected = solver._planar_alternative(points, pixels, *candidate, CAMERA)
+    assert expected is not None
+    cached = solvers._cached_plane.cache_info()
+    for stored in (np.asfortranarray(points), points.astype(">f8"), points.astype(np.float32)):
+        mirror = solver._planar_alternative(stored, pixels, *candidate, CAMERA)
+        assert mirror is not None
+        np.testing.assert_allclose(mirror, expected, atol=1e-3)
+    # Another order rounds differently, so it neither uses nor fills the cache.
+    assert solvers._cached_plane.cache_info() == cached
+
+
+def test_solutions_a_half_turn_apart_each_cover_the_other() -> None:
+    # A half turn has the same rotation vector in both directions, so the two offsets are not opposite.
+    first, second = np.eye(4), np.diag([-1.0, -1.0, 1.0, 1.0])
+    second[:3, 3] = [1.0, 2.0, 3.0]
+    own = 1e-4 * np.eye(6)
+    (pair,) = _pair_mixtures(np.array([[first, second]]), np.array([[own, own]]), np.zeros((1, 2)), 1.0)
+    for pose, offset in zip(pair, ([1, 2, 3, 0, 0, math.pi], [-1, -2, -3, 0, 0, math.pi]), strict=True):
+        expected = own + 0.5 * np.outer(offset, offset)
+        np.fill_diagonal(expected, expected.diagonal() * (1.0 + CORRELATION_SLACK))
+        np.testing.assert_allclose(pose.covariance, expected, atol=1e-12)
+
+
+def test_solving_and_reading_covariances_from_several_threads() -> None:
+    # More layouts than the plane cache holds, so entries are also dropped and rebuilt while others are read.
+    def solve(index: int):
+        layout = {
+            tag_id: transform_matrix([index * 0.01, 0.0, 0.0], [0.0, 0.0, 0.0]) @ transform
+            for tag_id, transform in LAYOUT.items()
+        }
+        seen = [1] if index % 3 == 0 else list(LAYOUT)
+        observations = [FiducialImageObservation(tag_id, _project(FIELD_TO_CAMERA, tag_id)) for tag_id in seen]
+        singles = SingleTagPoseSolver().solve_many(observations, CAMERA, TAG_SIZE_M)
+        pose = CameraPoseSolver().solve(observations, singles, CAMERA, TAG_SIZE_M, layout)
+        assert pose is not None
+        return pose, singles
+
+    def read(result):
+        pose, singles = result
+        return [pose.field_to_camera_0, pose.covariance_0, *(single.covariance_0 for single in singles)]
+
+    expected = [read(solve(index)) for index in range(100)]
+    with ThreadPoolExecutor(8) as pool:
+        solved = list(pool.map(solve, range(100)))
+        # Every result is read by two threads at once.
+        read_twice = list(pool.map(read, [result for result in solved for _ in range(2)]))
+    for index, values in enumerate(read_twice):
+        for value, wanted in zip(values, expected[index // 2], strict=True):
+            np.testing.assert_array_equal(value, wanted)
 
 
 def test_copies_and_replacements_keep_uncertainty_consistent() -> None:
