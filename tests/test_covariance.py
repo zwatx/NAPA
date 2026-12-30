@@ -691,7 +691,8 @@ def test_an_overflowed_covariance_is_refused_before_it_is_inverted(monkeypatch: 
 
 def test_mirror_of_a_wall_does_not_depend_on_how_its_points_are_stored() -> None:
     wall = _wall([5.0, 0.2, 0.8], [5.0, -0.2, 0.8])
-    aside = transform_matrix([2.0, 2.0, 0.6], [0.0, 0.0, -0.6])
+    # Tilted, because OpenCV 4.7 returns wrong rotations for a wall seen from an exactly level camera.
+    aside = transform_matrix([1.5, 1.8, 0.4], [0.0, 0.05, -0.5])
     camera = CAMERA.calibration_matrix, CAMERA.distortion_coefficients
     observations = [
         FiducialImageObservation(tag_id, project_field_tag(aside, tag, TAG_SIZE_M, *camera))
