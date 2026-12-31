@@ -505,14 +505,12 @@ def test_worker_threads_correct_blurred_tags_like_one_thread() -> None:
         np.testing.assert_array_equal(a.corners, b.corners)
 
 
-@pytest.mark.parametrize("options", ["", "align_corners=True", "fit_tag_edges=True"])
-def test_blurred_tags_fit_a_small_thread_stack(tmp_path: Path, options: str) -> None:
-    # musl gives a thread 128 KB. In its own process, as running out would crash. A core built
-    # with AddressSanitizer (preloaded in CI) needs far more. Boards refine predicted tags deeper in the stack than
-    # separate ones are. The last board is sharp, so that tag edge fits run in full.
-    stack_kb = 1024 if "libasan" in os.environ.get("LD_PRELOAD", "") else 128
-    sharp, _ = _aprilgrid(list(range(100, 116)), columns=4, tag_px=64, angle_deg=8)
-    np.savez(tmp_path / "frames.npz", _twelve_streaked_tags()[0], _streaked_board()[0], sharp)
+def _reads_on_small_stack(tmp_path: Path, frames: list[np.ndarray], stack_kb: int, options: str = "") -> list[int]:
+    """Tags read in each frame on a thread with `stack_kb` KB of stack, in its own process, as running out would crash.
+    A core built with AddressSanitizer (preloaded in CI) needs far more and gets 1 MB."""
+    if "libasan" in os.environ.get("LD_PRELOAD", ""):
+        stack_kb = 1024
+    np.savez(tmp_path / "frames.npz", *frames)
     script = f"""
 import sys, threading
 import numpy as np
@@ -528,7 +526,26 @@ thread.join()
     done = subprocess.run(
         command, env=os.environ | {"PYTHONPATH": os.pathsep.join(sys.path)}, capture_output=True, text=True
     )
-    assert (done.returncode, done.stdout.split()) == (0, ["12", "16", "16"]), done.stderr
+    assert done.returncode == 0, done.stderr
+    return [int(count) for count in done.stdout.split()]
+
+
+@pytest.mark.parametrize("options", ["", "align_corners=True", "fit_tag_edges=True"])
+def test_blurred_tags_fit_a_small_thread_stack(tmp_path: Path, options: str) -> None:
+    # musl gives a thread 128 KB. Boards refine predicted tags deeper in the stack than separate ones are. The last
+    # board is sharp, so that tag edge fits run in full.
+    sharp, _ = _aprilgrid(list(range(100, 116)), columns=4, tag_px=64, angle_deg=8)
+    frames = [_twelve_streaked_tags()[0], _streaked_board()[0], sharp]
+    assert _reads_on_small_stack(tmp_path, frames, 128, options) == [12, 16, 16]
+
+
+def test_tag_at_the_clip_level_fits_a_smaller_thread_stack(tmp_path: Path) -> None:
+    # The first fit sees clipped black and puts off its alternative fit, which the unclipped final read then asks for.
+    # That fit must not start on top of the border correction's: Clang then needs 112 KB instead of 80 (arm64 macOS).
+    image, _ = scene(42, 64)
+    light = cv2.GaussianBlur(image.astype(np.float64) / 255, (0, 0), 1.0)
+    shaded = np.rint(4 + 196 * light + 0.1 * (np.arange(640) - 320))
+    assert _reads_on_small_stack(tmp_path, [np.clip(shaded, 0, 255).astype(np.uint8)], 96) == [1]
 
 
 def test_gamma_fallback_leaves_short_codes_out() -> None:
