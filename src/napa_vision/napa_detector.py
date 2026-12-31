@@ -349,9 +349,10 @@ class NapaDetector:
     match footage for about 2% more time, with no false detections in the benchmark; see the detection guide.
 
     ``fine_search=True`` (off by default) gives every blob the every-other-pixel search could not read a second look
-    at full resolution, under the rules of ``min_tag_px=8``, and appends what reads after every other option has run:
-    everything the detector finds without it, with the same other options, stays exactly as it was. It finds part of
-    what ``min_tag_px=8`` adds for a fraction of its extra time. It needs a ``min_tag_px`` that samples every other
+    at full resolution, under the rules of ``min_tag_px=8`` and then once more with a threshold nearer white, and
+    appends what reads after every other option has run: everything the detector finds without it, with the same
+    other options, stays exactly as it was. It finds part of what ``min_tag_px=8`` adds for less extra time, and some
+    tags with a washed-out border that ``min_tag_px=8`` misses. It needs a ``min_tag_px`` that samples every other
     pixel (22 to 31 for tag36h11) and no ``tag_shape``. It does nothing for tag16h5 and tagCircle21h7, whose codes
     random patterns match too easily, or on a frame ``fast_lens_guide`` crops, and it skips frames too cluttered to
     look at again cheaply; see the detection guide.

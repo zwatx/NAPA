@@ -55,7 +55,7 @@ static void band_label(void *arg, int k, int worker) {
     }
     ctx.scratch = &a->scratch;
     const int base = b->ty0 > 0 ? b->ty0 - 1 : 0;
-    ctx.tile_mask = job->tile_mask;
+    ctx.tile_mask = job->tile_mask, ctx.lifted = job->det->fine.pass == 2;
     b->n = job->tile_mask ? threshold_masked(&ctx, job->lw, job->lh, b->ty0, b->ty1, base)
                           : threshold_context(&ctx, NULL, job->lw, job->lh, job->factor, 0, job->shadow, b->ty0, b->ty1, base);
     if (k != 0 && b->n > 0) a->used += (size_t)b->n;
@@ -152,7 +152,7 @@ enum { BANDS_PER_THREAD = 3, MIN_BAND_TILE_ROWS = 4, PARALLEL_PLACE_RUNS = 16384
 
 static int threshold_fine_rows(napa_detector *det, int lw, int lh) {
     label_context ctx = label_context_for(det);
-    ctx.tile_mask = det->fine.mask;
+    ctx.tile_mask = det->fine.mask, ctx.lifted = det->fine.pass == 2;
     det->diag_n = det->neck_n = 0;
     return threshold_masked(&ctx, lw, lh, 0, (lh + TILE - 1) / TILE, 0);
 }

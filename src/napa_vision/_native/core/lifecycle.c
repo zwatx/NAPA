@@ -116,7 +116,7 @@ void napa_destroy(napa_detector *det) {
     free(det->regrow_stack);
     free(det->regrow_mark);
     free(det->fine.tiles), free(det->fine.rows), free(det->fine.runs), free(det->fine.slots);
-    free(det->fine.mask), free(det->fine.owner);
+    free(det->fine.mask), free(det->fine.extrema), free(det->fine.owner);
     free(det->tone_blur);
     free(det->blocked_candidates);
     free(det->blocked_codes);

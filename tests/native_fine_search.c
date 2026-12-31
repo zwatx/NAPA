@@ -4,8 +4,9 @@
 /* The fine search packs windows of the frame into an atlas and thresholds that as one stride-1 level. Checked here
  * against the definition: connected groups of marked tiles become windows that never touch in the atlas, every marked
  * tile lands in exactly one, tiles inside a tag already read are dropped, and every marked tile's dark samples are
- * exactly those the whole frame gives under the same thresholds, frame edges included. Includes the core for its
- * private layout and labelling. Run through test_native_speed_kernels.py. */
+ * exactly those the whole frame gives under the same thresholds, frame edges included. The lifted round must darken
+ * exactly the pixels below 11/16 of the way from the darkest to the brightest pixel of each tile's 3x3 where that
+ * range is wide enough to threshold at all. Includes the core for its private layout and labelling. Run through test_native_speed_kernels.py. */
 #ifdef NDEBUG
 #error "Assertions required"
 #endif
@@ -193,6 +194,27 @@ static int check_case(int w, int h, int stride, uint32_t seed, int reads, long *
     napa_run *rows = (napa_run *)malloc((atlas + 1) * sizeof(napa_run));
     int32_t *roots = (int32_t *)malloc((atlas + 1) * sizeof(int32_t));
     assert(rows && roots && expand_row_pairs(det, mask, lw, lh, level.nruns, rows, roots, "atlas") >= 0);
+    memset(det->level_bits, 0, det->level_bits_capacity * sizeof(uint64_t));
+    det->fine.pass = 2;
+    candidate_level lifted = level;
+    assert(fine_level(det, &config, &lifted) == 0);
+    det->fine.pass = 0;
+    uint8_t *higher = (uint8_t *)malloc(atlas);
+    assert(higher != NULL);
+    dark_mask(det, lw, lh, higher);
+    for (int ay = 0; ay < f->ah; ay++) for (int ax = 0; ax < f->aw; ax++) {
+        int lo = 255, hi = 0;
+        for (int y = (ay ? ay - 1 : 0) * TILE; y < (ay + 2 < f->ah ? ay + 2 : f->ah) * TILE; y++)
+            for (int x = (ax ? ax - 1 : 0) * TILE; x < (ax + 2 < f->aw ? ax + 2 : f->aw) * TILE; x++) {
+                const int v = det->level[(size_t)y * lw + x];
+                lo = v < lo ? v : lo, hi = v > hi ? v : hi;
+            }
+        const int on = f->mask[(size_t)ay * f->aw + ax] && hi - lo >= det->level_contrast_min;
+        const int t = on ? lo + ((hi - lo) * 11 + 8) / 16 : 0;
+        for (int y = ay * TILE; y < (ay + 1) * TILE; y++) for (int x = ax * TILE; x < (ax + 1) * TILE; x++)
+            assert(higher[(size_t)y * lw + x] == (det->level[(size_t)y * lw + x] < t));
+    }
+    free(higher);
     *windows += (long)f->slot_n;
     free(rows), free(roots), free(mask), free(seen), free(image), free(whole), free(packed), free(marked);
     napa_destroy(det);

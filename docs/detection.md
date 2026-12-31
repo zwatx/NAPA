@@ -43,7 +43,7 @@ On a Raspberry Pi 5, one core, that takes 1.05 ms per 1280x960 robot-camera fram
 | You want | Use |
 | --- | --- |
 | Most cameras | `NapaDetector()` |
-| More small and distant tags for a quarter to a third more time | `NapaDetector(fine_search=True)` |
+| More small and distant tags for about 45% more time | `NapaDetector(fine_search=True)` |
 | Only large tags, at about NAPA 0.5.1's speed | `NapaDetector(min_tag_px=32)` |
 | Tags in shade or against a bright window | `NapaDetector(recover_shadows=True, shadow_min_tag_px=64)` |
 | Calibration boards, tags touching other tags | `NapaDetector(min_tag_px=16, split_touching=True, max_detections=256)` |
@@ -230,30 +230,33 @@ detector = NapaDetector(fine_search=True)
 
 After the ordinary pass, the pixels around each blob of 8 to 64 px that failed to fit or decode, was set aside as too
 small, or was one sample too small to propose are thresholded and grouped at full resolution, and what forms there
-is read under the rules of `min_tag_px=8`. This runs last, after shadow recovery, `soft_decode` and
+is read under the rules of `min_tag_px=8`. The same windows are then looked at once more with a threshold nearer
+white, which reads small tags whose thin black border blur or overexposure has turned grey; `min_tag_px=8` alone
+misses those. This runs last, after shadow recovery, `soft_decode` and
 `recover_small_tags`, and new tags are appended: everything the detector finds without the setting, with the same
 other options, stays exactly as it was and in the same order, so this setting cannot lose a tag.
 
 | Footage | Default | `fine_search=True` | `min_tag_px=8` |
 | --- | ---: | ---: | ---: |
-| GoPro hallway video, 1,040 frames, sightings of the wall's tags | 5,197 | 6,020 | 6,513 |
-| VI-Sensor, 993 frames | 694 | 834 | 1,043 |
-| Tango fisheye, top camera, 521 frames | 244 | 337 | 430 |
-| ICRA forward, 15,400 labelled tags | 9,612 | 11,198 | 13,851 |
-| Roboflow FRC boxes, 2,108 labelled | 825 | 945 | 1,001 |
-| Time on real footage, one core: 12th-generation laptop, Pi 5 | 1x | 1.23x, 1.24x | 1.96x, 1.89x |
+| GoPro hallway video, 1,040 frames, sightings of the wall's tags | 5,216 | 6,212 | 6,550 |
+| VI-Sensor, 993 frames | 695 | 948 | 1,044 |
+| Tango fisheye, top camera, 521 frames | 244 | 340 | 430 |
+| ICRA forward, 15,400 labelled tags | 9,612 | 11,215 | 13,851 |
+| Roboflow FRC boxes, 2,108 labelled | 833 | 1,011 | 1,009 |
+| Time on real footage, one core: 12th-generation laptop, Pi 5 | 1x | 1.44x, 1.43x | 1.98x, 1.84x |
 
-On one core of a Raspberry Pi 5, `fine_search=True` adds about 24% over the default (1.24x across six paired runs of
+On one core of a Raspberry Pi 5, `fine_search=True` adds about 43% over the default (1.43x across six paired runs of
 real footage). The laptop and `min_tag_px=8` ratios in the table are comparable single-core ratios on the same pack.
 
-Across 58 labelled and reference sets it lost no tag, and it added no read on 692 tag-free frames. On frames with
+Across 59 labelled and reference sets it lost no tag, and it added no read on 1,888 tag-free frames. On frames with
 nothing to find it still costs its share: budget for the time whether or not small tags are in view. With
-`threads=4` the share is somewhat larger (1.33x on the laptop): the second look's windows are copied, thresholded and
-read on the worker threads, but finding the windows runs on the calling thread. `regrow_small_tags` adds little on
-top of it (about 0.5% more sightings on the hallway video, for about 3% more time).
+`threads=4` the share is somewhat larger (1.56x on the laptop, 1.49x on the Pi): the second look's windows are
+copied, thresholded and read on the worker threads, but finding the windows runs on the calling thread. With
+`fit_tag_edges=True` as well, a Pi frame takes 1.38x on one core. `regrow_small_tags` adds little on top of it
+(about 0.5% more sightings on the hallway video, for about 3% more time).
 
 What it does not find: a tag whose quiet zone is narrower than the default's two-pixel step, beside another dark
-shape. The coarser grid merges the two, and only a search of every pixel separates them. That is about a third of
+shape. The coarser grid merges the two, and only a search of every pixel separates them. That is about a quarter of
 what `min_tag_px=8` adds on the hallway video and most of what it adds on boards whose tags touch.
 
 It is skipped on a frame where the blobs to look at again would cover more than a quarter of it (text, dense

@@ -76,7 +76,7 @@ typedef struct {
     size_t run_capacity;
     fine_slot *slots, *placed;
     size_t slot_n, slot_capacity;
-    uint8_t *mask;
+    uint8_t *mask, *extrema; /* extrema: each atlas tile's darkest, then brightest pixel, kept for the lifted round */
     uint16_t *owner;
     size_t atlas_capacity;
     int aw, ah;
@@ -204,6 +204,7 @@ typedef struct {
     uint64_t *level_bits;
     int popcnt, avx2;
     const uint8_t *tile_mask; /* for threshold_masked: 0xff keeps a tile's threshold, 0 clears it */
+    int lifted;               /* for threshold_masked: threshold nearer the brightest pixel than halfway */
     const napa_pool *yield_pool;
     int yield_limit;
     int *yield_ty;
