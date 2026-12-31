@@ -1435,6 +1435,38 @@ static int check_lens_cubic(void) {
     return cases;
 }
 
+/* A tag 3 px inside the fold of a barrel lens (r = 325.3 px), whose right side's stations can read past it, where no
+ * frame point maps. Such a point fails and leaves the chord's anchor as it was, so the next one, back inside, lands
+ * where it does without the failure. From where the failed search ended it lay 0.3-160 px off or was lost. */
+static int check_anchor_kept(void) {
+    static const double past[7] = {966.075, 966.5, 967, 968, 970, 975, 990};
+    const napa_lens L = {NAPA_LENS_BROWN_CONRADY, 500, 500, 640, 480, 0, {-0.35}, 0, 0, NULL, NULL};
+    const vec2 in[4] = {{932, 465}, {962, 465}, {962, 495}, {932, 495}};
+    const edge_segment s = {8, 0, 8, -1};
+    double q[8];
+    lens_frame lf;
+    edge_frame f;
+    edge_grid grid;
+    edge_chord c;
+    vec2 plane[4], norm[4];
+    assert(lens_frame_build(&L, in, &lf, plane));
+    for (int k = 0; k < 4; k++) q[2 * k] = plane[k].x, q[2 * k + 1] = plane[k].y;
+    assert(tag_edge_frame(q, &f, norm));
+    tag_edge_through(&f, &lf, NULL);
+    tag_edge_grid(&f, &grid);
+    assert(tag_edge_chord(&f, &grid, &s, 0.5, &c));
+    for (int k = 0; k < 7; k++) {
+        edge_chord failed = c, fresh = c;
+        edge_row row, want;
+        assert(!tag_edge_place(&f, past[k], 480, &s, 1, &failed, &row));
+        assert(!memcmp(&failed.near, &c.near, sizeof c.near));
+        assert(tag_edge_place(&f, 964.8746, 480.4, &s, 1, &failed, &row));
+        assert(tag_edge_place(&f, 964.8746, 480.4, &s, 1, &fresh, &want));
+        assert(row.x == want.x && row.y == want.y && row.k == want.k && row.along == want.along);
+    }
+    return 7;
+}
+
 /* The cubic over tags 40-160 px wide along a wide lens whose terms past a cubic change sign on the way, where those in x
  * and y together vanish before those in x alone: wherever it is taken it stays within 0.004 px of the lens (measured
  * 0.0031), and it is refused where only its ends tell (off by 0.013 px on the tag). */
@@ -3075,7 +3107,7 @@ int main(void) {
     const int agreement = check_disagreement(), located = check_located(), rays = check_lens_rays();
     const int guards = check_weigh() + check_step() + check_prior() + check_occluded_side() + check_mirrors() +
                        check_crossing_direction() + check_width_floor() + check_solve_behind() + check_lens_fold() +
-                       check_lens_cubic() + check_cubic_ends() + check_blur_places() +
+                       check_lens_cubic() + check_cubic_ends() + check_anchor_kept() + check_blur_places() +
                        check_sample_bounds() + check_covered() + check_blur_start() + check_blur_spread();
     const int eligibility = check_eligibility(), reads = check_reads(L), chords = check_chords(L);
     const int crossed = check_rows(L), tiles = check_tile(), settle = check_sharpen_rendered(L);

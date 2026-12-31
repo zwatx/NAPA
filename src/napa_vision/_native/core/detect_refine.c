@@ -273,8 +273,10 @@ static NAPA_NOINLINE void resolve_deferred_alt(const image_view *rview, const ve
     lv->alt_deferred = 0;
 }
 
-static NAPA_FORCE_INLINE void accept_alternative_fit(napa_detector *det, const image_view *rview, const decode_policy *policy,
-                                                    const candidate_fit *fit, refined_quad *q, const border_correction *c) {
+/* Out of line, as correct_border_sides is: either one's fits take about 50 KB of stack, too much for both at once on a
+ * small thread. */
+static NAPA_NOINLINE void accept_alternative_fit(napa_detector *det, const image_view *rview, const decode_policy *policy,
+                                                 const candidate_fit *fit, refined_quad *q, const border_correction *c) {
     if (q->cut || c->corrected_border || q->final_lv.white >= NAPA_CLIP_WHITE || q->final_lv.black <= NAPA_CLIP_BLACK)
         return;
     if (q->lv.alt_deferred)
@@ -296,8 +298,8 @@ static NAPA_FORCE_INLINE void accept_alternative_fit(napa_detector *det, const i
     }
 }
 
-static void correct_border_geometry(napa_detector *det, const image_view *rview, const decode_policy *policy,
-                                    const candidate_fit *fit, refined_quad *q, border_correction *c) {
+static NAPA_NOINLINE void correct_border_sides(napa_detector *det, const image_view *rview, const decode_policy *policy,
+                                               refined_quad *q, border_correction *c) {
     c->corrected_border = 0;
     c->accepted_clip = 0;
     c->edge_shift = 0;
@@ -305,6 +307,11 @@ static void correct_border_geometry(napa_detector *det, const image_view *rview,
     const int bad = shift_white_sides(det, rview, policy, q, c);
     repair_white_corners(det, rview, policy, q, c, bad);
     undo_border_bias(det, rview, policy, q, c);
+}
+
+static void correct_border_geometry(napa_detector *det, const image_view *rview, const decode_policy *policy,
+                                    const candidate_fit *fit, refined_quad *q, border_correction *c) {
+    correct_border_sides(det, rview, policy, q, c);
     accept_alternative_fit(det, rview, policy, fit, q, c);
 }
 
