@@ -8,7 +8,9 @@ import warnings
 import weakref
 from collections.abc import Iterable
 from dataclasses import dataclass
+from decimal import Decimal
 from functools import cache
+from numbers import Real
 from pathlib import Path
 from typing import Any
 
@@ -425,8 +427,15 @@ class NapaDetector:
             or not 0 <= min_border_cells <= _BORDER_CELLS
         ):
             raise ValueError(f"min_border_cells must be an integer from 0 to {_BORDER_CELLS}")
-        if not 0.0 <= float(sharpening) <= 1.0:
-            raise ValueError("sharpening must be between 0 and 1")
+        sharpening_error = "sharpening must be a number from 0 to 1"
+        if isinstance(sharpening, bool) or not isinstance(sharpening, (Real, Decimal)):
+            raise ValueError(sharpening_error)
+        try:
+            sharpening = float(sharpening)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(sharpening_error) from exc
+        if not 0.0 <= sharpening <= 1.0:
+            raise ValueError(sharpening_error)
         if isinstance(max_detections, bool) or not isinstance(max_detections, int) or max_detections < 1:
             raise ValueError("max_detections must be a positive integer")
         if not isinstance(split_touching, bool) and split_touching != "auto":
@@ -442,6 +451,9 @@ class NapaDetector:
                 raise ValueError(f"shadow_min_tag_px must be an integer from min_tag_px to {_MAX_SIDE}, or None")
             if not recover_shadows:
                 raise ValueError("shadow_min_tag_px requires recover_shadows=True")
+        available_families = families()
+        if not isinstance(family, str) or family not in available_families:
+            raise ValueError(f"family must be one of {', '.join(available_families)}")
         if not isinstance(soft_decode, bool):
             raise ValueError("soft_decode must be True or False")
         if soft_decode and family != "tag36h11":
@@ -520,8 +532,6 @@ class NapaDetector:
             )
             self._extra_args = (int(recover_shadows), shadow_min_tag_px or 0, options)
             self._detect = library.napa_detect_options
-        if not isinstance(family, str) or family not in families():
-            raise ValueError(f"family must be one of {', '.join(families())}")
         layout = _FamilyLayout()
         _accepted(library.napa_family_info(family.encode(), ctypes.byref(layout)), "family")
         if tag_shape is not None and _search_stride(min_tag_px, layout.width) > 2:
@@ -595,7 +605,7 @@ class NapaDetector:
             max_hamming,
             min_contrast,
             min_border_cells,
-            round(float(sharpening) * 100),
+            round(sharpening * 100),
             2 if split_touching == "auto" else int(split_touching),
         )
         self._params_ref = ctypes.byref(self._params)
