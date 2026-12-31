@@ -196,8 +196,8 @@ NAPA_API int napa_work_budget_cut(const napa_detector *det);
  * lens guide crops. 0 (the default) doesn't. Applies to every later call on this detector. 0, or -1 for another
  * value. */
 NAPA_API int napa_set_fine_search(napa_detector *det, int on);
-/* An 8-bit greyscale copy of interleaved pixels, for napa_detect: with colour set, BGR (pixel_bytes 3) or BGRA (4)
- * with OpenCV's BGR2GRAY weights, giving exactly cv2.cvtColor's values; otherwise byte 0 of each pixel_bytes-byte
+/* An 8-bit greyscale copy of interleaved pixels, for napa_detect: colour 1 converts BGR (pixel_bytes 3) or BGRA (4)
+ * with OpenCV's BGR2GRAY weights, giving exactly cv2.cvtColor's values. Colour 0 copies byte 0 of each pixel_bytes-byte
  * pixel (1-4), such as the luma of YUYV frames (pixel_bytes 2). stride and dst_stride are bytes per row. det, if not
  * NULL, lends its threads (napa_set_threads) to large frames. 0, or -1 on invalid arguments. */
 NAPA_API int napa_gray_from_pixels(napa_detector *det, const uint8_t *src, int width, int height, int stride,

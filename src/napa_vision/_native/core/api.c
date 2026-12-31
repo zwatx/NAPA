@@ -175,7 +175,8 @@ static void gray_rows(void *arg, int k, int worker) {
 int napa_gray_from_pixels(napa_detector *det, const uint8_t *src, int width, int height, int stride, int pixel_bytes,
                           int colour, uint8_t *dst, int dst_stride) {
     if (src == NULL || dst == NULL || width < 1 || height < 1 || width > NAPA_MAX_SIDE || height > NAPA_MAX_SIDE) return -1;
-    if (pixel_bytes < 1 || pixel_bytes > 4 || (colour && pixel_bytes < 3) || dst_stride < width) return -1;
+    if (pixel_bytes < 1 || pixel_bytes > 4 || (colour != 0 && colour != 1) || (colour && pixel_bytes < 3) ||
+        dst_stride < width) return -1;
     if (stride < (width - 1) * pixel_bytes + (colour ? 3 : 1)) return -1;
     const size_t pixels = (size_t)width * height;
     napa_pool *pool = colour && det != NULL ? pool_for(det, pixels) : NULL;

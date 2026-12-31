@@ -13,6 +13,14 @@ from napa_vision.napa_detector import _grayscale, _library
 from napa_vision.tags import tag_image
 
 
+@pytest.mark.parametrize("colour", [-1, 2])
+def test_native_greyscale_rejects_invalid_colour_flags(colour: int) -> None:
+    src = (ctypes.c_uint8 * 3)(10, 20, 30)
+    dst = ctypes.c_uint8(255)
+    assert _library().napa_gray_from_pixels(None, src, 1, 1, 3, 3, colour, ctypes.byref(dst), 1) == -1
+    assert dst.value == 255
+
+
 def _frame(channels: int, seed: int = 3, size=(203, 517)) -> np.ndarray:
     return np.random.default_rng(seed).integers(0, 256, (*size, channels), dtype=np.uint8)
 
