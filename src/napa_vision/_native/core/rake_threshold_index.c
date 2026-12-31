@@ -318,11 +318,33 @@ static NAPA_FORCE_INLINE void fill_floor_row(const label_context *ctx, uint8_t *
     }
 }
 
+static NAPA_FORCE_INLINE void gather_tile_row(const label_context *ctx, int lw, int lh, int ty,
+                                              uint8_t *dst_rows, size_t dst_stride, int hint) {
+    const int y0 = ty * TILE;
+    const int y1 = y0 + TILE < lh ? y0 + TILE : lh;
+    const int full_pairs = lw <= ctx->gather_sw / 2;
+    const uint8_t *gsrc = ctx->gather_src;
+    const size_t gpitch = ctx->gather_pitch;
+    for (int y = y0; y < y1; y++) {
+        uint8_t *dst = dst_rows + (size_t)(y - y0) * dst_stride;
+        const uint8_t *src = gsrc + (size_t)(2 * y) * gpitch;
+        if (full_pairs) {
+            if (hint && y + 2 < lh) gather2_pf(dst, src, src + 4 * gpitch, lw, ctx->avx2);
+            else gather2(dst, src, lw, ctx->avx2);
+        } else {
+            gather_row(dst, src, lw, 2, ctx->ssse3, ctx->avx2);
+        }
+        if (dst_stride > (size_t)lw) memset(dst + lw, 0, dst_stride - (size_t)lw);
+    }
+}
+
 static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, const label_contacts *contacts,
                                                   int lw, int lh, int factor, const int split, int shadow, const int hw,
-                                                  int ty0, int ty1, int base, const int masked) {
+                                                  int ty0, int ty1, int base, const int masked, const int fused) {
     const uint8_t *L = ctx->level;
     const size_t pitch = level_pitch(ctx, lw);
+    const size_t ring_stride = ((size_t)lw + 63u) & ~(size_t)63u;
+    const int gather_hint = fused && lw <= ctx->gather_sw / 2 && gather_pf_sized((size_t)ctx->gather_sw * (size_t)lh);
     napa_run *R = ctx->runs;
     int32_t *P = ctx->parent;
     uint64_t masks[3][INDEX_WORDS];
@@ -347,9 +369,10 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
     const int row_mask = saved ? INT32_MAX : 3;
     const uint8_t *tile_min = saved ? saved : ctx->scratch->tile_min;
     const uint8_t *tile_max = saved ? saved + tile_count : ctx->scratch->tile_max;
-    const int half = ctx->level_half && !shadow, hw2 = (lw + 1) / 2, hh2 = (lh + 1) / 2;
+    const int half = !fused && ctx->level_half && !shadow, hw2 = (lw + 1) / 2, hh2 = (lh + 1) / 2;
     const size_t hs = half_row_bytes((size_t)lw);
     uint8_t *const hmin = ctx->scratch->half, *const hmax = hmin + 8 * hs;
+    uint8_t *const ring = ctx->scratch->half;
     if (half)
         for (int r = ty0 > 0 ? 2 * ty0 - 2 : 0; r < 2 * ty0 + 2 && r < hh2; r++)
             half_row_minmax(L, lw, lh, r, hmin + (r & 7) * hs, hmax + (r & 7) * hs, ctx->avx2);
@@ -357,13 +380,18 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
         for (int r = ty0 > 0 ? ty0 - 1 : 0; r <= ty0 && r < th; r++) {
             const size_t offset = (size_t)((r - base) & 3) * tw;
             uint8_t *tmin = ctx->scratch->tile_min + offset, *tmax = ctx->scratch->tile_max + offset;
-            if (half) {
+            if (fused) {
+                uint8_t *slot = ring + (size_t)((r & 1) * TILE) * ring_stride;
+                const int rh = (r + 1) * TILE < lh ? TILE : lh - r * TILE;
+                gather_tile_row(ctx, lw, lh, r, slot, ring_stride, gather_hint);
+                tile_row_minmax(slot, ring_stride, lw, rh, 0, tw, vmin, vmax, tmin, tmax, ctx->avx2);
+            } else if (half) {
                 const int a = (2 * r) & 7, b = 2 * r + 1 < hh2 ? (2 * r + 1) & 7 : a;
                 pair_extrema(hmin + a * hs, hmin + b * hs, hmax + a * hs, hmax + b * hs, hw2, tmin, tmax, ctx->avx2);
             } else tile_row_minmax(L, pitch, lw, lh, r, tw, vmin, vmax, tmin, tmax, ctx->avx2);
         }
     const uint8_t rfloor = ctx->rescue_floor ? ctx->rescue_floor : 255;
-    const int filter_bridges = ctx->boxed_source && ctx->quiet_budget > QUIET_BASE_BUDGET;
+    const int filter_bridges = !fused && ctx->boxed_source && ctx->quiet_budget > QUIET_BASE_BUDGET;
     for (int ty = ty0; ty < ty1; ty++) {
         if (ctx->yield_pool != NULL && ty > ty0 && (ty & 3) == 0 && ty <= ctx->yield_limit &&
             pool_others_done(ctx->yield_pool)) {
@@ -376,7 +404,30 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
             tt = ctx->contour_tiles + (size_t)ty * tw;
             if (!paired) hthr = (uint8_t *)ctx->level_bits + (size_t)(2 * ty) * hs;
         }
-        if (half && !saved && ty + 1 < th && 2 * ty + 3 < hh2) {
+        uint8_t *const ring_cur = fused ? ring + (size_t)((ty & 1) * TILE) * ring_stride : NULL;
+        if (fused) {
+            if (saved) {
+                gather_tile_row(ctx, lw, lh, ty, ring_cur, ring_stride, gather_hint);
+            } else if (ty + 1 < th) {
+                uint8_t *tmin = ctx->scratch->tile_min + next_slot, *tmax = ctx->scratch->tile_max + next_slot;
+                uint8_t *slot = ring + (size_t)(((ty + 1) & 1) * TILE) * ring_stride;
+                const int rh = (ty + 2) * TILE < lh ? TILE : lh - (ty + 1) * TILE;
+                gather_tile_row(ctx, lw, lh, ty + 1, slot, ring_stride, gather_hint);
+                tile_row_minmax(slot, ring_stride, lw, rh, 0, tw, vmin, vmax, tmin, tmax, ctx->avx2);
+            }
+            if (ctx->gather_next) {
+                const int next_lw = (lw + 1) / 2;
+                const int full_next = next_lw <= lw / 2;
+                uint8_t *ndst0 = ctx->gather_next + (size_t)(2 * ty) * (size_t)next_lw;
+                if (full_next) gather2(ndst0, ring_cur, next_lw, ctx->avx2);
+                else gather_row(ndst0, ring_cur, next_lw, 2, ctx->ssse3, ctx->avx2);
+                if (ty * TILE + 2 < lh) {
+                    uint8_t *ndst1 = ndst0 + next_lw;
+                    if (full_next) gather2(ndst1, ring_cur + 2 * ring_stride, next_lw, ctx->avx2);
+                    else gather_row(ndst1, ring_cur + 2 * ring_stride, next_lw, 2, ctx->ssse3, ctx->avx2);
+                }
+            }
+        } else if (half && !saved && ty + 1 < th && 2 * ty + 3 < hh2) {
             const int a = (2 * ty + 2) & 7, b = (2 * ty + 3) & 7;
             uint8_t *tmin = ctx->scratch->tile_min + next_slot;
             uint8_t *tmax = ctx->scratch->tile_max + next_slot;
@@ -482,7 +533,27 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
             for (int y = y0; y < y1; y += 2) {
                 const int has_bottom = y + 1 < y1, side = (y >> 1) & 1;
                 uint64_t *top = ctx->level_bits + (size_t)y * stride;
-                if (half) {
+                if (fused) {
+                    const uint8_t *r0 = ring_cur + (size_t)(y - y0) * ring_stride;
+#if defined(NAPA_NEON64_LE) || defined(NAPA_SSE2)
+                    if (has_bottom) {
+#ifdef NAPA_NEON64_LE
+                        dark_bits_pair(r0, r0 + ring_stride, trow, lw, top, top + stride);
+#else
+                        dark_bits_pair_x86(r0, r0 + ring_stride, trow, lw, top, top + stride, ctx->avx2);
+#endif
+                        top[words] = top[stride + words] = 0;
+                    } else
+#endif
+                    {
+                        dark_bits(r0, trow, lw, top, ctx->avx2);
+                        top[words] = 0;
+                        if (has_bottom) {
+                            dark_bits(r0 + ring_stride, trow, lw, top + stride, ctx->avx2);
+                            top[stride + words] = 0;
+                        }
+                    }
+                } else if (half) {
                     const uint8_t *thresholds = hthr + ((y - y0) >> 1) * hs;
                     level_pair_bits_half(ctx, L, lw, lh, y, has_bottom, thresholds, top, stride);
                     if (filter_bridges) {
@@ -563,14 +634,20 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
 }
 static int threshold_index_generic(const label_context *ctx, const label_contacts *contacts,
                                    int lw, int lh, int factor, int split, int shadow, int ty0, int ty1, int base) {
-    if (!split && !shadow) return threshold_index_impl(ctx, contacts, lw, lh, factor, 0, 0, 0, ty0, ty1, base, 0);
-    return threshold_index_impl(ctx, contacts, lw, lh, factor, split, shadow, 0, ty0, ty1, base, 0);
+    if (!split && !shadow) {
+        if (ctx->gather_src) return threshold_index_impl(ctx, contacts, lw, lh, factor, 0, 0, 0, ty0, ty1, base, 0, 1);
+        return threshold_index_impl(ctx, contacts, lw, lh, factor, 0, 0, 0, ty0, ty1, base, 0, 0);
+    }
+    return threshold_index_impl(ctx, contacts, lw, lh, factor, split, shadow, 0, ty0, ty1, base, 0, 0);
 }
 #ifdef NAPA_SSSE3_DISPATCH
 NAPA_TARGET("popcnt") static NAPA_NOINLINE int threshold_index_popcnt(const label_context *ctx, const label_contacts *contacts,
                                    int lw, int lh, int factor, int split, int shadow, int ty0, int ty1, int base) {
-    if (!split && !shadow) return threshold_index_impl(ctx, contacts, lw, lh, factor, 0, 0, 1, ty0, ty1, base, 0);
-    return threshold_index_impl(ctx, contacts, lw, lh, factor, split, shadow, 1, ty0, ty1, base, 0);
+    if (!split && !shadow) {
+        if (ctx->gather_src) return threshold_index_impl(ctx, contacts, lw, lh, factor, 0, 0, 1, ty0, ty1, base, 0, 1);
+        return threshold_index_impl(ctx, contacts, lw, lh, factor, 0, 0, 1, ty0, ty1, base, 0, 0);
+    }
+    return threshold_index_impl(ctx, contacts, lw, lh, factor, split, shadow, 1, ty0, ty1, base, 0, 0);
 }
 #endif
 static int threshold_context(const label_context *ctx, const label_contacts *contacts,
@@ -582,12 +659,12 @@ static int threshold_context(const label_context *ctx, const label_contacts *con
 }
 
 static int threshold_masked_generic(const label_context *ctx, int lw, int lh, int ty0, int ty1, int base) {
-    return threshold_index_impl(ctx, NULL, lw, lh, 1, 0, 0, 0, ty0, ty1, base, 1);
+    return threshold_index_impl(ctx, NULL, lw, lh, 1, 0, 0, 0, ty0, ty1, base, 1, 0);
 }
 #ifdef NAPA_SSSE3_DISPATCH
 NAPA_TARGET("popcnt") static NAPA_NOINLINE int threshold_masked_popcnt(const label_context *ctx, int lw, int lh,
                                                                      int ty0, int ty1, int base) {
-    return threshold_index_impl(ctx, NULL, lw, lh, 1, 0, 0, 1, ty0, ty1, base, 1);
+    return threshold_index_impl(ctx, NULL, lw, lh, 1, 0, 0, 1, ty0, ty1, base, 1, 0);
 }
 #endif
 static int threshold_masked(const label_context *ctx, int lw, int lh, int ty0, int ty1, int base) {

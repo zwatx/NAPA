@@ -38,6 +38,30 @@ static NAPA_FORCE_INLINE int filled_corner_contact(const uint8_t *L, size_t pitc
            L[(size_t)(y + 1) * pitch + bx + db] <= limit;
 }
 
+static NAPA_FORCE_INLINE int filled_corner_contact_step2(const uint8_t *src, size_t pitch, int w, int h, int y, int x,
+                                                         int upper_left_dark, int floor) {
+    if (x < 1 || x + 2 >= w || y < 2 || y + 1 >= h) return 0;
+    const size_t p2 = 2 * pitch;
+    const int x2 = 2 * x;
+    int a = src[(size_t)(y - 1) * p2 + x2], b = src[(size_t)(y - 1) * p2 + x2 + 2];
+    int c = src[(size_t)y * p2 + x2], d = src[(size_t)y * p2 + x2 + 2];
+    int dark1 = upper_left_dark ? a : b, dark2 = upper_left_dark ? d : c;
+    int white1 = upper_left_dark ? b : a, white2 = upper_left_dark ? c : d;
+    int dark = dark1 > dark2 ? dark1 : dark2;
+    int white = white1 < white2 ? white1 : white2;
+    if (white - dark < floor) return 0;
+    int limit = dark;
+    int ax = upper_left_dark ? x2 : x2 + 2;
+    int bx = upper_left_dark ? x2 + 2 : x2;
+    int da = upper_left_dark ? -2 : 2, db = -da;
+    return src[(size_t)(y - 1) * p2 + ax + da] <= limit &&
+           src[(size_t)(y - 2) * p2 + ax] <= limit &&
+           src[(size_t)(y - 2) * p2 + ax + da] <= limit &&
+           src[(size_t)y * p2 + bx + db] <= limit &&
+           src[(size_t)(y + 1) * p2 + bx] <= limit &&
+           src[(size_t)(y + 1) * p2 + bx + db] <= limit;
+}
+
 static NAPA_FORCE_INLINE size_t level_pitch(const label_context *ctx, int lw) {
     return ctx->borrowed ? ctx->borrowed : (size_t)lw;
 }
@@ -46,6 +70,8 @@ static label_context label_context_for(napa_detector *det) {
     label_context ctx = {
         .level = det->level_view ? det->level_view : det->level,
         .borrowed = det->level_view ? det->level_view_pitch : 0,
+        .gather_src = det->gather_src, .gather_pitch = det->gather_pitch,
+        .gather_sw = det->gather_sw, .gather_next = det->gather_next,
         .floors = det->floors,
         .floor_cols = det->floor_cols, .floor_rows = det->floor_rows, .floor_uniform = det->floor_uniform,
         .level_contrast_min = det->level_contrast_min, .rescue_floor = det->rescue_floor, .rescue_delta = det->rescue_delta,
@@ -54,7 +80,7 @@ static label_context label_context_for(napa_detector *det) {
         .contour_tiles = det->contour_width ? det->contour_tiles : NULL,
         .level_extrema_in = det->level_extrema_in, .level_extrema_out = det->level_extrema_out,
         .runs = det->runs, .parent = det->parent, .scratch = &det->scratch, .level_bits = det->level_bits,
-        .popcnt = det->popcnt, .avx2 = det->avx2
+        .ssse3 = det->ssse3, .popcnt = det->popcnt, .avx2 = det->avx2
     };
     return ctx;
 }
@@ -87,6 +113,8 @@ static NAPA_FORCE_INLINE int corner_contact_at(const label_context *ctx, int lw,
         if (dn[x1] > floor) floor = dn[x1];
     }
     if (ctx->rescue_floor && floor > ctx->rescue_floor) floor = ctx->rescue_floor;
+    if (ctx->gather_src)
+        return filled_corner_contact_step2(ctx->gather_src, ctx->gather_pitch, lw, lh, y, x, left, floor);
     return filled_corner_contact(ctx->level, level_pitch(ctx, lw), lw, lh, y, x, left, floor);
 }
 
