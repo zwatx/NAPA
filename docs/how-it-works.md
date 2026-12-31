@@ -101,7 +101,7 @@ tag axis toward the dark side, which takes up what the blur model misses. Up to 
 (about 12 rows per side, or 24 when the light clips), followed by one pass on every row, or every second or further row
 on outer sides over 1,024 rows and interior edges over 64 rows per cell (32 rows per station). With `camera`, the
 homography lives in the lens' undistorted plane while stations are still measured in pixels across each edge's image.
-A cubic fitted to the lens over the tag stands for it in both fits wherever its error stays under about 0.002 px.
+A cubic fitted to the lens over the tag stands for it in both fits wherever its error stays under about 0.004 px.
 
 If the probes fail, edges are wider than 0.5 cell, or the edge fit is refused on a tag with edges wider than 0.3 cell or
 clutter in the white margin, a whole-tag fit runs instead, provided the tag was not read as curved and the outer sides

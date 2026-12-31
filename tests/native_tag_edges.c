@@ -1347,31 +1347,29 @@ static void cubic_pixel(const edge_frame *f, double x, double y, vec2 *p, double
     *p = (vec2){at[0], at[1]};
 }
 
-/* tag_edge_count through a lens, against tag_edge_place at every one of five trials' stations in turn: the counts agree
- * as far as they are asked for, and so does where the next look through the lens starts while any trial still asks. */
+/* tag_edge_count through a lens for five trials that take turns on one chord, against tag_edge_place on a chord of each
+ * trial's own: the counts agree as far as they are asked for, wherever the other trials looked in between. */
 static int count_stations(const edge_frame *f) {
     edge_grid grid;
     tag_edge_grid(f, &grid);
     int past = 0;
     for (int line = 0; line < EDGE_LINES; line += line % 9 ? 1 : 8) {
         const edge_segment s = {line, 0, 8, line % 9 ? -1 : 1};
-        edge_chord c, d;
-        int got[5] = {0}, want[5] = {0}, asking = 5;
+        edge_chord c, own[5];
+        edge_anchor near[5];
+        int got[5] = {0}, want[5] = {0};
         if (!tag_edge_chord(f, &grid, &s, 0.5, &c)) continue;
-        d = c;
+        for (int t = 0; t < 5; t++) own[t] = c, near[t] = c.near;
         for (int k = 0; k < 40; k++) {
             const int t = (int)uniform(0, 5);
             const double a = uniform(-0.2, 1.2) * c.length, y = uniform(-3, 3);
+            const edge_chord *d = &own[t];
             edge_row row;
-            if (want[t] >= EDGE_MIN_PIECE && asking > 0) past++;
-            want[t] += tag_edge_place(f, d.p.x + a * d.t.x + y * d.n.x, d.p.y + a * d.t.y + y * d.n.y, &s, 0, &d, &row);
-            tag_edge_count(f, a, y, &s, &c, &got[t], &asking);
-            int open = 0;
-            for (int i = 0; i < 5; i++) {
-                assert(got[i] == (want[i] < EDGE_MIN_PIECE ? want[i] : EDGE_MIN_PIECE));
-                open += got[i] < EDGE_MIN_PIECE;
-            }
-            assert(open == asking && (!open || !memcmp(&c.near, &d.near, sizeof c.near)));
+            past += want[t] >= EDGE_MIN_PIECE;
+            want[t] += tag_edge_place(f, d->p.x + a * d->t.x + y * d->n.x, d->p.y + a * d->t.y + y * d->n.y, &s, 0,
+                                      &own[t], &row);
+            tag_edge_count(f, a, y, &s, &c, &near[t], &got[t]);
+            assert(got[t] == (want[t] < EDGE_MIN_PIECE ? want[t] : EDGE_MIN_PIECE));
         }
     }
     return past;
@@ -1434,6 +1432,45 @@ static int check_lens_cubic(void) {
     }
     assert(taken == 182 && off < 0.0025 && slope < 0.0002 && back < 0.0025 && past > 1000);
     state = before;
+    return cases;
+}
+
+/* The cubic over tags 40-160 px wide along a wide lens whose terms past a cubic change sign on the way, where those in x
+ * and y together vanish before those in x alone: wherever it is taken it stays within 0.004 px of the lens (measured
+ * 0.0031), and it is refused where only its ends tell (off by 0.013 px on the tag). */
+static int check_cubic_ends(void) {
+    const napa_lens L = {NAPA_LENS_BROWN_CONRADY, 600, 600, 600, 450, 0, {-0.45, 0.3, 0, 0, -0.1}, 0, 0, NULL, NULL};
+    static const double ux[4] = {-1, 1, 1, -1}, uy[4] = {-1, -1, 1, 1};
+    int cases = 0, taken = 0;
+    double off = 0;
+    for (int i = 0; i <= 1000; i++) {
+        const double at = i < 1000 ? 0.5 + 0.02 * (i / 40) : 0.7626, half = i < 1000 ? 0.03 + 0.003 * (i % 40) : 0.09;
+        vec2 in[4], plane[4], norm[4];
+        double q[8];
+        lens_frame lf;
+        edge_frame f;
+        int seen = 1;
+        for (int k = 0; k < 4; k++) {
+            const double ray[3] = {at + half * ux[k], half * uy[k], 1};
+            seen = seen && lens_project_d(&L, ray, &in[k], NULL);
+        }
+        if (!seen || !lens_frame_build(&L, in, &lf, plane)) continue;
+        for (int k = 0; k < 4; k++) q[2 * k] = plane[k].x, q[2 * k + 1] = plane[k].y;
+        assert(tag_edge_frame(q, &f, norm));
+        tag_edge_through(&f, &lf, NULL);
+        cases++;
+        if (i == 1000) assert(f.reach < 0);
+        if (f.reach < 0) continue;
+        taken++;
+        for (int k = 0; k < 81; k++) {
+            double x, y;
+            vec2 p, want;
+            tag_edge_point(f.H, k % 9, k / 9, &x, &y);
+            assert(tag_edge_pixel(&f, x, y, &p, NULL) && tag_edge_project(&f, x, y, &want, NULL));
+            off = fmax(off, vec_length(p.x - want.x, p.y - want.y));
+        }
+    }
+    assert(taken > 50 && off < 0.004);
     return cases;
 }
 
@@ -2963,9 +3000,9 @@ static int check_gain_search(const family_layout *L) {
     static const double ux[4] = {-1, 1, 1, -1}, uy[4] = {-1, -1, 1, 1};
     const image_view im = {img, W, W, W, 0, NULL, 0, 0, 0, 0, 0, 0, 0};
     const uint64_t saved = state;
-    int picked_gt1 = 0, picked_eq1 = 0;
+    int picked_gt1 = 0, picked_eq1 = 0, exact = 0; /* exact: tags whose lens no cubic stands for */
     state = seed ^ 0x51a7u;
-    for (int trial = 0; trial < 40; trial++, cases++) {
+    for (int trial = 0; trial < 160; trial++, cases++) {
         const int id = (int)uniform(0, L->ncodes);
         const double sigma = uniform(0.1, 1.8), gain = trial % 5 == 0 ? 1.0 : uniform(1.1, 2.8);
         const double side = uniform(48, 150), turn = uniform(-3.2, 3.2), c = cos(turn), s = sin(turn);
@@ -2980,8 +3017,15 @@ static int check_gain_search(const family_layout *L) {
         render_tag(L, id, H, img, W, W, sigma, sigma, gain);
         edge_frame f;
         edge_segment seg[EDGE_MAX_SEGMENTS], outer_seg[EDGE_MAX_SEGMENTS];
+        const napa_lens lens = {NAPA_LENS_FISHEYE, 100, 100, uniform(-80, W + 80), uniform(-80, W + 80), 0,
+                                {-0.12, 0.08, -0.04, 0.01}, 0, 0, NULL, NULL};
+        lens_frame lf;
+        vec2 plane[4];
+        const int bent = trial >= 40 && lens_frame_build(&lens, sq, &lf, plane);
+        for (int k = 0; bent && k < 4; k++) q[2 * k] = plane[k].x, q[2 * k + 1] = plane[k].y;
         assert(tag_edge_frame(q, &f, norm));
         f.lens = NULL;
+        if (bent) tag_edge_through(&f, &lf, NULL), exact += f.reach < 0;
         tag_edge_template(L, id, f.colour);
         const int nseg = tag_edge_segments(f.colour, seg);
         const int outer = tag_edge_longer(seg, nseg, 9, outer_seg);
@@ -3015,7 +3059,7 @@ static int check_gain_search(const family_layout *L) {
         picked_eq1 += p_got.gain == 1;
     }
     state = saved;
-    assert(picked_gt1 > 10 && picked_eq1 > 3);
+    assert(picked_gt1 > 40 && picked_eq1 > 12 && exact > 40);
     return cases;
 }
 
@@ -3031,7 +3075,7 @@ int main(void) {
     const int agreement = check_disagreement(), located = check_located(), rays = check_lens_rays();
     const int guards = check_weigh() + check_step() + check_prior() + check_occluded_side() + check_mirrors() +
                        check_crossing_direction() + check_width_floor() + check_solve_behind() + check_lens_fold() +
-                       check_lens_cubic() + check_blur_places() +
+                       check_lens_cubic() + check_cubic_ends() + check_blur_places() +
                        check_sample_bounds() + check_covered() + check_blur_start() + check_blur_spread();
     const int eligibility = check_eligibility(), reads = check_reads(L), chords = check_chords(L);
     const int crossed = check_rows(L), tiles = check_tile(), settle = check_sharpen_rendered(L);
