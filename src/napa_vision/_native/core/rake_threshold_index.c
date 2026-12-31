@@ -507,6 +507,12 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
 
         int y0 = ty * TILE;
         int y1 = y0 + TILE < lh ? y0 + TILE : lh;
+#ifdef NAPA_NEON64_LE
+        const int direct_tiles = paired && !half && !ctx->contour_tiles && (lw & 3) == 0;
+        int trow_ready = 0;
+#else
+        const int direct_tiles = 0;
+#endif
         if (any && half) {
             const int r0 = 2 * ty, has_two = r0 + 1 < hh2;
             const int u = (r0 > 0 ? r0 - 1 : r0) & 7;
@@ -516,6 +522,9 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
             half_rows_threshold(hmin + u * hs, hmin + m0 * hs, hmin + m1 * hs, hmin + d * hs,
                                 hmax + u * hs, hmax + m0 * hs, hmax + m1 * hs, hmax + d * hs,
                                 tt, half_floors, hthr, hthr + hs, hw2, has_two, contrast_min, ctx->limit_half_cap, ctx->avx2);
+        } else if (any && direct_tiles) {
+            const int pad = ((lw + 63) / 64) * 16 - tw;
+            if (pad > 0) memset(tt + tw, 0, (size_t)pad);
         } else if (any) {
             expand4(trow, tt, tw);
             memset(trow + lw, 0, (size_t)(4 * tw + 64 - lw));
@@ -538,7 +547,8 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
 #if defined(NAPA_NEON64_LE) || defined(NAPA_SSE2)
                     if (has_bottom) {
 #ifdef NAPA_NEON64_LE
-                        dark_bits_pair(r0, r0 + ring_stride, trow, lw, top, top + stride);
+                        if (direct_tiles) dark_bits_pair_tiles(r0, r0 + ring_stride, tt, lw, top, top + stride);
+                        else dark_bits_pair(r0, r0 + ring_stride, trow, lw, top, top + stride);
 #else
                         dark_bits_pair_x86(r0, r0 + ring_stride, trow, lw, top, top + stride, ctx->avx2);
 #endif
@@ -546,6 +556,13 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                     } else
 #endif
                     {
+#ifdef NAPA_NEON64_LE
+                        if (direct_tiles && !trow_ready) {
+                            expand4(trow, tt, tw);
+                            memset(trow + lw, 0, (size_t)(4 * tw + 64 - lw));
+                            trow_ready = 1;
+                        }
+#endif
                         dark_bits(r0, trow, lw, top, ctx->avx2);
                         top[words] = 0;
                         if (has_bottom) {
@@ -562,11 +579,25 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                     }
                 } else {
 #if defined(NAPA_NEON64_LE) || defined(NAPA_SSE2)
-                    if (has_bottom && level_pair_row_bits(ctx, L, lw, lh, y, trow, top, top + stride)) {
+                    if (has_bottom &&
+#ifdef NAPA_NEON64_LE
+                        (direct_tiles ? level_pair_row_bits_tiles(ctx, L, lw, lh, y, tt, top, top + stride)
+                                      : level_pair_row_bits(ctx, L, lw, lh, y, trow, top, top + stride))
+#else
+                        level_pair_row_bits(ctx, L, lw, lh, y, trow, top, top + stride)
+#endif
+                        ) {
                         top[words] = top[stride + words] = 0;
                     } else
 #endif
                     {
+#ifdef NAPA_NEON64_LE
+                        if (direct_tiles && !trow_ready) {
+                            expand4(trow, tt, tw);
+                            memset(trow + lw, 0, (size_t)(4 * tw + 64 - lw));
+                            trow_ready = 1;
+                        }
+#endif
                         level_row_bits(ctx, L, lw, lh, y, trow, top);
                         top[words] = 0;
                         if (has_bottom) {

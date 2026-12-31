@@ -233,8 +233,9 @@ static void tile_row_minmax(const uint8_t *L, size_t lstride, int lw, int lh, in
         row[k] = L + (size_t)(y0 + (y0 + k < y1 ? k : 0)) * lstride;
         ahead[k] = L + (size_t)(y1 + k < lh ? y1 + k : lh - 1) * lstride;
     }
+    const int do_pf = GATHER_HINTS && y1 < lh;
     for (; x + 64 <= lw; x += 64) {
-        if (GATHER_HINTS)
+        if (do_pf)
             for (int k = 0; k < TILE; k++) NAPA_PREFETCH_KEEP(ahead[k] + x);
         uint8x16_t mn[4], mx[4];
         for (int c = 0; c < 4; c++) {
@@ -373,6 +374,16 @@ static NAPA_FORCE_INLINE int level_pair_row_bits(const label_context *ctx, const
 #else
     dark_bits_pair_x86(L + (size_t)y * pitch, L + (size_t)(y + 1) * pitch, trow, lw, top, bot, ctx->avx2);
 #endif
+    return 1;
+}
+#endif
+
+#ifdef NAPA_NEON64_LE
+static NAPA_FORCE_INLINE int level_pair_row_bits_tiles(const label_context *ctx, const uint8_t *L, int lw, int lh,
+                                                       int y, const uint8_t *tt, uint64_t *top, uint64_t *bot) {
+    const size_t pitch = level_pitch(ctx, lw);
+    if (ctx->borrowed && (size_t)(lh - 2 - y) * pitch + (size_t)lw < ((size_t)lw + 63) / 64 * 64) return 0;
+    dark_bits_pair_tiles(L + (size_t)y * pitch, L + (size_t)(y + 1) * pitch, tt, lw, top, bot);
     return 1;
 }
 #endif
