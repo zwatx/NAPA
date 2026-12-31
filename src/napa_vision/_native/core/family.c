@@ -8,6 +8,48 @@ static uint64_t rotate_bits(const uint64_t code, const int8_t *perm, int nbits) 
     return out;
 }
 
+static uint32_t without_block(uint64_t code, int block) {
+    const uint64_t low = ((uint64_t)1 << 9 * block) - 1;
+    return (uint32_t)((code & low) | (code >> 9 & ~low));
+}
+
+/* The first eight codewords of a block's value are at 8 * value; the few more are in groups of four, start[value] to
+ * start[value + 1]. Empty places have the bits above a code's 27 set. */
+static int group_codewords(codeword_groups *ix, const uint64_t *codes, int n) {
+    uint16_t at[512];
+    int groups = 4 * 2 * 512;
+    ix->start = (uint16_t *)malloc(4 * 513 * sizeof(uint16_t));
+    ix->rest = (uint32_t *)malloc(4 * (4 * 2 * 512 + (size_t)n) * sizeof(uint32_t));
+    if (ix->start == NULL || ix->rest == NULL) return -1;
+    for (size_t i = 0; i < 4 * (4 * 2 * 512 + (size_t)n); i++) ix->rest[i] = 0xf8000000u;
+    for (int b = 0; b < 4; b++) {
+        uint16_t *start = ix->start + 513 * b;
+        memset(at, 0, sizeof at);
+        for (int i = 0; i < n; i++) at[codes[i] >> 9 * b & 511]++;
+        for (int v = 0; v < 512; v++) start[v] = (uint16_t)groups, groups += at[v] > 8 ? (at[v] - 5) >> 2 : 0;
+        start[512] = (uint16_t)groups;
+        memset(at, 0, sizeof at);
+        for (int i = 0; i < n; i++) {
+            const int v = (int)(codes[i] >> 9 * b & 511), k = at[v]++;
+            ix->rest[k < 8 ? 4096 * b + 8 * v + k : 4 * start[v] + k - 8] = without_block(codes[i], b);
+        }
+    }
+    return 0;
+}
+
+static void set_read_places(const family_layout *L, read_places *at) {
+    static const float along[2] = {0.3f, 0.7f}, across[2] = {0.05f, 0.15f};
+    for (int k = 0; k < READ_CELLS; k++) {
+        const int cell = L->cell[READ_CELLS - 1 - k];
+        at->u[k] = ((float)(cell & 7) + 0.5f) / 8, at->v[k] = ((float)(cell >> 3) + 0.5f) / 8;
+    }
+    for (int k = 0; k < READ_BORDER; k++) {
+        const int side = k >> 2, end = side == 1 || side == 2;
+        const float a = along[k >> 1 & 1], b = end ? 1 - across[k & 1] : across[k & 1];
+        at->u[READ_CELLS + k] = side & 1 ? b : a, at->v[READ_CELLS + k] = side & 1 ? a : b;
+    }
+}
+
 static void free_index(code_index *ix) {
     for (int b = 0; b < 6; b++) {
         free(ix->start[b]);
@@ -116,6 +158,8 @@ static void free_family(family_layout *L) {
     free(L->stamp);
     free_index(&L->index3);
     free_index(&L->index5);
+    free(L->groups.start);
+    free(L->groups.rest);
 }
 
 static int init_layout(family_layout *L, const napa_family *f, int8_t perm[64]) {
@@ -213,6 +257,10 @@ static int load_family(family_layout *L, const napa_family *f) {
     if (build_index(&L->index3, L->codes, L->nrot, f->nbits, 4, 0) != 0) return -1;
     const int probe = L->nrot > 4096 || f->nbits >= 36;
     if (build_index(&L->index5, L->codes, L->nrot, f->nbits, probe ? 3 : 6, probe) != 0) return -1;
+    if (L->is_tag36h11) {
+        if (group_codewords(&L->groups, L->codes, L->nrot) != 0) return -1;
+        set_read_places(L, &L->places);
+    }
     return 0;
 }
 

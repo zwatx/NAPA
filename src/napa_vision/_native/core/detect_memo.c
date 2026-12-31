@@ -230,11 +230,12 @@ static double regrow_extent_for(int regrown, int shadow, int piece, int base, in
         big_px + s : 0;
 }
 
-enum { BUDGET_ENTRANT = 1, BUDGET_VERIFIED, BUDGET_CUT };
+enum { BUDGET_ENTRANT = 1, BUDGET_VERIFIED, BUDGET_CUT, BUDGET_KEPT };
 
 typedef struct cand_memo {
     int pick[4][2];
     signed char screen, fit, ahead, outline, budget, score, restored, failed;
+    uint8_t middle; /* grey between the dark and the light side of the border */
     double area, perimeter;
     int frame_sides;
     vec2 fine[4];
@@ -254,6 +255,9 @@ typedef struct delayed_memo {
 enum { MEMO_CHUNK = 4 };
 
 enum { SCORE_MIN = -38, SCORE_MAX = 14 };
+
+/* No read below this score or side: of 470 labelled tags past a limit of 16, reads found 451 and these bounds lose 4. */
+enum { READ_SCORE = -16, READ_SIDE = 10 };
 
 static int score_bin(double x, const double *edges, int n) {
     int b = 0;
@@ -470,16 +474,17 @@ static int memo_scored_screen(const memo_job *j, cand_memo *m, const component *
                               int undersized_whole) {
     const int screen = rough_screen_mode(j->s, j->last, j->shadow, 0, undersized_whole, j->params->min_border_cells);
     vec2 q[4];
-    double H[9], sides[4];
+    double H[9], sides[4], middle;
     grow_quad(rough, 0.5 * j->s * j->smax, q);
     square_to_quad(q, H);
-    quiet_sides8(j->view, H, sides);
+    quiet_sides8(j->view, H, sides, &middle);
     if (screen != QUIET_ZONE_SKIP) {
         m->screen = (signed char)quiet_sides8_pass(sides, j->params->min_contrast, screen == QUIET_ZONE_STRICT, j->shadow);
         if (!m->screen) return 0;
     }
     m->score = (signed char)tag_score(sides, comp->count, m->area,
                                       m->perimeter < 0 ? rough_perimeter(m->pick) : m->perimeter);
+    m->middle = (uint8_t)(middle > 0 ? middle : 0);
     m->budget = BUDGET_ENTRANT;
     return 1;
 }
@@ -513,6 +518,12 @@ static int walk_stop(budget_walk *w) {
 #endif
 }
 
+/* Ranking makes the workers wait for each other, so a level this small is always read to the end. The count must be of
+ * entrants wherever it decides a result: the number of candidates before the screens depends on the thread count. */
+enum { BUDGET_MIN_LEVEL = 128 };
+
+static int budget_can_stop(int entrants, int limit) { return entrants >= BUDGET_MIN_LEVEL && 2 * entrants >= limit; }
+
 static void walk_prefit_done(budget_walk *w) {
 #ifdef NAPA_ATOMIC_POOL
     if (__atomic_sub_fetch(&w->prefit_left, 1, __ATOMIC_SEQ_CST) != 0) return;
@@ -523,7 +534,9 @@ static void walk_prefit_done(budget_walk *w) {
     if (left != 0) return;
 #endif
     const int entrants = rank_entrants(w->memo, w->ncand, w->order);
-    w->n = w->pool != NULL || 2 * entrants >= w->limit ? entrants : 0;
+    const int can_stop = budget_can_stop(entrants, w->limit);
+    w->n = w->pool != NULL || can_stop ? entrants : 0;
+    if (!can_stop) w->limit = INT32_MAX / 2;
     if (w->pool != NULL) napa_mutex_lock(&w->pool->lock);
 #ifdef NAPA_ATOMIC_POOL
     __atomic_store_n(&w->ready, 1, __ATOMIC_RELEASE);
@@ -584,9 +597,23 @@ static void walk_report(budget_walk *w, cand_memo *done) {
 #endif
 }
 
-static void walk_cut(budget_walk *w) {
+/* Gives up a candidate past the limit, unless its payload already reads like a tag. */
+static void give_up(const memo_job *j, cand_memo *m) {
+    m->budget = BUDGET_CUT;
+    if (m->score < READ_SCORE || m->area * j->s * j->s < READ_SIDE * READ_SIDE) return;
+    vec2 rough[4], q[4];
+    rough_corners(m->pick, j->s, j->sx, j->sy, j->offx, j->offy, rough);
+    grow_quad(rough, 0.5 * j->s * j->smax, q);
+    if (reads_like_tag(j->det, j->view, q, m->middle)) m->budget = BUDGET_KEPT;
+}
+
+/* The slots past the limit gave up their candidates, except those already verified when the walk stopped. */
+static void walk_cut(const memo_job *j, budget_walk *w) {
     walk_extend(w);
-    for (int k = w->stop; k < w->n; k++) w->memo[w->order[k]].budget = BUDGET_CUT;
+    for (int k = w->stop; k < w->n; k++) {
+        cand_memo *m = &w->memo[w->order[k]];
+        if (m->budget != BUDGET_CUT && m->budget != BUDGET_KEPT) give_up(j, m);
+    }
 }
 
 static void finish_candidate_extrema(component *c, const napa_run *runs, const int32_t *next_run, int head,
@@ -624,9 +651,13 @@ static void finish_candidate_extrema(component *c, const napa_run *runs, const i
 
 static void verify_ranked(const memo_job *j, budget_walk *w, int rank, int worker) {
     walk_await(w);
-    if (rank >= w->n || rank >= walk_stop(w)) return;
+    if (rank >= w->n) return;
     const int ci = w->order[rank];
     cand_memo *m = &j->memo[ci];
+    if (rank >= walk_stop(w)) {
+        give_up(j, m);
+        return;
+    }
     const component *comp = &j->cands[ci];
     vec2 rough[4];
     rough_corners(m->pick, j->s, j->sx, j->sy, j->offx, j->offy, rough);
