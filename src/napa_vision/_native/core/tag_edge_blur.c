@@ -486,9 +486,10 @@ static NAPA_NOINLINE int fit_tag_blur(const edge_frame *init, const image_view *
         four_floats squares = four_zero(), read = squares;
         for (int k = 0; k < (BLUR_PARAMS * (BLUR_PARAMS + 3)) / 2; k++) N[k] = squares;
         int batched = 0;
-        /* The last round's residuals decide the fit, and their squares' sum only grows: past this it is refused,
-         * whatever the pixels left read. The hair more covers the rounding of the float division below. */
-        const double most = NAPA_BLUR_RESIDUAL * contrast, enough = most * most * n * (1 + 1e-6);
+        /* A full round refuses the fit by its residuals, the last one whatever its step, and their squares' sum only
+         * grows: past this no pixel left can save it. The hair more covers the rounding of the float division below. */
+        const double most = (round < NAPA_BLUR_ROUNDS - 1 ? NAPA_BLUR_FULL_OVER : 1) * NAPA_BLUR_RESIDUAL * contrast;
+        const double enough = most * most * n * (1 + 1e-6);
         for (int i = 0; i < fours; i += every) {
             const blur_four *p = &pixel[i];
             four_floats *J = batch[batched], slope, change;
@@ -513,7 +514,7 @@ static NAPA_NOINLINE int fit_tag_blur(const edge_frame *init, const image_view *
                 }
             }
             if (++batched < BLUR_BATCH && i + every < fours) continue;
-            if (round == NAPA_BLUR_ROUNDS - 1 && four_total(squares) > enough) return 0;
+            if (every == 1 && four_total(squares) > enough) return 0;
             if (batched < BLUR_BATCH) memset(batch[batched], 0, sizeof batch[0] * (size_t)(BLUR_BATCH - batched));
             blur_accumulate(N, batch), batched = 0;
         }
@@ -582,12 +583,12 @@ static void blur_start(const double cov[3], double widest, double width, double 
 }
 
 /* Fitted corners of a decoded tag36h11 tag in its own corner order, or 0 to keep the given ones: from its edges one by
- * one, else, where the blur is wide against the cells, from its whole picture. width: the ordinary sides' edge width,
- * px, for tags whose outer edges are too cluttered to probe. curved: the tag was read as bent paper, which the whole
- * picture, flat by design and without a straightness check of its own, does not describe. */
+ * one, else, where the blur is wide against the cells, from its whole picture. width: the ordinary sides' edge width, px,
+ * for tags whose outer edges are too cluttered to probe. curved: the tag was read as bent paper, which the whole
+ * picture, flat by design and without a straightness check of its own, does not describe. turned: scratch. */
 static NAPA_NOINLINE int fit_tag_edges(const family_layout *L, const image_view *im, const napa_detection *d,
                                        double black, double white, int min_contrast, double width, int curved,
-                                       vec2 fitted[4]) {
+                                       byte_buffer *turned, vec2 fitted[4]) {
     edge_frame f, over;
     edge_segment seg[EDGE_MAX_SEGMENTS];
     double warp[9], q[8], cov[3], axis[2], widest = 0;
@@ -632,7 +633,7 @@ static NAPA_NOINLINE int fit_tag_edges(const family_layout *L, const image_view 
     } else cov[0] = cov[1] = cov[2] = 0;
     int whole = !probed || widest > NAPA_EDGE_BLUR_CELLS * cell; /* the whole picture may do where the edges do not */
     if (probed && widest <= NAPA_EDGE_LINES_CELLS * cell &&
-        fit_tag_lines(&f, norm, im, seg, nseg, d, black, white, axis, min_delta, &whole, fitted))
+        fit_tag_lines(&f, norm, im, seg, nseg, d, black, white, axis, min_delta, turned, &whole, fitted))
         return 1;
     if (!whole || curved) return 0;
     if (f.lens != NULL) {

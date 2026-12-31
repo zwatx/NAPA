@@ -3,6 +3,11 @@
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
 
 typedef struct {
+    uint8_t *p;
+    size_t capacity;
+} byte_buffer;
+
+typedef struct {
     uint16_t x0, x1, y, rows;
 } napa_run;
 
@@ -312,6 +317,7 @@ struct napa_detector {
     uint8_t linearize[256];
     uint8_t *linear_frame;
     size_t linear_capacity;
+    byte_buffer edge_tile;
     soft_tables *soft;
     int align_corners;
     int fit_tag_edges;
