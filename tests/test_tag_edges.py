@@ -347,6 +347,18 @@ def test_camera_lens_is_fitted_in_its_undistorted_plane(k1: float, shift: tuple[
     assert _errors(on[0], truth).max() < 0.008  # measured 0.0016, 0.0016, 0.0032, 0.0055 px; off up to 0.0128
 
 
+@pytest.mark.parametrize("k1", [-0.04, -0.3], ids=["slight", "strong"])
+def test_blurred_tag_is_fitted_through_the_lens(k1: float) -> None:
+    # Blurred over much of a 4 px cell, only the whole-tag fit can place it, and only through the lens: refused for the
+    # lens, the ordinary corners stayed. A fit in pixels would keep the sides' bend.
+    plane = _tag_corners(34, 12) + (90, 60)
+    image, truth = _render(7, plane, sigma=2.2, k1=k1), _distort(plane, k1)
+    off, on = _pair(image, camera=(_CAMERA[0], np.array([k1, 0, 0, 0])))
+    assert [d.tag_id for d in off] == [d.tag_id for d in on] == [7]
+    assert _errors(off[0], truth).max() > 0.2  # measured 0.214 and 0.282 px
+    assert _errors(on[0], truth).max() < 0.04  # measured 0.023 and 0.007 px
+
+
 def test_fisheye_lens_is_fitted_in_its_undistorted_plane() -> None:
     distortion = np.array([-0.1, 0.02, 0, 0])
     image, truth = _lens_render(distortion, True, (0, 0), 0.2)
@@ -614,6 +626,7 @@ def test_max_detections_cap_keeps_identical_fitted_corners() -> None:
     [
         ("NAPA_EDGE_MOVE_PX", 1.0, "more than 1 px"),
         ("NAPA_EDGE_MOVE_WIDTHS", 0.4, "more than 0.4 of the widest edge's width"),
+        ("NAPA_EDGE_EARLY_MOVE", 1.2, "over 1.2 times its limit already refuses"),
         ("NAPA_EDGE_MAX_INSET", 0.5, "half an edge width"),
         ("NAPA_EDGE_OUTER_MISFIT_PX", 0.08, "more than 0.08 px off to one side"),
         ("NAPA_EDGE_INNER_MISFIT_PX", 0.10, "more than 0.1 px"),
@@ -630,6 +643,10 @@ def test_max_detections_cap_keeps_identical_fitted_corners() -> None:
         ("NAPA_BLUR_STRAY_PX", 0.08, "strays more than 0.08 px"),
         ("NAPA_BLUR_STRAY_SD", 0.02, "2% of the blur's rms radius"),
         ("NAPA_BLUR_MOVE_PX", 1.5, "more than 1.5 px"),
+        ("NAPA_BLUR_THIN_FAR_PX", 1.0, "moved a corner more than 1 px"),
+        ("NAPA_BLUR_THIN_NEAR_PX", 0.3, "moved none more than 0.3 px"),
+        ("NAPA_BLUR_THIN_OVER", 1.1, "over 1.1 times its limit"),
+        ("NAPA_BLUR_FULL_OVER", 1.3, "over 1.3 times its limit"),
     ],
 )
 def test_documented_limits_are_the_core_s(macro: str, value: float, documented: str) -> None:
