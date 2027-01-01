@@ -329,7 +329,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
     int32_t prefixes[3][INDEX_WORDS];
     uint64_t flags[2][INDEX_WORDS];
     uint64_t *pair_scratch[3] = {flags[0], flags[1], masks[2]};
-    const int paired = !split && !shadow;
+    const int paired = !split && !shadow, lifted = masked && ctx->lifted;
     int n = 0, prev_y = -2, prev_start = 0, prev_end = 0;
     if (contacts) *contacts->diag_n = *contacts->neck_n = 0;
     int tw = (lw + TILE - 1) / TILE;
@@ -417,7 +417,7 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
             half_floors = nhi;
         }
         uint8_t any = 0, high_floor = 0;
-        if (!shadow) {
+        if (!shadow && !lifted) {
             const unsigned flags_t = tile_row_threshold_plain(lo_up, lo_mid, lo_dn, hi_up, hi_mid, hi_dn,
                                                               tile_floors, tt, tw, contrast_min, rfloor, ctx->avx2);
             any = (uint8_t)(flags_t & 1u);
@@ -431,7 +431,8 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
                 l = nlo[tx + 2] < l ? nlo[tx + 2] : l;
                 h = nhi[tx] > h ? nhi[tx] : h;
                 h = nhi[tx + 2] > h ? nhi[tx + 2] : h;
-                uint8_t t = (uint8_t)(h - l) >= fl[tx] && (uint8_t)(h - l) >= contrast_min ? (uint8_t)(l + ((h - l + 2) >> 2)) : 0;
+                const int up_by = lifted ? ((h - l) * NAPA_FINE_LIFT + 8) >> 4 : (h - l + 2) >> 2;
+                uint8_t t = (uint8_t)(h - l) >= fl[tx] && (uint8_t)(h - l) >= contrast_min ? (uint8_t)(l + up_by) : 0;
                 tt[tx] = t;
                 any |= t;
                 high_floor |= fl[tx] > rfloor;

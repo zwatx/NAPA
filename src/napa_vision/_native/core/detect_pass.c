@@ -86,18 +86,23 @@ static int fine_level(napa_detector *det, const pass_config *config, candidate_l
     const int lw = level->lw, lh = level->lh;
     const size_t pixels = (size_t)lw * lh;
     if (ensure_buffers(det, pixels, (size_t)f->aw * f->ah, (size_t)lw, pixels / 2 + (size_t)lh + 1) != 0) return -2;
-    memset(det->level, 0, pixels);
-    fine_copy_job job = {det, config, lw};
-    pool_run(pool_for(det, pixels), fine_copy, &job, (int)f->slot_n);
+    if (f->pass != 2) { /* the lifted round looks at the same pixels again */
+        memset(det->level, 0, pixels);
+        fine_copy_job job = {det, config, lw};
+        pool_run(pool_for(det, pixels), fine_copy, &job, (int)f->slot_n);
+    }
     const int finest = config->params->min_contrast * NAPA_FINEST_CONTRAST_NUM / NAPA_FINEST_CONTRAST_DEN;
     det->floors[0] = (uint8_t)config->params->min_contrast;
     det->floor_cols = det->floor_rows = det->floor_uniform = 1;
     det->level_contrast_min = (uint8_t)(finest > 255 ? 255 : finest);
     det->rescue_floor = 0, det->rescue_delta = 4, det->level_half = 0, det->contour_width = 0;
-    det->level_view = NULL, det->level_extrema_in = NULL, det->level_extrema_out = NULL, det->boxed_source = NULL;
+    det->level_view = NULL, det->boxed_source = NULL;
+    det->level_extrema_in = f->pass == 2 ? f->extrema : NULL;
+    det->level_extrema_out = f->pass == 2 ? NULL : f->extrema;
     det->rake_deferred = 0;
     level->boxed_outlines = 0;
     level->nruns = threshold_fine(det, lw, lh);
+    det->level_extrema_in = NULL, det->level_extrema_out = NULL;
     return level->nruns < 0 ? -2 : 0;
 }
 
@@ -1956,6 +1961,11 @@ static int fine_search_pass(napa_detector *det, const uint8_t *img, int width, i
     const int touching = det->touching_seen, wanted = det->extrema_wanted;
     det->fine.pass = 1, det->extrema_wanted = 0;
     found = detect_pass(det, img, width, height, stride, &fine, out, max_out, found, 0);
+    /* Blur and bloom lift a thin border past the halfway threshold: look at the same windows again with a higher one. */
+    if (found >= 0 && found < max_out) {
+        det->fine.pass = 2;
+        found = detect_pass(det, img, width, height, stride, &fine, out, max_out, found, 0);
+    }
     det->fine.pass = 0, det->touching_seen = touching, det->extrema_wanted = wanted;
     return found;
 }

@@ -56,8 +56,9 @@ A few shapes need repairs. Each is kept only if the tag still decodes to the sam
   resolution and try its outline again, within a fixed attempt budget.
 - **Blobs the grid could not read**, with `fine_search=True`: after the ordinary pass, the pixels around each such
   blob are packed into one small image, thresholded and grouped at full resolution, and what forms there is fitted
-  and read under the rules of the finest search. Cost follows the area looked at again, and frames that would need
-  more than a quarter of it looked at are left alone.
+  and read under the rules of the finest search. The same windows are then thresholded once more, nearer white, for
+  thin borders that blur or overexposure has lightened past halfway. Cost follows the area looked at again, and
+  frames that would need more than a quarter of it looked at are left alone.
 - **Grey quiet zone**: if the outline was really the margin, retry at its inner eight tenths.
 - **Side one cell out (or in)**: move it in a cell and re-fit, unless one end still lies on the border (such a side
   pivoted out from that end, and the next repair moves only the corner that left). If the quiet zone outside a bad side
