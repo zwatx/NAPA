@@ -40,6 +40,7 @@ EXPECTED_OUTPUT: dict[str, tuple[str, ...]] = {
     ),
     "native_band_kernels.c": (
         "20480 exact dark-bit cases, 13608 exact tile-extrema rows passed",
+        "fused threshold levels match unfused runs, roots and next level",
         "tile rows paired from exact half-tile extrema, 84 half-tile levels match the definition",
         "301 hinted stride-2 gathers match the definition",
         "20000 box widenings match the definition",
@@ -177,6 +178,7 @@ def _run_native_kernels(
         assert receipt["guarded_inputs"] == (0 if sys.platform == "win32" else 12)
         assert receipt["pitched_cases"] == 144
         assert receipt["pitched_found"] > 0
+        assert receipt["odd_fused_cases"] == 120
     elif source_name == "native_small_outline.c":
         receipt = json.loads(result.stdout)
         assert receipt["status"] == "PASS"

@@ -240,3 +240,37 @@ def test_parallel_restore_corner_and_failed_before_matches_serial() -> None:
         for threads in (2, 3, 4, 8):
             with NapaDetector(min_tag_px=min_tag_px, max_detections=256, threads=threads) as threaded:
                 assert _results(threaded, image) == expected
+
+
+@pytest.mark.parametrize("threads", [1, 2, 4])
+def test_close_up_grid_touching_the_top_edge(threads: int) -> None:
+    """The 8x level must not fuse-read pixels from the lent parent buffer it writes labels into."""
+    image = np.full((1200, 1920), 230, np.uint8)
+    image[:8, np.arange(1920) // 8 % 2 == 1] = 0
+    side, gap, top = 800, 240, 16
+    for tag_id, left in enumerate((40, 40 + side + gap)):
+        tile = tag_image(tag_id, cell_px=100)
+        margin = (tile.shape[0] - side) // 2
+        tag = tile[margin : margin + side, margin : margin + side]
+        image[top : top + side, left : left + side] = np.where(tag > 127, 230, 0)
+        for y in (top - gap, top + side):
+            for x in (left - gap, left + side):
+                image[max(y, 0) : y + gap, max(x, 0) : x + gap] = 0
+    with NapaDetector(threads=threads) as detector:
+        assert sorted(o.tag_id for o in detector.detect(image)) == [0, 1]
+
+
+def test_odd_width_tight_stride_fused_levels() -> None:
+    """Odd widths 32*k-1 have lw = (w+1)/2 > w/2, exercising non-pair tail gathers under ASan."""
+    for width in (63, 191, 319, 639, 1023, 1439):
+        for height in (97, 273):
+            ys = np.arange(height, dtype=np.int32)[:, None] // 12
+            xs = np.arange(width + 5, dtype=np.int32)[None, :] // 12
+            padded = np.where((xs ^ ys) & 1, 220, 20).astype(np.uint8)
+            tight = np.ascontiguousarray(padded[:, :width])
+            for frame in (tight, padded[:, :width]):
+                for min_tag_px in (8, 15, 22):
+                    with NapaDetector(min_tag_px=min_tag_px, threads=1) as serial:
+                        expected = _results(serial, frame)
+                    with NapaDetector(min_tag_px=min_tag_px, threads=4) as threaded:
+                        assert _results(threaded, frame) == expected
