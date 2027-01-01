@@ -168,6 +168,16 @@ static void compare(int n, const napa_detection *out, int nr, const napa_detecti
     }
 }
 
+/* The corner noise of the detectors' last n and nr detections: one each after tag edge fits, else none. */
+static void compare_noise(const napa_detector *det, int n, const napa_detector *reference, int nr, int fitted) {
+    double got[MAX_OUT], expected[MAX_OUT];
+    const int m = napa_corner_noise(det, got, MAX_OUT), mr = napa_corner_noise(reference, expected, MAX_OUT);
+    check(m == (fitted && n > 0 ? n : 0) && mr == (fitted && nr > 0 ? nr : 0), "one corner noise per detection");
+    for (int i = 0; i < m; i++) check(isfinite(got[i]) && got[i] > 0, "finite corner noise");
+    if (m == mr) check(memcmp(got, expected, (size_t)m * sizeof *got) == 0, "threaded corner noise");
+    hash_bytes(got, (size_t)m * sizeof *got);
+}
+
 /* Frame size multiplier. Above 1, every input also uses threads and may have a smooth, quiet texture, so CI's
  * ThreadSanitizer run reaches what only large frames thread (NAPA_THREAD_MIN_SAMPLES): banded labelling on coarser
  * levels and, on a quiet frame, the finest level's rows raked alongside its threshold bands. */
@@ -341,6 +351,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
         validate(n, out, max_out, L.ncodes, limit, mode, is_36h11, soft_allowed);
         validate(nr, expected, max_out, L.ncodes, limit, mode, is_36h11, soft_allowed);
         compare(n, out, nr, expected, threads);
+        if (mode == 4) compare_noise(det, n, reference, nr, (opts & NAPA_OPTION_FIT_TAG_EDGES) != 0);
         check(napa_work_budget_cut(det) == napa_work_budget_cut(reference), "threaded work budget cut");
         hash_detections(n, out);
         if (n > 0) detections_seen += n;
@@ -473,6 +484,7 @@ static void check_deterministic_cases(void) {
         napa_detection out[4], exp[4], off[4];
         int n = napa_detect_options(det, img, w, h, w, &p, out, 4, 0, 0, NAPA_OPTION_FIT_TAG_EDGES);
         int nr = napa_detect_options(ref, img, w, h, w, &p, exp, 4, 0, 0, NAPA_OPTION_FIT_TAG_EDGES);
+        compare_noise(det, n, ref, nr, 1);
         int no = napa_detect(ref, img, w, h, w, &p, off, 4);
         compare(n, out, nr, exp, 4);
         hash_detections(n, out);

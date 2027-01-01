@@ -137,12 +137,19 @@ NAPA_API int napa_detect_soft(napa_detector *det, const uint8_t *img, int width,
  * after decoding. NAPA_OPTION_RECOVER_SMALL_TAGS appends guarded reads from the ordinary scan's undersized fits when
  * max_hamming is at least two. NAPA_OPTION_FIT_TAG_EDGES re-fits each decoded tag36h11 tag's corners to all its outer
  * and interior edges, with blur and shift estimates per tag axis and one clipped-white estimate, or to its whole picture
- * when the edges are wide or its white margin is cluttered, provided it was not read as curved (both in the lens'
- * undistorted plane when one is set). It keeps the ordinary corners when no fit passes its checks.
+ * when its cells are small, its edges wide or its white margin cluttered, provided it was not read as curved (both in
+ * the lens' undistorted plane when one is set). It keeps the ordinary corners when no fit passes its checks.
  * Experimental, tag36h11 only (-1 otherwise); -1 for unknown flags. */
 NAPA_API int napa_detect_options(napa_detector *det, const uint8_t *img, int width, int height, int stride,
                                  const napa_params *params, napa_detection *out, int max_out, int recover_shadows,
                                  int shadow_min_tag_px, unsigned options);
+/* How well the corners of the last napa_detect_options call's first max_out detections are known, in its order: the
+ * standard deviation of a corner coordinate, px, for a pose solver that weighs tags. For a tag that
+ * NAPA_OPTION_FIT_TAG_EDGES re-fitted, it follows from the noise the fit's residuals show and how far the tag's lines
+ * lie from the fit; the others get a typical 0.2. Errors a whole tag shares are not in it: the lens model, a tag that is
+ * not flat. Returns how many were written,
+ * 0 when that call did not have the option or failed; -1 on invalid arguments. */
+NAPA_API int napa_corner_noise(const napa_detector *det, double *out, int max_out);
 /* The camera's tone curve, as a gamma from 1 (the default: estimated per blurred tag) to 4. Experimental, tag36h11 only
  * (-1 otherwise). Corners are then refined on a linearized copy of each tag. Applies to every later call on this
  * detector. A wrong value is worse than none on a linear camera. */

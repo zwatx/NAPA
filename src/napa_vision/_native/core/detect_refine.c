@@ -719,7 +719,7 @@ static int polish_decoded_corners(napa_detector *det, const image_view *rview, c
 }
 
 static int tag_edges_eligible(const refined_quad *q, const border_correction *c, int provisional) {
-    return !c->near_frame && !q->weighed && !provisional && q->cell >= NAPA_EDGE_MIN_CELL_PX &&
+    return !c->near_frame && !q->weighed && !provisional && q->cell >= NAPA_BLUR_MIN_CELL_PX &&
            q->side_widths_seen[1] > 0 && q->side_widths_seen[1] <= NAPA_EDGE_MAX_CELLS * q->cell;
 }
 

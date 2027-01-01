@@ -45,6 +45,7 @@ static int tag_edge_measure(const edge_frame *f, const image_view *im, const edg
 static const uint64_t seed = 0x9e3779b97f4a7c15ull; /* checks with bounds on measured errors start from it */
 static uint64_t state = 0x9e3779b97f4a7c15ull;
 static byte_buffer tile_buffer; /* what every fit turns its tag into */
+static double fit_noise;
 static double uniform(double lo, double hi) {
     state ^= state << 13, state ^= state >> 7, state ^= state << 17;
     return lo + (hi - lo) * (double)(state >> 11) / 9007199254740992.0;
@@ -1376,9 +1377,9 @@ static int count_stations(const edge_frame *f) {
 }
 
 /* The cubic that stands for the lens over a tag, over random tags of 16-140 px under barrel, pincushion and fisheye
- * lenses: where it is taken (182 of 400), pixels lie within 0.0025 px of the lens' own (measured 0.0019) and slopes
+ * lenses: where it is taken (174 of 400), pixels lie within 0.0025 px of the lens' own (measured 0.0021) and slopes
  * within 0.0002 px per px (0.0001); where it is not, they are the lens' own. Either way tag_edge_unproject takes a
- * pixel back to within 0.0025 px (0.0019) from an anchor at the tag's middle. Both coordinates at once give what one
+ * pixel back to within 0.0025 px (0.0021) from an anchor at the tag's middle. Both coordinates at once give what one
  * at a time does, bit for bit. */
 static int check_lens_cubic(void) {
     static const struct { int model; double k1; } lenses[4] = {
@@ -1387,6 +1388,7 @@ static int check_lens_cubic(void) {
     int taken = 0, cases = 0, past = 0;
     double off = 0, slope = 0, back = 0;
     const uint64_t before = state;
+    state = seed;
     for (int trial = 0; trial < 400; trial++) {
         const napa_lens L = {lenses[trial % 4].model, 500, 490, 320, 240, 0, {lenses[trial % 4].k1}, 0, 0, NULL, NULL};
         const double cx = uniform(180, 460), cy = uniform(130, 350), half = uniform(8, 70), turn = uniform(-3.2, 3.2);
@@ -1430,7 +1432,7 @@ static int check_lens_cubic(void) {
         past += count_stations(&f);
         state = drawn;
     }
-    assert(taken == 182 && off < 0.0025 && slope < 0.0002 && back < 0.0025 && past > 1000);
+    assert(taken == 174 && off < 0.0025 && slope < 0.0002 && back < 0.0025 && past > 1000);
     state = before;
     return cases;
 }
@@ -1526,9 +1528,9 @@ static int check_cubic_ends(void) {
 }
 
 /* The whole-tag fit's places through a lens, over random tags of 25-120 px under barrel, pincushion and fisheye lenses:
- * the tag's corners stay on their pixels within NAPA_EDGE_CUBIC_PX, the cubic's error (measured 0.0010), tag_edge_pixel's
- * slopes match central differences, and the frame point
- * blur_pixel_at gives a pixel lies on it within 0.02 px (measured 0.009). Then a tag against the edge of what a barrel
+ * the tag's corners stay on their pixels within NAPA_EDGE_CUBIC_PX, the cubic's error (measured 0.0012), tag_edge_pixel's
+ * slopes match central differences, and the frame point blur_pixel_at gives a pixel lies on it within 0.02 px (measured
+ * 0.0065). Then a tag against the edge of what a barrel
  * lens can map, where the slope alone puts pixels over 100 px off: those are left out and the others lie within 0.1 px
  * (measured 0.089). */
 static int check_blur_places(void) {
@@ -1538,6 +1540,7 @@ static int check_blur_places(void) {
     int cases = 0, left_out = 0;
     double corner = 0, slope = 0, place[2] = {0, 0};
     const uint64_t before = state;
+    state = seed;
     for (int trial = 0; trial < 400; trial++) {
         const int folding = trial >= 360;
         napa_lens L = {lenses[trial % 4].model, 300, 290, 320, 240, 0, {lenses[trial % 4].k1}, 0, 0, NULL, NULL};
@@ -1677,7 +1680,7 @@ static int check_eligibility(void) {
         switch (k) {
         case 0: ck.near_frame = 1; break;
         case 1: qk.weighed = 1; break;
-        case 2: qk.cell = 2.99, qk.side_widths_seen[1] = 1; break;
+        case 2: qk.cell = 1.49, qk.side_widths_seen[1] = 1; break;
         case 3: qk.side_widths_seen[1] = 0; break;
         case 4: qk.side_widths_seen[1] = 30.01; break;
         default: break;
@@ -1686,7 +1689,7 @@ static int check_eligibility(void) {
     }
     c.accepted_curve = 1, c.raw_curve_span = 1e3, q.side_widths_seen[1] = 30;
     assert(tag_edges_eligible(&q, &c, 0));
-    q.cell = 3, q.side_widths_seen[1] = 1;
+    q.cell = 1.5, q.side_widths_seen[1] = 1;
     assert(tag_edges_eligible(&q, &c, 0));
     return 9;
 }
@@ -1925,15 +1928,16 @@ static int fit_path(const family_layout *L, const image_view *im, const napa_det
             if (axis[k] > widest) widest = axis[k];
         }
     } else cov[0] = cov[1] = cov[2] = 0;
-    int whole = !probed || widest > NAPA_EDGE_BLUR_CELLS * cell;
-    if (probed && widest <= NAPA_EDGE_LINES_CELLS * cell) {
+    const int small = cell < NAPA_BLUR_SMALL_CELL_PX;
+    int whole = small || !probed || widest > NAPA_EDGE_BLUR_CELLS * cell;
+    if (cell >= NAPA_EDGE_MIN_CELL_PX && probed && widest <= NAPA_EDGE_LINES_CELLS * cell) {
         *verdict = lines_verdict(&f, norm, im, seg, nseg, d, black, white, axis, min_delta, &whole, fitted);
         if (*verdict == GATE_KEPT) return PATH_LINES;
     }
     if (!whole) return PATH_NONE;
     double V[3];
     blur_start(cov, widest, width, V); /* checked by check_blur_start */
-    return fit_tag_blur(&f, im, seg, nseg, d, black, white, V, fitted) ? PATH_WHOLE : PATH_NONE;
+    return fit_tag_blur(&f, im, seg, nseg, d, black, white, V, small, fitted, &fit_noise) ? PATH_WHOLE : PATH_NONE;
 }
 
 /* fit_tag_edges, held to fit_path: the same answer and bit-identical corners. */
@@ -1941,7 +1945,7 @@ static int fit_check(const family_layout *L, const image_view *im, const napa_de
                      double white, int min_contrast, double width, vec2 out[4], int *path, int *verdict) {
     vec2 mirror[4];
     int v;
-    const int kept = fit_tag_edges(L, im, d, black, white, min_contrast, width, 0, &tile_buffer, out);
+    const int kept = fit_tag_edges(L, im, d, black, white, min_contrast, width, 0, &tile_buffer, out, &fit_noise);
     const int p = fit_path(L, im, d, black, white, min_contrast, width, &v, mirror);
     assert(kept == (p != PATH_NONE) && (!kept || !memcmp(out, mirror, sizeof mirror)));
     if (path != NULL) *path = p;
@@ -2119,7 +2123,8 @@ static int check_lens_straight(const family_layout *L) {
         const image_view plain = {img, W, W, W, 0, NULL, 0, 0, 0, 0, 0, 0, 0}, near = {img, W, W, W, 0, &straight, 0, 0, 0, 0, 0, 0, 0};
         vec2 a[4], b[4];
         assert(fit_check(L, &plain, &d, 30, 230, 20, side_width(1), a, NULL, NULL));
-        assert(fit_tag_edges(L, &near, &d, 30, 230, 20, side_width(1), 0, &tile_buffer, b) && !memcmp(a, b, sizeof a));
+        assert(fit_tag_edges(L, &near, &d, 30, 230, 20, side_width(1), 0, &tile_buffer, b, &fit_noise));
+        assert(!memcmp(a, b, sizeof a));
         cases++;
     }
     return cases;
@@ -2165,7 +2170,7 @@ static void lens_fits(const family_layout *L, double k, double sigma, double shi
         napa_detection d = {id, 0, 0, {0}};
         for (int q = 0; q < 4; q++)
             d.corners[2 * q] = in[q].x + shift + uniform(-0.15, 0.15), d.corners[2 * q + 1] = in[q].y + uniform(-0.15, 0.15);
-        if (fit_tag_edges(L, &bent, &d, 30, 230, 20, side_width(sigma), 0, &tile_buffer, out)) {
+        if (fit_tag_edges(L, &bent, &d, 30, 230, 20, side_width(sigma), 0, &tile_buffer, out, &fit_noise)) {
             counts[0]++;
             double e = 0;
             for (int q = 0; q < 4; q++) e = fmax(e, vec_length(out[q].x - in[q].x, out[q].y - in[q].y));
@@ -2214,7 +2219,7 @@ static int check_lens_stretch(const family_layout *L) {
     napa_lens stretch = {NAPA_LENS_BROWN_CONRADY, 1e23, 100, W / 2, W / 2, 0, {0}, 0, 0, NULL, NULL};
     stretch.k[0] = 0.001;
     const image_view im = {img, W, W, W, 0, &stretch, 0, 0, 0, 0, 0, 0, 0};
-    if (fit_tag_edges(L, &im, &d, 30, 230, 20, side_width(1), 0, &tile_buffer, out))
+    if (fit_tag_edges(L, &im, &d, 30, 230, 20, side_width(1), 0, &tile_buffer, out, &fit_noise))
         for (int k = 0; k < 4; k++) assert(isfinite(out[k].x) && isfinite(out[k].y));
     return 1;
 }
@@ -2241,7 +2246,7 @@ static int check_lens_unmapped(const family_layout *L) {
     for (int k = 0; k < 4; k++) d.corners[2 * k] = sq[k].x + 0.1, d.corners[2 * k + 1] = sq[k].y;
     assert(fit_check(L, &plain, &d, 30, 230, 20, side_width(1), out, NULL, NULL));
     assert(!lens_frame_build(&fold, sq, &lf, plane) &&
-           !fit_tag_edges(L, &folded, &d, 30, 230, 20, side_width(1), 0, &tile_buffer, out));
+           !fit_tag_edges(L, &folded, &d, 30, 230, 20, side_width(1), 0, &tile_buffer, out, &fit_noise));
     assert(lens_frame_build(&wide, edge, &lf, plane));
     for (int k = 0; k < 4; k++) q[2 * k] = plane[k].x, q[2 * k + 1] = plane[k].y;
     assert(tag_edge_frame(q, &f, norm));
@@ -2738,10 +2743,36 @@ static int check_degenerate(const family_layout *L) {
     napa_lens lens = {NAPA_LENS_BROWN_CONRADY, 100, 100, 60, 60, 0, {-0.3, 0.1}, 0, 0, NULL, NULL};
     const image_view im = {blank, 128, 128, 128, 0, &lens, 0, 0, 0, 0, 0, 0, 0}, plain = {blank, 128, 128, 128, 0, NULL, 0, 0, 0, 0, 0, 0, 0};
     const napa_detection crossed = {.corners = {20, 20, 100, 100, 100, 20, 20, 100}, .id = 5};
-    assert(!fit_tag_edges(L, &im, &crossed, 0, 255, 20, 2, 0, &tile_buffer, corner)), cases++;
+    assert(!fit_tag_edges(L, &im, &crossed, 0, 255, 20, 2, 0, &tile_buffer, corner, &fit_noise)), cases++;
     assert(!fit_check(L, &plain, &crossed, 0, 255, 20, 2, corner, NULL, NULL)), cases++;
     assert(!fetestexcept(FE_DIVBYZERO | FE_INVALID));
     return cases;
+}
+
+/* What clipping leaves of a tag's contrast, and a picture clipped whole: with no pixel left to read, its fit divides by
+ * none and is refused. */
+static int check_clipped(const family_layout *L) {
+    enum { W = 96 };
+    static uint8_t img[W * W];
+    static const double V[3] = {0.9, 0, 0.9};
+    static const double levels[5][3] = {
+        {30, 200, 200}, {-40, 200, 160}, {100, 300, 155}, {-40, 400, 255}, {260, 50, -5}}; /* dark, contrast, visible */
+    const image_view im = {img, W, W, W, 0, NULL, 0, 0, 0, 0, 0, 0, 0};
+    const napa_detection d = {.corners = {20, 20, 60, 20, 60, 60, 20, 60}, .id = 5};
+    edge_frame f;
+    edge_segment seg[EDGE_MAX_SEGMENTS];
+    vec2 norm[4], out[4];
+    for (int k = 0; k < 5; k++) assert(fabs(blur_visible(levels[k][0], levels[k][1]) - levels[k][2]) < 1e-12);
+    memset(img, 255, sizeof img);
+    assert(tag_edge_frame(d.corners, &f, norm));
+    f.lens = NULL;
+    tag_edge_template(L, d.id, f.colour);
+    const int nseg = tag_edge_segments(f.colour, seg);
+    feclearexcept(FE_ALL_EXCEPT);
+    for (int small = 0; small < 2; small++)
+        assert(!fit_tag_blur(&f, &im, seg, nseg, &d, 254, 280, V, small, out, &fit_noise));
+    assert(!fetestexcept(FE_DIVBYZERO | FE_INVALID));
+    return 7;
 }
 
 /* A tag slid down until its bottom side lies past the image's last row, in a buffer exactly the image's size: rows
@@ -2759,7 +2790,7 @@ static int check_image_border(const family_layout *L) {
         vec2 out[4];
         cell_map(sq, H);
         render_tag(L, 5, H, img, W, W, 0, 0, 1);
-        fit_tag_edges(L, &im, &d, 30, 230, 20, 1.0, 0, &tile_buffer, out);
+        fit_tag_edges(L, &im, &d, 30, 230, 20, 1.0, 0, &tile_buffer, out, &fit_noise);
     }
     free(img);
     return cases;
@@ -2777,14 +2808,14 @@ static int check_curved_whole(const family_layout *L) {
     vec2 out[4];
     cell_map(sq, H);
     render_tag(L, 5, H, img, W, W, 4.5, 4.5, 1);
-    assert(fit_tag_edges(L, &im, &d, 30, 230, 20, side_width(4.5), 0, &tile_buffer, out));
-    assert(!fit_tag_edges(L, &im, &d, 30, 230, 20, side_width(4.5), 1, &tile_buffer, out));
+    assert(fit_tag_edges(L, &im, &d, 30, 230, 20, side_width(4.5), 0, &tile_buffer, out, &fit_noise));
+    assert(!fit_tag_edges(L, &im, &d, 30, 230, 20, side_width(4.5), 1, &tile_buffer, out, &fit_noise));
     return 2;
 }
 
 /* The whole-tag fit on 300 sharp tags 24-34 px across, started from a blur of 0.9 px^2: the first steps overshoot to
- * covariances next to none, which NAPA_BLUR_LEAST keeps ones the next round can work with. 288 are kept, the worst
- * corner 0.0735 px off; giving up after the last thin round costs 5 that would settle. */
+ * covariances next to none, which NAPA_BLUR_LEAST keeps ones the next round can work with. 285 are kept, the worst
+ * corner 0.086 px off; one round fewer costs 5 that would settle. */
 static int check_small_sharp(const family_layout *L) {
     enum { W = 96 };
     static uint8_t img[W * W];
@@ -2812,13 +2843,34 @@ static int check_small_sharp(const family_layout *L) {
         f.lens = NULL;
         tag_edge_template(L, d.id, f.colour);
         const int nseg = tag_edge_segments(f.colour, seg);
-        if (!fit_tag_blur(&f, &im, seg, nseg, &d, 30, 230, V, out)) continue;
+        if (!fit_tag_blur(&f, &im, seg, nseg, &d, 30, 230, V, 0, out, &fit_noise)) continue;
         kept++;
         for (int k = 0; k < 4; k++) worst = fmax(worst, vec_length(out[k].x - sq[k].x, out[k].y - sq[k].y));
     }
     state = saved;
-    assert(kept >= 287 && worst < 0.076);
+    assert(kept >= 284 && worst < 0.09);
     return 300;
+}
+
+/* A very sharp tag's edges are fitted one by one from cells of 3 px; smaller ones go to the whole-tag fit. */
+static int check_small_paths(const family_layout *L) {
+    enum { W = 96 };
+    static uint8_t img[W * W];
+    static const double cells[4] = {2.9, 3.3, 3.5, 3.9};
+    const image_view im = {img, W, W, W, 0, NULL, 0, 0, 0, 0, 0, 0, 0};
+    for (int k = 0; k < 4; k++) {
+        const double low = 47.7 - 4 * cells[k], high = 47.7 + 4 * cells[k];
+        const napa_detection d = {.corners = {low, low, high, low, high, high, low, high}, .id = 5};
+        const vec2 sq[4] = {{low, low}, {high, low}, {high, high}, {low, high}};
+        double H[9];
+        vec2 out[4];
+        int path;
+        cell_map(sq, H);
+        render_tag(L, d.id, H, img, W, W, 0.3, 0.3, 1);
+        assert(fit_check(L, &im, &d, 30, 230, 20, side_width(0.3), out, &path, NULL));
+        assert(path == (cells[k] < 3 ? PATH_WHOLE : PATH_LINES));
+    }
+    return 4;
 }
 
 /* Curved tags start from the straight sides, so fit_tag_edges_one still holds the fitted corners within
@@ -2838,11 +2890,12 @@ static int check_curved_near(const family_layout *L) {
     spec.curved = 1;
     spec.from.corners[0] += 1.2;
     napa_detection far = spec.from;
-    assert(fit_tag_edges_one(det, &im, &spec, &far));
+    fit_noise = -1;
+    assert(fit_tag_edges_one(det, &im, &spec, &far, &fit_noise) && fit_noise == -1);
     assert(memcmp(far.corners, spec.from.corners, sizeof far.corners) == 0);
     spec.from.corners[0] = det->edge_specs[0].from.corners[0] + 0.2;
     napa_detection close = spec.from;
-    assert(fit_tag_edges_one(det, &im, &spec, &close));
+    assert(fit_tag_edges_one(det, &im, &spec, &close, &fit_noise) && fit_noise > 0);
     assert(memcmp(close.corners, spec.from.corners, sizeof close.corners) != 0);
     napa_destroy(det);
     return 2;
@@ -2924,7 +2977,7 @@ static void check_recovery(const family_layout *L) {
     plate_bump = 0.05, st = fit_error(L, 1.0, 1, 0, 0, 0);
     assert(st.fits == 0 && st.gates[GATE_EARLY_MISFIT] + st.gates[GATE_SUPPORTED] == 6);
     plate_bump = 0;
-    /* The whole-tag fit. Blur of sd 4.5 px is too wide for the edge-line fit to be tried (0.0137 px); at sd 2.5 the
+    /* The whole-tag fit. Blur of sd 4.5 px is too wide for the edge-line fit to be tried (0.0131 px); at sd 2.5 the
      * edge-line fit keeps 4 and leaves 2 (one not tried, one refused as unlocated) to the whole-tag fit (0.0166 px). */
     st = fit_error(L, 4.5, 1, 0, 0, 0);
     assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.gates[GATES] == 6 && st.worst < 0.0145);
@@ -2933,25 +2986,25 @@ static void check_recovery(const family_layout *L) {
     assert(st.worst < 0.017);
     /* Streaks of 7 px (on blur of sd 0.7) blur the edges along one direction: of the edge-line fits 3 are refused as
      * unlocated, and the whole-tag fit recovers them (0.0083 px over all 6). Streaks of 12 px are left to it alone
-     * (0.0165 px). */
+     * (0.0169 px). */
     streak_px = 7, st = fit_error(L, 0.7, 1, 0, 0, 0);
     assert(st.fits == 6 && st.paths[PATH_WHOLE] == 3 && st.gates[GATE_LOCATED] == 3 && st.worst < 0.009);
     streak_px = 12, st = fit_error(L, 0.7, 1, 0, 0, 0);
-    assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.gates[GATES] == 6 && st.worst < 0.017);
+    assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.gates[GATES] == 6 && st.worst < 0.0175);
     streak_px = 0;
-    /* Cameras whose curves span light e^3 and e^5 times the dark's are fitted (0.0181 and 0.0213 px). */
+    /* Cameras whose curves span light e^3 and e^5 times the dark's are fitted (0.0201 and 0.0312 px). */
     camera_range = 3, st = fit_error(L, 4.5, 1, 0, 0, 0);
-    assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.worst < 0.019);
+    assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.worst < 0.021);
     camera_range = 5, st = fit_error(L, 4.5, 1, 0, 0, 0);
-    assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.worst < 0.022);
-    /* Where white clips, the curve stands in for the clipping, and the fit is kept (0.0213 px). */
+    assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.worst < 0.033);
+    /* Where white clips, the curve stands in for the clipping, and the fit is kept (0.0262 px). */
     camera_top = 255, st = fit_error(L, 4.5, 1, 0, 0, 0);
-    assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.worst < 0.022);
+    assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.worst < 0.027);
     camera_top = 230, camera_range = 0;
-    /* So wide a blur leaves noise much say over the corners: +-15 grey levels put them up to 0.2784 px off, and +-40
+    /* So wide a blur leaves noise much say over the corners: +-15 grey levels put them up to 0.3854 px off, and +-40
      * are refused by NAPA_BLUR_RESIDUAL. */
     st = fit_error(L, 4.5, 1, 0, 0, 15);
-    assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.worst < 0.29);
+    assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.worst < 0.4);
     st = fit_error(L, 4.5, 1, 0, 0, 40);
     assert(st.fits == 0);
 }
@@ -3130,8 +3183,9 @@ int main(void) {
                        check_sample_bounds() + check_covered() + check_blur_start() + check_blur_spread();
     const int eligibility = check_eligibility(), reads = check_reads(L), chords = check_chords(L);
     const int crossed = check_rows(L), tiles = check_tile(), settle = check_sharpen_rendered(L);
-    const int sharp = check_small_sharp(L);
-    const int degenerate = check_degenerate(L) + check_image_border(L) + check_curved_whole(L) + check_curved_near(L);
+    const int sharp = check_small_sharp(L) + check_small_paths(L);
+    const int degenerate = check_degenerate(L) + check_clipped(L) + check_image_border(L) + check_curved_whole(L) +
+                           check_curved_near(L);
     const int probes = check_width_probes(L) + check_width_scale(L) + check_lens_straight(L) + check_min_contrast(L) +
                        check_lens_unmapped(L) + check_lens_stretch(L) + check_fresh_table(L);
     const int soft = check_soft_candidates(L), bowed = check_lens_bow(L), gain_s = check_gain_search(L);
