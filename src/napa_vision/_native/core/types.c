@@ -444,6 +444,8 @@ struct napa_detector {
     size_t placed_n, placed_capacity;
     edge_fit_spec *edge_specs;
     size_t edge_spec_n, edge_spec_capacity;
+    double *corner_noise; /* px, per detection of the last call with tag edge fits */
+    size_t corner_noise_n, corner_noise_capacity;
     uint8_t *fates;
     size_t fate_capacity;
     first_fit_memo first_fits;
