@@ -545,7 +545,7 @@ def _packed_camera(camera_matrix: np.ndarray, distortion_coefficients: np.ndarra
     return camera
 
 
-def solution_pairs(
+def _solution_pairs(
     transforms: bytes,
     solutions: Sequence[int],
     points: bytes,

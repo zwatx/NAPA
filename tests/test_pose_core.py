@@ -17,13 +17,13 @@ from napa_vision import (
 )
 from napa_vision.covariance import (
     _rotation_matrices,
+    _solution_pairs,
     camera_pose_covariance,
     center_angle_covariances,
     likelihood_weights,
     mirror_path_pose,
     pose_difference,
     reprojection_covariances,
-    solution_pairs,
 )
 from napa_vision.geometry import (
     WPILIB_TO_OPENCV_ROTATION,
@@ -583,7 +583,7 @@ def _malformed() -> dict[str, tuple]:
         "path mirror": (mirror_path_pose, eye, np.eye(3), points, pixels, MATRIX, lens, 1.0),
         "path pixels": (mirror_path_pose, eye, eye, points, pixels[:1], MATRIX, lens, 1.0),
         "path without pixels": (mirror_path_pose, eye, eye, points, None, MATRIX, lens, 1.0),
-        "pair solutions": (solution_pairs, bytes(256), [], _raw(points), _raw(pixels), camera, 1.0),
+        "pair solutions": (_solution_pairs, bytes(256), [], _raw(points), _raw(pixels), camera, 1.0),
         "angles": (center_angle_covariances, np.ones((3, 2)), MATRIX, lens, 1.0),
         "no tags": (_pose_core.camera_pose, b"", b"", camera),
         "flat given pose": (_pose_core.camera_pose, _raw(points), _raw(pixels), camera, np.eye(4).reshape(2, 8)),
@@ -627,9 +627,9 @@ def test_no_points_or_no_targets_give_no_covariances() -> None:
     assert camera_pose_covariance(np.eye(4), none, MATRIX, lens) is None
     assert reprojection_covariances(np.eye(4), none, MATRIX, lens, 1.0) == [None]
     assert mirror_path_pose(np.eye(4), np.eye(4), none, np.empty((0, 2)), MATRIX, lens, 1.0) is None
-    (pair,) = solution_pairs(_raw([np.eye(4)] * 2), [2], b"", b"", camera, 1.0)
+    (pair,) = _solution_pairs(_raw([np.eye(4)] * 2), [2], b"", b"", camera, 1.0)
     assert pair.covariances == (None, None)
-    assert solution_pairs(b"", [], _raw(np.ones((4, 3))), b"", camera, 1.0) == []
+    assert _solution_pairs(b"", [], _raw(np.ones((4, 3))), b"", camera, 1.0) == []
     assert len(_pose_core.square_poses(b"", 0, SIZE, camera, math.inf)[1]) == 0
     assert len(_pose_core.tag_angles(b"", camera)[0]) == 0
     assert center_angle_covariances(np.empty((0, 4, 2)), MATRIX, lens, 1.0).shape == (0, 2, 2)

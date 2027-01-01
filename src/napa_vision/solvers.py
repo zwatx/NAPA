@@ -15,7 +15,7 @@ from .covariance import (
     Distributions,
     _mirror_path,
     _packed_camera,
-    solution_pairs,
+    _solution_pairs,
     validate_corner_noise,
 )
 from .geometry import (
@@ -85,7 +85,7 @@ class _SingleTagCovariances:
     """Covariances of every tag from one ``solve_many`` call, computed together the first time any is read."""
 
     def __init__(self, transforms: np.ndarray, *inputs: Any) -> None:
-        self._inputs: tuple | None = (transforms, *inputs)  # as solution_pairs takes them, but for the array
+        self._inputs: tuple | None = (transforms, *inputs)  # as _solution_pairs takes them, but for the array
         self._results: list[Distributions] = []
 
     def __call__(self, index: int) -> Distributions:
@@ -93,7 +93,7 @@ class _SingleTagCovariances:
         inputs = self._inputs
         if inputs is not None:
             transforms, *others = inputs
-            self._results = solution_pairs(transforms.tobytes(), *others)
+            self._results = _solution_pairs(transforms.tobytes(), *others)
             self._inputs = None
         return self._results[index]
 
@@ -121,7 +121,7 @@ def _single_tag_camera_distributions(
 ) -> Distributions:
     """The camera's two poses in the field, each covering the other; solutions are inverted exactly before mixing."""
 
-    (pair,) = solution_pairs(
+    (pair,) = _solution_pairs(
         field_to_cameras,
         [2],
         field_corners,

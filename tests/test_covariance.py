@@ -30,12 +30,12 @@ from napa_vision import (
 from napa_vision.covariance import (
     CORRELATION_SLACK,
     _rotation_matrices,
+    _solution_pairs,
     center_angle_covariances,
     mirror_path_pose,
     mixture_pose,
     pose_difference,
     reprojection_covariances,
-    solution_pairs,
 )
 from napa_vision.geometry import (
     WPILIB_TO_OPENCV_ROTATION,
@@ -534,7 +534,7 @@ def test_covariances_are_computed_only_when_read(monkeypatch: pytest.MonkeyPatch
         calls["angles"] += 1
         return angles(*args, **kwargs)
 
-    for name in ("solution_pairs", "_mirror_path"):
+    for name in ("_solution_pairs", "_mirror_path"):
         monkeypatch.setattr(solvers, name, counted(getattr(solvers, name)))
     monkeypatch.setattr(_pose_core, "tag_angle_covariances", counted_angles)
     observations = [FiducialImageObservation(tag_id, _project(FIELD_TO_CAMERA, tag_id)) for tag_id in LAYOUT]
@@ -667,7 +667,7 @@ def test_solutions_a_half_turn_apart_each_cover_the_other() -> None:
     pixels = (
         sum(cv2.projectPoints(points, cv2.Rodrigues(p[:3, :3])[0], p[:3, 3], *camera)[0] for p in (first, second)) / 2
     )
-    (pair,) = solution_pairs(
+    (pair,) = _solution_pairs(
         np.array([first, second]).tobytes(),
         [2],
         points.tobytes(),
