@@ -89,8 +89,9 @@ which includes Meta Quest headsets) as `napa-<version>-android-arm64-v8a.zip`. I
   `src/main/jniLibs/arm64-v8a/`.
 - **Unity.** Put `libnapa.so` in `Assets/Plugins/Android/arm64-v8a/` and call it with `[DllImport("napa")]`,
   following `napa_core.h`.
-- **Python on Android**, for example with Chaquopy. `pip install napa-vision` finds the `android_24_arm64_v8a`
-  wheel on PyPI. PyPI has no Android NumPy, so install NumPy from your Python distribution's own package index.
+- **Python on Android.** `pip install napa-vision` can install NAPA and NumPy from PyPI when their Android
+  wheels match your Python runtime. If your runtime supplies a separate NumPy package, follow that
+  distribution's installation instructions.
 
 To build the Android library yourself, use the NDK's CMake toolchain:
 
