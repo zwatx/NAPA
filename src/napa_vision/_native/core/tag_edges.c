@@ -62,6 +62,8 @@
 #define NAPA_EDGE_CUBIC_PX 0.002    /* px a cubic may stray, at each check, to stand for a tag's lens: up to 0.004 on it */
 #define NAPA_EDGE_ANCHOR_PX 1.0     /* px over which a lens' slope at a point stands for the lens: its curve puts a pixel
                                      * that far off under 0.002 px from its place */
+#define NAPA_EDGE_ANCHOR_STRETCH 1.5 /* ... unless it takes a px to more than this many of the tag's own, as by a fold,
+                                      * where a px can cross it: four calibrated cameras stay under 1.25 */
 #define NAPA_EDGE_PROBE_CELLS 0.9   /* width probe half-length, up to NAPA_EDGE_PROBE_PX */
 #define NAPA_EDGE_PROBE_PX 16.0     /* holds edges blurred over 20 px; longer probes only cost */
 #define NAPA_EDGE_PROBE_SPAN 2.0    /* ... and up to this many ordinary edge widths, ... */
@@ -384,19 +386,29 @@ static int tag_edge_anchor(const edge_frame *f, double x, double y, edge_anchor 
     return 1;
 }
 
-/* The frame point (x, y) of a pixel, by the slope at `near`, which moves there until it lies NAPA_EDGE_ANCHOR_PX away at
- * most: once for a pixel some px off, so points in turn along an edge cost one look through the lens each. 0, leaving
- * near as it was, when the lens cannot map a point on the way: past a fold the way can end anywhere. */
-static int tag_edge_unproject(const edge_frame *f, vec2 pixel, edge_anchor *near, double *x, double *y) {
-    edge_anchor at = *near;
+/* The frame point (x, y) of a pixel, by the slope at the anchor returned: near or, moved there, one that lies
+ * NAPA_EDGE_ANCHOR_PX away at most. Near moves with it, once for a pixel some px off, so points in turn along an edge
+ * cost one look through the lens each. By a fold, where the slope back stretches, the anchor moves until it is there and
+ * near stays: from so steep a place the way to the next point can end anywhere. NULL when the lens cannot map a point on
+ * the way. */
+static const edge_anchor *tag_edge_unproject(const edge_frame *f, vec2 pixel, edge_anchor *near, edge_anchor *moved,
+                                             double *x, double *y) {
+    const double s2 = f->inv_s * f->inv_s;
+    const edge_anchor *at = near;
     for (int look = 0;; look++) {
-        const double ex = pixel.x - at.p.x, ey = pixel.y - at.p.y;
-        *x = at.x + at.back[0] * ex + at.back[1] * ey, *y = at.y + at.back[2] * ex + at.back[3] * ey;
-        if (ex * ex + ey * ey <= NAPA_EDGE_ANCHOR_PX * NAPA_EDGE_ANCHOR_PX) break;
-        if (look == EDGE_LOOKS || !tag_edge_anchor(f, *x, *y, &at)) return 0;
+        const double ex = pixel.x - at->p.x, ey = pixel.y - at->p.y, e2 = ex * ex + ey * ey;
+        const double *b = at->back, dx = b[0] * ex + b[1] * ey, dy = b[2] * ex + b[3] * ey, d2 = dx * dx + dy * dy;
+        *x = at->x + b[0] * ex + b[1] * ey, *y = at->y + b[2] * ex + b[3] * ey;
+        if (e2 <= NAPA_EDGE_ANCHOR_PX * NAPA_EDGE_ANCHOR_PX) {
+            if (d2 < NAPA_EDGE_ANCHOR_STRETCH * NAPA_EDGE_ANCHOR_STRETCH * s2 * e2) {
+                if (at == moved) *near = *moved;
+                return at;
+            }
+            if (d2 <= 1e-12 * s2) return at; /* there, to a millionth of a px */
+        }
+        if (look == EDGE_LOOKS || !tag_edge_anchor(f, *x, *y, moved)) return NULL;
+        at = moved;
     }
-    *near = at;
-    return 1;
 }
 
 /* The edge_ray of frame point (x, y) and unit frame normal (mx, my): n along J^-T m, which is normal to the line's
@@ -597,7 +609,7 @@ static const vec2 *tag_edge_node(const edge_grid *grid, int line, int along) {
 typedef struct {
     vec2 p, t, n;
     double length, settled, bow, keep[2][3][3];
-    edge_anchor near; /* with a lens, the edge's middle, then the point placed last; and the edge's line, |(l0, l1)| */
+    edge_anchor near; /* with a lens, the edge's middle, then a point placed since; and the edge's line, |(l0, l1)| */
     double line[3], line_length;
     double from, to; /* a pixel row that crosses the edge outside [from, to] keeps none */
 } edge_chord;
@@ -608,14 +620,16 @@ typedef struct {
 static NAPA_FORCE_INLINE int tag_edge_place(const edge_frame *f, double x, double y, const edge_segment *s,
                                             int outer, edge_chord *c, edge_row *out) {
     double X = (x - f->c0x) * f->inv_s, Y = (y - f->c0y) * f->inv_s;
-    if (f->lens != NULL && !tag_edge_unproject(f, (vec2){x, y}, &c->near, &X, &Y)) return 0;
+    edge_anchor moved;
+    const edge_anchor *at = NULL;
+    if (f->lens != NULL && !(at = tag_edge_unproject(f, (vec2){x, y}, &c->near, &moved, &X, &Y))) return 0;
     const double *g = f->G + (s->line < 9 ? 3 : 0), w = f->G[6] * X + f->G[7] * Y + f->G[8];
     if (!(w > 0)) return 0; /* on or behind the tag's horizon */
     /* The checks of a side's parts alone ask how far along it a point lies, and the division costs. */
     const double along = outer ? (g[0] * X + g[1] * Y + g[2]) / w : 0;
     *out = (edge_row){X, Y, 0, f->s, along, s->line, s->sigma};
-    if (f->lens == NULL) return 1;
-    const double *b = c->near.back, *l = c->line;
+    if (at == NULL) return 1;
+    const double *b = at->back, *l = c->line;
     const double across = vec_length(b[0] * l[0] + b[2] * l[1], b[1] * l[0] + b[3] * l[1]) / c->line_length;
     if (!(across > 0 && across < HUGE_VAL)) return 0;
     out->k = 1 / across;

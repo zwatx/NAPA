@@ -63,7 +63,7 @@ EXPECTED_OUTPUT: dict[str, tuple[str, ...]] = {
     "native_tag_edges.c": (
         "tag edge fit: 587 templates, 140001 normal, 9988 eight, 8352 response, 200000 power, 8000 tone, "
         "13200 blur light, 500 accumulate, 4000 sharpen, 8 settle, 4000 jacobian, 22000 normal, 2060 misfit, "
-        "1400 support, 200 agreement, 200 located, 200 lens ray, 6068 guard, 9 eligibility, 456 read, 6619 row, "
+        "1400 support, 200 agreement, 200 located, 200 lens ray, 6131 guard, 9 eligibility, 456 read, 6619 row, "
         "3552 tile, 14724 chord, 50 probe, 35 degenerate, 1 soft, 18 bowed, 300 small sharp, 1160 gain search cases, "
         "recovery and gates passed",
     ),
