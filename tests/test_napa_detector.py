@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import pickle
 import warnings
 from decimal import Decimal
 
@@ -9,7 +10,7 @@ import numpy as np
 import pytest
 
 import napa_vision.napa_detector as napa_detector
-from napa_vision import NapaDetector, NativeLibraryError, VisionProcessor, native_available
+from napa_vision import FiducialImageObservation, NapaDetector, NativeLibraryError, VisionProcessor, native_available
 from napa_vision.tags import tag_image
 from tests._helpers import DICTIONARY, rot90_corners, streaked_scene, worst_corner_error
 from tests._helpers import scene as _scene
@@ -74,6 +75,17 @@ def test_accepts_colour_and_strided_frames() -> None:
         observations = detector.detect(frame)
         assert [observation.tag_id for observation in observations] == [5]
         np.testing.assert_allclose(observations[0].corners, corners, atol=0.35)
+
+
+def test_unpickles_observations_written_before_corner_noise_was_added() -> None:
+    observation = FiducialImageObservation(7, np.zeros((4, 2)), corner_noise_px=0.2)
+    assert pickle.loads(pickle.dumps(observation)).corner_noise_px == 0.2
+
+    del observation.corner_noise_px  # This slot did not exist when v1.1.0 wrote its state.
+    restored = pickle.loads(pickle.dumps(observation))
+    assert restored.corner_noise_px is None
+    assert restored.tag_id == observation.tag_id
+    np.testing.assert_array_equal(restored.corners, observation.corners)
 
 
 def test_rejects_invalid_images_and_parameters() -> None:

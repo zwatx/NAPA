@@ -40,6 +40,14 @@ class FiducialImageObservation:
     soft_decoded: bool = False
     corner_noise_px: float | None = None
 
+    def __setstate__(self, state: tuple[dict[str, Any] | None, dict[str, Any]]) -> None:
+        attributes, slots = state
+        if attributes is not None:
+            vars(self).update(attributes)
+        self.corner_noise_px = None  # Before corner noise was reported, the slot was absent from pickles.
+        for name, value in slots.items():
+            setattr(self, name, value)
+
     @property
     def homography(self) -> np.ndarray:
         """3x3 map from upstream AprilTag's tag coordinates (``[-1, 1]`` across the black square) to pixels.
