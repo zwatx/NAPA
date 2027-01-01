@@ -234,7 +234,7 @@ enum { BUDGET_ENTRANT = 1, BUDGET_VERIFIED, BUDGET_CUT };
 
 typedef struct cand_memo {
     int pick[4][2];
-    signed char screen, fit, ahead, outline, budget, score;
+    signed char screen, fit, ahead, outline, budget, score, restored, failed;
     double area, perimeter;
     int frame_sides;
     vec2 fine[4];
@@ -442,6 +442,30 @@ static void memo_first_fit(const memo_job *j, cand_memo *m, const vec2 rough[4],
     memo_fit(j, m, rough, piece);
 }
 
+static void memo_restore_fit(const memo_job *j, cand_memo *m, const component *comp, int bw, int bh, vec2 rough[4]) {
+    int supported_pick[4][2];
+    memcpy(supported_pick, m->pick, sizeof supported_pick);
+    double supported_area, supported_perimeter;
+    const double reach = first_fit_reach(j->s, j->smax);
+    if (restore_rough_corner(comp, supported_pick, j->s * j->sx, j->s * j->sy,
+                             first_fit_outer(j->s, j->smax), corner_reach(reach)) &&
+        !rough_quad_too_full(&j->det->fam, comp, supported_pick, &supported_area, &supported_perimeter) &&
+        supported_area >= 0.3 * bw * bh) {
+        vec2 supported[4];
+        rough_corners(supported_pick, j->s, j->sx, j->sy, j->offx, j->offy, supported);
+        if (quiet_zone_passes(j->view, supported, 0.5 * j->s * j->smax, j->cells, j->params->min_contrast, 1, 0)) {
+            memo_fit(j, m, supported, 0);
+            if (m->fit > 0) {
+                memcpy(m->pick, supported_pick, sizeof supported_pick);
+                memcpy(rough, supported, sizeof supported);
+                m->restored = 1;
+                return;
+            }
+        }
+    }
+    m->restored = -1;
+}
+
 static int memo_scored_screen(const memo_job *j, cand_memo *m, const component *comp, const vec2 rough[4],
                               int undersized_whole) {
     const int screen = rough_screen_mode(j->s, j->last, j->shadow, 0, undersized_whole, j->params->min_border_cells);
@@ -567,6 +591,24 @@ static void walk_cut(budget_walk *w) {
 
 static void finish_candidate_extrema(component *c, const napa_run *runs, const int32_t *next_run, int head,
                                      const uint64_t *bits, int stride) {
+#ifdef NAPA_NEON64
+    if (!c->work.rows.aspect && c->maxx - c->minx < 8192 && c->maxy - c->miny < 8192) {
+        neon_extrema_acc st;
+        neon_extrema_init(&st, c);
+        for (int e = head;;) {
+            const int next = next_run[e];
+#if defined(__GNUC__) || defined(__clang__)
+            __builtin_prefetch(&next_run[next], 0, 3);
+            __builtin_prefetch(&runs[next], 0, 3);
+#endif
+            neon_extrema_add_run(&st, &runs[e], bits, stride);
+            if (e == next) break;
+            e = next;
+        }
+        neon_extrema_store(&st, c, bits, stride);
+        return;
+    }
+#endif
     for (int e = head;;) {
         const int next = next_run[e];
 #if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
@@ -642,6 +684,8 @@ static void memo_candidates(void *ctx, int index, int worker) {
         m->screen = m->fit = -1;
         m->ahead = 0;
         m->budget = 0;
+        m->restored = 0;
+        m->failed = -1;
         m->frame_sides = 0;
         const int bw = comp->maxx - comp->minx + 1, bh = comp->maxy - comp->miny + 1;
         if (whole_set_aside(j->base, j->lo, j->s, j->last, bw, bh)) {
@@ -655,16 +699,23 @@ static void memo_candidates(void *ctx, int index, int worker) {
         m->outline = rough_quad_too_full(&det->fam, comp, m->pick, &best_area, &perim_q) ? -1 : 1;
         m->area = best_area, m->perimeter = perim_q;
         if (m->outline < 0) continue;
-        if (whole_is_extended(j->base, j->s, j->last, 0, comp, bw, bh, best_area) &&
-            extended_shape_rejected(comp, m->pick, best_area, perim_q, compact_search(j->params) && eight_cell(&j->det->fam))) continue;
+        const int extended = whole_is_extended(j->base, j->s, j->last, 0, comp, bw, bh, best_area);
+        if (extended && extended_shape_rejected(comp, m->pick, best_area, perim_q, compact_search(j->params) && eight_cell(&j->det->fam))) continue;
         vec2 rough[4];
         rough_corners(m->pick, j->s, j->sx, j->sy, j->offx, j->offy, rough);
         if (j->scored) {
             if (!memo_scored_screen(j, m, comp, rough, 0) || j->walk != NULL) continue;
             memo_fit(j, m, rough, 0);
-        } else memo_first_fit(j, m, rough, 0, 0);
-        if (j->ahead && m->fit > 0)
-            decode_ahead(j, thread_detector(det, worker), m, comp, bw, bh, best_area, perim_q, rough);
+        } else {
+            memo_first_fit(j, m, rough, 0, 0);
+            if (m->fit == 0 && !j->shadow && !extended)
+                memo_restore_fit(j, m, comp, bw, bh, rough);
+        }
+        if (m->fit > 0 && !j->fit_only && j->walk == NULL) {
+            m->failed = (signed char)failed_before(det, m->fine, j->s);
+            if (j->ahead && !m->failed)
+                decode_ahead(j, thread_detector(det, worker), m, comp, bw, bh, best_area, perim_q, rough);
+        }
     }
     if (j->walk != NULL) walk_prefit_done(j->walk);
 }

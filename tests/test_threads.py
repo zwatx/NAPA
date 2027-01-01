@@ -202,3 +202,41 @@ def test_changing_sizes_and_concurrent_color_frames() -> None:
     with ThreadPoolExecutor(max_workers=2) as pool:
         for future in [pool.submit(worker, s) for s in range(2)]:
             future.result()
+
+
+def test_parallel_restore_corner_and_failed_before_matches_serial() -> None:
+    # Exercise parallel memo_restore_fit (dark corner spurs/notches on real tags) and
+    # multi-level failed_before filtering (decoy quads failing decode across pyramid levels).
+    rng = np.random.default_rng(42)
+    height, width = 720, 1280
+    image = np.full((height, width), 235, dtype=np.uint8)
+    for idx in range(12):
+        tile = tag_image(idx + 5, cell_px=6 + (idx % 4))
+        side = tile.shape[0]
+        y = 50 + (idx // 4) * 210
+        x = 60 + (idx % 4) * 280
+        image[y : y + side, x : x + side] = tile
+        # Add a small dark ear at one corner so initial rough_pick misses and restore_rough_corner rescues it.
+        if idx % 2 == 0:
+            image[y - 3 : y + 4, x - 3 : x + 4] = 15
+    # Add decoy tag-sized dark frames with random invalid payloads that fit cleanly but fail decode at s=1/s=2.
+    for idx in range(20):
+        side = 28 + (idx % 5) * 14
+        y = 140 + (idx // 5) * 145
+        x = 170 + (idx % 5) * 215
+        if y + side + 6 >= height or x + side + 6 >= width:
+            continue
+        image[y : y + side, x : x + side] = 20
+        cell = max(2, side // 8)
+        for r in range(1, 7):
+            for c in range(1, 7):
+                if rng.integers(0, 2):
+                    image[y + r * cell : y + (r + 1) * cell, x + c * cell : x + (c + 1) * cell] = 230
+
+    for min_tag_px in (22, 16, 8):
+        with NapaDetector(min_tag_px=min_tag_px, max_detections=256, threads=1) as serial:
+            expected = _results(serial, image)
+        assert len(expected) >= 8
+        for threads in (2, 3, 4, 8):
+            with NapaDetector(min_tag_px=min_tag_px, max_detections=256, threads=threads) as threaded:
+                assert _results(threaded, image) == expected

@@ -503,21 +503,39 @@ static int shared_lens_quad(const image_view *im, side_samples *s, const int sid
     return 1;
 }
 
-static NAPA_FORCE_INLINE int balance_step(const uint32_t *prof, int K, double h, double c, double mid, double *move) {
+static NAPA_FORCE_INLINE int balance_step_parts(const uint32_t *prof, int K, double h, double c, double mid,
+                                                double *area_out, double *den_out) {
     const double a = c - h, b = c + h;
     if (!(a >= 0) || !(b <= K - 1)) return 0;
     const int ja = (int)a, jb = (int)b;
     const double fa = a - ja, fb = b - jb;
-    const double pa = (double)prof[ja] + ((double)prof[ja + (ja < K - 1)] - (double)prof[ja]) * fa;
-    const double pb = (double)prof[jb] + ((double)prof[jb + (jb < K - 1)] - (double)prof[jb]) * fb;
-    double area = 0, x0 = a, v0 = pa;
-    for (int j = ja + 1; j <= jb; j++) {
-        area += 0.5 * (v0 + (double)prof[j] - 2 * mid) * (j - x0);
-        x0 = j, v0 = (double)prof[j];
+    const double pja = (double)prof[ja], pjb = (double)prof[jb];
+    const double pa = pja + ((double)prof[ja + (ja < K - 1)] - pja) * fa;
+    const double pb = pjb + ((double)prof[jb + (jb < K - 1)] - pjb) * fb;
+    const double den = pa - pb;
+    if (!(den > 0)) return 0;
+    const double two_mid = 2 * mid;
+    double area = 0;
+    if (ja < jb) {
+        double v0 = (double)prof[ja + 1];
+        area += 0.5 * (pa + v0 - two_mid) * ((ja + 1) - a);
+        for (int j = ja + 2; j <= jb; j++) {
+            const double v1 = (double)prof[j];
+            area += 0.5 * (v0 + v1 - two_mid);
+            v0 = v1;
+        }
+        area += 0.5 * (v0 + pb - two_mid) * fb;
+    } else {
+        area += 0.5 * (pa + pb - two_mid) * (b - a);
     }
-    area += 0.5 * (v0 + pb - 2 * mid) * (b - x0);
-    if (!(pa - pb > 0)) return 0;
-    *move = area / (pa - pb);
+    *area_out = area, *den_out = den;
+    return 1;
+}
+
+static NAPA_FORCE_INLINE int balance_step(const uint32_t *prof, int K, double h, double c, double mid, double *move) {
+    double area, den;
+    if (!balance_step_parts(prof, K, h, c, mid, &area, &den)) return 0;
+    *move = area / den;
     return 1;
 }
 
@@ -540,8 +558,33 @@ static void balanced_crossings(const uint32_t (*prof)[PROFILE_STRIDE], int K, do
     int active[NAPA_SIDE_SAMPLES], na = n;
     for (int j = 0; j < n; j++) start[pick[j]] = c[pick[j]], active[j] = pick[j];
     for (int it = 0; it < 3 && na > 0; it++) {
-        int still = 0;
-        for (int j = 0; j < na; j++) {
+        int still = 0, j = 0;
+#ifdef NAPA_NEON64
+        for (; j + 1 < na; j += 2) {
+            const int m0 = active[j], m1 = active[j + 1];
+            double a0 = 0, d0 = 1, a1 = 0, d1 = 1;
+            const int ok0 = balance_step_parts(prof[m0], K, h, c[m0], mid[m0], &a0, &d0);
+            const int ok1 = balance_step_parts(prof[m1], K, h, c[m1], mid[m1], &a1, &d1);
+            if (ok0 && ok1) {
+                const float64x2_t vm = vdivq_f64(vcombine_f64(vdup_n_f64(a0), vdup_n_f64(a1)),
+                                                 vcombine_f64(vdup_n_f64(d0), vdup_n_f64(d1)));
+                const double mv0 = vgetq_lane_f64(vm, 0), mv1 = vgetq_lane_f64(vm, 1);
+                c[m0] += mv0, c[m1] += mv1;
+                active[still] = m0, still += !(fabs(mv0) < 1e-3);
+                active[still] = m1, still += !(fabs(mv1) < 1e-3);
+            } else {
+                if (ok0) {
+                    const double mv0 = a0 / d0;
+                    c[m0] += mv0, active[still] = m0, still += !(fabs(mv0) < 1e-3);
+                } else c[m0] = start[m0];
+                if (ok1) {
+                    const double mv1 = a1 / d1;
+                    c[m1] += mv1, active[still] = m1, still += !(fabs(mv1) < 1e-3);
+                } else c[m1] = start[m1];
+            }
+        }
+#endif
+        for (; j < na; j++) {
             const int m = active[j];
             double move;
             if (!balance_step(prof[m], K, h, c[m], mid[m], &move)) {

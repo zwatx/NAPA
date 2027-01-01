@@ -131,9 +131,49 @@ static void singular_payload_bias_returns_zero(void) {
     napa_destroy(det);
 }
 
+/* Synthetic checkerboard payloads with known cell-boundary shifts across even and odd scan lengths (6..9 cells). */
+static void payload_bias_crossings(void) {
+    static const char *const families[] = {"tag16h5", "tag25h9", "tag36h11", "tagStandard41h12"};
+    enum { S = 200, CELL = 16, LO = 24 };
+    static uint8_t img[S * S];
+    for (size_t f = 0; f < sizeof families / sizeof families[0]; f++) {
+        napa_detector *det = napa_create_family(families[f]);
+        assert(det != NULL);
+        const int cells = det->fam.cells;
+        const int hi = LO + cells * CELL;
+        for (int shift = -1; shift <= 1; shift++) {
+            for (int y = 0; y < S; y++)
+                for (int x = 0; x < S; x++) {
+                    const int cx = (x - LO) / CELL, cy = (y - LO) / CELL;
+                    const int in_tag = x >= LO && x < hi && y >= LO && y < hi;
+                    const int in_pay = cx >= 1 && cx < cells - 1 && cy >= 1 && cy < cells - 1;
+                    if (!in_tag) { img[y * S + x] = 240; continue; }
+                    if (!in_pay) { img[y * S + x] = 15; continue; }
+                    const int lx = (x - LO) - cx * CELL, ly = (y - LO) - cy * CELL;
+                    const int white = ((cx + cy) & 1) != 0;
+                    /* Dilate/erode white cells by shift pixels along both axes to create a measurable bias. */
+                    int w = white;
+                    if (shift > 0 && !white && (lx < shift || lx >= CELL - shift || ly < shift || ly >= CELL - shift))
+                        w = 1;
+                    else if (shift < 0 && white && (lx < -shift || lx >= CELL + shift || ly < -shift || ly >= CELL + shift))
+                        w = 0;
+                    img[y * S + x] = (uint8_t)(w ? 240 : 15);
+                }
+            const image_view im = {img, S, S, S, 0, NULL, 0, 0, 0, 0, 0, 0, 0};
+            vec2 q[4] = {{LO - 0.5, LO - 0.5}, {hi - 0.5, LO - 0.5}, {hi - 0.5, hi - 0.5}, {LO - 0.5, hi - 0.5}};
+            wind_positive(q);
+            double delta = NAN;
+            const int n = payload_bias(&det->fam, &im, q, 15.0, 240.0, &delta);
+            assert(n > 0 && fabs(delta - (double)shift) < 1e-9);
+        }
+        napa_destroy(det);
+    }
+}
+
 int main(void) {
     invalid_border_measurements();
     singular_payload_bias_returns_zero();
+    payload_bias_crossings();
     const int cutoff_cells = probe_cutoff();
     const int lengths[] = {0,1,2,3,7,16,31,32,33,68};
     const double special[] = {0.0,-0.0,-1000,1000,DBL_MIN,-DBL_MIN,DBL_MAX,-DBL_MAX,

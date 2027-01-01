@@ -487,6 +487,7 @@ static NAPA_NOINLINE int label_row_pair_neon(
                 } else link = above + (edges_before(masks[side ^ 1], prefixes[side ^ 1], x0, 0) >> 1);
                 if (link[1].x0 > end) {
                     parent = link->parent;
+                    if (LINK_CURSOR) above = link + (link->x1 < end);
                 } else {
                     const int x1 = end - 1;
                     for (; link->x0 <= end; link++) {
@@ -497,6 +498,7 @@ static NAPA_NOINLINE int label_row_pair_neon(
                         if (parent == id) parent = link->parent;
                         else union_roots(P, parent, link->parent);
                     }
+                    if (LINK_CURSOR) above = link - (link[-1].x1 >= end);
                 }
             }
             P[id] = parent;

@@ -79,6 +79,7 @@ typedef struct {
 
 typedef struct {
     float xy[8];
+    float sumx, sumy;
     int s;
 } failed_quad;
 
@@ -198,6 +199,9 @@ typedef struct {
     uint64_t *level_bits;
     int popcnt, avx2;
     const uint8_t *tile_mask; /* for threshold_masked: 0xff keeps a tile's threshold, 0 clears it */
+    const napa_pool *yield_pool;
+    int yield_limit;
+    int *yield_ty;
 } label_context;
 
 typedef struct {
@@ -398,6 +402,7 @@ struct napa_detector {
     struct napa_detector *workers;
     int worker_count;
     size_t failed_n, failed_capacity;
+    int failed_min_s;
     int32_t *diag, *neck, *neck_root;
     size_t diag_n, neck_n, diag_capacity, neck_capacity;
     component *pieces;

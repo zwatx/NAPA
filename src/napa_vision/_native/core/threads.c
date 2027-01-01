@@ -126,11 +126,7 @@ static void pool_drain(napa_pool *pool, int worker) {
         index = pool_claim(pool);
     } while (index >= 0);
     napa_mutex_lock(&pool->lock);
-#ifdef NAPA_POOL_SPIN
     __atomic_store_n(&pool->done, pool->done + completed, __ATOMIC_RELEASE);
-#else
-    pool->done += completed;
-#endif
     if (pool->done == pool->jobs) napa_cond_broadcast(&pool->done_cond);
 }
 #else
@@ -258,7 +254,13 @@ static void pool_run_max(napa_pool *pool, void (*fn)(void *, int, int), void *ct
     int cap = max_threads - 1;
     if (cap > pool->workers) cap = pool->workers;
     pool->fn = fn, pool->ctx = ctx;
+#ifdef NAPA_ATOMIC_POOL
+    __atomic_store_n(&pool->jobs, n, __ATOMIC_RELEASE);
+    __atomic_store_n(&pool->next, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&pool->done, 0, __ATOMIC_RELEASE);
+#else
     pool->jobs = n, pool->next = 0, pool->done = 0;
+#endif
     pool->active_helpers = cap;
     pool->generation++;
     pool_wake_active(pool);
@@ -297,6 +299,20 @@ static void pool_run_max(napa_pool *pool, void (*fn)(void *, int, int), void *ct
     InterlockedExchange(&pool->busy, 0);
 #endif
     napa_mutex_unlock(&pool->owner);
+}
+
+static int pool_others_done(const napa_pool *pool) {
+#ifdef NAPA_ATOMIC_POOL
+    if (pool == NULL) return 0;
+    const int jobs = __atomic_load_n(&pool->jobs, __ATOMIC_ACQUIRE);
+    return jobs > 1 && __atomic_load_n(&pool->done, __ATOMIC_ACQUIRE) >= jobs - 1;
+#else
+    if (pool == NULL) return 0;
+    napa_mutex_lock(&((napa_pool *)pool)->lock);
+    const int done = pool->jobs > 1 && pool->done >= pool->jobs - 1;
+    napa_mutex_unlock(&((napa_pool *)pool)->lock);
+    return done;
+#endif
 }
 
 static void pool_run(napa_pool *pool, void (*fn)(void *, int, int), void *ctx, int n) {

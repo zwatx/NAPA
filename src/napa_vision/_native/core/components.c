@@ -374,6 +374,190 @@ static NAPA_FORCE_INLINE void comp_add_pair_run(component *c, const napa_run *r,
     comp_add_pair_run_impl(c, r, bits, stride, 0);
 }
 
+#ifdef NAPA_NEON64
+typedef struct {
+    int16x8_t dirx0, diry0, dirx1, diry1;
+    uint16x8_t pos0, pos1;
+    int16x8_t bd0, bx0, by0, bd1, bx1, by1;
+    int minx, maxx, miny;
+    int count, pair_y, rect_y;
+    int top_x0, top_x1, bot_x0, bot_x1;
+} neon_extrema_acc;
+
+static NAPA_FORCE_INLINE void neon_extrema_row(const neon_extrema_acc *dir, int16x8_t dy0, int16x8_t dy1,
+                                               int16x8_t vry, int16x8_t vrlx, int16x8_t vrrx, neon_extrema_acc *st) {
+    {
+        const int16x8_t xr = vbslq_s16(dir->pos0, vrrx, vrlx);
+        const int16x8_t dot = vmlaq_s16(dy0, dir->dirx0, xr);
+        const uint16x8_t up = vcgtq_s16(dot, st->bd0);
+        st->bd0 = vmaxq_s16(dot, st->bd0);
+        st->bx0 = vbslq_s16(up, xr, st->bx0);
+        st->by0 = vbslq_s16(up, vry, st->by0);
+    }
+    {
+        const int16x8_t xr = vbslq_s16(dir->pos1, vrrx, vrlx);
+        const int16x8_t dot = vmlaq_s16(dy1, dir->dirx1, xr);
+        const uint16x8_t up = vcgtq_s16(dot, st->bd1);
+        st->bd1 = vmaxq_s16(dot, st->bd1);
+        st->bx1 = vbslq_s16(up, xr, st->bx1);
+        st->by1 = vbslq_s16(up, vry, st->by1);
+    }
+}
+
+static NAPA_FORCE_INLINE void neon_extrema_init(neon_extrema_acc *st, const component *c) {
+    st->dirx0 = vld1q_s16(comp_dirs_x);
+    st->diry0 = vld1q_s16(comp_dirs_y);
+    st->dirx1 = vld1q_s16(comp_dirs_x + 8);
+    st->diry1 = vld1q_s16(comp_dirs_y + 8);
+    st->pos0 = vld1q_u16(comp_dirs_pos[0]);
+    st->pos1 = vld1q_u16(comp_dirs_pos[1]);
+    st->bd0 = st->bd1 = vdupq_n_s16(-32768);
+    st->bx0 = st->by0 = st->bx1 = st->by1 = vdupq_n_s16(0);
+    st->minx = c->minx;
+    st->maxx = c->maxx;
+    st->miny = c->miny;
+    st->count = 0;
+    st->pair_y = -1;
+    st->rect_y = -1;
+    st->top_x0 = st->top_x1 = st->bot_x0 = st->bot_x1 = -1;
+}
+
+static NAPA_FORCE_INLINE void neon_extrema_flush_pair(neon_extrema_acc *st, const uint64_t *bits, int stride) {
+    if (st->pair_y == -2) {
+        const int16x8_t zero = vdupq_n_s16(0);
+        const int16x8_t vrw = vdupq_n_s16((int16_t)(st->maxx - st->minx));
+        const int16x8_t vrh = vdupq_n_s16((int16_t)(st->rect_y - st->miny));
+        st->bx0 = vbslq_s16(st->pos0, vrw, zero);
+        st->by0 = vbslq_s16(vcgtq_s16(st->diry0, zero), vrh, zero);
+        st->bd0 = vmlaq_s16(vmulq_s16(st->diry0, st->by0), st->dirx0, st->bx0);
+        st->bx1 = vbslq_s16(st->pos1, vrw, zero);
+        st->by1 = vbslq_s16(vcgtq_s16(st->diry1, zero), vrh, zero);
+        st->bd1 = vmlaq_s16(vmulq_s16(st->diry1, st->by1), st->dirx1, st->bx1);
+        return;
+    }
+    if (st->pair_y < 0) return;
+    const uint64_t *t = bits + (size_t)st->pair_y * stride;
+    const int tx0 = st->top_x0, bx0_s = st->bot_x0;
+    const int tx1 = tx0 < 0 ? 0 : st->top_x1 >= 0 ? st->top_x1 : last_bit(t, -st->top_x1 - 1);
+    const int bx1_s = bx0_s < 0 ? 0 : st->bot_x1 >= 0 ? st->bot_x1 : last_bit(t + stride, -st->bot_x1 - 1);
+    if (tx0 >= 0) {
+        const int16x8_t vry = vdupq_n_s16((int16_t)(st->pair_y - st->miny));
+        const int16x8_t dy0 = vmulq_s16(st->diry0, vry);
+        const int16x8_t dy1 = vmulq_s16(st->diry1, vry);
+        neon_extrema_row(st, dy0, dy1, vry,
+                         vdupq_n_s16((int16_t)(tx0 - st->minx)), vdupq_n_s16((int16_t)(tx1 - st->minx)), st);
+        if (bx0_s >= 0) {
+            neon_extrema_row(st, vaddq_s16(dy0, st->diry0), vaddq_s16(dy1, st->diry1),
+                             vdupq_n_s16((int16_t)(st->pair_y + 1 - st->miny)),
+                             vdupq_n_s16((int16_t)(bx0_s - st->minx)), vdupq_n_s16((int16_t)(bx1_s - st->minx)), st);
+        }
+    } else if (bx0_s >= 0) {
+        const int16x8_t vry = vdupq_n_s16((int16_t)(st->pair_y + 1 - st->miny));
+        neon_extrema_row(st, vmulq_s16(st->diry0, vry), vmulq_s16(st->diry1, vry), vry,
+                         vdupq_n_s16((int16_t)(bx0_s - st->minx)), vdupq_n_s16((int16_t)(bx1_s - st->minx)), st);
+    }
+}
+
+static NAPA_FORCE_INLINE void neon_extrema_add_run(neon_extrema_acc *st, const napa_run *r,
+                                                   const uint64_t *bits, int stride) {
+    const int r_pair_y = r->y & ~1;
+    if (st->count == 0 || st->pair_y == -2) {
+        const int first_y = r->y + (r->rows == 2);
+        const int expected_y = st->count ? st->rect_y + 1 : st->miny;
+        if (first_y == expected_y && r->x0 == st->minx && r->x1 == st->maxx) {
+            const int width = r->x1 - r->x0 + 1;
+            const uint64_t *top = bits + (size_t)r->y * stride;
+            if (r->rows != 3 || bits_count_both(top, top + stride, r->x0, r->x1) == width) {
+                st->count += r->rows == 3 ? 2 * width : width;
+                st->rect_y = first_y + (r->rows == 3);
+                st->pair_y = -2;
+                return;
+            }
+        }
+    }
+    if (r_pair_y != st->pair_y) {
+        neon_extrema_flush_pair(st, bits, stride);
+        st->pair_y = r_pair_y;
+        st->top_x0 = st->bot_x0 = -1;
+    }
+    if (r->rows == 3) {
+        const uint64_t *t = bits + (size_t)r->y * stride, *b = t + stride;
+#ifdef NAPA_NEON64_LE
+        const int base = r->x0 & ~7, high = r->x1 - base;
+        if (high < 64) {
+            uint64_t va, vb;
+            memcpy(&va, (const uint8_t *)t + (r->x0 >> 3), sizeof va);
+            memcpy(&vb, (const uint8_t *)b + (r->x0 >> 3), sizeof vb);
+            const int len = r->x1 - r->x0 + 1;
+            const uint64_t mask = (~(uint64_t)0 >> (64 - len)) << (r->x0 & 7);
+            const uint64_t ta = va & mask, tb = vb & mask;
+            st->count += len + napa_popcount64(ta & tb);
+            if (st->top_x0 < 0) st->top_x0 = base + napa_ctz64(ta);
+            st->top_x1 = base + 63 - napa_clz64(ta);
+            if (st->bot_x0 < 0) st->bot_x0 = base + napa_ctz64(tb);
+            st->bot_x1 = base + 63 - napa_clz64(tb);
+            return;
+        }
+#endif
+        st->count += r->x1 - r->x0 + 1 + bits_count_both(t, b, r->x0, r->x1);
+        if (st->top_x0 < 0) st->top_x0 = first_bit(t, r->x0);
+        st->top_x1 = -r->x1 - 1;
+        if (st->bot_x0 < 0) st->bot_x0 = first_bit(b, r->x0);
+        st->bot_x1 = -r->x1 - 1;
+        return;
+    }
+    st->count += r->x1 - r->x0 + 1;
+    if (!(r->y & 1) && r->rows == 1) {
+        if (st->top_x0 < 0) st->top_x0 = r->x0;
+        st->top_x1 = r->x1;
+    } else if (st->bot_x0 < 0) {
+        st->bot_x0 = r->x0, st->bot_x1 = r->x1;
+    } else {
+        if (r->x0 < st->bot_x0) st->bot_x0 = r->x0;
+        if (r->x1 > (st->bot_x1 >= 0 ? st->bot_x1 : -st->bot_x1 - 1)) st->bot_x1 = r->x1;
+    }
+}
+
+static NAPA_FORCE_INLINE void neon_extrema_store(neon_extrema_acc *st, component *c, const uint64_t *bits, int stride) {
+    neon_extrema_flush_pair(st, bits, stride);
+    const uint16x8_t vox = vdupq_n_u16((uint16_t)st->minx);
+    const uint16x8_t voy = vdupq_n_u16((uint16_t)st->miny);
+    uint16x8x2_t out0 = {{vaddq_u16(vreinterpretq_u16_s16(st->bx0), vox), vaddq_u16(vreinterpretq_u16_s16(st->by0), voy)}};
+    uint16x8x2_t out1 = {{vaddq_u16(vreinterpretq_u16_s16(st->bx1), vox), vaddq_u16(vreinterpretq_u16_s16(st->by1), voy)}};
+    vst2q_u16(&c->ext[0][0], out0);
+    vst2q_u16(&c->ext[8][0], out1);
+    c->count = st->count;
+    c->has_extrema = 1;
+    c->work.rows.pair_y = -1;
+}
+
+static void finish_candidate_extrema_slice(component *c, const napa_run *runs, int nruns,
+                                           const uint64_t *bits, int stride) {
+    if (nruns <= 0) return;
+    if (!c->work.rows.aspect && c->maxx - c->minx < 8192 && c->maxy - c->miny < 8192) {
+        neon_extrema_acc st;
+        neon_extrema_init(&st, c);
+        for (int k = 0; k < nruns; k++) {
+#if defined(__GNUC__) || defined(__clang__)
+            if (k + 4 < nruns) {
+                const napa_run *pf = &runs[k + 4];
+                if (pf->rows == 3) {
+                    const uint64_t *pt = bits + (size_t)pf->y * stride;
+                    __builtin_prefetch((const uint8_t *)pt + (pf->x0 >> 3), 0, 3);
+                    __builtin_prefetch((const uint8_t *)(pt + stride) + (pf->x0 >> 3), 0, 3);
+                }
+            }
+#endif
+            neon_extrema_add_run(&st, &runs[k], bits, stride);
+        }
+        neon_extrema_store(&st, c, bits, stride);
+        return;
+    }
+    for (int k = 0; k < nruns; k++) comp_add_pair_run(c, &runs[k], bits, stride);
+    comp_flush_pair(c, bits, stride);
+}
+#endif
+
 static double quad_area_pts(int p[4][2]) {
     int acx = p[2][0] - p[0][0], acy = p[2][1] - p[0][1];
     int bdx = p[3][0] - p[1][0], bdy = p[3][1] - p[1][1];

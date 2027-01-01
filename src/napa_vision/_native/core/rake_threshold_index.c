@@ -365,6 +365,11 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
     const uint8_t rfloor = ctx->rescue_floor ? ctx->rescue_floor : 255;
     const int filter_bridges = ctx->boxed_source && ctx->quiet_budget > QUIET_BASE_BUDGET;
     for (int ty = ty0; ty < ty1; ty++) {
+        if (ctx->yield_pool != NULL && ty > ty0 && (ty & 3) == 0 && ty <= ctx->yield_limit &&
+            pool_others_done(ctx->yield_pool)) {
+            *ctx->yield_ty = ty;
+            break;
+        }
         const size_t next_slot = (size_t)((ty + 1 - base) & 3) * tw;
         uint8_t *tt = ctx->scratch->nb_t, *hthr = hmax + 8 * hs;
         if (ctx->contour_tiles) {
