@@ -55,6 +55,7 @@ static unsigned long check_dark_bits(int avx2) {
             }
 #if defined(NAPA_NEON64_LE)
             if ((width & 3) == 0) {
+                const uint32_t saved_state = state;
                 uint8_t tile_thr[80] = {0}, tile_exp[256] = {0};
                 const int tw = width / TILE;
                 for (int tx = 0; tx < tw; tx++) tile_thr[tx] = mode == 0 ? 0 : mode == 1 ? 255 : next_byte();
@@ -74,6 +75,7 @@ static unsigned long check_dark_bits(int avx2) {
                     assert(tfirst[1 + x / 64] == first[1 + x / 64]);
                     assert(tsecond[1 + x / 64] == second[1 + x / 64]);
                 }
+                state = saved_state;
             }
 #endif
 #endif
@@ -1218,13 +1220,13 @@ int main(void) {
         printf("%lu row-pair runs match their pixels\n", check_pair_runs(avx2 && cpu_bmi2));
         state = 49281;
         check_streamed_band_joins(avx2);
-        printf("%lu fused threshold levels match unfused runs, roots and next level\n", check_fused_threshold(avx2));
         check_gather(probe_ssse3, avx2);
         unsigned long bits = check_dark_bits(avx2), tiles = check_tile_extrema(avx2);
         printf("%lu exact dark-bit cases, %lu exact tile-extrema rows passed\n", bits, tiles);
         unsigned long halves = check_half_extrema(avx2), levels = check_half_level(avx2);
         printf("%lu tile rows paired from exact half-tile extrema, %lu half-tile levels match the definition\n", halves, levels);
         printf("%lu hinted stride-2 gathers match the definition\n", check_hinted_gather(avx2));
+        printf("%lu fused threshold levels match unfused runs, roots and next level\n", check_fused_threshold(avx2));
     }
     printf("%lu colour-to-gray pixels match exact Q15\n", check_gray_colour());
     if (cpu_avx2) printf("AVX2 kernels checked\n");
