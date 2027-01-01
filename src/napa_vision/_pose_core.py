@@ -79,7 +79,9 @@ def packed_camera(camera_matrix: np.ndarray, distortion_coefficients: np.ndarray
 @lru_cache(maxsize=64)
 def _packed(matrix: bytes, matrix_shape: tuple[int, ...], distortion: bytes, shape: tuple[int, ...]) -> bytes | None:
     size = len(distortion) // 8
-    if matrix_shape != (3, 3) or size not in _COEFFICIENT_COUNTS or (size and size != max(shape)):
+    if matrix_shape != (3, 3) or size not in _COEFFICIENT_COUNTS:
+        return None
+    if size and (len(shape) > 3 or size != max(shape[:2])):  # OpenCV takes a third dimension as channels
         return None
     given = np.frombuffer(matrix)
     return given[[0, 4, 2, 5]].tobytes() + distortion + bytes(8 * (14 - size))
@@ -124,12 +126,16 @@ class CameraFit(NamedTuple):
 def camera_pose(points: bytes, pixels: bytes, camera: bytes, given: np.ndarray | None = None) -> CameraFit | None:
     """The best pose for tags' corners in the field, in OpenCV's axes, or the fit of a ``given`` ``camera_from_points``.
 
-    ``None`` when no pose has every corner in front of the camera.
+    ``None`` when no pose has every corner in front of the camera, or a given one is not finite.
     """
 
     tags = len(pixels) // _CORNERS
     _require(
-        tags > 0 and len(pixels) == tags * _CORNERS and len(points) == 4 * tags * _POINT and len(camera) == _CAMERA
+        tags > 0
+        and len(pixels) == tags * _CORNERS
+        and len(points) == 4 * tags * _POINT
+        and len(camera) == _CAMERA
+        and (given is None or given.shape == (4, 4))
     )
     out = np.empty(33 + tags)
     if given is not None:
@@ -229,6 +235,7 @@ def path_mixture(
         and (pixels is None or len(pixels) == count * _PIXEL)
         and len(camera) == _CAMERA
         and (opencv_from_camera is None or len(opencv_from_camera) == _AXES)
+        and len(steps) == size * 8
     )
     result = Mixtures(np.empty((size, 4, 4)), np.empty((size, 6, 6)), np.empty(size), np.empty((6, 6)))
     status = _library().napa_pose_path(

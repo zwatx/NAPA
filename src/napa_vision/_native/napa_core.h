@@ -242,7 +242,8 @@ NAPA_API int napa_pose_from_tag(const double *vectors, double size, const double
 /* The camera's pose from several tags, whose corners are points in the order above, in the field with its axes turned to
  * OpenCV's. Solved for when solve is set, and otherwise given in out. out receives 33 + tags numbers: the points' pose in the
  * camera (16), the camera's in the field in WPILib's axes (16), the tags' mean distance from it (1) and each tag's mean squared
- * corner error in px^2, infinite with a corner behind the camera. Returns 1, or 0 when no pose has every corner in front. */
+ * corner error in px^2, infinite with a corner behind the camera. Returns 1, or 0 when no pose has every corner in front
+ * or a given one, its points or pixels are not finite. */
 NAPA_API int napa_pose_camera(const double *points, const double *pixels, int tags, const double *camera, int solve,
                               double *out);
 /* The covariances of count tags' poses, two per tag of which solutions are set, for noise px of corner noise. Each of a

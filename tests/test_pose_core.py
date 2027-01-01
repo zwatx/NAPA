@@ -429,6 +429,17 @@ def test_a_tag_without_an_angle_covariance_does_not_affect_the_others() -> None:
     assert np.isnan(center_angle_covariances(angles[:1], np.diag([0.0, 900.0, 1.0]), np.zeros(4), 0.5)).all()
 
 
+def test_angle_covariances_that_are_not_finite_or_defined_are_nan() -> None:
+    angles, camera = np.zeros((1, 4, 2)), _pose_core.packed_camera(MATRIX, None)
+    assert np.isnan(_pose_core.tag_angle_covariances(_raw(angles), camera, 1e300)).all()
+    for focal in (0.0, 1e-7):  # the pixels say nothing, or next to nothing, about the angles
+        flat = _pose_core.packed_camera(np.diag([focal, focal, 1.0]), None)
+        assert np.isnan(_pose_core.tag_angle_covariances(_raw(angles), flat, 1.0)).all()
+    for noise in (0.0, -1.0, math.nan, math.inf):
+        with pytest.raises(ValueError, match="invalid pose input"):
+            _pose_core.tag_angle_covariances(_raw(angles), camera, noise)
+
+
 def test_rotation_vectors_stay_exact_near_a_half_turn() -> None:
     points, camera = tag_object_points(SIZE), _pose_core.packed_camera(MATRIX, np.zeros(4))
     for short in (0.0, 1e-9, 1e-5, 1e-2):
@@ -474,6 +485,41 @@ def test_a_camera_opencv_refuses_has_no_poses_and_keeps_its_error(matrix: np.nda
     assert SingleTagPoseSolver().solve(FiducialImageObservation(0, corners[:, 0]), camera, SIZE) is None
     with pytest.raises((cv2.error, ValueError)):
         reprojection_covariances(np.eye(4), tag_object_points(SIZE), matrix, lens, 1.0)
+
+
+def test_coefficients_are_accepted_in_the_shapes_opencv_accepts() -> None:
+    lens, pixel = LENSES["brown"], np.array([[[300.0, 200.0]]])
+    for shape in ((5,), (5, 1), (1, 5), (5, 1, 1), (1, 5, 1), (1, 1, 5), (5, 1, 1, 1), (1, 1, 1, 5)):
+        try:
+            cv2.undistortPoints(pixel, MATRIX, lens.reshape(shape))
+            accepted = True
+        except cv2.error:
+            accepted = False
+        assert (_pose_core.packed_camera(MATRIX, lens.reshape(shape)) is not None) == accepted, shape
+
+
+def test_a_bad_camera_matrix_is_named_when_the_covariance_is_read_without_a_lens() -> None:
+    corners = cv2.projectPoints(tag_object_points(SIZE), np.zeros(3), np.array([0.0, 0.0, 2.0]), MATRIX, None)[0]
+    seen = [FiducialImageObservation(0, corners[:, 0])]
+    camera = SimpleNamespace(calibration_matrix=MATRIX, distortion_coefficients=None)
+    singles = SingleTagPoseSolver().solve_many(seen, camera, SIZE)
+    camera.calibration_matrix = np.eye(2)
+    pose = CameraPoseSolver().solve(seen, singles, camera, SIZE, {0: np.eye(4)})
+    with pytest.raises(cv2.error) as raised:
+        _ = pose.covariance_0
+    assert "distCoeffs" not in str(raised.value)
+
+
+def test_a_given_pose_that_is_not_finite_has_no_fit() -> None:
+    camera, pose = _pose_core.packed_camera(MATRIX, None), np.eye(4)
+    points = _field(2, wall=False).reshape(-1, 3)
+    pixels = cv2.projectPoints(points, np.zeros(3), np.zeros(3), MATRIX, None)[0].reshape(-1, 2)
+    assert _pose_core.camera_pose(_raw(points), _raw(pixels), camera, pose) is not None
+    for values in (pose, points, pixels):
+        for value in (math.nan, math.inf):
+            kept, values[1, 1] = values[1, 1], value
+            assert _pose_core.camera_pose(_raw(points), _raw(pixels), camera, pose) is None
+            values[1, 1] = kept
 
 
 def test_a_lens_that_folds_back_on_itself_matches_opencv() -> None:
@@ -522,6 +568,8 @@ def _malformed() -> dict[str, tuple]:
         "pair solutions": (solution_pairs, bytes(256), [], _raw(points), _raw(pixels), camera, 1.0),
         "angles": (center_angle_covariances, np.ones((3, 2)), MATRIX, lens, 1.0),
         "no tags": (_pose_core.camera_pose, b"", b"", camera),
+        "flat given pose": (_pose_core.camera_pose, _raw(points), _raw(pixels), camera, np.eye(4).reshape(2, 8)),
+        "part of a step": (lambda *given: _pose_core.path_mixture(*given, steps=bytes(10)), *path),
         "part of a tag": (_pose_core.camera_pose, _raw(points[:15]), _raw(pixels[:15]), camera),
         "too few mirror points": (_pose_core.mirrored_pose, _raw(eye), _raw(points[:3]), _raw(pixels[:3]), camera),
     }

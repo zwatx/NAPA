@@ -256,11 +256,15 @@ static void fuzz_poses(const uint8_t *data, size_t size) {
         hash_bytes(&status, sizeof status), hash_doubles(path, 16 * (size_t)status);
         mirrors += status;
     }
+    int finite = 1;
+    for (int k = 0; k < 16; k++) finite = finite && isfinite(start[k]);
+    for (int k = 0; k < points / 4 * 12; k++) finite = finite && isfinite(object[k]);
+    for (int k = 0; k < points / 4 * 8; k++) finite = finite && isfinite(pixels[k]);
     for (int solve = 0; solve < 2 && points >= 4; solve++) {
         memcpy(fit, start, 16 * sizeof(double));
         status = napa_pose_camera(object, pixels, points / 4, camera, solve, fit);
-        check(status == 1 || (solve && status == 0), "pose camera");
-        for (int k = 0; k < 16 && solve && status; k++) check(isfinite(fit[k]), "pose camera finite");
+        check(solve ? status == 0 || status == 1 : status == finite, "pose camera");
+        for (int k = 0; k < 16 && status; k++) check(isfinite(fit[k]), "pose camera finite");
         hash_bytes(&status, sizeof status);
         if (status) hash_doubles(fit, 33 + (size_t)points / 4);
         cameras += solve && status;

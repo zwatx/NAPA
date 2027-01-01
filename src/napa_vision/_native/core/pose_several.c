@@ -240,12 +240,13 @@ int napa_pose_camera(const double *points, const double *pixels, int tags, const
     pose_camera lens;
     pose_camera_init(&lens, camera);
     double *pose = out, *back = out + 16, *distance = out + 32, *errors = out + 33, turned[16];
-    if (solve && !several_pose(&lens, points, pixels, tags, pose)) return 0;
+    if (solve ? !several_pose(&lens, points, pixels, tags, pose) : !all_finite(pose, 16)) return 0;
     rebase_to_wpilib(pose, turned);
     pose_inverse(turned, back);
     *distance = 0;
     for (size_t i = 0; i < (size_t)tags; i++) {
         double sum = 0, from[3] = {0, 0, 0};
+        if (!(all_finite(points + 12 * i, 12) && all_finite(pixels + 8 * i, 8))) return 0;
         for (size_t k = 4 * i; k < 4 * i + 4; k++) {
             double p[3], at[2];
             for (int r = 0; r < 3; r++) p[r] = dot3(pose + 4 * r, points + 3 * k) + pose[4 * r + 3], from[r] += p[r] / 4;
@@ -274,6 +275,7 @@ int napa_tag_angles(const double *pixels, int count, const double *camera, doubl
 
 int napa_tag_angle_covariances(const double *angles, int count, const double *camera, double noise, double *out) {
     if (count < 0 || camera == NULL || (count > 0 && (angles == NULL || out == NULL))) return -1;
+    if (!(noise > 0 && isfinite(noise))) return -1;
     pose_camera lens;
     pose_camera_init(&lens, camera);
     for (size_t i = 0; i < (size_t)count; i++, out += 4) {
@@ -295,6 +297,7 @@ int napa_tag_angle_covariances(const double *angles, int count, const double *ca
             out[0] += x[0] * x[0] + x[1] * x[1], out[1] += x[0] * y[0] + x[1] * y[1], out[3] += y[0] * y[0] + y[1] * y[1];
         }
         out[2] = out[1];
+        valid = valid && all_finite(out, 4);
         for (int k = 0; k < 4 && !valid; k++) out[k] = NAN;
     }
     return 0;

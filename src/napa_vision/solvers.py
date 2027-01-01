@@ -387,8 +387,9 @@ class CameraPoseSolver:
         diagnostics.iterations = 1
         packed = _pose_core.packed_camera(camera.calibration_matrix, camera.distortion_coefficients)
         if packed is None:  # the pose stands, and reading its covariance raises OpenCV's error
+            lens = camera.distortion_coefficients
             source = partial(
-                _packed_camera, np.array(camera.calibration_matrix), np.array(camera.distortion_coefficients)
+                _packed_camera, np.array(camera.calibration_matrix), None if lens is None else np.array(lens)
             )
         solved = field_to_cameras.tobytes()
         if packed is not None:

@@ -554,6 +554,7 @@ def test_covariances_are_computed_only_when_read(monkeypatch: pytest.MonkeyPatch
     assert all(single.covariance_0 is not None for single in singles) and calls["poses"] == 1
     assert tag_angles[0].center_covariance is not None and calls["angles"] == 1
     assert all(angle.center_covariance is not None for angle in tag_angles) and calls["angles"] == 1
+    assert not tag_angles[0].center_covariance.flags.writeable
 
     # An assigned covariance replaces the solver's.
     tag_angles[0].center_covariance = np.eye(2)

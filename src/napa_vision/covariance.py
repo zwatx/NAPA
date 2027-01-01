@@ -527,7 +527,7 @@ def reprojection_covariances(
     return [None if fit is None else fit.covariances[0] for fit in fits]
 
 
-def _packed_camera(camera_matrix: np.ndarray, distortion_coefficients: np.ndarray) -> bytes:
+def _packed_camera(camera_matrix: np.ndarray, distortion_coefficients: np.ndarray | None) -> bytes:
     """``_pose_core.packed_camera``, or the error OpenCV gives for a camera it refuses."""
 
     camera = _pose_core.packed_camera(camera_matrix, distortion_coefficients)
@@ -535,7 +535,7 @@ def _packed_camera(camera_matrix: np.ndarray, distortion_coefficients: np.ndarra
         _import_cv2().projectPoints(
             np.ones((1, 1, 3)), np.zeros(3), np.zeros(3), camera_matrix, distortion_coefficients
         )
-        raise ValueError("the camera matrix must be 3x3 with 4, 5, 8, 12 or 14 distortion coefficients")
+        raise ValueError("the camera matrix must be 3x3 with 4, 5, 8, 12 or 14 distortion coefficients in a row")
     return camera
 
 
