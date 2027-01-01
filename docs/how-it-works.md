@@ -93,7 +93,7 @@ every outer and interior cell edge the decoded code predicts, or to the decoded 
 wide, the cells are small or the white margin is cluttered.
 
 Width probes across the outer sides first measure the edge blur per direction. When the probes succeed, the widest edge
-is at most 0.5 cell and the cells are 4 px or more, an edge-by-edge fit runs. Along each predicted outer and interior
+is at most 0.5 cell and the cells are 3 px or more, an edge-by-edge fit runs. Along each predicted outer and interior
 cell edge, stations join a few pixel rows across the edge (up to 32 stations per outer side and 2 per cell of an
 interior edge), and each station moves the edge's predicted place by a matched-filter step against what a square pixel
 under Gaussian blur reads on the raw pixels. Between passes the same rows estimate the blur variance across each tag
@@ -105,18 +105,21 @@ station). With `camera`, the homography lives in the lens' undistorted plane whi
 pixels across each edge's image. A cubic fitted to the lens over the tag stands for it in both fits wherever its error
 stays under about 0.004 px.
 
-If the probes fail, edges are wider than 0.5 cell, the cells are under 4 px, or the edge fit is refused on a tag with
-edges wider than 0.3 cell or clutter in the white margin, a whole-tag fit runs instead, provided the tag was not read
-as curved and the outer sides did not fail the straightness check. The whole-tag fit assumes a flat tag with straight
-sides and has no straightness check of its own. It fits the decoded tag's whole picture to its pixels by Gauss-Newton
-for the homography, the blur covariance (including a motion streak), the dark and light levels and a camera tone curve
-(power 1/2.2 encoding with a fitted range). A pixel that clips (reads 254 or more) counts only where the fit has it
-darker than that. Cells under 4 px have too few pixels to sample along every edge, so there each pixel within 0.7 px of
-an edge or at a cell's centre is read once. With `camera`, each pixel is taken to the lens' undistorted plane first;
-pixels where the lens nearly folds are left out.
+If the probes fail, edges are wider than 0.5 cell, the cells are under 3 px, or the edge fit is refused on a tag with
+cells under 4 px, edges wider than 0.3 cell or clutter in the white margin, a whole-tag fit runs instead, provided the
+tag was not read as curved and the outer sides did not fail the straightness check. The whole-tag fit assumes a flat tag
+with straight sides and has no straightness check of its own. It fits the decoded tag's whole picture to its pixels by
+Gauss-Newton for the homography, the blur covariance (including a motion streak), the dark and light levels, a camera
+tone curve (power 1/2.2 encoding with a fitted range) and how the light slopes across the tag. Light taken for even
+would put every edge too far toward its darker side: on small tags by several tenths of a pixel. A shadow's edge or a
+glare spot is not a slope, and can still pull the corners. A pixel that clips (reads 254 or more) counts only where the
+fit has it darker than that. Cells under 4 px have too few pixels to sample along every edge, so there each pixel within
+0.7 px of an edge or at a cell's centre is read once. With `camera`, each pixel is taken to the lens' undistorted plane
+first; pixels where the lens nearly folds are left out.
 
 The ordinary corners stay when the tag is not eligible, or when each fit that runs is refused. A tag the edge fit
-refuses can still go to the whole-tag fit, as described above. The checks:
+refuses can still go to the whole-tag fit, as described above: tags with cells under 3 px go straight to it, and those
+with cells under 4 px whenever the edge fit refuses them for anything but bowed sides. The checks:
 
 - **Not eligible**: cut by or touching the frame, an uncertain read, read only after NAPA assumed a gamma for it, cells
   under 1.5 px, or ordinary side edges wider than 3 cells. Tags read as curved get the edge fit only, which refuses
@@ -133,8 +136,8 @@ refuses can still go to the whole-tag fit, as described above. The checks:
   can follow, else after the last one, whose straightness check comes first.
 - **Too few stations**: fewer than half of the planned stations are kept on any outer side, or on the interior lines
   across either axis.
-- **No solution**: the edge fit has fewer than 10 stations, or the whole-tag fit fewer than 150 pixels; or a solve step
-  cannot be taken, or puts a corner behind the camera.
+- **No solution**: the edge fit has fewer than 10 stations, or the whole-tag fit fewer than 150 pixels, or hardly any
+  that are not clipped; or a solve step cannot be taken, or puts a corner behind the camera.
 - **Residual misfit**: over half the stations of a quarter of an outer side lie more than 0.08 px off to one side, or
   over half an interior line's stations of one polarity more than 0.1 px, beyond 2.7 standard errors of their median
   (a piece of one station is not judged). Also checked early, at 1.5 times those limits: after the last coarse pass,

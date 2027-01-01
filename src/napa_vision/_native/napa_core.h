@@ -145,8 +145,9 @@ NAPA_API int napa_detect_options(napa_detector *det, const uint8_t *img, int wid
                                  int shadow_min_tag_px, unsigned options);
 /* How well the corners of the last napa_detect_options call's first max_out detections are known, in its order: the
  * standard deviation of a corner coordinate, px, for a pose solver that weighs tags. For a tag that
- * NAPA_OPTION_FIT_TAG_EDGES re-fitted, it follows from the noise the fit's residuals show; the others get a typical
- * 0.2. Errors a whole tag shares are not in it: the lens model, a tag that is not flat. Returns how many were written,
+ * NAPA_OPTION_FIT_TAG_EDGES re-fitted, it follows from the noise the fit's residuals show and how far the tag's lines
+ * lie from the fit; the others get a typical 0.2. Errors a whole tag shares are not in it: the lens model, a tag that is
+ * not flat. Returns how many were written,
  * 0 when that call did not have the option or failed; -1 on invalid arguments. */
 NAPA_API int napa_corner_noise(const napa_detector *det, double *out, int max_out);
 /* The camera's tone curve, as a gamma from 1 (the default: estimated per blurred tag) to 4. Experimental, tag36h11 only
