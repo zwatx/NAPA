@@ -240,9 +240,8 @@ def _over_shifted(across: int, along_sd: float = 0.7, gain: float = 3) -> np.nda
         (lambda: _render(99, _tag_corners(150, 0, 0), bounds=_UNEVEN), {}),
         # Lightly bowed sides, with corners 0.5 px off either way.
         (lambda: _barrel(_render(33, _tag_corners(178, 4), sigma=0.6), 0.0074), {}),
-        # Cells of 2.75 px: too little for the fit to fit (cells under 3 px are skipped before any measurement; the
-        # native check_eligibility test pins that guard).
-        (lambda: _render(99, _tag_corners(22, 8), sigma=0.5), {"min_tag_px": 8}),
+        # Cells of 1.4 px: too little to fit (the native check_eligibility test pins the 1.5 px guard).
+        (lambda: _render(99, _tag_corners(11, 8), sigma=0.3), {"min_tag_px": 8}),
         # No interior edge across one axis measures, and a grey line beside two sides moves them: nothing contradicts
         # the fit, which put these corners 0.24 px off (ordinary 0.05 px).
         (_one_axis_unmeasured, {}),
@@ -634,13 +633,13 @@ def test_max_detections_cap_keeps_identical_fitted_corners() -> None:
         ("NAPA_EDGE_SUPPORT_SE", 4, "four of their standard errors"),
         ("NAPA_EDGE_AGREE_PX", 0.14, "0.14 px"),
         ("NAPA_EDGE_LOCATE_PX", 0.5, "standard error of 0.5 px"),
-        ("NAPA_EDGE_MIN_CELL_PX", 3, "under 3 px"),
+        ("NAPA_BLUR_MIN_CELL_PX", 1.5, "under 1.5 px"),
         ("NAPA_EDGE_MAX_CELLS", 3, "wider than 3 cells"),
         ("NAPA_EDGE_BOW_PX", 0.035, "bow past 0.035 px"),
         ("NAPA_EDGE_CLUTTERED", 0.25, "more than a quarter of the rows"),
         ("NAPA_BLUR_SETTLED_PX", 0.2, "over 0.2 px"),
         ("NAPA_BLUR_RESIDUAL", 0.085, "8.5% of the tag's contrast"),
-        ("NAPA_BLUR_STRAY_PX", 0.08, "strays more than 0.08 px"),
+        ("NAPA_BLUR_STRAY_PX", 0.2, "strays more than 0.2 px"),
         ("NAPA_BLUR_STRAY_SD", 0.02, "2% of the blur's rms radius"),
         ("NAPA_BLUR_MOVE_PX", 1.5, "more than 1.5 px"),
         ("NAPA_BLUR_THIN_FAR_PX", 1.0, "moved a corner more than 1 px"),
@@ -681,6 +680,56 @@ def test_option_off_keeps_the_detector_s_corners() -> None:
         np.testing.assert_allclose(reads[0].corners, before, rtol=0, atol=1e-6)
     np.testing.assert_array_equal(found[0][0].corners, found[1][0].corners)
     assert np.abs(found[2][0].corners - before).max() > 0.01
+
+
+def _noisy(image: np.ndarray, seed: int, sd: float = 3.0) -> np.ndarray:
+    noise = np.random.default_rng(seed).normal(0, sd, image.shape)
+    return np.clip(np.rint(image + noise), 0, 255).astype(np.uint8)
+
+
+@pytest.mark.parametrize(("side", "gain"), [(16, 1.0), (22, 1.0), (22, 1.4), (30, 1.0)])
+def test_small_tags_are_fitted_to_their_whole_picture(side: float, gain: float) -> None:
+    # Cells of 2 to 3.75 px. Measured medians: 0.065 -> 0.024, 0.042 -> 0.020, 0.134 -> 0.032 (clipped), 0.033 -> 0.017.
+    before, after = [], []
+    for seed in range(12):
+        truth = _tag_corners(side, 10 + 5 * seed)
+        image = _noisy(_render(99, truth, sigma=0.6, gain=gain), seed)
+        off, on = _pair(image, min_tag_px=8)
+        assert [d.tag_id for d in off] == [d.tag_id for d in on] == [99]
+        before.append(_errors(off[0], truth).max()), after.append(_errors(on[0], truth).max())
+    assert np.median(after) < 0.6 * np.median(before)
+
+
+@pytest.mark.parametrize("side", [22, 30, 60, 120])
+def test_corner_noise_matches_the_corners_error(side: float) -> None:
+    # For small tags and for both fits. Measured means: 0.85, 0.84, 0.90, 0.71.
+    with closing(NapaDetector(min_tag_px=16, fit_tag_edges=True)) as detector:
+        ratios = []
+        for seed in range(40):
+            truth = _tag_corners(side, 10 + 1.7 * seed)
+            [tag] = detector.detect(_noisy(_render(99, truth, sigma=0.7), seed))
+            assert 0 < tag.corner_noise_px < 0.1
+            ratios.append(((tag.corners - truth) ** 2).mean() / tag.corner_noise_px**2)
+    assert 0.5 < np.mean(ratios) < 1.5
+
+
+def test_corner_noise_follows_its_tag() -> None:
+    image = _board(5)
+    with (
+        closing(NapaDetector(min_tag_px=16, fit_tag_edges=True)) as single,
+        closing(NapaDetector(min_tag_px=16, fit_tag_edges=True, threads=4)) as threaded,
+        closing(NapaDetector(min_tag_px=16)) as plain,
+    ):
+        known, shared, ordinary = (detector.detect(image) for detector in (single, threaded, plain))
+    assert len(known) > 8 and len({tag.corner_noise_px for tag in known}) > 8
+    assert [(t.tag_id, t.corner_noise_px) for t in known] == [(t.tag_id, t.corner_noise_px) for t in shared]
+    assert all(tag.corner_noise_px is None for tag in ordinary)
+
+
+def test_corners_no_fit_took_have_a_typical_noise() -> None:
+    with closing(NapaDetector(min_tag_px=16, fit_tag_edges=True)) as detector:
+        [tag] = detector.detect(_corner_outside_frame())
+    assert tag.corner_noise_px == 0.2
 
 
 def test_keyword_is_a_tag36h11_bool() -> None:

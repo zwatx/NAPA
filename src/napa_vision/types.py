@@ -26,6 +26,10 @@ class FiducialImageObservation:
 
     ``soft_decoded`` is ``True`` for a tag recognised by ``NapaDetector(soft_decode=True)`` from its whole picture
     rather than bit by bit. Its ``hamming`` is ``None``: no bits were counted, so it isn't a perfect read.
+
+    ``corner_noise_px``, from ``NapaDetector(fit_tag_edges=True)`` and else ``None``, is the standard deviation of each
+    corner coordinate in pixels, for a pose solver that weighs tags. It leaves out errors a whole tag shares, such as an
+    inexact lens calibration.
     """
 
     tag_id: int
@@ -34,6 +38,7 @@ class FiducialImageObservation:
     decision_margin: float | None = None
     family: str = "tag36h11"
     soft_decoded: bool = False
+    corner_noise_px: float | None = None
 
     @property
     def homography(self) -> np.ndarray:
