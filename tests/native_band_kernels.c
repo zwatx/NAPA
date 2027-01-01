@@ -394,7 +394,7 @@ static void check_streamed_band_joins(int avx2) {
 /* Fused stride-2 gather + threshold + labelling must produce the exact runs, component roots (including
  * diagonal filled-corner separations), and pre-gathered next level as gathering first and thresholding unfused. */
 static unsigned long check_fused_threshold(int avx2) {
-    static const int dims[][2] = {{63, 97}, {127, 131}, {131, 139}, {191, 195}, {256, 192}, {640, 480}};
+    static const int dims[][2] = {{63, 97}, {127, 131}, {131, 139}, {191, 195}, {256, 192}, {800, 600}};
     unsigned long cases = 0, corner_splits = 0;
     for (size_t di = 0; di < sizeof dims / sizeof dims[0]; di++) {
         const int sw = dims[di][0], sh = dims[di][1];
@@ -488,7 +488,7 @@ static unsigned long check_fused_threshold(int avx2) {
 
                 for (int with_next = 0; with_next <= 1; with_next++) {
                     const int max_t = pixels >= NAPA_THREAD_MIN_SAMPLES ? 4 : 1;
-                    for (int threads = 1; threads <= max_t; threads = threads == 1 ? 2 : 4) {
+                    for (int threads = 1; threads <= max_t; threads *= 2) {
                         assert(napa_set_threads(det, threads) == 0);
                         /* Poison det->level so any accidental read from det->level instead of gather_src fails. */
                         memset(det->level, 0xa5, pixels);
