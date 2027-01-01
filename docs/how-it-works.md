@@ -89,34 +89,37 @@ both survive.
 ### Tag edge fit
 
 With [`fit_tag_edges=True`](detection.md#tag-edge-fit), each eligible decoded tag's corners are fitted once more, to
-every outer and interior cell edge the decoded code predicts, or to the decoded tag's whole picture when edges are wide
-or the white margin is cluttered.
+every outer and interior cell edge the decoded code predicts, or to the decoded tag's whole picture when edges are
+wide, the cells are small or the white margin is cluttered.
 
-Width probes across the outer sides first measure the edge blur per direction. When the probes succeed and the widest
-edge is at most 0.5 cell, an edge-by-edge fit runs. Along each predicted outer and interior cell edge, stations join a
-few pixel rows across the edge (up to 32 stations per outer side and 2 per cell of an interior edge), and each station
-moves the edge's predicted place by a matched-filter step against what a square pixel under Gaussian blur reads on the
-raw pixels. Between passes the same rows estimate the blur variance across each tag axis and, when the light clips
-(white level 254 or more), how far true white lies above the clip. The fit solves for one homography and one shift per
-tag axis toward the dark side, which takes up what the blur model misses. Up to four passes run on a subset of rows
-(about 12 rows per side, or 24 when the light clips), followed by one pass on every row, or every second or further row
-on outer sides over 1,024 rows and interior edges over 64 rows per cell (32 rows per station). With `camera`, the
-homography lives in the lens' undistorted plane while stations are still measured in pixels across each edge's image.
-A cubic fitted to the lens over the tag stands for it in both fits wherever its error stays under about 0.004 px.
+Width probes across the outer sides first measure the edge blur per direction. When the probes succeed, the widest edge
+is at most 0.5 cell and the cells are 4 px or more, an edge-by-edge fit runs. Along each predicted outer and interior
+cell edge, stations join a few pixel rows across the edge (up to 32 stations per outer side and 2 per cell of an
+interior edge), and each station moves the edge's predicted place by a matched-filter step against what a square pixel
+under Gaussian blur reads on the raw pixels. Between passes the same rows estimate the blur variance across each tag
+axis and, when the light clips (white level 254 or more), how far true white lies above the clip. The fit solves for
+one homography and one shift per tag axis toward the dark side, which takes up what the blur model misses. Up to four
+passes run on a subset of rows (about 12 rows per side, or 24 when the light clips), followed by one pass on every row,
+or every second or further row on outer sides over 1,024 rows and interior edges over 64 rows per cell (32 rows per
+station). With `camera`, the homography lives in the lens' undistorted plane while stations are still measured in
+pixels across each edge's image. A cubic fitted to the lens over the tag stands for it in both fits wherever its error
+stays under about 0.004 px.
 
-If the probes fail, edges are wider than 0.5 cell, or the edge fit is refused on a tag with edges wider than 0.3 cell or
-clutter in the white margin, a whole-tag fit runs instead, provided the tag was not read as curved and the outer sides
-did not fail the straightness check. The whole-tag fit assumes a flat tag with straight sides and has no straightness
-check of its own. It fits the decoded tag's whole picture to its pixels by Gauss-Newton for the homography, the blur
-covariance (including a motion streak), the dark and light levels and a camera tone curve (power 1/2.2 encoding with a
-fitted range). With `camera`, each pixel is taken to the lens' undistorted plane first; pixels where the lens nearly
-folds are left out.
+If the probes fail, edges are wider than 0.5 cell, the cells are under 4 px, or the edge fit is refused on a tag with
+edges wider than 0.3 cell or clutter in the white margin, a whole-tag fit runs instead, provided the tag was not read
+as curved and the outer sides did not fail the straightness check. The whole-tag fit assumes a flat tag with straight
+sides and has no straightness check of its own. It fits the decoded tag's whole picture to its pixels by Gauss-Newton
+for the homography, the blur covariance (including a motion streak), the dark and light levels and a camera tone curve
+(power 1/2.2 encoding with a fitted range). A pixel that clips (reads 254 or more) counts only where the fit has it
+darker than that. Cells under 4 px have too few pixels to sample along every edge, so there each pixel within 0.7 px of
+an edge or at a cell's centre is read once. With `camera`, each pixel is taken to the lens' undistorted plane first;
+pixels where the lens nearly folds are left out.
 
 The ordinary corners stay when the tag is not eligible, or when each fit that runs is refused. A tag the edge fit
 refuses can still go to the whole-tag fit, as described above. The checks:
 
 - **Not eligible**: cut by or touching the frame, an uncertain read, read only after NAPA assumed a gamma for it, cells
-  under 3 px, or ordinary side edges wider than 3 cells. Tags read as curved get the edge fit only, which refuses
+  under 1.5 px, or ordinary side edges wider than 3 cells. Tags read as curved get the edge fit only, which refuses
   bowed sides below.
 - **Cluttered white margin**: more than a quarter of the rows of any outer segment meet clutter in the white margin
   (which hands a tag not read as curved to the whole-tag fit).
@@ -143,7 +146,7 @@ refuses can still go to the whole-tag fit, as described above. The checks:
   0.5 px, or the corners they imply lie more than 0.14 px from the fit, widened in quadrature by three of their standard
   errors.
 - **Whole-tag fit does not settle or misfits**: a full round still moves a corner over 0.2 px, the rms residual exceeds
-  8.5% of the tag's contrast, any line strays more than 0.08 px (or 2% of the blur's rms radius, if that is more)
+  8.5% of the tag's contrast, any line strays more than 0.2 px (or 2% of the blur's rms radius, if that is more)
   beyond three of its standard errors, or any corner moves more than 1.5 px. The residual and stray are measured at the
   start of the last full round, before its final step (under 0.2 px at every corner): measuring them again after it
   would cost blurred tags about 40% more fitting time. Most fits that would end this way are given up sooner: after the

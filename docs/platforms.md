@@ -33,6 +33,7 @@ Experimental options have separate entry points:
 | `napa_detect_shadows` | Shadow recovery at full sensitivity. Same arguments and error codes as `napa_detect`. |
 | `napa_detect_shadows_configured` | A final `shadow_min_tag_px` argument. 0 keeps full sensitivity. Otherwise a value from `params->min_tag_px` to 30000 trades sensitivity for speed. |
 | `napa_detect_soft`, `napa_detect_options` | Soft decoding, and with `NAPA_OPTION_ALIGN_CORNERS` corner alignment, with `NAPA_OPTION_RECOVER_SMALL_TAGS` retried undersized fits and with `NAPA_OPTION_FIT_TAG_EDGES` corners re-fitted to the whole tag. tag36h11 only. Soft-decoded tags carry `hamming == NAPA_SOFT_DECODED`. |
+| `napa_corner_noise` | How well each corner of the last `NAPA_OPTION_FIT_TAG_EDGES` call is known, in pixels, for a pose solver that weighs tags. |
 | `napa_set_camera_gamma` | Gamma-aware corner fitting for every later call on the detector. tag36h11 only. |
 | `napa_set_tag_shape` | Tall or wide search sampling for every later call on the detector. |
 | `napa_set_fast_lens_guide` | Opt-in search of only a contrast-guided rectangle on large, sparse frames. Can miss tags. |

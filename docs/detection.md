@@ -95,7 +95,7 @@ for poses.
 | `soft_decode` | `False` | Read tiny or patched-over tags as whole pictures. tag36h11, experimental. |
 | `align_corners` | `False` | Re-fit blurred tags' corners onto their picture. tag36h11, experimental. |
 | `recover_small_tags` | `False` | Retry undersized fits and append guarded tag36h11 detections. Experimental. |
-| `fit_tag_edges` | `False` | Re-fit corners to every outer and interior edge, or the whole tag when blurred or cluttered. tag36h11, experimental. See [Tag edge fit](#tag-edge-fit). |
+| `fit_tag_edges` | `False` | Re-fit corners to every outer and interior edge, or the whole tag when small, blurred or cluttered. tag36h11, experimental. See [Tag edge fit](#tag-edge-fit). |
 | `camera_gamma` | `None` | Fit corners in linear light for gamma-encoded cameras. tag36h11, experimental. |
 | `tag_shape` | `None` | `"tall"`/`"wide"`: halve sampled rows/columns for turned tags. Needs `min_tag_px` ≤ 31. |
 | `fast_lens_guide` | `False` | Crop large, sparse frames to a contrast-guided search rectangle. Can miss tags. Experimental. See [Fast lens guide](#fast-lens-guide). |
@@ -379,11 +379,11 @@ outer sides measure edge blur per direction. When the widest edge is at most 0.5
 stations along every outer and interior cell edge the decoded code predicts (up to 32 per outer side and 2 per cell of
 an interior edge), estimates blur per axis and the clipped white level between passes, and fits one homography plus one
 shift per tag axis toward the dark side to absorb what the blur model misses. Where the probes fail, the edges are wider
-than 0.3 cell or the white margin is cluttered, and the edge fit is not run or does not hold, a whole-tag fit runs
-instead: it fits the decoded tag's whole picture to its pixels by Gauss-Newton for the homography, blur covariance
-(including a motion streak), dark and light levels and a camera tone curve. With `camera`, both fits run in the lens'
-undistorted plane while the picture is still read in pixels. Without `camera`, the edge fit refuses bowed sides from an
-uncalibrated lens.
+than 0.3 cell or the white margin is cluttered, and the edge fit is not run or does not hold, or the cells are under
+4 px, a whole-tag fit runs instead: it fits the decoded tag's whole picture to its pixels by Gauss-Newton for the
+homography, blur covariance (including a motion streak), dark and light levels and a camera tone curve. With `camera`,
+both fits run in the lens' undistorted plane while the picture is still read in pixels. Without `camera`, the edge fit
+refuses bowed sides from an uncalibrated lens.
 The whole-tag fit assumes a flat tag with straight sides and has no such check: it skips tags read as curved, but a
 blurred tag the edge fit does not take, or refuses for a reason other than bowed sides, can still reach it and take some
 of the lens' bend into its corners. The fitted corners replace the ordinary ones only when `detect` returns, so which
@@ -392,11 +392,11 @@ result. `decision_margin` is measured again at the fitted corners and can move s
 can keep or drop a different tag.
 
 It keeps the ordinary corners for tags cut by or touching the frame, uncertain reads, tags read only after NAPA assumed
-a gamma for them, cells under 3 px, ordinary side edges wider than 3 cells, and whenever the fit fails its checks (tags
-read as curved get the edge fit only, which refuses bowed sides). [How it works](how-it-works.md#tag-edge-fit) lists the
-checks. Because the edge fit uses one shift per axis across border and interior edges alike, even ink spread is absorbed
-into that shift, so corners land on the square as designed rather than on the slightly larger black square as printed.
-If you measure the printed square for `tag_size_m`, the ordinary corners match it better.
+a gamma for them, cells under 1.5 px, ordinary side edges wider than 3 cells, and whenever the fit fails its checks
+(tags read as curved get the edge fit only, which refuses bowed sides). [How it works](how-it-works.md#tag-edge-fit)
+lists the checks. Because the edge fit uses one shift per axis across border and interior edges alike, even ink spread
+is absorbed into that shift, so corners land on the square as designed rather than on the slightly larger black square
+as printed. If you measure the printed square for `tag_size_m`, the ordinary corners match it better.
 
 Across 17 rendered scenarios (including blur, motion blur, overexposure, underexposure, noise, JPEG, uneven light, steep
 angle and small tags) at 640x480, 1280x720 and 1920x1080 (50 frames each, `min_tag_px=16`), the fit improved both median
@@ -426,12 +426,50 @@ size (48 tags), 0.040 px (p95 0.100 px) against 0.094 px (p95 0.254 px). Agreeme
 share, and tags fitted at one size only are not in it. At full size the fit moved corners outward by a median 0.07 px.
 This suggests, but does not prove, that fitted corners are closer to the truth on real footage.
 
-Every eligible decoded tag pays the fitting cost whether kept or refused. On one core of a Raspberry Pi 5, that added
-0.1 to 0.2 ms per decoded tag on real FRC, robot-camera and GoPro frames (frame time 1.2 to 1.5 times as long), about
-0.15 ms per tag on clean rendered frames (1.5 to 2 times), and about 0.23 ms per tag on gamma-encoded motion-streaked
-tags (1.3 times). The worst case seen was busy benchmark frames full of tags whose white clips: frame time about 5.8
-times as long on one core (3.7 times with four threads), with nearly every one of those tags refused. A plate warped too
-little for the checks to notice still biases the corners. Test on your footage before relying on it.
+The figures above were measured when only tags with cells of 3 px or more were fitted. Smaller cells were measured apart,
+on 1,407 tags in rendered 1280x800 views of an FRC field: sharp, out of focus, streaked by motion, noisy, dim,
+gamma-encoded and through a fisheye lens. Corner error, median / p95:
+
+| Cell size | Tags | Ordinary corners | Fitted corners |
+| --- | --- | --- | --- |
+| 1.5 to 2 px | 147 | 0.147 / 0.24 px | 0.020 / 0.24 px |
+| 2 to 2.5 px | 540 | 0.080 / 0.27 px | 0.014 / 0.11 px |
+| 2.5 to 3 px | 720 | 0.064 / 0.26 px | 0.013 / 0.07 px |
+
+On a real global-shutter camera (497 reads from two PennCOSYVIO walks, most of them small tags), 69% of the tags were
+fitted. How far the four corners were from any view of a flat square, a check that needs no tag map, fell from a median
+of 0.18 to 0.12 px (90th percentile 0.48 to 0.35 px). On that set's phone-like camera, which sharpens its picture, only
+3% were fitted.
+
+Every eligible decoded tag pays the fitting cost whether kept or refused. On one core of a Raspberry Pi 5 that added 0.16
+to 0.19 ms per decoded tag on rendered 1280x800 field views, sharp, noisy or blurred: frame time rose from 1.34 to
+1.53 ms with one near tag and from 2.12 to 3.44 ms with eight. On real 752x480 frames with one small tag it added about
+0.2 ms (0.60 to 0.81 ms). The worst case seen, before small cells were fitted, was busy benchmark frames full of tags
+whose white clips: frame time about 5.8 times as long on one core (3.7 times with four threads), with nearly every one of
+those tags refused. A plate warped too little for the checks to notice still biases the corners. Test on your footage
+before relying on it.
+
+### Corner noise
+
+With `fit_tag_edges=True`, every detection also has `corner_noise_px`: the standard deviation of its corner coordinates,
+in pixels. For a fitted tag it follows from how well the fit explains the tag's pixels. A tag that kept its ordinary
+corners gets a typical 0.2 px. Without `fit_tag_edges` it is `None`.
+
+Give it to a pose solver that weighs tags, such as [napa-solver](https://github.com/zwatx/napa-solver), so that a near,
+sharp tag counts for more than a far or blurred one:
+
+```python
+import numpy as np
+
+tags = detector.detect(frame)
+noise = np.hypot([tag.corner_noise_px for tag in tags], 0.1)
+pose = solver.solve([tag.tag_id for tag in tags], from_opencv([tag.corners for tag in tags]), noise)
+```
+
+The 0.1 px is for what the fit cannot see: errors the whole tag shares, such as an inexact lens calibration or a tag that
+is not flat. It is what fitted corners needed on a real global-shutter camera before their errors matched what was
+stated. A phone that sharpens its picture needed about 0.2 px, and its tags are seldom fitted. With one tag in view the
+noise does not move the pose, but it does set its uncertainty.
 
 ### Camera gamma
 
