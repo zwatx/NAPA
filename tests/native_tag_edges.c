@@ -2852,6 +2852,27 @@ static int check_small_sharp(const family_layout *L) {
     return 300;
 }
 
+/* A very sharp tag's edges are fitted one by one from cells of 3 px; smaller ones go to the whole-tag fit. */
+static int check_small_paths(const family_layout *L) {
+    enum { W = 96 };
+    static uint8_t img[W * W];
+    static const double cells[4] = {2.9, 3.3, 3.5, 3.9};
+    const image_view im = {img, W, W, W, 0, NULL, 0, 0, 0, 0, 0, 0, 0};
+    for (int k = 0; k < 4; k++) {
+        const double low = 47.7 - 4 * cells[k], high = 47.7 + 4 * cells[k];
+        const napa_detection d = {.corners = {low, low, high, low, high, high, low, high}, .id = 5};
+        const vec2 sq[4] = {{low, low}, {high, low}, {high, high}, {low, high}};
+        double H[9];
+        vec2 out[4];
+        int path;
+        cell_map(sq, H);
+        render_tag(L, d.id, H, img, W, W, 0.3, 0.3, 1);
+        assert(fit_check(L, &im, &d, 30, 230, 20, side_width(0.3), out, &path, NULL));
+        assert(path == (cells[k] < 3 ? PATH_WHOLE : PATH_LINES));
+    }
+    return 4;
+}
+
 /* Curved tags start from the straight sides, so fit_tag_edges_one still holds the fitted corners within
  * NAPA_EDGE_MOVE_PX of the reported curved corners. */
 static int check_curved_near(const family_layout *L) {
@@ -3162,7 +3183,7 @@ int main(void) {
                        check_sample_bounds() + check_covered() + check_blur_start() + check_blur_spread();
     const int eligibility = check_eligibility(), reads = check_reads(L), chords = check_chords(L);
     const int crossed = check_rows(L), tiles = check_tile(), settle = check_sharpen_rendered(L);
-    const int sharp = check_small_sharp(L);
+    const int sharp = check_small_sharp(L) + check_small_paths(L);
     const int degenerate = check_degenerate(L) + check_clipped(L) + check_image_border(L) + check_curved_whole(L) +
                            check_curved_near(L);
     const int probes = check_width_probes(L) + check_width_scale(L) + check_lens_straight(L) + check_min_contrast(L) +
