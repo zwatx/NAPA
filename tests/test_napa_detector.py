@@ -88,6 +88,16 @@ def test_unpickles_observations_written_before_corner_noise_was_added() -> None:
     np.testing.assert_array_equal(restored.corners, observation.corners)
 
 
+def test_detector_reads_padded_native_results_without_numpy_buffer_warning() -> None:
+    frame, corners = _scene(42, 120)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", "A builtin ctypes object gave a PEP3118 format string", RuntimeWarning)
+        with NapaDetector() as detector:
+            (observation,) = detector.detect(frame)
+    assert (observation.tag_id, observation.hamming) == (42, 0)
+    np.testing.assert_allclose(observation.corners, corners, atol=0.35)
+
+
 def test_rejects_invalid_images_and_parameters() -> None:
     detector = NapaDetector()
     with pytest.raises(ValueError, match="8-bit"):

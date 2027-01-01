@@ -616,11 +616,12 @@ class NapaDetector:
         self._params_ref = ctypes.byref(self._params)
         self._max_detections = max_detections
         self._results = (_Detection * max_detections)()
-        self._rows = np.ctypeslib.as_array(self._results)
-        self._corners_all = self._rows["corners"].reshape(max_detections, 4, 2)
-        self._ids_all = self._rows["id"]
-        self._hamming_all = self._rows["hamming"]
-        self._margin_all = self._rows["decision_margin"]
+        # Derive the field offsets from ctypes, including the padding before the doubles.
+        rows = np.frombuffer(self._results, dtype=np.dtype(_Detection))
+        self._corners_all = rows["corners"].reshape(max_detections, 4, 2)
+        self._ids_all = rows["id"]
+        self._hamming_all = rows["hamming"]
+        self._margin_all = rows["decision_margin"]
         self._corner_noise = np.zeros(max_detections) if fit_tag_edges else None
         self._gray_buf: np.ndarray | None = None
         self.min_tag_px = min_tag_px
