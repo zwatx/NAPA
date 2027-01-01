@@ -97,6 +97,7 @@ typedef struct {
     int weighed;
     int decoded;
     int kept_early;
+    int touching;
     refinement_result refined;
     napa_detection d;
     napa_detection placed;
@@ -669,7 +670,7 @@ static void memo_candidates(void *ctx, int index, int worker) {
 }
 
 static int can_decode_ahead(napa_detector *det) {
-    return det->worker_count == det->threads - 1 && !det->has_camera_gamma && det->regrow_left <= 0 &&
+    return det->worker_count == det->threads - 1 && det->regrow_left <= 0 &&
         !det->soft_capturing && det->grid_probe == NULL && tone_prepare(det);
 }
 
@@ -677,6 +678,8 @@ static void prepare_workers(napa_detector *det) {
     for (int w = 0; w < det->worker_count; w++) {
         napa_detector *wd = &det->workers[w];
         wd->align_corners = det->align_corners, wd->fit_tag_edges = det->fit_tag_edges, wd->tone_blur = det->tone_blur;
+        wd->has_camera_gamma = det->has_camera_gamma;
+        if (det->has_camera_gamma) memcpy(wd->linearize, det->linearize, sizeof wd->linearize);
     }
 }
 

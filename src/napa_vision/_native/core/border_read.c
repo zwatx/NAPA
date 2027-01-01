@@ -218,21 +218,28 @@ static void edge_light_model(const family_layout *L, const double H[9], const ve
         levels->white = median_of(values, nw, scratch);
         if (!(levels->white - levels->black > 1e-9)) return;
     }
-    if (light_plane(bp, nb, 0, b) && light_plane(wp, nw, 1, w)) {
-        for (int k = 0; k < 3; k++) if (!isfinite(b[k]) || !isfinite(w[k])) return;
-        for (int k = 0; k < 4; k++) {
-            double x = (q[k].x - levels->cx) / levels->scale, y = (q[k].y - levels->cy) / levels->scale;
-            double black = b[0] + b[1] * x + b[2] * y, white = w[0] + w[1] * x + w[2] * y;
-            if (!(black >= 0 && white <= 255 && white > black)) return;
-        }
-        for (int k = 0; k < 3; k++) levels->midpoint[k] = 0.5 * (b[k] + w[k]);
-        if (!L->f->reversed) {
-            memcpy(levels->independent_midpoint, levels->midpoint, sizeof levels->midpoint);
-            double scale = levels->midpoint[0] / w[0];
-            for (int k = 1; k < 3; k++) levels->midpoint[k] = scale * w[k];
-        }
-        levels->has_model = 1;
+    if (!light_plane(wp, nw, 1, w)) return;
+    for (int k = 0; k < 3; k++) if (!isfinite(w[k])) return;
+    double white_c[4];
+    for (int k = 0; k < 4; k++) {
+        const double x = (q[k].x - levels->cx) / levels->scale, y = (q[k].y - levels->cy) / levels->scale;
+        white_c[k] = w[0] + w[1] * x + w[2] * y;
+        if (!(white_c[k] <= 255)) return;
     }
+    if (!light_plane(bp, nb, 0, b)) return;
+    for (int k = 0; k < 3; k++) if (!isfinite(b[k])) return;
+    for (int k = 0; k < 4; k++) {
+        const double x = (q[k].x - levels->cx) / levels->scale, y = (q[k].y - levels->cy) / levels->scale;
+        const double black = b[0] + b[1] * x + b[2] * y;
+        if (!(black >= 0 && white_c[k] > black)) return;
+    }
+    for (int k = 0; k < 3; k++) levels->midpoint[k] = 0.5 * (b[k] + w[k]);
+    if (!L->f->reversed) {
+        memcpy(levels->independent_midpoint, levels->midpoint, sizeof levels->midpoint);
+        double scale = levels->midpoint[0] / w[0];
+        for (int k = 1; k < 3; k++) levels->midpoint[k] = scale * w[k];
+    }
+    levels->has_model = 1;
 }
 
 static NAPA_NOINLINE void refresh_edge_light(const image_view *im, const vec2 q[4], edge_levels *levels, int visible_only) {

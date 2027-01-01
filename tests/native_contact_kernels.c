@@ -273,6 +273,40 @@ int main(void) {
         }
         napa_destroy(d);
     }
+    /* Long and word-boundary runs that stress carry-propagated per-run junction bits (fj) in row-pair labelling:
+     * (1) junction in word 0 carrying across word 1 into word 2, (2) diagonal contact at bit 0 of word 1 right after
+     * a run ending at bit 63 of word 0, (3) run ending at lw % 64 == 0 carrying into fj[words], (4) bottom-only run
+     * beneath dark upper-row pixels must stay disconnected. */
+    {
+        napa_detector *d = image(192, 4, 1);
+        block(d, 192, 10, 1, 2, 2, 20);
+        block(d, 192, 5, 3, 136, 1, 20);
+        check(d, 192, 4, 1, "pair fj multi-word carry", 1);
+        napa_destroy(d);
+    }
+    {
+        napa_detector *d = image(128, 4, 1);
+        block(d, 128, 64, 1, 3, 1, 20);
+        block(d, 128, 63, 2, 1, 1, 20);
+        block(d, 128, 50, 3, 14, 1, 20);
+        check(d, 128, 4, 1, "pair fj word-boundary diagonal end", 1);
+        napa_destroy(d);
+    }
+    {
+        napa_detector *d = image(128, 4, 1);
+        block(d, 128, 60, 1, 2, 2, 20);
+        block(d, 128, 60, 3, 68, 1, 20);
+        check(d, 128, 4, 1, "pair fj carry at lw multiple of 64", 1);
+        napa_destroy(d);
+    }
+    {
+        napa_detector *d = image(128, 4, 1);
+        block(d, 128, 48, 1, 24, 1, 20);
+        block(d, 128, 48, 2, 1, 1, 20);
+        block(d, 128, 50, 3, 22, 1, 20);
+        check(d, 128, 4, 1, "pair fj bottom-only stays separate", 2);
+        napa_destroy(d);
+    }
     if (!single_row_pairs) { fprintf(stderr, "no case kept a row pair as single rows\n"); return 7; }
     printf("%d pixel connectivity oracle cases passed\n", cases);
     return 0;

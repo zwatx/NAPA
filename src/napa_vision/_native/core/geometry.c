@@ -44,7 +44,7 @@ typedef struct {
     uint64_t stable_cells;
     uint64_t uncertain_cells;
     uint64_t provisional_errors;
-    unsigned all_border_dark : 1, weak_small_border : 1;
+    unsigned all_border_dark : 1, weak_small_border : 1, defer_alt : 1, alt_deferred : 1;
     const family_layout *model_family;
     compact_cells compact;
 } edge_levels;
