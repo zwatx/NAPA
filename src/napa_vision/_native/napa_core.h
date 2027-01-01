@@ -222,6 +222,45 @@ NAPA_API int napa_border_bias_cells(napa_detector *det, const uint8_t *img, int 
  * cell. Returns 0, or -1 for an invalid id or a NULL code. */
 NAPA_API int napa_tag36h11_code(int id, uint64_t *code);
 
+/* The pose arithmetic of the Python package, which these serve: they may change between releases. None of them keeps
+ * state or allocates. Poses are row-major 4x4 rigid transforms; covariances are row-major 6x6, translation first, then a
+ * small rotation applied on the left, both in the pose's outer frame. camera is fx, fy, cx, cy and OpenCV's 14 distortion
+ * coefficients, pixels are x, y pairs and points x, y, z triples. All return -1 on invalid input.
+ *
+ * Both poses of each of count square tags seen at four corners each, in OpenCV's SOLVEPNP_IPPE_SQUARE order, the one with
+ * the lower error first. For each tag, vectors receives two times a rotation vector, a translation and the RMS corner error
+ * in pixels, poses the same two as transforms, and solutions how many of them are in front of the camera: 0 when the tag
+ * has no pose or the better one's error is over max_error. */
+NAPA_API int napa_pose_squares(const double *pixels, int count, double size, const double *camera, double max_error,
+                               double *vectors, double *poses, int *solutions);
+/* The covariances of count tags' poses, two per tag of which solutions are set, for noise px of corner noise. Each of a
+ * tag's poses also covers the other, by its likelihood: weights and covariances receive both parts and summaries the whole.
+ * solutions receives how many have a covariance. With inverse set, poses are the camera's in the points' frame, else the
+ * points' in the camera's. axes turns the camera's axes into OpenCV's, or is NULL. -2 if a covariance overflowed. */
+NAPA_API int napa_pose_pairs(const double *poses, int *solutions, int count, int inverse, const double *axes,
+                             const double *points, const double *pixels, int point_count, const double *camera,
+                             double noise, double tempering, double slack, double *covariances, double *weights,
+                             double *summaries);
+/* The covariance of one pose, start, of the points in the camera's frame, following the error toward its mirror unless that
+ * is NULL: steps, 0 first and at most 16, are shares of the way there, each solved again in up to rounds rounds. poses,
+ * covariances and weights receive a part per step kept, summary the whole; with inverse set, all are of the camera in the
+ * points' frame. Returns the number of parts, 0 if the covariance is undefined or -2 if it overflowed. */
+NAPA_API int napa_pose_path(const double *start, const double *mirror, int inverse, const double *axes,
+                            const double *points, const double *pixels, int point_count, const double *camera,
+                            double noise, double tempering, double slack, double skip_sigmas, double skip_cost,
+                            const double *steps, int step_count, int rounds, double *poses, double *covariances,
+                            double *weights, double *summary);
+/* The mirrored pose of count points near one plane, 4 or more: of the two that fit them flattened onto the plane, the one
+ * turned farther from pose. plane_points are the points from their centroid along plane_axes, the plane's normal last. In
+ * OpenCV's camera axes. Returns 1, or 0 when neither fits. */
+NAPA_API int napa_pose_mirror(const double *pose, const double *points, const double *plane_points,
+                              const double *plane_axes, const double *centroid, const double *pixels, int count,
+                              const double *camera, double *mirror);
+/* The mean squared distance in pixels of each of count tags' four corners from where pose, in OpenCV's camera axes, puts
+ * them; infinite with a corner behind the camera. */
+NAPA_API int napa_pose_errors(const double *pose, const double *points, const double *pixels, int count,
+                              const double *camera, double *errors);
+
 #ifdef __cplusplus
 }
 #endif

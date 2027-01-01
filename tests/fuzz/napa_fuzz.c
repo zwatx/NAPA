@@ -1,7 +1,8 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Fuzz target for the C core: every public detection entry point on frames built from the input.
+/* Fuzz target for the C core: every public detection entry point on frames built from the input, and the pose functions on
+ * numbers from it.
  *
  * Built with clang and libFuzzer (-DNAPA_LIBFUZZER), or as a self-contained random driver with any C compiler:
  * `./napa_fuzz 2000` runs 2000 random inputs, `./napa_fuzz FILE...` replays inputs such as libFuzzer crash
@@ -24,7 +25,7 @@
 #endif
 
 static long detections_seen; /* reported by the random driver: the drawn tags must reach decoding */
-static long threaded_comparisons, nonempty_comparisons;
+static long threaded_comparisons, nonempty_comparisons, pose_parts, mirrors;
 static uint64_t output_hash = 14695981039346656037ull;
 
 static void hash_bytes(const void *p, size_t n) {
@@ -175,7 +176,83 @@ static void compare(int n, const napa_detection *out, int nr, const napa_detecti
 #endif
 static long large_threaded; /* inputs at least that large, with threads */
 
+static void hash_doubles(const double *v, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        const double x = isnan(v[i]) ? 0.5 : v[i]; /* a NaN's sign and payload are not part of the contract */
+        hash_bytes(&x, sizeof x);
+    }
+}
+
+/* count doubles at their exact size: ordinary ones near `about`, with a few extreme or not finite. */
+static double *pose_doubles(const uint8_t *data, size_t size, size_t *at, int count, const double *about, double spread) {
+    static const double odd[8] = {NAN, INFINITY, -INFINITY, 1e300, -1e200, 1e-310, 0, -1};
+    double *v = (double *)malloc((size_t)count * sizeof *v);
+    check(v != NULL, "pose alloc");
+    for (int i = 0; i < count; i++, *at += 2) {
+        const int a = byte_at(data, size, *at), b = byte_at(data, size, *at + 1);
+        v[i] = a == 255 ? odd[b % 8] : (about != NULL ? about[i] : 0) + spread * ((a * 256 + b) / 32768. - 1);
+    }
+    return v;
+}
+
+static void fuzz_poses(const uint8_t *data, size_t size) {
+    static const double camera_about[18] = {900, 900, 640, 400}, unit[32] = {1, 0, 0, 0, 0, -1, 0, 0, 0, 0, -1, 2, 0, 0, 0, 1,
+                                                                            1, 0, 0, 0, 0, -1, 0, 0, 0, 0, -1, 2, 0, 0, 0, 1};
+    static const double axes_about[9] = {0, -1, 0, 0, 0, -1, 1, 0, 0}, steps[7] = {0, -.25, .25, .5, .75, 1, 1.25};
+    const int count = byte_at(data, size, 3) % 4, points = byte_at(data, size, 5) % 9, inverse = byte_at(data, size, 7) & 1;
+    const double noise = byte_at(data, size, 9) == 0 ? 1e200 : .01 * byte_at(data, size, 9);
+    size_t at = 11;
+    double poses_about[3 * 32];
+    for (int i = 0; i < 3 * 32; i++) poses_about[i] = unit[i % 32];
+    double *camera = pose_doubles(data, size, &at, 18, camera_about, byte_at(data, size, 1) % 3 * .05);
+    double *corners = pose_doubles(data, size, &at, 8 * count, NULL, 600);
+    double *poses = pose_doubles(data, size, &at, 32 * count, poses_about, .3);
+    double *start = pose_doubles(data, size, &at, 16, unit, .3), *mirror = pose_doubles(data, size, &at, 16, unit, .6);
+    double *object = pose_doubles(data, size, &at, 3 * points, NULL, .5);
+    double *pixels = pose_doubles(data, size, &at, 2 * points * (count > 0 ? count : 1), NULL, 600);
+    double *axes = byte_at(data, size, 7) & 2 ? pose_doubles(data, size, &at, 9, axes_about, 0) : NULL;
+    double *vectors = (double *)malloc(14 * sizeof(double) * (size_t)count), *found = (double *)malloc(32 * sizeof(double) * (size_t)count);
+    double *covariances = (double *)malloc(72 * sizeof(double) * 4), *weights = (double *)malloc(8 * sizeof(double));
+    double *summaries = (double *)malloc(72 * sizeof(double) * 4), *path = (double *)malloc(7 * 16 * sizeof(double));
+    int solutions[4] = {0}, defined[4];
+    check(covariances != NULL && weights != NULL && summaries != NULL && path != NULL, "pose output alloc");
+    check(napa_pose_squares(corners, count, .1651, camera, inverse ? 5 : INFINITY, vectors, found, solutions) == 0, "pose squares");
+    for (int i = 0; i < count; i++) {
+        check(solutions[i] >= 0 && solutions[i] <= 2, "pose solutions");
+        for (int k = 0; k < 7 * solutions[i]; k++) check(isfinite(vectors[14 * i + k]), "pose finite");
+        for (int s = 0; s < solutions[i]; s++) check(vectors[14 * i + 7 * s + 5] > 0, "pose in front");
+        if (solutions[i] == 2) check(vectors[14 * i + 6] <= vectors[14 * i + 13], "pose order");
+        defined[i] = byte_at(data, size, 13 + (size_t)i) % 3;
+    }
+    hash_bytes(solutions, sizeof solutions), hash_doubles(vectors, 14 * (size_t)count), hash_doubles(found, 32 * (size_t)count);
+    int status = napa_pose_pairs(poses, defined, count, inverse, axes, object, pixels, points, camera, noise, 2, .1,
+                                 covariances, weights, summaries);
+    check(status == 0 || status == -2, "pose pairs");
+    for (int i = 0; i < count && status == 0; i++)
+        for (int k = 0; k < 36 * defined[i]; k++) check(isfinite(summaries[72 * i + k]), "pose pair covariance");
+    hash_bytes(&status, sizeof status);
+    status = napa_pose_path(start, byte_at(data, size, 15) & 1 ? mirror : NULL, inverse, axes, object, pixels, points, camera, noise,
+                            1, .1, byte_at(data, size, 15) & 2 ? INFINITY : 30, 100, steps, 7, 3, path, covariances, weights, summaries);
+    check(status == -2 || (status >= 0 && status <= 7), "pose path");
+    if (status > 0) hash_doubles(path, 16 * (size_t)status), hash_doubles(summaries, 36);
+    hash_bytes(&status, sizeof status);
+    pose_parts += status > 1;
+    if (points >= 4) {
+        /* The points double as their own flattened copies, since any numbers must do. */
+        status = napa_pose_mirror(start, object, object, axes_about, mirror, pixels, points, camera, path);
+        check(status == 0 || status == 1, "pose mirror");
+        for (int k = 0; k < 16 * status; k++) check(isfinite(path[k]), "pose mirror finite");
+        hash_bytes(&status, sizeof status), hash_doubles(path, 16 * (size_t)status);
+        mirrors += status;
+    }
+    check(napa_pose_errors(start, object, pixels, points / 4, camera, weights) == 0, "pose errors");
+    hash_doubles(weights, (size_t)(points / 4));
+    free(path), free(summaries), free(weights), free(covariances), free(found), free(vectors), free(axes), free(pixels);
+    free(object), free(mirror), free(start), free(poses), free(corners), free(camera);
+}
+
 static int fuzz_one(const uint8_t *data, size_t size) {
+    fuzz_poses(data, size);
     if (size < 24) return 0;
     const int w = 16 + NAPA_FUZZ_SCALE * ((data[0] | (data[1] & 3) << 8) % 640);
     const int h = 16 + NAPA_FUZZ_SCALE * ((data[2] | (data[3] & 1) << 8) % 400);
@@ -404,8 +481,8 @@ int main(int argc, char **argv) {
             free(buf);
         }
         printf("%ld random fuzz inputs passed, %ld detections, %ld threaded comparisons (%ld non-empty), "
-               "%ld large threaded, hash %016llx\n", iterations, detections_seen, threaded_comparisons,
-               nonempty_comparisons, large_threaded, (unsigned long long)output_hash);
+               "%ld large threaded, %ld mirrors, %ld mirror paths, hash %016llx\n", iterations, detections_seen, threaded_comparisons,
+               nonempty_comparisons, large_threaded, mirrors, pose_parts, (unsigned long long)output_hash);
         return 0;
     }
     for (int a = 1; a < argc; a++) { /* replay files, e.g. libFuzzer crash reproducers */
