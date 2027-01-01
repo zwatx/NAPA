@@ -453,7 +453,8 @@ def test_angle_covariances_that_are_not_finite_or_defined_are_nan() -> None:
     for focal in (0.0, 1e-7):  # the pixels say nothing, or next to nothing, about the angles
         flat = _pose_core.packed_camera(np.diag([focal, focal, 1.0]), None)
         assert np.isnan(_pose_core.tag_angle_covariances(_raw(angles), flat, 1.0)).all()
-    for noise in (0.0, -1.0, math.nan, math.inf):
+    np.testing.assert_array_equal(_pose_core.tag_angle_covariances(_raw(angles), camera, 0.0), 0.0)
+    for noise in (-1.0, math.nan, math.inf):
         with pytest.raises(ValueError, match="invalid pose input"):
             _pose_core.tag_angle_covariances(_raw(angles), camera, noise)
 
@@ -506,11 +507,14 @@ def test_a_camera_opencv_refuses_has_no_poses_and_keeps_its_error(matrix: np.nda
 
 
 def test_coefficients_are_accepted_in_the_shapes_opencv_accepts() -> None:
-    lens, pixel = LENSES["brown"], np.array([[[300.0, 200.0]]])
+    # v1.1.0 used IPPE for square poses. Its camera argument reshapes multichannel rows before undistortion.
+    lens, points = LENSES["brown"], tag_object_points(SIZE)
+    pixels, _ = cv2.projectPoints(points, np.array([0.2, 0.3, 0.4]), np.array([0.1, 0.1, 2.0]), MATRIX, lens)
     for shape in ((5,), (5, 1), (1, 5), (5, 1, 1), (1, 5, 1), (1, 1, 5), (5, 1, 1, 1), (1, 1, 1, 5)):
         try:
-            cv2.undistortPoints(pixel, MATRIX, lens.reshape(shape))
-            accepted = True
+            accepted = bool(
+                cv2.solvePnPGeneric(points, pixels, MATRIX, lens.reshape(shape), flags=cv2.SOLVEPNP_IPPE_SQUARE)[0]
+            )
         except cv2.error:
             accepted = False
         assert (_pose_core.packed_camera(MATRIX, lens.reshape(shape)) is not None) == accepted, shape
