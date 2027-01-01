@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import ctypes
+import pickle
 import warnings
+from decimal import Decimal
 
 import cv2
 import numpy as np
 import pytest
 
 import napa_vision.napa_detector as napa_detector
-from napa_vision import NapaDetector, NativeLibraryError, VisionProcessor, native_available
+from napa_vision import FiducialImageObservation, NapaDetector, NativeLibraryError, VisionProcessor, native_available
 from napa_vision.tags import tag_image
 from tests._helpers import DICTIONARY, rot90_corners, streaked_scene, worst_corner_error
 from tests._helpers import scene as _scene
@@ -75,6 +77,27 @@ def test_accepts_colour_and_strided_frames() -> None:
         np.testing.assert_allclose(observations[0].corners, corners, atol=0.35)
 
 
+def test_unpickles_observations_written_before_corner_noise_was_added() -> None:
+    observation = FiducialImageObservation(7, np.zeros((4, 2)), corner_noise_px=0.2)
+    assert pickle.loads(pickle.dumps(observation)).corner_noise_px == 0.2
+
+    del observation.corner_noise_px  # This slot did not exist when v1.1.0 wrote its state.
+    restored = pickle.loads(pickle.dumps(observation))
+    assert restored.corner_noise_px is None
+    assert restored.tag_id == observation.tag_id
+    np.testing.assert_array_equal(restored.corners, observation.corners)
+
+
+def test_detector_reads_padded_native_results_without_numpy_buffer_warning() -> None:
+    frame, corners = _scene(42, 120)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", "A builtin ctypes object gave a PEP3118 format string", RuntimeWarning)
+        with NapaDetector() as detector:
+            (observation,) = detector.detect(frame)
+    assert (observation.tag_id, observation.hamming) == (42, 0)
+    np.testing.assert_allclose(observation.corners, corners, atol=0.35)
+
+
 def test_rejects_invalid_images_and_parameters() -> None:
     detector = NapaDetector()
     with pytest.raises(ValueError, match="8-bit"):
@@ -95,6 +118,34 @@ def test_rejects_invalid_images_and_parameters() -> None:
     ):
         with pytest.raises(ValueError):
             NapaDetector(**kwargs)
+
+
+@pytest.mark.parametrize("sharpening", [None, "0.25", True, np.bool_(False), float("nan"), -0.01, 1.01])
+def test_sharpening_rejects_invalid_values(sharpening: object) -> None:
+    with pytest.raises(ValueError, match="sharpening must be a number from 0 to 1"):
+        NapaDetector(sharpening=sharpening)
+
+
+@pytest.mark.parametrize("sharpening", [0, 1, 0.5, np.float32(0.25), np.int64(1), Decimal("0.25")])
+def test_sharpening_accepts_real_numbers(sharpening: float | Decimal) -> None:
+    with NapaDetector(sharpening=sharpening) as detector:
+        assert detector._params.sharpening_x100 == round(float(sharpening) * 100)
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("soft_decode", True),
+        ("recover_small_tags", True),
+        ("align_corners", True),
+        ("fit_tag_edges", True),
+        ("camera_gamma", 2.2),
+        ("work_budget", 128),
+    ],
+)
+def test_unknown_family_takes_precedence_over_family_options(option: str, value: bool | int | float) -> None:
+    with pytest.raises(ValueError, match="family must be one of tag36h11"):
+        NapaDetector(family="tag99h9", **{option: value})
 
 
 def test_no_false_positives_on_noise_text_and_flat_frames() -> None:

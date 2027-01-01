@@ -243,7 +243,7 @@ jobs:
             tests/test_fast_lens_guide.py tests/test_lens_model.py tests/test_soft_decode.py \
             tests/test_families.py tests/test_threads.py tests/test_shadow_recovery.py \
             tests/test_small_tag_regrowth.py tests/test_tag_shape.py tests/test_input_formats.py \
-            tests/test_tag_edges.py
+            tests/test_tag_edges.py tests/test_work_budget.py tests/test_pose_core.py tests/test_covariance.py
 
   package-smoke:
     runs-on: ubuntu-latest

@@ -36,15 +36,18 @@ EXPECTED_OUTPUT: dict[str, tuple[str, ...]] = {
     "native_pool.c": (
         "2400 pool jobs at 1-8 threads, 16 thread settings, 800 contended jobs passed",
         "4032 banded labelling cases match the serial pass",
+        "180 partial-start banded labelling cases match the serial pass",
     ),
     "native_band_kernels.c": (
         "20480 exact dark-bit cases, 13608 exact tile-extrema rows passed",
+        "fused threshold levels match unfused runs, roots and next level",
         "tile rows paired from exact half-tile extrema, 84 half-tile levels match the definition",
         "301 hinted stride-2 gathers match the definition",
         "20000 box widenings match the definition",
         "20000 row-pair runs match their pixels",
         "30120 tone fits, blurs and sweeps match the one-fit definition",
         "40000 outline quads match the definition",
+        "colour-to-gray pixels match exact Q15",
     ),
     "native_box_rake.c": ("6000 box_rake cases match the block-mean definition",),
     "native_extrema_cache.c": ("14 recovery cases at 1 and 4 threads match fresh thresholds, 24 saved levels reused",),
@@ -61,8 +64,9 @@ EXPECTED_OUTPUT: dict[str, tuple[str, ...]] = {
     "native_tag_edges.c": (
         "tag edge fit: 587 templates, 140001 normal, 9988 eight, 8352 response, 200000 power, 8000 tone, "
         "13200 blur light, 500 accumulate, 4000 sharpen, 8 settle, 4000 jacobian, 22000 normal, 2060 misfit, "
-        "1400 support, 200 agreement, 200 located, 200 lens ray, 4262 guard, 9 eligibility, 456 read, 6627 row, "
-        "14646 chord, 50 probe, 28 degenerate, 1 soft, 18 bowed, 300 small sharp cases, recovery and gates passed",
+        "1400 support, 200 agreement, 200 located, 200 lens ray, 6131 guard, 9 eligibility, 456 read, 6619 row, "
+        "3552 tile, 14724 chord, 50 probe, 35 degenerate, 1 soft, 18 bowed, 304 small sharp, 1160 gain search cases, "
+        "recovery and gates passed",
     ),
 }
 
@@ -174,6 +178,7 @@ def _run_native_kernels(
         assert receipt["guarded_inputs"] == (0 if sys.platform == "win32" else 12)
         assert receipt["pitched_cases"] == 144
         assert receipt["pitched_found"] > 0
+        assert receipt["odd_fused_cases"] == 120
     elif source_name == "native_small_outline.c":
         receipt = json.loads(result.stdout)
         assert receipt["status"] == "PASS"

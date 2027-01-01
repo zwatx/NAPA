@@ -216,7 +216,7 @@ static NAPA_FORCE_INLINE void sample_points_core(const image_view *im, const dou
                 NAPA_SAMPLE_PREFETCH(samples[j + 1].pa + stride);
                 NAPA_SAMPLE_PREFETCH(samples[j + 1].pb + stride);
             }
-            for (; j < pairs; j++) {
+            if (j < pairs) {
                 const int k = i + 2 * j;
                 const float64x2_t U = vld1q_f64(u + k), V = vld1q_f64(v + k);
                 const float64x2_t iz = vdivq_f64(one, vaddq_f64(vaddq_f64(vmulq_f64(h6, U), vmulq_f64(h7, V)), h8));
@@ -578,12 +578,14 @@ static NAPA_FORCE_INLINE int lobe_centroid_pair_neon64(const double bp[BORDER_PR
                                                        double *ji_out) {
     enum { N = BORDER_PROFILE_SAMPLES, HALF = N / 2, M = HALF - 1 };
     double go[M], gi[M];
+    float64x2_t vo[M / 2], vi[M / 2];
     float64x2_t vmax_o = vdupq_n_f64(0.0), vmax_i = vdupq_n_f64(0.0);
-    for (int k = 0; k + 1 < M; k += 2) {
-        const float64x2_t vo = vsubq_f64(vld1q_f64(bp + k), vld1q_f64(bp + k + 2));
-        const float64x2_t vi = vsubq_f64(vld1q_f64(bp + HALF + 2 + k), vld1q_f64(bp + HALF + k));
-        vst1q_f64(go + k, vo), vst1q_f64(gi + k, vi);
-        vmax_o = vmaxnmq_f64(vmax_o, vo), vmax_i = vmaxnmq_f64(vmax_i, vi);
+    for (int i = 0; i < M / 2; i++) {
+        const int k = 2 * i;
+        vo[i] = vsubq_f64(vld1q_f64(bp + k), vld1q_f64(bp + k + 2));
+        vi[i] = vsubq_f64(vld1q_f64(bp + HALF + 2 + k), vld1q_f64(bp + HALF + k));
+        vst1q_f64(go + k, vo[i]), vst1q_f64(gi + k, vi[i]);
+        vmax_o = vmaxnmq_f64(vmax_o, vo[i]), vmax_i = vmaxnmq_f64(vmax_i, vi[i]);
     }
     double best_o = vmaxvq_f64(vmax_o), best_i = vmaxvq_f64(vmax_i);
     if (M & 1) {
@@ -593,15 +595,35 @@ static NAPA_FORCE_INLINE int lobe_centroid_pair_neon64(const double bp[BORDER_PR
         if (gi[M - 1] > best_i) best_i = gi[M - 1];
     }
     if (!(best_o > 0.0) || !(best_i > 0.0)) return 0;
-    int bo = 0, bi = 0;
-    while (bo + 1 < M && go[bo] != best_o) bo++;
-    while (bi + 1 < M && gi[bi] != best_i) bi++;
     const double thro = 0.05 * best_o, thri = 0.05 * best_i;
-    int jlo = bo, jro = bo, jli = bi, jri = bi;
-    while (jlo > 0 && go[jlo - 1] > thro) jlo--;
-    while (jro + 1 < M && go[jro + 1] > thro) jro++;
-    while (jli > 0 && gi[jli - 1] > thri) jli--;
-    while (jri + 1 < M && gi[jri + 1] > thri) jri++;
+    const float64x2_t vbo = vdupq_n_f64(best_o), vbi = vdupq_n_f64(best_i);
+    const float64x2_t vto = vdupq_n_f64(thro), vti = vdupq_n_f64(thri);
+    static const uint64_t bpair[2] = {1u, 2u};
+    uint64x2_t pko = vdupq_n_u64(0), pki = vdupq_n_u64(0);
+    uint64x2_t abo = vdupq_n_u64(0), abi = vdupq_n_u64(0);
+    uint64x2_t bit = vld1q_u64(bpair);
+    for (int i = 0; i < M / 2; i++) {
+        pko = vorrq_u64(pko, vandq_u64(vceqq_f64(vo[i], vbo), bit));
+        pki = vorrq_u64(pki, vandq_u64(vceqq_f64(vi[i], vbi), bit));
+        abo = vorrq_u64(abo, vandq_u64(vcgtq_f64(vo[i], vto), bit));
+        abi = vorrq_u64(abi, vandq_u64(vcgtq_f64(vi[i], vti), bit));
+        bit = vshlq_n_u64(bit, 2);
+    }
+    uint64_t pm_o = vaddvq_u64(pko), pm_i = vaddvq_u64(pki);
+    uint64_t ab_o = vaddvq_u64(abo), ab_i = vaddvq_u64(abi);
+    if (M & 1) {
+        const uint64_t last_b = UINT64_C(1) << (M - 1);
+        if (go[M - 1] == best_o) pm_o |= last_b;
+        if (gi[M - 1] == best_i) pm_i |= last_b;
+        if (go[M - 1] > thro) ab_o |= last_b;
+        if (gi[M - 1] > thri) ab_i |= last_b;
+    }
+    const int bo = napa_ctz64(pm_o), bi = napa_ctz64(pm_i);
+    const uint64_t zo = ~(ab_o << 1), zi = ~(ab_i << 1);
+    const int jlo = 63 - napa_clz64(zo & ((UINT64_C(1) << (bo + 1)) - 1));
+    const int jro = bo + napa_ctz64(zo >> (bo + 2));
+    const int jli = 63 - napa_clz64(zi & ((UINT64_C(1) << (bi + 1)) - 1));
+    const int jri = bi + napa_ctz64(zi >> (bi + 2));
     double sgo = 0, sjo = 0, sgi = 0, sji = 0;
     for (int k = jlo; k <= jro; k++) sgo += go[k], sjo += go[k] * (1 + k);
     for (int k = jli; k <= jri; k++) sgi += gi[k], sji += gi[k] * (HALF + 1 + k);
@@ -756,7 +778,8 @@ static int border_bias(const family_layout *L, const image_view *im, const vec2 
         if (nprobes > 0) sample_points(im, M.H, pu, pv, nprobes, pval);
         int active_idx[NAPA_BORDER_CELLS_MAX], nactive = 0;
         for (int p = 0; p < nprobes; p++) {
-            if (pval[p] >= mid) active_idx[nactive++] = p;
+            active_idx[nactive] = p;
+            nactive += pval[p] >= mid;
         }
 #ifdef NAPA_NEON64
         const float64x2_t vh[9] = {
@@ -996,17 +1019,25 @@ static int payload_bias(const family_layout *L, const image_view *im, const vec2
                 double scan[MAXC * PER + 1];
                 sample_const_axis_line_neon64(im, vh, vone, axis, across, scan_t, line_pts, scan, line_pf);
                 const double chx = hcx * across, chy = hcy * across, chw = hcw * across;
-                double prev = 0, xprev = 0;
+                static const uint64_t bpair[2] = {1u, 2u};
+                uint64x2_t acc = vdupq_n_u64(0), bit = vld1q_u64(bpair);
+                int j = 0;
+                for (; j + 1 <= steps; j += 2) {
+                    acc = vorrq_u64(acc, vandq_u64(vcltq_f64(vld1q_f64(scan + j), vmid), bit));
+                    bit = vshlq_n_u64(bit, 2);
+                }
+                uint64_t dark = vaddvq_u64(acc);
+                if (j <= steps && scan[j] < mid) dark |= UINT64_C(1) << j;
+                uint64_t cross = (dark ^ (dark >> 1)) & ((UINT64_C(1) << steps) - 1);
                 int count = 0;
-                for (int j = 0; j <= steps && count < MAXC; j++) {
-                    const double x = scan_x[j], val = scan[j];
-                    if (j > 0 && (prev < mid) != (val < mid)) {
-                        xa[total_k] = xprev, xb[total_k] = x, va[total_k] = prev, vb[total_k] = val;
-                        c_hx[total_k] = chx, c_hy[total_k] = chy, c_hw[total_k] = chw;
-                        c_dark[total_k] = (unsigned char)(val < mid);
-                        total_k++, count++;
-                    }
-                    prev = val, xprev = x;
+                while (cross && count < MAXC) {
+                    const int p = napa_ctz64(cross);
+                    cross &= cross - 1;
+                    xa[total_k] = scan_x[p], xb[total_k] = scan_x[p + 1];
+                    va[total_k] = scan[p], vb[total_k] = scan[p + 1];
+                    c_hx[total_k] = chx, c_hy[total_k] = chy, c_hw[total_k] = chw;
+                    c_dark[total_k] = (unsigned char)((dark >> (p + 1)) & 1u);
+                    total_k++, count++;
                 }
             }
             ax_off[axis + 1] = total_k;

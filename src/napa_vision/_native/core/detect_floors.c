@@ -378,14 +378,20 @@ static void remember_failure(napa_detector *det, const vec2 q[4], int s) {
     }
     failed_quad *f = &det->failed[det->failed_n++];
     for (int k = 0; k < 4; k++) f->xy[2 * k] = (float)q[k].x, f->xy[2 * k + 1] = (float)q[k].y;
+    f->sumx = (float)((double)f->xy[0] + (double)f->xy[2] + (double)f->xy[4] + (double)f->xy[6]);
+    f->sumy = (float)((double)f->xy[1] + (double)f->xy[3] + (double)f->xy[5] + (double)f->xy[7]);
     f->s = s;
+    if (s < det->failed_min_s) det->failed_min_s = s;
 }
 
 static int failed_before(const napa_detector *det, const vec2 q[4], int s) {
+    if (det->failed_n == 0 || s <= det->failed_min_s) return 0;
     const double tol = 0.3;
+    const float qx = (float)(q[0].x + q[1].x + q[2].x + q[3].x);
+    const float qy = (float)(q[0].y + q[1].y + q[2].y + q[3].y);
     for (size_t i = 0; i < det->failed_n; i++) {
         const failed_quad *f = &det->failed[i];
-        if (f->s >= s) continue;
+        if (f->s >= s || fabsf(qx - f->sumx) > 1.3f || fabsf(qy - f->sumy) > 1.3f) continue;
         for (int shift = 0; shift < 4; shift++) {
             int k = 0;
             for (; k < 4; k++) {

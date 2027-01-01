@@ -96,7 +96,7 @@ Before you rely on a rig, do three checks the fit cannot do for you:
 
 ## Checking a rig on recorded frames
 
-The [paired replay evaluator](../benchmarks/README.md#stereo-paired-replay) runs the stereo solver, each camera on
+The [paired replay evaluator](https://github.com/zwatx/NAPA/blob/master/benchmarks/README.md#stereo-paired-replay) runs the stereo solver, each camera on
 its own, and a simple fusion of the two over recorded pairs. It compares all three against ground truth when you
 have it.
 

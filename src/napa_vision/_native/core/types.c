@@ -3,6 +3,11 @@
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
 
 typedef struct {
+    uint8_t *p;
+    size_t capacity;
+} byte_buffer;
+
+typedef struct {
     uint16_t x0, x1, y, rows;
 } napa_run;
 
@@ -71,7 +76,7 @@ typedef struct {
     size_t run_capacity;
     fine_slot *slots, *placed;
     size_t slot_n, slot_capacity;
-    uint8_t *mask;
+    uint8_t *mask, *extrema; /* extrema: each atlas tile's darkest, then brightest pixel, kept for the lifted round */
     uint16_t *owner;
     size_t atlas_capacity;
     int aw, ah;
@@ -79,6 +84,7 @@ typedef struct {
 
 typedef struct {
     float xy[8];
+    float sumx, sumy;
     int s;
 } failed_quad;
 
@@ -89,6 +95,20 @@ typedef struct {
     uint32_t *start[6];
     uint32_t *list[6];
 } code_index;
+
+/* For each 9-bit block of a 36-bit code: the other 27 bits of every codeword with the same block, in groups of four. */
+typedef struct {
+    uint16_t *start; /* 4 blocks of 513 numbers of groups past the first eight */
+    uint32_t *rest;
+} codeword_groups;
+
+enum { READ_CELLS = 36, READ_BORDER = 16 };
+
+/* Places in the unit square: the payload cells, lowest bit of the code first, and pairs across the border of a tag whose
+ * light margin of one cell is part of the quad. */
+typedef struct {
+    float u[READ_CELLS + READ_BORDER], v[READ_CELLS + READ_BORDER];
+} read_places;
 
 enum { BORDER_PROFILE_SAMPLES = 33 };
 
@@ -112,6 +132,8 @@ typedef struct {
     int32_t *ids;
     int8_t *rotations;
     code_index index3, index5;
+    codeword_groups groups; /* this and places: tag36h11 only */
+    read_places places;
     uint32_t *stamp;
     uint32_t stamp_now;
     double cell_center[18];
@@ -186,6 +208,10 @@ typedef struct {
 typedef struct {
     const uint8_t *level, *floors, *level_extrema_in;
     size_t borrowed; /* a borrowed level's row pitch; 0: the owned level, pitch lw */
+    const uint8_t *gather_src;
+    size_t gather_pitch;
+    int gather_sw;
+    uint8_t *gather_next;
     int floor_cols, floor_rows, floor_uniform;
     uint8_t level_contrast_min, rescue_floor, rescue_delta, quiet_budget;
     const struct image_view *boxed_source;
@@ -196,8 +222,12 @@ typedef struct {
     int32_t *parent; /* >= 0 is a union-find link; < 0 is -component_index - 1 after aggregation. */
     const label_scratch *scratch;
     uint64_t *level_bits;
-    int popcnt, avx2;
+    int ssse3, popcnt, avx2;
     const uint8_t *tile_mask; /* for threshold_masked: 0xff keeps a tile's threshold, 0 clears it */
+    int lifted;               /* for threshold_masked: threshold nearer the brightest pixel than halfway */
+    const napa_pool *yield_pool;
+    int yield_limit;
+    int *yield_ty;
 } label_context;
 
 typedef struct {
@@ -262,6 +292,7 @@ typedef struct {
 
 typedef struct {
     napa_detection from, to;
+    double noise_px; /* of to's corners, as napa_corner_noise reports it */
 } placed_read;
 
 typedef struct {
@@ -273,9 +304,16 @@ typedef struct {
     uint8_t curved, linear;
 } edge_fit_spec;
 
+typedef struct {
+    int cap, state, step, wins, slow, mem_bound;
+    uint64_t hi_work, hi_ns;
+} napa_bw_probe;
+
 struct napa_detector {
     family_layout fam;
     int threads;
+    int rake_cap, rake_cool, rake_low;
+    napa_bw_probe gray_bw, place_bw;
     napa_pool *pool;
     struct napa_band *bands;
     uint32_t (*floor_hist)[64];
@@ -301,6 +339,7 @@ struct napa_detector {
     uint8_t linearize[256];
     uint8_t *linear_frame;
     size_t linear_capacity;
+    byte_buffer edge_tile;
     soft_tables *soft;
     int align_corners;
     int fit_tag_edges;
@@ -327,6 +366,10 @@ struct napa_detector {
     uint8_t *level;
     const uint8_t *level_view;
     size_t level_view_pitch;
+    const uint8_t *gather_src;
+    size_t gather_pitch;
+    int gather_sw;
+    uint8_t *gather_next;
     uint8_t *contour_tiles;
     size_t contour_capacity;
     int contour_width, contour_bit_stride;
@@ -391,6 +434,7 @@ struct napa_detector {
     struct napa_detector *workers;
     int worker_count;
     size_t failed_n, failed_capacity;
+    int failed_min_s;
     int32_t *diag, *neck, *neck_root;
     size_t diag_n, neck_n, diag_capacity, neck_capacity;
     component *pieces;
@@ -409,6 +453,8 @@ struct napa_detector {
     size_t placed_n, placed_capacity;
     edge_fit_spec *edge_specs;
     size_t edge_spec_n, edge_spec_capacity;
+    double *corner_noise; /* px, per detection of the last call with tag edge fits */
+    size_t corner_noise_n, corner_noise_capacity;
     uint8_t *fates;
     size_t fate_capacity;
     first_fit_memo first_fits;
@@ -421,5 +467,55 @@ struct napa_detector {
 #endif
 
 static napa_pool *pool_for(const napa_detector *det, size_t samples) {
-    return samples >= NAPA_THREAD_MIN_SAMPLES ? det->pool : NULL;
+    return samples >= NAPA_THREAD_MIN_SAMPLES && !pool_busy(det->pool) ? det->pool : NULL;
+}
+
+/* Working sets above 2 MiB spill small shared caches; probe whether fewer threads hold wall time. */
+#define NAPA_BW_MIN_BYTES ((size_t)2u << 20)
+/* Uses of a choice (a frame can make several) before it is measured again: one made while other programs were busy
+ * must not last. */
+#define NAPA_BW_KEEP_USES 256
+
+static int bw_pick_threads(int threads, napa_bw_probe *p, int min_cap) {
+    if (threads <= min_cap) return threads;
+    if (p->cap <= 0 || p->cap > threads || (p->state == 2 && ++p->step > NAPA_BW_KEEP_USES)) {
+        memset(p, 0, sizeof *p);
+        p->cap = threads;
+    }
+    if (p->state == 1 && (p->step & 1) && p->cap > min_cap) return p->cap - 1;
+    return p->cap;
+}
+
+/* Interleaved per-pair median probe: immune to single-frame OS preemptions.
+ * When slow_ns_per_2w > 0, sets p->mem_bound only if both samples ran >= 80 us at >= slow_ns_per_2w/2 ns/work,
+ * separating genuine DRAM saturation from short wake-up-dominated copies on high-bandwidth CPUs. */
+static void bw_record(napa_bw_probe *p, uint64_t work, uint64_t elapsed_ns,
+                      int warmup, int pairs, double tol, int min_cap, uint64_t slow_ns_per_2w) {
+    if (p->state == 2 || work == 0 || elapsed_ns == 0) return;
+    if (p->state == 0) {
+        if (++p->step >= warmup) p->state = 1, p->step = 0;
+        return;
+    }
+    if ((p->step & 1) == 0) {
+        p->hi_work = work, p->hi_ns = elapsed_ns;
+        p->step++;
+        return;
+    }
+    const double lo_rate = (double)elapsed_ns * (double)p->hi_work;
+    const double hi_rate = (double)p->hi_ns * (double)work * tol;
+    if (lo_rate <= hi_rate) p->wins++;
+    if (slow_ns_per_2w && p->hi_ns >= 80000ULL && elapsed_ns >= 80000ULL &&
+        p->hi_ns * 2 >= p->hi_work * slow_ns_per_2w && elapsed_ns * 2 >= work * slow_ns_per_2w)
+        p->slow++;
+    if (++p->step < pairs * 2) return;
+    const int won = p->wins * 2 >= pairs;
+    const int was_slow = p->slow * 2 >= pairs;
+    p->wins = p->slow = p->step = 0;
+    if (won && p->cap > min_cap) {
+        p->cap--;
+        if (was_slow) p->mem_bound = 1;
+        if (p->cap <= min_cap) p->state = 2;
+    } else {
+        p->state = 2;
+    }
 }

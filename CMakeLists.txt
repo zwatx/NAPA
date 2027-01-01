@@ -10,6 +10,8 @@ file(STRINGS src/napa_vision/_version.py NAPA_VERSION_LINE REGEX "^__version__")
 string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" NAPA_VERSION "${NAPA_VERSION_LINE}")
 project(napa VERSION ${NAPA_VERSION} LANGUAGES C)
 
+include(GNUInstallDirs)
+
 option(BUILD_SHARED_LIBS "Build a shared library" OFF)
 option(NAPA_BUILD_EXAMPLES "Build the example program" OFF)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -19,7 +21,9 @@ endif()
 set(NAPA_NATIVE ${CMAKE_CURRENT_SOURCE_DIR}/src/napa_vision/_native)
 add_library(napa ${NAPA_NATIVE}/napa_core.c)
 add_library(napa::napa ALIAS napa)
-target_include_directories(napa PUBLIC $<BUILD_INTERFACE:${NAPA_NATIVE}> $<INSTALL_INTERFACE:include>)
+target_include_directories(napa PUBLIC
+  $<BUILD_INTERFACE:${NAPA_NATIVE}>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 if(BUILD_SHARED_LIBS)
   target_compile_definitions(napa INTERFACE NAPA_SHARED)
 else()
@@ -44,7 +48,6 @@ else()
   target_link_libraries(napa PRIVATE m ${CMAKE_THREAD_LIBS_INIT})
 endif()
 
-include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 write_basic_package_version_file(
   ${CMAKE_CURRENT_BINARY_DIR}/napaConfigVersion.cmake

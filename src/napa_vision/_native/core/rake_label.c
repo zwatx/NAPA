@@ -16,26 +16,28 @@ static NAPA_FORCE_INLINE void union_roots(int32_t *P, int32_t a, int32_t b) {
     else if (rb < ra) P[ra] = rb;
 }
 
-static NAPA_FORCE_INLINE int filled_corner_contact(const uint8_t *L, size_t pitch, int w, int h, int y, int x,
+static NAPA_FORCE_INLINE int filled_corner_contact(const uint8_t *L, size_t pitch, int step, int w, int h, int y, int x,
                                                    int upper_left_dark, int floor) {
     if (x < 1 || x + 2 >= w || y < 2 || y + 1 >= h) return 0;
-    int a = L[(size_t)(y - 1) * pitch + x], b = L[(size_t)(y - 1) * pitch + x + 1];
-    int c = L[(size_t)y * pitch + x], d = L[(size_t)y * pitch + x + 1];
+    const size_t ps = (size_t)step * pitch;
+    const int xs = step * x;
+    int a = L[(size_t)(y - 1) * ps + xs], b = L[(size_t)(y - 1) * ps + xs + step];
+    int c = L[(size_t)y * ps + xs], d = L[(size_t)y * ps + xs + step];
     int dark1 = upper_left_dark ? a : b, dark2 = upper_left_dark ? d : c;
     int white1 = upper_left_dark ? b : a, white2 = upper_left_dark ? c : d;
     int dark = dark1 > dark2 ? dark1 : dark2;
     int white = white1 < white2 ? white1 : white2;
     if (white - dark < floor) return 0;
     int limit = dark;
-    int ax = upper_left_dark ? x : x + 1;
-    int bx = upper_left_dark ? x + 1 : x;
-    int da = upper_left_dark ? -1 : 1, db = -da;
-    return L[(size_t)(y - 1) * pitch + ax + da] <= limit &&
-           L[(size_t)(y - 2) * pitch + ax] <= limit &&
-           L[(size_t)(y - 2) * pitch + ax + da] <= limit &&
-           L[(size_t)y * pitch + bx + db] <= limit &&
-           L[(size_t)(y + 1) * pitch + bx] <= limit &&
-           L[(size_t)(y + 1) * pitch + bx + db] <= limit;
+    int ax = upper_left_dark ? xs : xs + step;
+    int bx = upper_left_dark ? xs + step : xs;
+    int da = upper_left_dark ? -step : step, db = -da;
+    return L[(size_t)(y - 1) * ps + ax + da] <= limit &&
+           L[(size_t)(y - 2) * ps + ax] <= limit &&
+           L[(size_t)(y - 2) * ps + ax + da] <= limit &&
+           L[(size_t)y * ps + bx + db] <= limit &&
+           L[(size_t)(y + 1) * ps + bx] <= limit &&
+           L[(size_t)(y + 1) * ps + bx + db] <= limit;
 }
 
 static NAPA_FORCE_INLINE size_t level_pitch(const label_context *ctx, int lw) {
@@ -46,6 +48,8 @@ static label_context label_context_for(napa_detector *det) {
     label_context ctx = {
         .level = det->level_view ? det->level_view : det->level,
         .borrowed = det->level_view ? det->level_view_pitch : 0,
+        .gather_src = det->gather_src, .gather_pitch = det->gather_pitch,
+        .gather_sw = det->gather_sw, .gather_next = det->gather_next,
         .floors = det->floors,
         .floor_cols = det->floor_cols, .floor_rows = det->floor_rows, .floor_uniform = det->floor_uniform,
         .level_contrast_min = det->level_contrast_min, .rescue_floor = det->rescue_floor, .rescue_delta = det->rescue_delta,
@@ -54,7 +58,7 @@ static label_context label_context_for(napa_detector *det) {
         .contour_tiles = det->contour_width ? det->contour_tiles : NULL,
         .level_extrema_in = det->level_extrema_in, .level_extrema_out = det->level_extrema_out,
         .runs = det->runs, .parent = det->parent, .scratch = &det->scratch, .level_bits = det->level_bits,
-        .popcnt = det->popcnt, .avx2 = det->avx2
+        .ssse3 = det->ssse3, .popcnt = det->popcnt, .avx2 = det->avx2
     };
     return ctx;
 }
@@ -87,7 +91,9 @@ static NAPA_FORCE_INLINE int corner_contact_at(const label_context *ctx, int lw,
         if (dn[x1] > floor) floor = dn[x1];
     }
     if (ctx->rescue_floor && floor > ctx->rescue_floor) floor = ctx->rescue_floor;
-    return filled_corner_contact(ctx->level, level_pitch(ctx, lw), lw, lh, y, x, left, floor);
+    if (ctx->gather_src)
+        return filled_corner_contact(ctx->gather_src, ctx->gather_pitch, 2, lw, lh, y, x, left, floor);
+    return filled_corner_contact(ctx->level, level_pitch(ctx, lw), 1, lw, lh, y, x, left, floor);
 }
 
 static NAPA_NOINLINE int separate_corner_contact(const label_context *ctx, int lw, int lh, int factor, int a, int b) {
@@ -205,8 +211,9 @@ static void tile_row_minmax(const uint8_t *L, size_t lstride, int lw, int lh, in
         row[k] = L + (size_t)(y0 + (y0 + k < y1 ? k : 0)) * lstride;
         ahead[k] = L + (size_t)(y1 + k < lh ? y1 + k : lh - 1) * lstride;
     }
+    const int do_pf = GATHER_HINTS && y1 < lh;
     for (; x + 64 <= lw; x += 64) {
-        if (GATHER_HINTS)
+        if (do_pf)
             for (int k = 0; k < TILE; k++) NAPA_PREFETCH_KEEP(ahead[k] + x);
         uint8x16_t mn[4], mx[4];
         for (int c = 0; c < 4; c++) {
@@ -345,6 +352,16 @@ static NAPA_FORCE_INLINE int level_pair_row_bits(const label_context *ctx, const
 #else
     dark_bits_pair_x86(L + (size_t)y * pitch, L + (size_t)(y + 1) * pitch, trow, lw, top, bot, ctx->avx2);
 #endif
+    return 1;
+}
+#endif
+
+#ifdef NAPA_NEON64_LE
+static NAPA_FORCE_INLINE int level_pair_row_bits_tiles(const label_context *ctx, const uint8_t *L, int lw, int lh,
+                                                       int y, const uint8_t *tt, uint64_t *top, uint64_t *bot) {
+    const size_t pitch = level_pitch(ctx, lw);
+    if (ctx->borrowed && (size_t)(lh - 2 - y) * pitch + (size_t)lw < ((size_t)lw + 63) / 64 * 64) return 0;
+    dark_bits_pair_tiles(L + (size_t)y * pitch, L + (size_t)(y + 1) * pitch, tt, lw, top, bot);
     return 1;
 }
 #endif

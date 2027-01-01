@@ -22,6 +22,10 @@ Pose errors and limits are RMS per-corner distances in pixels, everywhere.
 
 Use one processor per camera stream.
 
+Pickling a pose or tag-angle observation stores its covariance, computing it first if needed. Pose and angle
+observations saved by v1.1.0 must be loaded with that version. Save their image observations and solve again after
+upgrading. Image observations saved by v1.1.0 can be loaded directly.
+
 ## Frames
 
 Field and camera poses use WPILib axes (+X forward, +Y left, +Z up). Single-tag `rvec`/`tvec` stay in OpenCV's

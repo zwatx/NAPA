@@ -65,6 +65,8 @@ static void free_worker_array(napa_detector *workers, int n) {
         free(workers[w].lens_candidates.entries);
         free(workers[w].lens_wholes.entries);
         free(workers[w].edge_specs);
+        free(workers[w].linear_frame);
+        free(workers[w].edge_tile.p);
     }
     free(workers);
 }
@@ -114,11 +116,12 @@ void napa_destroy(napa_detector *det) {
     free(det->regrow_stack);
     free(det->regrow_mark);
     free(det->fine.tiles), free(det->fine.rows), free(det->fine.runs), free(det->fine.slots);
-    free(det->fine.mask), free(det->fine.owner);
+    free(det->fine.mask), free(det->fine.extrema), free(det->fine.owner);
     free(det->tone_blur);
     free(det->blocked_candidates);
     free(det->blocked_codes);
     free(det->linear_frame);
+    free(det->edge_tile.p);
     free(det->shrunk);
     free(det->soft);
     free(det->soft_candidates);
@@ -145,6 +148,7 @@ void napa_destroy(napa_detector *det) {
     free(det->out_centers);
     free(det->placed);
     free(det->edge_specs);
+    free(det->corner_noise);
     free(det->piece_centers);
     free(det->fates);
     free(det->first_fits.entries), free(det->first_fits.slots);

@@ -97,6 +97,7 @@ typedef struct {
     int weighed;
     int decoded;
     int kept_early;
+    int touching;
     refinement_result refined;
     napa_detection d;
     napa_detection placed;
@@ -229,11 +230,12 @@ static double regrow_extent_for(int regrown, int shadow, int piece, int base, in
         big_px + s : 0;
 }
 
-enum { BUDGET_ENTRANT = 1, BUDGET_VERIFIED, BUDGET_CUT };
+enum { BUDGET_ENTRANT = 1, BUDGET_VERIFIED, BUDGET_CUT, BUDGET_KEPT };
 
 typedef struct cand_memo {
     int pick[4][2];
-    signed char screen, fit, ahead, outline, budget, score;
+    signed char screen, fit, ahead, outline, budget, score, restored, failed;
+    uint8_t middle; /* grey between the dark and the light side of the border */
     double area, perimeter;
     int frame_sides;
     vec2 fine[4];
@@ -253,6 +255,9 @@ typedef struct delayed_memo {
 enum { MEMO_CHUNK = 4 };
 
 enum { SCORE_MIN = -38, SCORE_MAX = 14 };
+
+/* No read below this score or side: of 470 labelled tags past a limit of 16, reads found 451 and these bounds lose 4. */
+enum { READ_SCORE = -16, READ_SIDE = 10 };
 
 static int score_bin(double x, const double *edges, int n) {
     int b = 0;
@@ -441,20 +446,45 @@ static void memo_first_fit(const memo_job *j, cand_memo *m, const vec2 rough[4],
     memo_fit(j, m, rough, piece);
 }
 
+static void memo_restore_fit(const memo_job *j, cand_memo *m, const component *comp, int bw, int bh, vec2 rough[4]) {
+    int supported_pick[4][2];
+    memcpy(supported_pick, m->pick, sizeof supported_pick);
+    double supported_area, supported_perimeter;
+    const double reach = first_fit_reach(j->s, j->smax);
+    if (restore_rough_corner(comp, supported_pick, j->s * j->sx, j->s * j->sy,
+                             first_fit_outer(j->s, j->smax), corner_reach(reach)) &&
+        !rough_quad_too_full(&j->det->fam, comp, supported_pick, &supported_area, &supported_perimeter) &&
+        supported_area >= 0.3 * bw * bh) {
+        vec2 supported[4];
+        rough_corners(supported_pick, j->s, j->sx, j->sy, j->offx, j->offy, supported);
+        if (quiet_zone_passes(j->view, supported, 0.5 * j->s * j->smax, j->cells, j->params->min_contrast, 1, 0)) {
+            memo_fit(j, m, supported, 0);
+            if (m->fit > 0) {
+                memcpy(m->pick, supported_pick, sizeof supported_pick);
+                memcpy(rough, supported, sizeof supported);
+                m->restored = 1;
+                return;
+            }
+        }
+    }
+    m->restored = -1;
+}
+
 static int memo_scored_screen(const memo_job *j, cand_memo *m, const component *comp, const vec2 rough[4],
                               int undersized_whole) {
     const int screen = rough_screen_mode(j->s, j->last, j->shadow, 0, undersized_whole, j->params->min_border_cells);
     vec2 q[4];
-    double H[9], sides[4];
+    double H[9], sides[4], middle;
     grow_quad(rough, 0.5 * j->s * j->smax, q);
     square_to_quad(q, H);
-    quiet_sides8(j->view, H, sides);
+    quiet_sides8(j->view, H, sides, &middle);
     if (screen != QUIET_ZONE_SKIP) {
         m->screen = (signed char)quiet_sides8_pass(sides, j->params->min_contrast, screen == QUIET_ZONE_STRICT, j->shadow);
         if (!m->screen) return 0;
     }
     m->score = (signed char)tag_score(sides, comp->count, m->area,
                                       m->perimeter < 0 ? rough_perimeter(m->pick) : m->perimeter);
+    m->middle = (uint8_t)(middle > 0 ? middle : 0);
     m->budget = BUDGET_ENTRANT;
     return 1;
 }
@@ -488,6 +518,12 @@ static int walk_stop(budget_walk *w) {
 #endif
 }
 
+/* Ranking makes the workers wait for each other, so a level this small is always read to the end. The count must be of
+ * entrants wherever it decides a result: the number of candidates before the screens depends on the thread count. */
+enum { BUDGET_MIN_LEVEL = 128 };
+
+static int budget_can_stop(int entrants, int limit) { return entrants >= BUDGET_MIN_LEVEL && 2 * entrants >= limit; }
+
 static void walk_prefit_done(budget_walk *w) {
 #ifdef NAPA_ATOMIC_POOL
     if (__atomic_sub_fetch(&w->prefit_left, 1, __ATOMIC_SEQ_CST) != 0) return;
@@ -498,7 +534,9 @@ static void walk_prefit_done(budget_walk *w) {
     if (left != 0) return;
 #endif
     const int entrants = rank_entrants(w->memo, w->ncand, w->order);
-    w->n = w->pool != NULL || 2 * entrants >= w->limit ? entrants : 0;
+    const int can_stop = budget_can_stop(entrants, w->limit);
+    w->n = w->pool != NULL || can_stop ? entrants : 0;
+    if (!can_stop) w->limit = INT32_MAX / 2;
     if (w->pool != NULL) napa_mutex_lock(&w->pool->lock);
 #ifdef NAPA_ATOMIC_POOL
     __atomic_store_n(&w->ready, 1, __ATOMIC_RELEASE);
@@ -559,13 +597,45 @@ static void walk_report(budget_walk *w, cand_memo *done) {
 #endif
 }
 
-static void walk_cut(budget_walk *w) {
+/* Gives up a candidate past the limit, unless its payload already reads like a tag. */
+static void give_up(const memo_job *j, cand_memo *m) {
+    m->budget = BUDGET_CUT;
+    if (m->score < READ_SCORE || m->area * j->s * j->s < READ_SIDE * READ_SIDE) return;
+    vec2 rough[4], q[4];
+    rough_corners(m->pick, j->s, j->sx, j->sy, j->offx, j->offy, rough);
+    grow_quad(rough, 0.5 * j->s * j->smax, q);
+    if (reads_like_tag(j->det, j->view, q, m->middle)) m->budget = BUDGET_KEPT;
+}
+
+/* The slots past the limit gave up their candidates, except those already verified when the walk stopped. */
+static void walk_cut(const memo_job *j, budget_walk *w) {
     walk_extend(w);
-    for (int k = w->stop; k < w->n; k++) w->memo[w->order[k]].budget = BUDGET_CUT;
+    for (int k = w->stop; k < w->n; k++) {
+        cand_memo *m = &w->memo[w->order[k]];
+        if (m->budget != BUDGET_CUT && m->budget != BUDGET_KEPT) give_up(j, m);
+    }
 }
 
 static void finish_candidate_extrema(component *c, const napa_run *runs, const int32_t *next_run, int head,
                                      const uint64_t *bits, int stride) {
+#ifdef NAPA_NEON64
+    if (!c->work.rows.aspect && c->maxx - c->minx < 8192 && c->maxy - c->miny < 8192) {
+        neon_extrema_acc st;
+        neon_extrema_init(&st, c);
+        for (int e = head;;) {
+            const int next = next_run[e];
+#if defined(__GNUC__) || defined(__clang__)
+            __builtin_prefetch(&next_run[next], 0, 3);
+            __builtin_prefetch(&runs[next], 0, 3);
+#endif
+            neon_extrema_add_run(&st, &runs[e], bits, stride);
+            if (e == next) break;
+            e = next;
+        }
+        neon_extrema_store(&st, c, bits, stride);
+        return;
+    }
+#endif
     for (int e = head;;) {
         const int next = next_run[e];
 #if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
@@ -581,9 +651,13 @@ static void finish_candidate_extrema(component *c, const napa_run *runs, const i
 
 static void verify_ranked(const memo_job *j, budget_walk *w, int rank, int worker) {
     walk_await(w);
-    if (rank >= w->n || rank >= walk_stop(w)) return;
+    if (rank >= w->n) return;
     const int ci = w->order[rank];
     cand_memo *m = &j->memo[ci];
+    if (rank >= walk_stop(w)) {
+        give_up(j, m);
+        return;
+    }
     const component *comp = &j->cands[ci];
     vec2 rough[4];
     rough_corners(m->pick, j->s, j->sx, j->sy, j->offx, j->offy, rough);
@@ -641,6 +715,8 @@ static void memo_candidates(void *ctx, int index, int worker) {
         m->screen = m->fit = -1;
         m->ahead = 0;
         m->budget = 0;
+        m->restored = 0;
+        m->failed = -1;
         m->frame_sides = 0;
         const int bw = comp->maxx - comp->minx + 1, bh = comp->maxy - comp->miny + 1;
         if (whole_set_aside(j->base, j->lo, j->s, j->last, bw, bh)) {
@@ -654,22 +730,29 @@ static void memo_candidates(void *ctx, int index, int worker) {
         m->outline = rough_quad_too_full(&det->fam, comp, m->pick, &best_area, &perim_q) ? -1 : 1;
         m->area = best_area, m->perimeter = perim_q;
         if (m->outline < 0) continue;
-        if (whole_is_extended(j->base, j->s, j->last, 0, comp, bw, bh, best_area) &&
-            extended_shape_rejected(comp, m->pick, best_area, perim_q, compact_search(j->params) && eight_cell(&j->det->fam))) continue;
+        const int extended = whole_is_extended(j->base, j->s, j->last, 0, comp, bw, bh, best_area);
+        if (extended && extended_shape_rejected(comp, m->pick, best_area, perim_q, compact_search(j->params) && eight_cell(&j->det->fam))) continue;
         vec2 rough[4];
         rough_corners(m->pick, j->s, j->sx, j->sy, j->offx, j->offy, rough);
         if (j->scored) {
             if (!memo_scored_screen(j, m, comp, rough, 0) || j->walk != NULL) continue;
             memo_fit(j, m, rough, 0);
-        } else memo_first_fit(j, m, rough, 0, 0);
-        if (j->ahead && m->fit > 0)
-            decode_ahead(j, thread_detector(det, worker), m, comp, bw, bh, best_area, perim_q, rough);
+        } else {
+            memo_first_fit(j, m, rough, 0, 0);
+            if (m->fit == 0 && !j->shadow && !extended)
+                memo_restore_fit(j, m, comp, bw, bh, rough);
+        }
+        if (m->fit > 0 && !j->fit_only && j->walk == NULL) {
+            m->failed = (signed char)failed_before(det, m->fine, j->s);
+            if (j->ahead && !m->failed)
+                decode_ahead(j, thread_detector(det, worker), m, comp, bw, bh, best_area, perim_q, rough);
+        }
     }
     if (j->walk != NULL) walk_prefit_done(j->walk);
 }
 
 static int can_decode_ahead(napa_detector *det) {
-    return det->worker_count == det->threads - 1 && !det->has_camera_gamma && det->regrow_left <= 0 &&
+    return det->worker_count == det->threads - 1 && det->regrow_left <= 0 &&
         !det->soft_capturing && det->grid_probe == NULL && tone_prepare(det);
 }
 
@@ -677,6 +760,8 @@ static void prepare_workers(napa_detector *det) {
     for (int w = 0; w < det->worker_count; w++) {
         napa_detector *wd = &det->workers[w];
         wd->align_corners = det->align_corners, wd->fit_tag_edges = det->fit_tag_edges, wd->tone_blur = det->tone_blur;
+        wd->has_camera_gamma = det->has_camera_gamma;
+        if (det->has_camera_gamma) memcpy(wd->linearize, det->linearize, sizeof wd->linearize);
     }
 }
 

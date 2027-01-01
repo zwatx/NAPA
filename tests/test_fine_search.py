@@ -83,6 +83,43 @@ def test_a_tag_the_coarse_grid_could_not_read_is_read_at_full_resolution(image: 
     assert _same(results[0], results[1])
 
 
+def _bloomed_tag(side: int, blur: float, exposure: float, angle: float) -> np.ndarray:
+    """A small tag blurred in linear light and exposed until its white clips, which lightens its thin border."""
+    image, _ = _scene(33, side, angle_deg=angle, size=(320, 240))
+    light = cv2.GaussianBlur((image / 255.0) ** 2.2, (0, 0), blur) * exposure
+    return np.clip(np.rint(255 * light ** (1 / 2.2)), 0, 255).astype(np.uint8)
+
+
+def test_a_border_lightened_by_bloom_is_read_at_the_lifted_threshold() -> None:
+    lifted_only = 0
+    for side in (16, 18, 20, 22, 24):
+        for blur in (1.0, 1.2, 1.4, 1.6):
+            for angle in (0, 10, 25):
+                image = _bloomed_tag(side, blur, 1.3, angle)
+                found = _detect(image, fine_search=True)
+                assert {o.tag_id for o in found} <= {33}
+                threaded = _detect(image, fine_search=True, threads=4)
+                assert len(found) == len(threaded) and all(_same(a, b) for a, b in zip(found, threaded, strict=True))
+                # A search of every pixel uses the halfway threshold, so it misses the tags only the lifted round reads.
+                lifted_only += bool(found) and not _detect(image) and not _detect(image, min_tag_px=8)
+    assert lifted_only >= 2
+
+
+def test_the_lifted_round_reads_the_same_when_its_windows_are_split_between_threads() -> None:
+    """Enough windows that the packed picture is thresholded in bands, which one small tag never is."""
+    sides = [(side, blur, angle) for side in (16, 18, 20, 22, 24) for blur in (1.2, 1.4, 1.6) for angle in (0, 10, 25)]
+    tiles = [_bloomed_tag(side, blur, 1.3, angle)[80:160, 120:200] for side, blur, angle in sides]
+    frame = np.full((960, 1280), 255, np.uint8)
+    for k in range(12 * 16):
+        y, x = 80 * (k // 16), 80 * (k % 16)
+        frame[y : y + 80, x : x + 80] = tiles[k % len(tiles)]
+    found = _detect(frame, fine_search=True, max_detections=256)
+    assert len(found) > len(_detect(frame, min_tag_px=8, max_detections=256))
+    for threads in (2, 4):
+        threaded = _detect(frame, fine_search=True, max_detections=256, threads=threads)
+        assert len(found) == len(threaded) and all(_same(a, b) for a, b in zip(found, threaded, strict=True))
+
+
 # Random patterns match these families' codes too easily for anything to be appended, as with shadow recovery.
 WEAK_FAMILIES = {"tag16h5", "tagCircle21h7"}
 

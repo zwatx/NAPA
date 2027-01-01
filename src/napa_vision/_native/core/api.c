@@ -6,6 +6,9 @@
 #define NAPA_GRAY_B 3735u
 #define NAPA_GRAY_G 19235u
 #define NAPA_GRAY_R 9798u
+typedef char napa_gray_split_check[(NAPA_GRAY_B == 128u * 29u + 23u &&
+                                    NAPA_GRAY_G == 128u * 150u + 35u &&
+                                    NAPA_GRAY_R == 128u * 76u + 70u) ? 1 : -1];
 
 typedef struct {
     const uint8_t *src;
@@ -34,6 +37,10 @@ static NAPA_NOINLINE void gray_rows_ssse3(const gray_job *job, int y0, int y1) {
         uint8_t *d = job->dst + (size_t)y * job->dst_stride;
         int x = 0;
         if (!job->colour) {
+            if (step == 1) {
+                memmove(d, s, (size_t)w); /* a caller may convert in place */
+                continue;
+            }
             if (step == 2) {
                 for (; x + 16 <= safe_end; x += 16) {
                     const __m128i a = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(s + 2 * x)), p2);
@@ -94,6 +101,10 @@ static void gray_rows(void *arg, int k, int worker) {
         uint8_t *d = job->dst + (size_t)y * job->dst_stride;
         int x = 0;
         if (!job->colour) {
+            if (step == 1) {
+                memmove(d, s, (size_t)w); /* a caller may convert in place */
+                continue;
+            }
 #ifdef NAPA_NEON
             if (step == 2)
                 for (; x + 16 <= vector_end; x += 16) vst1q_u8(d + x, vld2q_u8(s + 2 * x).val[0]);
@@ -106,6 +117,15 @@ static void gray_rows(void *arg, int k, int worker) {
             continue;
         }
 #ifdef NAPA_NEON
+        /* Exact Q15 split: (3735, 19235, 9798) = 128*(29, 150, 76) + (23, 35, 70).
+         * H + (L >> 7) <= 255*255 + 255 = 65280 fits in uint16_t, and vrshrn_n_u16(..., 8)
+         * computes (H + (L >> 7) + 128) >> 8 == (128*H + L + 16384) >> 15 with zero rounding error. */
+        const uint8x8_t w_bh = vdup_n_u8(29), w_gh = vdup_n_u8(150), w_rh = vdup_n_u8(76);
+        const uint8x8_t w_bl = vdup_n_u8(23), w_gl = vdup_n_u8(35), w_rl = vdup_n_u8(70);
+#ifdef NAPA_NEON64
+        const uint8x16_t q_bh = vdupq_n_u8(29), q_gh = vdupq_n_u8(150), q_rh = vdupq_n_u8(76);
+        const uint8x16_t q_bl = vdupq_n_u8(23), q_gl = vdupq_n_u8(35), q_rl = vdupq_n_u8(70);
+#endif
         for (; x + 16 <= vector_end; x += 16) {
             uint8x16_t b, g, r;
             if (step == 3) {
@@ -115,20 +135,34 @@ static void gray_rows(void *arg, int k, int worker) {
                 uint8x16x4_t p = vld4q_u8(s + 4 * x);
                 b = p.val[0], g = p.val[1], r = p.val[2];
             }
-            uint16x8_t parts[3][2] = {{vmovl_u8(vget_low_u8(b)), vmovl_u8(vget_high_u8(b))},
-                                      {vmovl_u8(vget_low_u8(g)), vmovl_u8(vget_high_u8(g))},
-                                      {vmovl_u8(vget_low_u8(r)), vmovl_u8(vget_high_u8(r))}};
-            uint16x8_t half[2];
-            for (int h = 0; h < 2; h++) {
-                uint32x4_t lo = vmull_n_u16(vget_low_u16(parts[0][h]), NAPA_GRAY_B);
-                uint32x4_t hi = vmull_n_u16(vget_high_u16(parts[0][h]), NAPA_GRAY_B);
-                lo = vmlal_n_u16(lo, vget_low_u16(parts[1][h]), NAPA_GRAY_G);
-                hi = vmlal_n_u16(hi, vget_high_u16(parts[1][h]), NAPA_GRAY_G);
-                lo = vmlal_n_u16(lo, vget_low_u16(parts[2][h]), NAPA_GRAY_R);
-                hi = vmlal_n_u16(hi, vget_high_u16(parts[2][h]), NAPA_GRAY_R);
-                half[h] = vcombine_u16(vrshrn_n_u32(lo, 15), vrshrn_n_u32(hi, 15));
-            }
-            vst1q_u8(d + x, vcombine_u8(vmovn_u16(half[0]), vmovn_u16(half[1])));
+            const uint8x8_t b0 = vget_low_u8(b), g0 = vget_low_u8(g), r0 = vget_low_u8(r);
+            uint16x8_t h0 = vmull_u8(g0, w_gh);
+            h0 = vmlal_u8(h0, r0, w_rh);
+            h0 = vmlal_u8(h0, b0, w_bh);
+            uint16x8_t l0 = vmull_u8(r0, w_rl);
+            l0 = vmlal_u8(l0, g0, w_gl);
+            l0 = vmlal_u8(l0, b0, w_bl);
+            h0 = vsraq_n_u16(h0, l0, 7);
+#ifdef NAPA_NEON64
+            uint16x8_t h1 = vmull_high_u8(g, q_gh);
+            h1 = vmlal_high_u8(h1, r, q_rh);
+            h1 = vmlal_high_u8(h1, b, q_bh);
+            uint16x8_t l1 = vmull_high_u8(r, q_rl);
+            l1 = vmlal_high_u8(l1, g, q_gl);
+            l1 = vmlal_high_u8(l1, b, q_bl);
+            h1 = vsraq_n_u16(h1, l1, 7);
+            vst1q_u8(d + x, vrshrn_high_n_u16(vrshrn_n_u16(h0, 8), h1, 8));
+#else
+            const uint8x8_t b1 = vget_high_u8(b), g1 = vget_high_u8(g), r1 = vget_high_u8(r);
+            uint16x8_t h1 = vmull_u8(g1, w_gh);
+            h1 = vmlal_u8(h1, r1, w_rh);
+            h1 = vmlal_u8(h1, b1, w_bh);
+            uint16x8_t l1 = vmull_u8(r1, w_rl);
+            l1 = vmlal_u8(l1, g1, w_gl);
+            l1 = vmlal_u8(l1, b1, w_bl);
+            h1 = vsraq_n_u16(h1, l1, 7);
+            vst1q_u8(d + x, vcombine_u8(vrshrn_n_u16(h0, 8), vrshrn_n_u16(h1, 8)));
+#endif
         }
 #endif
         for (; x < w; x++) {
@@ -141,12 +175,20 @@ static void gray_rows(void *arg, int k, int worker) {
 int napa_gray_from_pixels(napa_detector *det, const uint8_t *src, int width, int height, int stride, int pixel_bytes,
                           int colour, uint8_t *dst, int dst_stride) {
     if (src == NULL || dst == NULL || width < 1 || height < 1 || width > NAPA_MAX_SIDE || height > NAPA_MAX_SIDE) return -1;
-    if (pixel_bytes < 1 || pixel_bytes > 4 || (colour && pixel_bytes < 3) || dst_stride < width) return -1;
+    if (pixel_bytes < 1 || pixel_bytes > 4 || (colour != 0 && colour != 1) || (colour && pixel_bytes < 3) ||
+        dst_stride < width) return -1;
     if (stride < (width - 1) * pixel_bytes + (colour ? 3 : 1)) return -1;
     const size_t pixels = (size_t)width * height;
-    const int chunks = colour && det != NULL && pool_for(det, pixels) ? det->threads * 2 : 1;
+    napa_pool *pool = colour && det != NULL ? pool_for(det, pixels) : NULL;
+    int max_t = pool ? det->threads : 1;
+    const size_t ws = pixels * (size_t)(pixel_bytes + 1);
+    const int probe = pool != NULL && det->threads > 2 && ws >= NAPA_BW_MIN_BYTES;
+    if (probe) max_t = bw_pick_threads(det->threads, &det->gray_bw, 2);
+    int chunks = max_t > 1 ? max_t * 2 : 1;
     gray_job job = {src, dst, width, height, stride, dst_stride, pixel_bytes, colour != 0, chunks, det != NULL && det->ssse3};
-    pool_run(chunks > 1 ? det->pool : NULL, gray_rows, &job, chunks);
+    const uint64_t t0 = (probe && det->gray_bw.state != 2) ? napa_mono_ns() : 0;
+    pool_run_max(chunks > 1 ? pool : NULL, gray_rows, &job, chunks, max_t);
+    if (t0) bw_record(&det->gray_bw, (uint64_t)ws, napa_mono_ns() - t0, 2, 3, 1.02, 2, 0);
     return 0;
 }
 
@@ -163,6 +205,9 @@ int napa_set_threads(napa_detector *det, int threads) {
     free_workers(det);
     det->pool = pool, det->threads = threads;
     det->workers = workers, det->worker_count = threads - 1;
+    det->rake_cap = 0, det->rake_cool = 0, det->rake_low = 0;
+    memset(&det->gray_bw, 0, sizeof det->gray_bw);
+    memset(&det->place_bw, 0, sizeof det->place_bw);
     return 0;
 }
 
@@ -648,7 +693,8 @@ static int lattice_recover(napa_detector *det, const image_view *view, const nap
             if (work[i].status == 0) continue;
             if (recovery_duplicate(out, n, &work[i].result.d)) continue;
             if (!save_center(&det->out_centers, &det->out_center_capacity, n, &work[i].result.d) ||
-                (soft && !keep_soft_replaceable(det, &work[i].result.d)) || !note_placed(det, &work[i].result)) {
+                (soft && !keep_soft_replaceable(det, &work[i].result.d)) ||
+                !note_placed(det, &work[i].result, NAPA_NOISE_ORDINARY_PX)) {
                 free(work), free(sites), free(tried), free(snext), free(tnext);
                 return -2;
             }
@@ -713,6 +759,7 @@ static int gamma_fallback_pass(napa_detector *det, const image_view *view, const
 typedef struct {
     int out_idx;
     const edge_fit_spec *spec;
+    double weight;
 } edge_fit_match;
 
 typedef struct {
@@ -720,10 +767,11 @@ typedef struct {
     const image_view *view;
     napa_detection *out;
     const edge_fit_match *matches;
+    int failed;
 } edge_fit_job;
 
 static int fit_tag_edges_one(napa_detector *det, const image_view *base_view, const edge_fit_spec *spec,
-                             napa_detection *slot) {
+                             napa_detection *slot, double *noise_px) {
     image_view v = *base_view;
     napa_lens lin_lens;
     const int ox = spec->linear ? spec->lin_box[0] : 0, oy = spec->linear ? spec->lin_box[1] : 0;
@@ -753,8 +801,9 @@ static int fit_tag_edges_one(napa_detector *det, const image_view *base_view, co
     memcpy(e.corners, spec->start_corners, sizeof e.corners);
     const decode_policy policy = {&spec->decode_params, &spec->decode_params, 0, 0, -1};
     vec2 fitted[4];
+    double noise;
     if (fit_tag_edges(&det->fam, &trial.view, &e, spec->black, spec->white, spec->min_contrast, spec->side_width,
-                      spec->curved, fitted)) {
+                      spec->curved, &det->edge_tile, fitted, &noise)) {
         int near = 1;
         if (spec->curved) {
             for (int k = 0; k < 4; k++)
@@ -766,6 +815,7 @@ static int fit_tag_edges_one(napa_detector *det, const image_view *base_view, co
                 for (int k = 0; k < 4; k++) e.corners[2 * k] += ox, e.corners[2 * k + 1] += oy;
             }
             *slot = e;
+            if (noise < HUGE_VAL) *noise_px = noise;
         }
     }
     end_trial(det, &trial);
@@ -775,7 +825,27 @@ static int fit_tag_edges_one(napa_detector *det, const image_view *base_view, co
 static void fit_tag_edges_worker(void *arg, int k, int worker) {
     edge_fit_job *j = (edge_fit_job *)arg;
     napa_detector *wd = thread_detector(j->det, worker);
-    fit_tag_edges_one(wd, j->view, j->matches[k].spec, &j->out[j->matches[k].out_idx]);
+    const int at = j->matches[k].out_idx;
+    if (!fit_tag_edges_one(wd, j->view, j->matches[k].spec, &j->out[at], &j->det->corner_noise[at])) {
+        napa_mutex_lock(&j->det->pool->lock);
+        j->failed = 1;
+        napa_mutex_unlock(&j->det->pool->lock);
+    }
+}
+
+static double edge_fit_weight(const edge_fit_spec *s) {
+    const double *c = s->start_corners;
+    const double d0 = vec_length(c[2] - c[0], c[3] - c[1]);
+    const double d1 = vec_length(c[4] - c[2], c[5] - c[3]);
+    const double side = 0.5 * (d0 + d1);
+    /* Wide-edge tags may invoke the whole-tag blur solver; schedule them first to limit tail skew. */
+    const double blur_boost = !s->curved && side > 0 && s->side_width > 0.08 * side ? 1e6 : 0.0;
+    return blur_boost + side + 8.0 * s->side_width;
+}
+
+static int edge_fit_match_desc(const void *a, const void *b) {
+    const double wa = ((const edge_fit_match *)a)->weight, wb = ((const edge_fit_match *)b)->weight;
+    return (wb > wa) - (wb < wa);
 }
 
 static const edge_fit_spec *find_edge_spec(const napa_detector *det, const napa_detection *d) {
@@ -795,27 +865,33 @@ static int fit_tag_edges_pass(napa_detector *det, const image_view *view, napa_d
     size_t total = det->edge_spec_n;
     for (int w = 0; w < det->worker_count; w++) total += det->workers[w].edge_spec_n;
     if (total == 0) return 1;
-    edge_fit_match *matches = (edge_fit_match *)malloc((size_t)n * sizeof *matches);
+    edge_fit_match stack_matches[64];
+    edge_fit_match *matches = n <= 64 ? stack_matches : (edge_fit_match *)malloc((size_t)n * sizeof *matches);
     if (matches == NULL) return 0;
     int todo = 0;
     for (int k = 0; k < n; k++) {
         const edge_fit_spec *s = find_edge_spec(det, &out[k]);
-        if (s != NULL) matches[todo++] = (edge_fit_match){k, s};
+        if (s != NULL) matches[todo++] = (edge_fit_match){k, s, 0.0};
     }
     int ok = 1;
-    /* !has_camera_gamma excludes spec->linear crops, so fit_tag_edges_one allocates nothing in workers. */
-    if (todo >= 2 && det->pool != NULL && !det->has_camera_gamma && det->worker_count == det->threads - 1) {
-        edge_fit_job job = {det, view, out, matches};
+    if (todo >= 2 && det->pool != NULL && det->worker_count == det->threads - 1) {
+        if (todo > det->threads) {
+            for (int k = 0; k < todo; k++) matches[k].weight = edge_fit_weight(matches[k].spec);
+            qsort(matches, (size_t)todo, sizeof *matches, edge_fit_match_desc);
+        }
+        edge_fit_job job = {det, view, out, matches, 0};
         prepare_workers(det);
         pool_run(det->pool, fit_tag_edges_worker, &job, todo);
+        ok = !job.failed;
     } else {
         for (int k = 0; k < todo; k++)
-            if (!fit_tag_edges_one(det, view, matches[k].spec, &out[matches[k].out_idx])) {
+            if (!fit_tag_edges_one(det, view, matches[k].spec, &out[matches[k].out_idx],
+                                   &det->corner_noise[matches[k].out_idx])) {
                 ok = 0;
                 break;
             }
     }
-    free(matches);
+    if (matches != stack_matches) free(matches);
     return ok;
 }
 
@@ -842,15 +918,16 @@ static int replay_small_candidates(napa_detector *det, const image_view *view, c
         }
         if (result.decoded && result.refined == REFINE_ACCEPTED && result.d.hamming <= 2 &&
             !recovery_duplicate(out, n, &result.d)) {
+            double noise = NAPA_NOISE_ORDINARY_PX;
             if (det->edge_spec_n > spec_before) {
                 /* Re-decode while recovery_support is active so small-tag recovery guards still apply. */
                 const edge_fit_spec spec = det->edge_specs[--det->edge_spec_n];
-                if (!fit_tag_edges_one(det, view, &spec, &result.placed)) {
+                if (!fit_tag_edges_one(det, view, &spec, &result.placed, &noise)) {
                     n = -2;
                     break;
                 }
             }
-            if (!note_placed(det, &result)) {
+            if (!note_placed(det, &result, noise)) {
                 n = -2;
                 break;
             }
@@ -869,8 +946,9 @@ int napa_detect_options(napa_detector *det, const uint8_t *img, int width, int h
                         int shadow_min_tag_px, unsigned options) {
     const unsigned known = NAPA_OPTION_SOFT_DECODE | NAPA_OPTION_ALIGN_CORNERS | NAPA_OPTION_RECOVER_SMALL_TAGS |
                            NAPA_OPTION_FIT_TAG_EDGES;
-    if (det == NULL || (recover_shadows != 0 && recover_shadows != 1) || (options & ~known) != 0 ||
-        !det->fam.is_tag36h11) return -1;
+    if (det == NULL) return -1;
+    det->corner_noise_n = 0;
+    if ((recover_shadows != 0 && recover_shadows != 1) || (options & ~known) != 0 || !det->fam.is_tag36h11) return -1;
     const int soft = (options & NAPA_OPTION_SOFT_DECODE) != 0;
     const int recover_small = (options & NAPA_OPTION_RECOVER_SMALL_TAGS) != 0 &&
         params != NULL && params->max_hamming >= 2 && max_out > 0;
@@ -900,8 +978,29 @@ int napa_detect_options(napa_detector *det, const uint8_t *img, int width, int h
     det->fine.defer = 0, det->align_corners = align, det->fit_tag_edges = edges;
     n = fine_search_pass(det, img, width, height, stride, params, out, max_out, n, centred);
     det->align_corners = 0, det->fit_tag_edges = 0;
+    if (n > 0 && edges) {
+        if (det->corner_noise_capacity < (size_t)n) {
+            double *noise = (double *)grown(det->corner_noise, &det->corner_noise_capacity, (size_t)n, sizeof *noise);
+            if (noise == NULL) return -2;
+            det->corner_noise = noise;
+        }
+        for (int k = 0; k < n; k++) {
+            const placed_read *p = find_placed(det, &out[k]); /* small-tag recovery has already fitted its tags */
+            det->corner_noise[k] = p != NULL ? p->noise_px : NAPA_NOISE_ORDINARY_PX;
+        }
+    }
     substitute_placed(det, out, n);
-    if (n > 0 && edges && !fit_tag_edges_pass(det, &view, out, n)) n = -2;
+    if (n > 0 && edges) {
+        if (!fit_tag_edges_pass(det, &view, out, n)) return -2;
+        det->corner_noise_n = (size_t)n;
+    }
+    return n;
+}
+
+int napa_corner_noise(const napa_detector *det, double *out, int max_out) {
+    if (det == NULL || max_out < 0 || (out == NULL && max_out > 0)) return -1;
+    const int n = det->corner_noise_n < (size_t)max_out ? (int)det->corner_noise_n : max_out;
+    if (n > 0) memcpy(out, det->corner_noise, (size_t)n * sizeof *out);
     return n;
 }
 

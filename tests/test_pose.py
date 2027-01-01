@@ -16,7 +16,9 @@ from napa_vision import (
     SingleTagPoseObservation,
     SingleTagPoseSolver,
     TagAngleSolver,
+    _pose_core,
     geometry,
+    solvers,
 )
 from napa_vision.calibration import undistorted_corner_angles
 from napa_vision.geometry import (
@@ -28,6 +30,38 @@ from napa_vision.geometry import (
 )
 from napa_vision.types import CameraPoseBounds, FiducialImageObservation
 from tests._helpers import example_calibration
+
+
+def test_rejected_two_tag_pose_does_not_require_opencv(monkeypatch: pytest.MonkeyPatch) -> None:
+    profile = example_profile()
+    observations = [FiducialImageObservation(tag_id, np.zeros((4, 2))) for tag_id in (1, 2)]
+    layout = {1: np.eye(4), 2: np.eye(4)}
+
+    def no_opencv():
+        pytest.fail("RANSAC cannot run with two tags")
+
+    monkeypatch.setattr(solvers, "_import_cv2", no_opencv)
+    solver = CameraPoseSolver()
+    assert solver.solve(observations, [], profile.camera, profile.tag_size_m, layout) is None
+    assert solver.last_diagnostics.rejection_reason == "could not solve a physically valid multi-tag pose"
+
+
+@pytest.mark.parametrize("shape", [(1, 1, 4), (1, 2, 2)])
+def test_pose_camera_accepts_a_row_of_multichannel_distortion_coefficients(shape: tuple[int, ...]) -> None:
+    profile = example_profile()
+    matrix = profile.camera.calibration_matrix
+    distortion = np.array([-0.15, 0.03, 0.002, -0.003])
+    points = tag_object_points(profile.tag_size_m)
+    corners, _ = cv2.projectPoints(points, np.array([0.2, 0.3, 0.4]), np.array([0.1, 0.1, 2.0]), matrix, distortion)
+    observation = FiducialImageObservation(7, corners.reshape(4, 2))
+    camera = SimpleNamespace(calibration_matrix=matrix, distortion_coefficients=distortion)
+    solver = SingleTagPoseSolver()
+    flat = solver.solve(observation, camera, profile.tag_size_m)
+    camera.distortion_coefficients = distortion.reshape(shape)
+    channels = solver.solve(observation, camera, profile.tag_size_m)
+    assert flat is not None and channels is not None
+    np.testing.assert_array_equal(channels.pose_0_tvec, flat.pose_0_tvec)
+    np.testing.assert_array_equal(channels.covariance_0, flat.covariance_0)
 
 
 @pytest.mark.parametrize("count", [0, 1, 4, 64])
@@ -140,14 +174,14 @@ def test_tag_angle_solver_batches_corner_undistortion(monkeypatch: pytest.Monkey
         for observation, single in zip(observations, singles, strict=True)
     ]
     calls = 0
-    original = undistorted_corner_angles
+    original = _pose_core.tag_angles
 
-    def counted(*args: object, **kwargs: object) -> np.ndarray:
+    def counted(*args: bytes) -> tuple[np.ndarray, np.ndarray]:
         nonlocal calls
         calls += 1
-        return original(*args, **kwargs)  # type: ignore[arg-type]
+        return original(*args)
 
-    monkeypatch.setattr("napa_vision.solvers.undistorted_corner_angles", counted)
+    monkeypatch.setattr(_pose_core, "tag_angles", counted)
 
     results = TagAngleSolver().solve_many(observations, camera, singles)  # type: ignore[arg-type]
 

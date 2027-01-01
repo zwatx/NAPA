@@ -136,14 +136,20 @@ NAPA_API int napa_detect_soft(napa_detector *det, const uint8_t *img, int width,
 /* As napa_detect_soft with any of the NAPA_OPTION flags. NAPA_OPTION_ALIGN_CORNERS re-aligns blurred tags' corners
  * after decoding. NAPA_OPTION_RECOVER_SMALL_TAGS appends guarded reads from the ordinary scan's undersized fits when
  * max_hamming is at least two. NAPA_OPTION_FIT_TAG_EDGES re-fits each decoded tag36h11 tag's corners to all its outer
- * and interior edges, with blur and shift estimates per tag axis and one clipped-white estimate (in the lens'
- * undistorted plane when one is set), or to its whole picture when the edges are wide or its white margin is cluttered,
- * provided no lens bends the tag and it was not read as curved. It keeps the ordinary corners when no fit passes its
- * checks.
+ * and interior edges, with blur and shift estimates per tag axis and one clipped-white estimate, or to its whole picture
+ * when its cells are small, its edges wide or its white margin cluttered, provided it was not read as curved (both in
+ * the lens' undistorted plane when one is set). It keeps the ordinary corners when no fit passes its checks.
  * Experimental, tag36h11 only (-1 otherwise); -1 for unknown flags. */
 NAPA_API int napa_detect_options(napa_detector *det, const uint8_t *img, int width, int height, int stride,
                                  const napa_params *params, napa_detection *out, int max_out, int recover_shadows,
                                  int shadow_min_tag_px, unsigned options);
+/* How well the corners of the last napa_detect_options call's first max_out detections are known, in its order: the
+ * standard deviation of a corner coordinate, px, for a pose solver that weighs tags. For a tag that
+ * NAPA_OPTION_FIT_TAG_EDGES re-fitted, it follows from the noise the fit's residuals show and how far the tag's lines
+ * lie from the fit; the others get a typical 0.2. Errors a whole tag shares are not in it: the lens model, a tag that is
+ * not flat. Returns how many were written,
+ * 0 when that call did not have the option or failed; -1 on invalid arguments. */
+NAPA_API int napa_corner_noise(const napa_detector *det, double *out, int max_out);
 /* The camera's tone curve, as a gamma from 1 (the default: estimated per blurred tag) to 4. Experimental, tag36h11 only
  * (-1 otherwise). Corners are then refined on a linearized copy of each tag. Applies to every later call on this
  * detector. A wrong value is worse than none on a linear camera. */
@@ -182,8 +188,9 @@ NAPA_API int napa_set_regrow_small_tags(napa_detector *det, int on);
 /* Nonzero budgets are tag36h11 only; 0 (the default) leaves the search unbounded on any family.
  * NAPA_MIN_WORK_BUDGET to NAPA_MAX_WORK_BUDGET (128 recommended) bounds a cluttered frame's time: each search level
  * tries its most tag-like candidates first and stops after that many failed fits and decodes since its last decoded
- * tag, with 16 more for each decoded tag. Applies to every later call on this detector. 0, or -1 for another value
- * or family. */
+ * tag, with 16 more for each decoded tag. A level where fewer than 128 candidates pass the quick screens is tried in
+ * full, and so is a later candidate whose rough payload is close to a codeword. Applies to every later call on this
+ * detector. 0, or -1 for another value or family. */
 #define NAPA_MIN_WORK_BUDGET 16
 #define NAPA_MAX_WORK_BUDGET 65535
 NAPA_API int napa_set_work_budget(napa_detector *det, int failures);
@@ -196,8 +203,8 @@ NAPA_API int napa_work_budget_cut(const napa_detector *det);
  * lens guide crops. 0 (the default) doesn't. Applies to every later call on this detector. 0, or -1 for another
  * value. */
 NAPA_API int napa_set_fine_search(napa_detector *det, int on);
-/* An 8-bit greyscale copy of interleaved pixels, for napa_detect: with colour set, BGR (pixel_bytes 3) or BGRA (4)
- * with OpenCV's BGR2GRAY weights, giving exactly cv2.cvtColor's values; otherwise byte 0 of each pixel_bytes-byte
+/* An 8-bit greyscale copy of interleaved pixels, for napa_detect: colour 1 converts BGR (pixel_bytes 3) or BGRA (4)
+ * with OpenCV's BGR2GRAY weights, giving exactly cv2.cvtColor's values. Colour 0 copies byte 0 of each pixel_bytes-byte
  * pixel (1-4), such as the luma of YUYV frames (pixel_bytes 2). stride and dst_stride are bytes per row. det, if not
  * NULL, lends its threads (napa_set_threads) to large frames. 0, or -1 on invalid arguments. */
 NAPA_API int napa_gray_from_pixels(napa_detector *det, const uint8_t *src, int width, int height, int stride,
@@ -221,6 +228,60 @@ NAPA_API int napa_border_bias_cells(napa_detector *det, const uint8_t *img, int 
  * is the official artwork turned 180 degrees: its first bit is the official tag's bottom-right payload
  * cell. Returns 0, or -1 for an invalid id or a NULL code. */
 NAPA_API int napa_tag36h11_code(int id, uint64_t *code);
+
+/* The pose arithmetic of the Python package, which these serve: they may change between releases. None of them keeps
+ * state or allocates. Poses are row-major 4x4 rigid transforms; covariances are row-major 6x6, translation first, then a
+ * small rotation applied on the left, both in the pose's outer frame. camera is fx, fy, cx, cy and OpenCV's 14 distortion
+ * coefficients, pixels are x, y pairs and points x, y, z triples. The routines return -1 for rejected pointer, count
+ * or option arguments. They do not validate all numeric inputs. Supply a valid camera and finite model parameters.
+ * An unsolved or undefined result is reported as described for each routine below.
+ *
+ * Both poses of each of count square tags seen at four corners each, in OpenCV's SOLVEPNP_IPPE_SQUARE order, the one with
+ * the lower error first. out receives NAPA_POSE_SQUARE numbers a tag: each pose's rotation vector and translation (12), their
+ * RMS corner errors in pixels (2), how many of the two are in front of the camera (1), the first one's distance (1) and both as
+ * transforms (32). That count is 0 when the tag has no pose or the better one's error is over max_error, and what a missing
+ * pose has is 0. Returns 0 after processing the batch, including batches with no solved poses. */
+#define NAPA_POSE_SQUARE 48
+NAPA_API int napa_pose_squares(const double *pixels, int count, double size, const double *camera, double max_error,
+                               double *out);
+/* The camera's two poses in the field from a tag's own two, each a rotation vector and a translation as above, and the tag's
+ * pose there. Both transforms are in WPILib's axes. Returns 1, 0 when a pose is not finite or has a corner behind the
+ * camera, or -2 when the result is not finite. */
+NAPA_API int napa_pose_from_tag(const double *vectors, double size, const double *field_from_tag, double *field_from_camera);
+/* The camera's pose from several tags, whose corners are points in the order above, in the field with its axes turned to
+ * OpenCV's. Solved for when solve is set, and otherwise given in out. out receives 33 + tags numbers: the points' pose in the
+ * camera (16), the camera's in the field in WPILib's axes (16), the tags' mean distance from it (1) and each tag's mean squared
+ * corner error in px^2, infinite with a corner behind the camera. Returns 1, or 0 when no pose has every corner in front
+ * or a given one, its points or pixels are not finite. */
+NAPA_API int napa_pose_camera(const double *points, const double *pixels, int tags, const double *camera, int solve,
+                              double *out);
+/* The covariances of count tags' poses, two per tag of which solutions are set, for noise px of corner noise. Each of a
+ * tag's poses also covers the other, by its likelihood: weights and covariances receive both parts and summaries the whole.
+ * solutions receives how many have a covariance. With inverse set, poses are the camera's in the points' frame, else the
+ * points' in the camera's. axes turns the camera's axes into OpenCV's, or is NULL. Returns 0 after processing the
+ * batch, including batches with no defined covariances, or -2 if a mixture is not finite. */
+NAPA_API int napa_pose_pairs(const double *poses, int *solutions, int count, int inverse, const double *axes,
+                             const double *points, const double *pixels, int point_count, const double *camera,
+                             double noise, double tempering, double slack, double *covariances, double *weights,
+                             double *summaries);
+/* The covariance of one pose, start, of the points in the camera's frame, following the error toward its mirror unless that
+ * is NULL: steps, 0 first and at most 16, are shares of the way there, each solved again in up to rounds rounds. poses,
+ * covariances and weights receive a part per step kept, summary the whole; with inverse set, all are of the camera in the
+ * points' frame. Returns the number of parts, 0 if the covariance is undefined or -2 if it overflowed. */
+NAPA_API int napa_pose_path(const double *start, const double *mirror, int inverse, const double *axes,
+                            const double *points, const double *pixels, int point_count, const double *camera,
+                            double noise, double tempering, double slack, double skip_sigmas, double skip_cost,
+                            const double *steps, int step_count, int rounds, double *poses, double *covariances,
+                            double *weights, double *summary);
+/* The mirrored pose of count points near one plane, 4 or more: of the two that fit them flattened onto it, the one turned
+ * farther from pose, in OpenCV's camera axes. Returns 1, or 0 when neither fits or the points are not near a plane. */
+NAPA_API int napa_pose_mirror(const double *pose, const double *points, const double *pixels, int count,
+                              const double *camera, double *mirror);
+/* The viewing angles of count tags' corners from the optical axis, right and down, in radians: 10 numbers a tag, x and y of
+ * each corner and then of their mean. And from those corner angles the 2x2 covariance of the mean ones, NaN without
+ * one. Both return 0 after processing the batch. Covariances accept finite non-negative noise, including zero. */
+NAPA_API int napa_tag_angles(const double *pixels, int count, const double *camera, double *out);
+NAPA_API int napa_tag_angle_covariances(const double *angles, int count, const double *camera, double noise, double *out);
 
 #ifdef __cplusplus
 }

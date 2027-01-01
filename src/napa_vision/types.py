@@ -4,11 +4,12 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from numbers import Integral, Real
+from pickle import UnpicklingError
 from typing import Any, Protocol
 
 import numpy as np
 
-from .covariance import PoseWithCovariance
+from .covariance import Distributions, PoseWithCovariance
 from .geometry import OPENCV_TO_WPILIB_ROTATION, rvec_tvec_to_transform, tag_homography
 
 
@@ -26,6 +27,10 @@ class FiducialImageObservation:
 
     ``soft_decoded`` is ``True`` for a tag recognised by ``NapaDetector(soft_decode=True)`` from its whole picture
     rather than bit by bit. Its ``hamming`` is ``None``: no bits were counted, so it isn't a perfect read.
+
+    ``corner_noise_px``, from ``NapaDetector(fit_tag_edges=True)`` and else ``None``, is the standard deviation of each
+    corner coordinate in pixels, for a pose solver that weighs tags. It leaves out errors a whole tag shares, such as an
+    inexact lens calibration.
     """
 
     tag_id: int
@@ -34,6 +39,15 @@ class FiducialImageObservation:
     decision_margin: float | None = None
     family: str = "tag36h11"
     soft_decoded: bool = False
+    corner_noise_px: float | None = None
+
+    def __setstate__(self, state: tuple[dict[str, Any] | None, dict[str, Any]]) -> None:
+        attributes, slots = state
+        if attributes is not None:
+            vars(self).update(attributes)
+        self.corner_noise_px = None  # Before corner noise was reported, the slot was absent from pickles.
+        for name, value in slots.items():
+            setattr(self, name, value)
 
     @property
     def homography(self) -> np.ndarray:
@@ -61,9 +75,6 @@ class FiducialDetector(Protocol):
     def detect(self, image: np.ndarray) -> list[FiducialImageObservation]: ...
 
 
-Distributions = tuple[PoseWithCovariance | None, PoseWithCovariance | None]
-
-
 def _solution(solution: int) -> int:
     if isinstance(solution, bool) or not isinstance(solution, Integral):
         raise ValueError("solution must be 0 or 1")
@@ -73,16 +84,30 @@ def _solution(solution: int) -> int:
     return index
 
 
-Fingerprint = tuple[tuple[bytes, ...] | None, tuple[bytes, ...] | None]
+Fingerprint = tuple[bytes | None, bytes | None]
 CovarianceState = tuple[Distributions, tuple[np.ndarray | None, np.ndarray | None]]
+_OLD_POSE_PICKLE = (
+    "This pose or angle was saved with an older NAPA version. "
+    "Load it with that version, then solve again from the saved detections."
+)
 
 
-def fingerprint(*values: np.ndarray | None) -> tuple[bytes, ...] | None:
+def _restore_pose_slots(observation: object, state: tuple) -> None:
+    if len(state) != 3 or state[0] != 1:
+        raise UnpicklingError(_OLD_POSE_PICKLE)
+    _, attributes, slots = state
+    if attributes is not None:
+        vars(observation).update(attributes)
+    for name, value in slots.items():
+        setattr(observation, name, value)
+
+
+def fingerprint(*values: np.ndarray | None) -> bytes | None:
     """A solution's public pose values as float64 bytes, an immutable copy to recognize the solution by later."""
 
     if any(value is None for value in values):
         return None
-    return tuple(np.asarray(value, dtype=np.float64).tobytes() for value in values)
+    return b"".join([np.asarray(value, dtype=np.float64).tobytes() for value in values])
 
 
 class _DeferredCovariances:
@@ -95,14 +120,19 @@ class _DeferredCovariances:
 
     __slots__ = ()
 
-    def _defer(self, source: Callable[[], Distributions], solved: Fingerprint) -> None:
-        self._source, self._solved, self._state = source, solved, None
+    def __getstate__(self) -> tuple:
+        attributes, slots = object.__getstate__(self)
+        slots.update(_state=self._resolved(), _source=None)
+        return 1, attributes, slots
+
+    def __setstate__(self, state: tuple) -> None:
+        _restore_pose_slots(self, state)
 
     def _resolved(self) -> CovarianceState:
         state = self._state
         if state is None:
-            distributions = self._source() if self._source is not None else (None, None)
-            state = (distributions, tuple(None if pose is None else pose.covariance for pose in distributions))
+            distributions = self._source() if self._source is not None else Distributions()
+            state = (distributions, distributions.covariances)
             self._state = state
         return state
 
@@ -137,14 +167,14 @@ class _DeferredCovariances:
         covariance = covariances[solution]
         if covariance is None:
             raise ValueError(f"solution {solution} has no covariance")
-        stored, solved = distributions[solution], self._solved[solution] if self._solved else None
+        computed, solved = distributions.covariances[solution], self._solved[solution] if self._solved else None
         if (
-            stored is not None
+            computed is not None
             and solved is not None
-            and np.array_equal(stored.covariance, covariance)
+            and np.array_equal(computed, covariance)
             and solved == fingerprint(*current)
         ):
-            return stored
+            return distributions.pose(solution)
         return PoseWithCovariance(transform, covariance)
 
 
@@ -349,6 +379,24 @@ class TagAngleObservation:
     camera_to_tag_translation: np.ndarray
     _center_source: Callable[[], np.ndarray | None] | None = _private(default=None)
     _center_state: tuple[np.ndarray | None] | None = _private(default=None)
+
+    def __getstate__(self) -> tuple:
+        attributes, slots = object.__getstate__(self)
+        covariance = self.center_covariance
+        slots.update(
+            _center_state=(covariance,),
+            _center_source=None,
+            _center_readonly=covariance is not None and not covariance.flags.writeable,
+        )
+        return 1, attributes, slots
+
+    def __setstate__(self, state: tuple) -> None:
+        if len(state) == 3 and state[0] == 1:
+            _, _, slots = state
+            if slots.pop("_center_readonly"):
+                (covariance,) = slots["_center_state"]
+                covariance.setflags(write=False)
+        _restore_pose_slots(self, state)
 
     @property
     def center_covariance(self) -> np.ndarray | None:

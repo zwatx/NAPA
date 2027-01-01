@@ -129,6 +129,7 @@ static inline int compact_search(const napa_params *p) { return p->min_tag_px < 
 #define NAPA_FINE_TAG_PX 8
 #define NAPA_FINE_BAND_PX 72
 #define NAPA_FINE_BUDGET 4
+#define NAPA_FINE_LIFT 11 /* of 16: where the lifted round's threshold lies between the darkest and brightest pixel around a tile */
 #define NAPA_LAST 144
 #define NAPA_CROSSING_CELLS 0.6
 #define NAPA_FINAL_POINTS 96

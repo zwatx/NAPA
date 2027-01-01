@@ -190,6 +190,9 @@ static int fine_layout(napa_detector *det, const napa_detection *out, int found)
         uint8_t *p = (uint8_t *)grown(f->mask, &room, cells, 1);
         if (p == NULL) return -2;
         f->mask = p;
+        p = (uint8_t *)grown(f->extrema, &room, 2 * cells, 1);
+        if (p == NULL) return -2;
+        f->extrema = p;
         uint16_t *q = (uint16_t *)grown(f->owner, &f->atlas_capacity, cells, sizeof(uint16_t));
         if (q == NULL) return -2;
         f->owner = q;

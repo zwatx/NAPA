@@ -53,6 +53,31 @@ static unsigned long check_dark_bits(int avx2) {
                 assert(((first[1 + x / 64] >> (x % 64)) & 1) == (unsigned)(row[x] < thr[x]));
                 assert(((second[1 + x / 64] >> (x % 64)) & 1) == (unsigned)(other[x] < thr[x]));
             }
+#if defined(NAPA_NEON64_LE)
+            if ((width & 3) == 0) {
+                const uint32_t saved_state = state;
+                uint8_t tile_thr[80] = {0}, tile_exp[256] = {0};
+                const int tw = width / TILE;
+                for (int tx = 0; tx < tw; tx++) tile_thr[tx] = mode == 0 ? 0 : mode == 1 ? 255 : next_byte();
+                for (int x = 0; x < rounded; x++) tile_exp[x] = x < width ? tile_thr[x / TILE] : 0;
+                uint64_t tfirst[6], tsecond[6];
+                for (int j = 0; j < 6; j++) tfirst[j] = tsecond[j] = UINT64_C(0xa57ca57ca57ca57c);
+                dark_bits_pair_tiles(row, other, tile_thr, width, tfirst + 1, tsecond + 1);
+                dark_bits_pair(row, other, tile_exp, width, first + 1, second + 1);
+                assert(tfirst[0] == UINT64_C(0xa57ca57ca57ca57c) && tsecond[0] == UINT64_C(0xa57ca57ca57ca57c));
+                assert(tfirst[rounded / 64 + 1] == UINT64_C(0xa57ca57ca57ca57c));
+                assert(tsecond[rounded / 64 + 1] == UINT64_C(0xa57ca57ca57ca57c));
+                for (int x = 0; x < rounded; x++) {
+                    const unsigned e0 = (unsigned)(x < width && row[x] < tile_exp[x]);
+                    const unsigned e1 = (unsigned)(x < width && other[x] < tile_exp[x]);
+                    assert(((tfirst[1 + x / 64] >> (x % 64)) & 1) == e0);
+                    assert(((tsecond[1 + x / 64] >> (x % 64)) & 1) == e1);
+                    assert(tfirst[1 + x / 64] == first[1 + x / 64]);
+                    assert(tsecond[1 + x / 64] == second[1 + x / 64]);
+                }
+                state = saved_state;
+            }
+#endif
 #endif
             assert(memcmp(row, saved_row, sizeof row) == 0);
             assert(memcmp(thr, saved_thr, sizeof thr) == 0);
@@ -364,6 +389,140 @@ static void check_streamed_band_joins(int avx2) {
         free(runs), free(roots), free(bits);
     }
     napa_destroy(det);
+}
+
+/* Fused stride-2 gather + threshold + labelling must produce the exact runs, component roots (including
+ * diagonal filled-corner separations), and pre-gathered next level as gathering first and thresholding unfused. */
+static unsigned long check_fused_threshold(int avx2) {
+    static const int dims[][2] = {{63, 97}, {127, 131}, {131, 139}, {191, 195}, {256, 192}, {800, 600}};
+    unsigned long cases = 0, corner_splits = 0;
+    for (size_t di = 0; di < sizeof dims / sizeof dims[0]; di++) {
+        const int sw = dims[di][0], sh = dims[di][1];
+        const int lw = (sw + 1) / 2, lh = (sh + 1) / 2;
+        const int next_lw = (lw + 1) / 2, next_lh = (lh + 1) / 2;
+        for (int pad = 0; pad <= 1; pad++) {
+            const size_t pitch = (size_t)sw + (size_t)(pad * 7);
+            const size_t src_bytes = (size_t)(sh - 1) * pitch + (size_t)sw;
+            uint8_t *src = (uint8_t *)malloc(src_bytes);
+            assert(src);
+            /* Fill odd-indexed pixels with inverted noise so any step-1 or wrong-row read in
+             * filled_corner_contact(..., step=2) immediately sees contradictory values. */
+            for (int y = 0; y < sh; y++)
+                for (int x = 0; x < sw; x++)
+                    src[(size_t)y * pitch + (size_t)x] = ((x & 1) || (y & 1)) ? (uint8_t)(240 - (next_byte() & 15)) : 220;
+            /* Plant 2x2 diagonal dark blocks touching at a single corner in level coordinates (both orientations)
+             * with white opposite corners, plus contrasting odd-column/row neighbours. */
+            for (int by = 6; by + 6 < lh; by += 10) {
+                for (int bx = 6; bx + 6 < lw; bx += 10) {
+                    const int ul = ((bx + by) / 10) & 1;
+                    const int x0 = ul ? bx : bx + 2, x1 = ul ? bx + 2 : bx;
+                    for (int dy = 0; dy < 2; dy++)
+                        for (int dx = 0; dx < 2; dx++) {
+                            src[(size_t)(2 * (by + dy)) * pitch + (size_t)(2 * (x0 + dx))] = 20;
+                            src[(size_t)(2 * (by + 2 + dy)) * pitch + (size_t)(2 * (x1 + dx))] = 20;
+                            /* Put bright pixels at the odd-step neighbors right beside the contact so step=1 fails. */
+                            if (2 * (x0 + dx) + 1 < sw) src[(size_t)(2 * (by + dy)) * pitch + (size_t)(2 * (x0 + dx) + 1)] = 245;
+                            if (2 * (by + dy) + 1 < sh) src[(size_t)(2 * (by + dy) + 1) * pitch + (size_t)(2 * (x0 + dx))] = 245;
+                        }
+                }
+            }
+            /* Also add speckled texture near the bottom-right so random runs and tails are covered. */
+            for (int y = lh / 2; y < lh; y++)
+                for (int x = lw / 2; x < lw; x++)
+                    if ((next_byte() & 3) == 0) src[(size_t)(2 * y) * pitch + (size_t)(2 * x)] = (uint8_t)(next_byte() % 60);
+
+            napa_detector *det = napa_create();
+            const size_t pixels = (size_t)lw * (size_t)lh;
+            const size_t tiles = (size_t)((lw + TILE - 1) / TILE) * (size_t)((lh + TILE - 1) / TILE);
+            assert(det && ensure_buffers(det, pixels, tiles, (size_t)lw, pixels / 2 + (size_t)lh + 1) == 0);
+            det->avx2 = avx2;
+            uint8_t *ref_level = (uint8_t *)malloc(pixels);
+            uint8_t *ref_next = (uint8_t *)malloc((size_t)next_lw * (size_t)next_lh);
+            uint8_t *got_next = (uint8_t *)malloc((size_t)next_lw * (size_t)next_lh + 64);
+            assert(ref_level && ref_next && got_next);
+            for (int y = 0; y < lh; y++)
+                for (int x = 0; x < lw; x++)
+                    ref_level[(size_t)y * (size_t)lw + (size_t)x] = src[(size_t)(2 * y) * pitch + (size_t)(2 * x)];
+            for (int y = 0; y < next_lh; y++)
+                for (int x = 0; x < next_lw; x++)
+                    ref_next[(size_t)y * (size_t)next_lw + (size_t)x] = ref_level[(size_t)(2 * y) * (size_t)lw + (size_t)(2 * x)];
+
+            for (int regional = 0; regional <= 1; regional++) {
+                const int cols = regional ? (lw * 2 + NAPA_REGION - 1) / NAPA_REGION : 1;
+                const int rows = regional ? (lh * 2 + NAPA_REGION - 1) / NAPA_REGION : 1;
+                free(det->floors);
+                det->floors = (uint8_t *)malloc((size_t)cols * (size_t)rows);
+                assert(det->floors);
+                for (int i = 0; i < cols * rows; i++) det->floors[i] = (uint8_t)(regional ? 15 + (i * 11) % 35 : 20);
+                det->floor_cols = cols, det->floor_rows = rows, det->floor_uniform = !regional;
+                det->level_contrast_min = 20, det->rescue_floor = 0, det->level_half = 0;
+
+                /* Unfused reference */
+                memcpy(det->level, ref_level, pixels);
+                det->level_view = NULL, det->gather_src = NULL, det->gather_next = NULL;
+                const int ref_n = threshold_rows(det, lw, lh, 2, 0, 0);
+                assert(ref_n > 0);
+                napa_run *ref_runs = (napa_run *)malloc((size_t)ref_n * sizeof(*ref_runs));
+                int32_t *ref_roots = (int32_t *)malloc((size_t)ref_n * sizeof(*ref_roots));
+                assert(ref_runs && ref_roots);
+                memcpy(ref_runs, det->runs, (size_t)ref_n * sizeof(*ref_runs));
+                for (int i = 0; i < ref_n; i++) ref_roots[i] = find_root(det->parent, i);
+
+                /* Verify both orientations (ul=1 at bx=6,by=6 and ul=0 at bx=16,by=6) stayed separated in the reference. */
+                if (!regional && lw >= 32 && lh >= 32) {
+                    int top_ul1 = -1, bot_ul1 = -1, top_ul0 = -1, bot_ul0 = -1;
+                    for (int i = 0; i < ref_n; i++) {
+                        if (ref_runs[i].y <= 7 && ref_runs[i].y + ref_runs[i].rows > 7) {
+                            if (ref_runs[i].x0 <= 6 && ref_runs[i].x1 >= 7) top_ul1 = i;
+                            if (ref_runs[i].x0 <= 18 && ref_runs[i].x1 >= 19) top_ul0 = i;
+                        }
+                        if (ref_runs[i].y == 8) {
+                            if (ref_runs[i].x0 <= 8 && ref_runs[i].x1 >= 9) bot_ul1 = i;
+                            if (ref_runs[i].x0 <= 16 && ref_runs[i].x1 >= 17) bot_ul0 = i;
+                        }
+                    }
+                    assert(top_ul1 >= 0 && bot_ul1 >= 0 && ref_roots[top_ul1] != ref_roots[bot_ul1]);
+                    assert(top_ul0 >= 0 && bot_ul0 >= 0 && ref_roots[top_ul0] != ref_roots[bot_ul0]);
+                    corner_splits += 2;
+                }
+
+                for (int with_next = 0; with_next <= 1; with_next++) {
+                    const int max_t = pixels >= NAPA_THREAD_MIN_SAMPLES ? 4 : 1;
+                    for (int threads = 1; threads <= max_t; threads *= 2) {
+                        assert(napa_set_threads(det, threads) == 0);
+                        /* Poison det->level so any accidental read from det->level instead of gather_src fails. */
+                        memset(det->level, 0xa5, pixels);
+                        memset(got_next, 0x5a, (size_t)next_lw * (size_t)next_lh + 64);
+                        det->level_view = NULL;
+                        det->gather_src = src;
+                        det->gather_pitch = pitch;
+                        det->gather_sw = sw;
+                        det->gather_next = with_next ? got_next : NULL;
+                        const int got_n = threads == 1 ? threshold_rows(det, lw, lh, 2, 0, 0)
+                                                       : threshold_level(det, lw, lh, 2, 0, 0);
+                        det->gather_src = NULL, det->gather_next = NULL;
+                        assert(got_n == ref_n);
+                        for (int i = 0; i < ref_n; i++) {
+                            assert(det->runs[i].x0 == ref_runs[i].x0 && det->runs[i].x1 == ref_runs[i].x1 &&
+                                   det->runs[i].y == ref_runs[i].y && det->runs[i].rows == ref_runs[i].rows);
+                            assert(find_root(det->parent, i) == ref_roots[i]);
+                        }
+                        if (with_next) {
+                            const size_t nb = (size_t)next_lw * (size_t)next_lh;
+                            assert(memcmp(got_next, ref_next, nb) == 0);
+                            for (size_t k = 0; k < 64; k++) assert(got_next[nb + k] == 0x5a);
+                        }
+                        cases++;
+                    }
+                }
+                free(ref_runs), free(ref_roots);
+            }
+            free(ref_level), free(ref_next), free(got_next), free(src);
+            napa_destroy(det);
+        }
+    }
+    assert(corner_splits > 0);
+    return cases;
 }
 
 static void check_tone_estimate_gamma(void) {
@@ -702,14 +861,31 @@ static unsigned long check_box_screen(void) {
 #endif
         }
         int expected = 0;
+        unsigned expected_mask = 0;
+        const int eff_check_max =
+#ifdef NAPA_SSE2
+            check_max && max_m1 <= 32766;
+#else
+            check_max;
+#endif
         for (; N - expected >= BOX_LANES; expected += BOX_LANES, groups++) {
-            int wanted = 0;
-            for (int i = expected; i < expected + BOX_LANES; i++)
-                wanted |= side[i][0] >= min_m1 && side[i][1] >= min_m1 &&
-                          (!check_max || (side[i][0] <= max_m1 && side[i][1] <= max_m1));
-            if (wanted) break;
+            unsigned wanted = 0;
+            for (int i = 0; i < BOX_LANES; i++)
+                if (side[expected + i][0] >= min_m1 && side[expected + i][1] >= min_m1 &&
+                    (!eff_check_max || (side[expected + i][0] <= max_m1 && side[expected + i][1] <= max_m1)))
+                    wanted |= 1u << i;
+            if (wanted) {
+                expected_mask = wanted;
+                break;
+            }
         }
-        assert(skip_unsized_boxes(boxes, 0, N, min_m1, check_max, (uint16_t)max_m1) == expected);
+        unsigned mask = 0xdeadbeefu;
+        assert(skip_unsized_boxes(boxes, 0, N, min_m1, check_max, (uint16_t)max_m1, &mask) == expected);
+#if defined(NAPA_NEON64) && !defined(NAPA_NEON64_LE)
+        assert(mask == (expected_mask ? 0xffu : 0u));
+#else
+        assert(mask == expected_mask);
+#endif
     }
 #endif
     return groups;
@@ -755,6 +931,96 @@ static unsigned long check_pair_runs(int avx2) {
         cases++;
     }
     (void)avx2;
+    return cases;
+}
+
+/* Multi-row candidate extrema via finish_candidate_extrema (linked) and finish_candidate_extrema_slice (contiguous)
+ * must match comp_add_pair_run + comp_flush_pair across short/long runs, solid rectangles, gaps, and aspect/span fallbacks. */
+static unsigned long check_finish_candidate_extrema(void) {
+    enum { WORDS = 4, STRIDE = WORDS + 1, MAX_PAIRS = 12, MAX_RUNS = 48 };
+    unsigned long cases = 0;
+    for (int k = 0; k < 4000; k++) {
+        uint64_t bits[2 * MAX_PAIRS * STRIDE] = {0};
+        for (int y = 0; y < 2 * MAX_PAIRS; y++)
+            for (int w = 0; w < WORDS; w++) {
+                uint64_t v = 0;
+                for (int j = 0; j < 8; j++)
+                    v = v << 8 | (k % 5 == 0 ? 0xff : k % 5 == 1 ? next_byte() : next_byte() & next_byte());
+                bits[y * STRIDE + w] = v;
+            }
+        napa_run runs[MAX_RUNS];
+        int32_t next_run[MAX_RUNS];
+        int nr = 0;
+        const int solid_rows = (k % 4 == 0) ? (1 + next_byte() % 4) : 0;
+        const int rect_x0 = 16 + next_byte() % 40;
+        const int rect_x1 = rect_x0 + 10 + next_byte() % 80;
+        int minx = 65535, maxx = 0, miny = 65535, maxy = 0;
+        for (int p = 0; p < MAX_PAIRS && nr < MAX_RUNS; p++) {
+            const int y = 2 * p;
+            if (p < solid_rows) {
+                for (int x = rect_x0; x <= rect_x1; x++) {
+                    bits[y * STRIDE + x / 64] |= (uint64_t)1 << (x % 64);
+                    bits[(y + 1) * STRIDE + x / 64] |= (uint64_t)1 << (x % 64);
+                }
+                runs[nr++] = (napa_run){(uint16_t)rect_x0, (uint16_t)rect_x1, (uint16_t)y, 3};
+                if (rect_x0 < minx) minx = rect_x0;
+                if (rect_x1 > maxx) maxx = rect_x1;
+                if (y < miny) miny = y;
+                if (y + 1 > maxy) maxy = y + 1;
+                if (k % 8 == 0 && p + 1 == solid_rows) break;
+                continue;
+            }
+            if ((next_byte() & 3) == 0) continue;
+            const int n_in_pair = 1 + (next_byte() % 3);
+            int cur_x = 4 + (next_byte() % 20);
+            for (int m = 0; m < n_in_pair && nr < MAX_RUNS && cur_x < WORDS * 64 - 8; m++) {
+                const int span = (k % 3 == 0) ? (56 + next_byte() % 64) : (next_byte() % 40);
+                int x0 = cur_x, x1 = x0 + span;
+                if (x1 >= WORDS * 64) x1 = WORDS * 64 - 1;
+                const uint16_t rows = (uint16_t)(1 + next_byte() % 3);
+                if (rows == 3) {
+                    for (int x = x0; x <= x1; x++)
+                        if (!((bits[y * STRIDE + x / 64] | bits[(y + 1) * STRIDE + x / 64]) >> (x % 64) & 1))
+                            bits[y * STRIDE + x / 64] |= (uint64_t)1 << (x % 64);
+                    bits[y * STRIDE + x0 / 64] |= (uint64_t)1 << (x0 % 64);
+                    bits[(y + 1) * STRIDE + x1 / 64] |= (uint64_t)1 << (x1 % 64);
+                }
+                runs[nr++] = (napa_run){(uint16_t)x0, (uint16_t)x1, (uint16_t)y, rows};
+                if (x0 < minx) minx = x0;
+                if (x1 > maxx) maxx = x1;
+                const int ry0 = y + (rows == 2), ry1 = y + (rows != 1);
+                if (ry0 < miny) miny = ry0;
+                if (ry1 > maxy) maxy = ry1;
+                cur_x = x1 + 2 + (next_byte() % 12);
+            }
+        }
+        if (nr == 0) continue;
+        for (int i = 0; i < nr; i++) next_run[i] = i + 1 < nr ? i + 1 : i;
+
+        component ref = {0}, linked = {0};
+        ref.minx = minx, ref.maxx = maxx, ref.miny = miny, ref.maxy = maxy;
+        ref.work.rows.y = ref.work.rows.pair_y = -1;
+        if (k % 17 == 0) ref.work.rows.aspect = (k & 1) ? 3 : -3;
+        else if (k % 23 == 0) ref.maxx = minx + 8192;
+        linked = ref;
+
+        for (int i = 0; i < nr; i++) comp_add_pair_run(&ref, &runs[i], bits, STRIDE);
+        comp_flush_pair(&ref, bits, STRIDE);
+
+        finish_candidate_extrema(&linked, runs, next_run, 0, bits, STRIDE);
+        assert(linked.count == ref.count && linked.has_extrema == ref.has_extrema &&
+               memcmp(linked.ext, ref.ext, sizeof ref.ext) == 0);
+#ifdef NAPA_NEON64
+        component sliced = {0};
+        sliced.minx = ref.minx, sliced.maxx = ref.maxx, sliced.miny = ref.miny, sliced.maxy = ref.maxy;
+        sliced.work.rows.aspect = ref.work.rows.aspect;
+        sliced.work.rows.y = sliced.work.rows.pair_y = -1;
+        finish_candidate_extrema_slice(&sliced, runs, nr, bits, STRIDE);
+        assert(sliced.count == ref.count && sliced.has_extrema == ref.has_extrema &&
+               memcmp(sliced.ext, ref.ext, sizeof ref.ext) == 0);
+#endif
+        cases++;
+    }
     return cases;
 }
 
@@ -807,6 +1073,131 @@ static void check_trial_scope(void) {
     napa_destroy(det);
 }
 
+/* contour_dark_row and contour_may_change (bit-stride path) against a pixel-by-pixel oracle across all bit alignments,
+ * word boundaries, partial 16-sample tails, zero tile words, and fully-capped spans. */
+static unsigned long check_contour_may_change(void) {
+    unsigned long cases = 0;
+    for (int s = 16; s <= 64; s += 16) {
+        for (int k = 0; k < 512; k++) {
+            uint8_t row[64], tiles[16];
+            for (int i = 0; i < 64; i++) row[i] = next_byte();
+            for (int i = 0; i < 16; i++)
+                tiles[i] = (k % 8 == 0) ? 0 : (k % 8 == 1 && (i / 4) == (k / 8) % 4) ? 0 : next_byte();
+            uint64_t expected = 0;
+            for (int i = 0; i < s; i++) expected |= (uint64_t)(row[i] < tiles[i / 4]) << i;
+            assert(contour_dark_row(row, tiles, s) == expected);
+            cases++;
+        }
+    }
+    enum { MAXW = 200, MAXH = 24, MAX_TW = (MAXW + 3) / 4, MAX_STRIDE = (MAXW + 63) / 64 + 1 };
+    static uint8_t level[MAXH * MAXW], tiles[(MAXH / 4 + 2) * MAX_TW];
+    static uint64_t bits[MAXH * MAX_STRIDE];
+    for (int k = 0; k < 4000; k++) {
+        const int lw = 24 + (next_byte() % (MAXW - 24));
+        const int lh = 10 + (next_byte() % (MAXH - 10));
+        const int tw = (lw + 3) / 4;
+        const int bstride = (lw + 63) / 64 + 1;
+        for (int y = 0; y < lh; y++)
+            for (int x = 0; x < lw; x++)
+                level[(size_t)y * lw + x] = next_byte();
+        for (int i = 0; i < (lh / 4 + 1) * tw; i++)
+            tiles[i] = (k % 5 == 0) ? 0 : next_byte();
+        memset(bits, 0, (size_t)lh * bstride * sizeof *bits);
+        for (int y = 0; y < lh; y++) {
+            uint64_t *brow = bits + (size_t)y * bstride;
+            for (int x = 0; x < lw; x++) {
+                const int dark = level[(size_t)y * lw + x] < tiles[(size_t)(y / 4) * tw + x / 4];
+                if (k % 3 == 0 ? 1 : (k % 3 == 1 ? dark : (next_byte() & 1)))
+                    brow[x / 64] |= UINT64_C(1) << (x & 63);
+            }
+        }
+        /* Occasionally punch a single uncapped dark pixel to test exact boundary masking. */
+        if (k % 4 == 0) {
+            const int py = 1 + next_byte() % (lh - 2), px = 1 + next_byte() % (lw - 2);
+            tiles[(size_t)(py / 4) * tw + px / 4] = 200;
+            level[(size_t)py * lw + px] = 10;
+            bits[(size_t)py * bstride + px / 64] &= ~(UINT64_C(1) << (px & 63));
+        }
+        component c;
+        memset(&c, 0, sizeof c);
+        const int minx = 2 + (k % 64) % (lw - 5);
+        const int spanx = next_byte() % (lw - 3 - minx + 1);
+        const int miny = 2 + next_byte() % (lh - 5);
+        const int spany = next_byte() % (lh - 3 - miny + 1);
+        c.minx = minx, c.maxx = minx + spanx, c.miny = miny, c.maxy = miny + spany;
+        contour_level cl = {level, tiles, bits, NULL, NULL, tw, bstride};
+        int expected = 0;
+        const int x0 = (c.minx - 1) & ~1, end = ((c.maxx + 1) & ~1) + 2;
+        const int last = ((c.maxy + 1) & ~1) + 1;
+        for (int y = (c.miny - 1) & ~1; y <= last && !expected; y++)
+            for (int x = x0; x < end && !expected; x++)
+                if (level[(size_t)y * lw + x] < tiles[(size_t)(y / 4) * tw + x / 4] &&
+                    !((bits[(size_t)y * bstride + x / 64] >> (x & 63)) & 1))
+                    expected = 1;
+        assert(contour_may_change(&cl, &c, lw) == expected);
+        cases++;
+    }
+    return cases;
+}
+
+/* Exhaustive 16-bit Q15 NEON/SSSE3 BGR & BGRA colour conversion check against the scalar Q15 formula,
+ * including all 256^2 (g, r) pairs across edge/sweep b values, odd widths, and strided views. */
+static unsigned long check_gray_colour(void) {
+    static const uint8_t b_vals[] = {0, 1, 2, 3, 127, 128, 129, 253, 254, 255};
+    const int w = 256 + 17; /* exercises multiple 16-pixel NEON chunks plus scalar tail */
+    uint8_t src3[273 * 3 + 11], src4[273 * 4 + 13], dst[273 + 7];
+    unsigned long pixels = 0;
+    for (int bi = 0; bi < (int)(sizeof b_vals / sizeof b_vals[0]); bi++) {
+        const uint8_t b0 = b_vals[bi];
+        for (int r = 0; r < 256; r += 3) {
+            for (int x = 0; x < w; x++) {
+                const uint8_t b = x < 256 ? b0 : (uint8_t)((x * 37 + r) & 255);
+                const uint8_t g = (uint8_t)(x & 255);
+                const uint8_t rv = (uint8_t)((r + (x >= 256 ? x : 0)) & 255);
+                src3[3 * x] = b, src3[3 * x + 1] = g, src3[3 * x + 2] = rv;
+                src4[4 * x] = b, src4[4 * x + 1] = g, src4[4 * x + 2] = rv, src4[4 * x + 3] = (uint8_t)(b ^ rv);
+            }
+            for (int bpp = 3; bpp <= 4; bpp++) {
+                const uint8_t *src = bpp == 3 ? src3 : src4;
+                assert(napa_gray_from_pixels(NULL, src, w, 1, w * bpp, bpp, 1, dst, w) == 0);
+                for (int x = 0; x < w; x++) {
+                    const uint8_t *p = src + (size_t)x * bpp;
+                    const uint8_t want = (uint8_t)((p[0] * NAPA_GRAY_B + p[1] * NAPA_GRAY_G + p[2] * NAPA_GRAY_R + 16384u) >> 15);
+                    assert(dst[x] == want);
+                }
+                pixels += (unsigned long)w;
+            }
+        }
+    }
+    /* Also verify strided multi-row conversion with tight final pixel (validating vector_end = w - 1). */
+    const int sw = 33, sh = 5, stride3 = sw * 3, stride4 = (sw - 1) * 4 + 3;
+    uint8_t *buf3 = (uint8_t *)malloc((size_t)sh * stride3);
+    uint8_t *buf4 = (uint8_t *)malloc((size_t)sh * stride4);
+    uint8_t *out = (uint8_t *)malloc((size_t)sh * (sw + 3));
+    assert(buf3 && buf4 && out);
+    uint32_t rng = 123456789u;
+    for (int i = 0; i < sh * stride3; i++) { rng = rng * 1664525u + 1013904223u; buf3[i] = (uint8_t)(rng >> 24); }
+    for (int i = 0; i < sh * stride4; i++) { rng = rng * 1664525u + 1013904223u; buf4[i] = (uint8_t)(rng >> 24); }
+    assert(napa_gray_from_pixels(NULL, buf3, sw, sh, stride3, 3, 1, out, sw + 3) == 0);
+    for (int y = 0; y < sh; y++)
+        for (int x = 0; x < sw; x++) {
+            const uint8_t *p = buf3 + (size_t)y * stride3 + (size_t)x * 3;
+            assert(out[(size_t)y * (sw + 3) + x] ==
+                   (uint8_t)((p[0] * NAPA_GRAY_B + p[1] * NAPA_GRAY_G + p[2] * NAPA_GRAY_R + 16384u) >> 15));
+            pixels++;
+        }
+    assert(napa_gray_from_pixels(NULL, buf4, sw, sh, stride4, 4, 1, out, sw + 3) == 0);
+    for (int y = 0; y < sh; y++)
+        for (int x = 0; x < sw; x++) {
+            const uint8_t *p = buf4 + (size_t)y * stride4 + (size_t)x * 4;
+            assert(out[(size_t)y * (sw + 3) + x] ==
+                   (uint8_t)((p[0] * NAPA_GRAY_B + p[1] * NAPA_GRAY_G + p[2] * NAPA_GRAY_R + 16384u) >> 15));
+            pixels++;
+        }
+    free(buf3), free(buf4), free(out);
+    return pixels;
+}
+
 int main(void) {
     napa_detector *probe = napa_create();
     assert(probe);
@@ -819,9 +1210,11 @@ int main(void) {
     check_ring_error();
     for (int ssse3 = 0; ssse3 <= probe_ssse3; ssse3++)
         printf("%lu outline quads match the definition\n", check_rough_pick(ssse3));
+    printf("%lu contour dark-row and change checks match the definition\n", check_contour_may_change());
     check_minimum_frame_floor();
     printf("%lu box widenings match the definition\n", check_box_add_run());
     printf("%lu groups of boxes screened as their sides say\n", check_box_screen());
+    printf("%lu candidate extrema match the pair-run definition\n", check_finish_candidate_extrema());
     for (int avx2 = 0; avx2 <= cpu_avx2; avx2++) {
         state = 49281;
         printf("%lu row-pair runs match their pixels\n", check_pair_runs(avx2 && cpu_bmi2));
@@ -833,7 +1226,9 @@ int main(void) {
         unsigned long halves = check_half_extrema(avx2), levels = check_half_level(avx2);
         printf("%lu tile rows paired from exact half-tile extrema, %lu half-tile levels match the definition\n", halves, levels);
         printf("%lu hinted stride-2 gathers match the definition\n", check_hinted_gather(avx2));
+        printf("%lu fused threshold levels match unfused runs, roots and next level\n", check_fused_threshold(avx2));
     }
+    printf("%lu colour-to-gray pixels match exact Q15\n", check_gray_colour());
     if (cpu_avx2) printf("AVX2 kernels checked\n");
     return 0;
 }

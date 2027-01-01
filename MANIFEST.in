@@ -1,6 +1,9 @@
 include LICENSE LICENSE-QUESTNAV NOTICE THIRD_PARTY_NOTICES CMakeLists.txt
-recursive-include examples *.c *.py *.md
+include examples/README.md examples/c/detect_pgm.c
+include examples/python/quickstart.py examples/python/detect_image.py
+include examples/python/detect_video.py examples/python/estimate_pose.py
 include benchmarks/corpus.example.json
-recursive-include docs *.md
+include docs/README.md docs/api.md docs/calibration.md docs/detection.md
+include docs/how-it-works.md docs/measuring.md docs/platforms.md docs/poses.md docs/pypi.md docs/stereo.md
 recursive-include src/napa_vision/_native *.c *.h
 prune tests

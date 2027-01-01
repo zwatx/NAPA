@@ -13,6 +13,14 @@ from napa_vision.napa_detector import _grayscale, _library
 from napa_vision.tags import tag_image
 
 
+@pytest.mark.parametrize("colour", [-1, 2])
+def test_native_greyscale_rejects_invalid_colour_flags(colour: int) -> None:
+    src = (ctypes.c_uint8 * 3)(10, 20, 30)
+    dst = ctypes.c_uint8(255)
+    assert _library().napa_gray_from_pixels(None, src, 1, 1, 3, 3, colour, ctypes.byref(dst), 1) == -1
+    assert dst.value == 255
+
+
 def _frame(channels: int, seed: int = 3, size=(203, 517)) -> np.ndarray:
     return np.random.default_rng(seed).integers(0, 256, (*size, channels), dtype=np.uint8)
 
@@ -154,3 +162,65 @@ def test_singleton_strides_are_normalized_before_native_conversion(channels, axi
         assert detector.detect(view) == []
     finally:
         detector.close()
+
+
+def test_gray_buffer_reused_across_frames_and_cleared_on_close() -> None:
+    gray = np.full((240, 320), 255, np.uint8)
+    tile = tag_image(7, cell_px=10)
+    gray[40 : 40 + tile.shape[0], 60 : 60 + tile.shape[1]] = tile
+    bgr = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    bgra = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGRA)
+    yuyv_luma = np.dstack([gray, np.full_like(gray, 128)])[..., 0]
+    detector = NapaDetector()
+    try:
+        assert detector._gray_buf is None
+        first = detector.detect(bgr)
+        buf = detector._gray_buf
+        assert buf is not None and buf.shape == (240, 320)
+        buf_addr = buf.ctypes.data
+        assert [o.tag_id for o in first] == [7]
+        saved_corners = first[0].corners.copy()
+
+        # Same shape in BGRA and YUYV reuses the exact backing buffer without touching earlier results.
+        second = detector.detect(bgra)
+        assert detector._gray_buf is buf and detector._gray_buf.ctypes.data == buf_addr
+        third = detector.detect(yuyv_luma)
+        assert detector._gray_buf is buf and detector._gray_buf.ctypes.data == buf_addr
+        np.testing.assert_array_equal(first[0].corners, saved_corners)
+        np.testing.assert_array_equal(second[0].corners, saved_corners)
+        np.testing.assert_array_equal(third[0].corners, saved_corners)
+
+        # Contiguous greyscale bypasses conversion and never caches the caller's array.
+        fourth = detector.detect(gray)
+        assert detector._gray_buf is buf and detector._gray_buf is not gray
+        np.testing.assert_array_equal(fourth[0].corners, saved_corners)
+
+        # Changing frame size allocates a matching buffer and reuses it on the next call.
+        bigger = np.zeros((260, 340, 3), np.uint8)
+        assert detector.detect(bigger) == []
+        resized = detector._gray_buf
+        assert resized is not None and resized is not buf and resized.shape == (260, 340)
+        assert detector.detect(bigger) == []
+        assert detector._gray_buf is resized
+    finally:
+        detector.close()
+    assert detector._gray_buf is None
+
+
+@pytest.mark.parametrize("channels", [3, 4])
+@pytest.mark.parametrize("threads", [1, 4])
+def test_large_colour_and_step1_native_copy_match_reference(channels: int, threads: int) -> None:
+    image = _frame(channels, seed=11, size=(1080, 1920))
+    expected = cv2.cvtColor(image, cv2.COLOR_BGRA2GRAY if channels == 4 else cv2.COLOR_BGR2GRAY)
+    with NapaDetector(threads=threads) as detector:
+        np.testing.assert_array_equal(_grayscale(image, detector._handle), expected)
+    library = _library()
+    src = np.random.default_rng(12).integers(0, 256, (61, 533), dtype=np.uint8)[:, 5:522]
+    dst = np.empty(src.shape, dtype=np.uint8)
+    assert (
+        library.napa_gray_from_pixels(
+            None, src.ctypes.data, src.shape[1], src.shape[0], src.strides[0], 1, 0, dst.ctypes.data, src.shape[1]
+        )
+        == 0
+    )
+    np.testing.assert_array_equal(dst, np.ascontiguousarray(src))

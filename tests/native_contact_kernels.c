@@ -273,6 +273,76 @@ int main(void) {
         }
         napa_destroy(d);
     }
+    /* Long and word-boundary runs that stress carry-propagated per-run junction bits (fj) in row-pair labelling:
+     * (1) junction in word 0 carrying across word 1 into word 2, (2) diagonal contact at bit 0 of word 1 right after
+     * a run ending at bit 63 of word 0, (3) run ending at lw % 64 == 0 carrying into fj[words], (4) bottom-only run
+     * beneath dark upper-row pixels must stay disconnected. */
+    {
+        napa_detector *d = image(192, 4, 1);
+        block(d, 192, 10, 1, 2, 2, 20);
+        block(d, 192, 5, 3, 136, 1, 20);
+        check(d, 192, 4, 1, "pair fj multi-word carry", 1);
+        napa_destroy(d);
+    }
+    {
+        napa_detector *d = image(128, 4, 1);
+        block(d, 128, 64, 1, 3, 1, 20);
+        block(d, 128, 63, 2, 1, 1, 20);
+        block(d, 128, 50, 3, 14, 1, 20);
+        check(d, 128, 4, 1, "pair fj word-boundary diagonal end", 1);
+        napa_destroy(d);
+    }
+    {
+        napa_detector *d = image(128, 4, 1);
+        block(d, 128, 60, 1, 2, 2, 20);
+        block(d, 128, 60, 3, 68, 1, 20);
+        check(d, 128, 4, 1, "pair fj carry at lw multiple of 64", 1);
+        napa_destroy(d);
+    }
+    {
+        napa_detector *d = image(128, 4, 1);
+        block(d, 128, 48, 1, 24, 1, 20);
+        block(d, 128, 48, 2, 1, 1, 20);
+        block(d, 128, 50, 3, 22, 1, 20);
+        check(d, 128, 4, 1, "pair fj bottom-only stays separate", 2);
+        napa_destroy(d);
+    }
+    /* Row-pair LINK_CURSOR post-link cursor advance edge cases:
+     * (1) fast path: upper run ends at x1 == end, x1 == end + 1, or x1 == end - 1 before a run at next_x0 == end + 1;
+     * (2) slow path (multi-run bridge): last matched upper run link[-1] ends at end, end + 4, or end - 1;
+     * (3) right-edge boundary where end == lw advances cursor onto the sentinel link. */
+    for (int delta = -1; delta <= 1; delta++) {
+        napa_detector *d = image(32, 4, 1);
+        block(d, 32, 4, 1, 7 + delta, 1, 20);
+        block(d, 32, 4, 2, 6, 1, 20);
+        block(d, 32, 11, 2, 4, 1, 20);
+        if (delta < 0) block(d, 32, 12, 1, 4, 1, 20);
+        check(d, 32, 4, 1, "pair cursor fast-path boundary", delta < 0 ? 2 : 1);
+        napa_destroy(d);
+    }
+    for (int variant = 0; variant < 3; variant++) {
+        napa_detector *d = image(32, 4, 1);
+        block(d, 32, 2, 1, 3, 1, 20);
+        block(d, 32, 6, 1, variant == 0 ? 5 : variant == 1 ? 9 : 4, 1, 20);
+        if (variant == 2) block(d, 32, 12, 1, 4, 1, 20);
+        block(d, 32, 2, 2, 8, 1, 20);
+        block(d, 32, 11, 2, 5, 1, 20);
+        check(d, 32, 4, 1, "pair cursor slow-path link[-1] boundary", variant == 2 ? 2 : 1);
+        napa_destroy(d);
+    }
+    for (int bridge = 0; bridge <= 1; bridge++) {
+        napa_detector *d = image(16, 4, 1);
+        block(d, 16, 2, 1, 4, 1, 20);
+        block(d, 16, 10, 1, 6, 1, 20);
+        if (bridge) {
+            block(d, 16, 2, 2, 14, 1, 20);
+        } else {
+            block(d, 16, 2, 2, 4, 1, 20);
+            block(d, 16, 10, 2, 6, 1, 20);
+        }
+        check(d, 16, 4, 1, "pair cursor right-edge sentinel", bridge ? 1 : 2);
+        napa_destroy(d);
+    }
     if (!single_row_pairs) { fprintf(stderr, "no case kept a row pair as single rows\n"); return 7; }
     printf("%d pixel connectivity oracle cases passed\n", cases);
     return 0;

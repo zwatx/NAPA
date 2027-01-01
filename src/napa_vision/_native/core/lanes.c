@@ -1,7 +1,7 @@
 /* NAPA. Copyright (c) 2026 Zachary Wilson.
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
-/* Four floats, or eight pixels, at a time, for edge_response.c, tag_edges.c and tag_edge_blur.c: the same
+/* Four floats, two doubles or eight pixels at a time, for edge_response.c, tag_edges.c and tag_edge_blur.c: the same
  * operations, each rounded once, on every platform (no fused multiply-add, no reciprocal estimates), so results match
  * bit for bit. least and most return b when the two
  * are equal or either is not a number; NEON's own minimum and maximum would not. */
@@ -49,6 +49,11 @@ static inline four_floats four_split(four_floats a, int32_t e[4]) {
     vst1q_s32(e, vsubq_s32(vshrq_n_s32(bits, 23), vdupq_n_s32(127)));
     return vreinterpretq_f32_s32(vorrq_s32(vandq_s32(bits, vdupq_n_s32(0x7fffff)), vdupq_n_s32(0x3f800000)));
 }
+typedef float64x2_t two_doubles;
+static inline two_doubles two_load(const double *p) { return vld1q_f64(p); }
+static inline void two_store(double *p, two_doubles x) { vst1q_f64(p, x); }
+static inline two_doubles two_add(two_doubles a, two_doubles b) { return vaddq_f64(a, b); }
+static inline two_doubles two_scaled(two_doubles a, double k) { return vmulq_n_f64(a, k); }
 #elif defined(NAPA_SSE2)
 typedef __m128 four_floats;
 static inline four_floats four_zero(void) { return _mm_setzero_ps(); }
@@ -87,6 +92,11 @@ static inline four_floats four_split(four_floats a, int32_t e[4]) {
     _mm_storeu_si128((__m128i *)e, _mm_sub_epi32(_mm_srli_epi32(bits, 23), _mm_set1_epi32(127)));
     return _mm_castsi128_ps(_mm_or_si128(_mm_and_si128(bits, _mm_set1_epi32(0x7fffff)), _mm_set1_epi32(0x3f800000)));
 }
+typedef __m128d two_doubles;
+static inline two_doubles two_load(const double *p) { return _mm_loadu_pd(p); }
+static inline void two_store(double *p, two_doubles x) { _mm_storeu_pd(p, x); }
+static inline two_doubles two_add(two_doubles a, two_doubles b) { return _mm_add_pd(a, b); }
+static inline two_doubles two_scaled(two_doubles a, double k) { return _mm_mul_pd(a, _mm_set1_pd(k)); }
 #else
 typedef struct {
     float v[4];
@@ -142,11 +152,23 @@ static inline four_floats four_split(four_floats a, int32_t e[4]) {
     }
     return a;
 }
+typedef struct {
+    double v[2];
+} two_doubles;
+static inline two_doubles two_load(const double *p) { return (two_doubles){{p[0], p[1]}}; }
+static inline void two_store(double *p, two_doubles x) { memcpy(p, x.v, sizeof x.v); }
+static inline two_doubles two_add(two_doubles a, two_doubles b) {
+    return (two_doubles){{a.v[0] + b.v[0], a.v[1] + b.v[1]}};
+}
+static inline two_doubles two_scaled(two_doubles a, double k) { return (two_doubles){{a.v[0] * k, a.v[1] * k}}; }
 #endif
 
 /* sum + x k, two roundings. */
 static inline four_floats four_add_scaled(four_floats sum, four_floats x, float k) {
     return four_add(sum, four_scaled(x, k));
+}
+static inline two_doubles two_add_scaled(two_doubles sum, two_doubles x, double k) {
+    return two_add(sum, two_scaled(x, k));
 }
 static inline four_floats four_add_mul(four_floats sum, four_floats x, four_floats y) {
     return four_add(sum, four_mul(x, y));
@@ -186,9 +208,15 @@ static NAPA_FORCE_INLINE four_floats four_normal(four_floats z, four_floats *den
 #define NAPA_BYTES_HIGH UINT64_C(0x8080808080808080)
 
 static NAPA_FORCE_INLINE uint64_t eight_pixels(const uint8_t *p) {
+#if defined(NAPA_NEON64_LE) || defined(NAPA_SSE2)
+    uint64_t v;
+    memcpy(&v, p, sizeof v);
+    return v;
+#else
     uint64_t v = 0;
     for (int k = 0; k < 8; k++) v |= (uint64_t)p[k] << 8 * k;
     return v;
+#endif
 }
 
 /* The high bit of every pixel of v at or over a level, 0 to 255, given in every byte of `levels`. */

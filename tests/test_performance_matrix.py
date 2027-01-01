@@ -28,7 +28,8 @@ def test_frames_are_distinct_and_reproducible_one_at_a_time() -> None:
 
 def test_every_scenario_renders_and_negatives_have_no_tags() -> None:
     negatives = {"empty", "clutter-only", "decoys"}
-    for name in matrix.SCENARIO_NAMES:
+    for scenario in matrix.SCENARIOS:
+        name = scenario.name
         frame = matrix.render_frame(name, 0, (640, 480))
         assert frame.image.dtype == np.uint8 and frame.image.shape == (480, 640)
         assert (frame.tags == []) == (name in negatives), name
@@ -52,6 +53,23 @@ def test_rendered_ground_truth_matches_the_detected_corners() -> None:
 
     assert [observation.tag_id for observation in found] == [77]
     assert np.linalg.norm(found[0].corners - corners, axis=1).max() < 0.15
+
+
+@pytest.mark.parametrize(("fit_tag_edges", "p95_limit"), [(False, 0.28), (True, 0.09)])
+def test_steep_overexposed_tags_read_with_accurate_corners(fit_tag_edges: bool, p95_limit: float) -> None:
+    frames = matrix.iter_frames(scenarios=("steep-overexposed",), resolutions=((640, 480),), frames_per_scenario=8)
+    errors = []
+    with NapaDetector(fit_tag_edges=fit_tag_edges) as detector:
+        for frame in frames:
+            assert 1.3 <= frame.details["exposure"] <= 1.8
+            assert frame.image.max() == 255
+            detections = [(tag.tag_id, tag.corners) for tag in detector.detect(frame.image)]
+            score = matrix.score_frame(frame.tags, detections, align_corners=False)
+            assert score.false_positive == score.false_negative == 0, frame.name
+            errors.extend(score.corner_errors)
+
+    # The reference p95 worst-corner errors are about 0.19 px (default) and 0.04 px (edge fit).
+    assert np.percentile(errors, 95) < p95_limit
 
 
 def test_occlusion_patches_cover_the_requested_fraction() -> None:
@@ -101,6 +119,7 @@ def test_scoring_counts_ids_once_and_aligns_corners_only_when_asked() -> None:
 
 def test_run_matrix_times_every_backend_on_every_frame_and_aggregates() -> None:
     frames = [matrix.render_frame("one-tag", index, (640, 480)) for index in range(3)]
+    frames.append(matrix.render_frame("steep-overexposed", 0, (640, 480)))
     detector = NapaDetector()
     backends = [
         matrix.Backend(
@@ -115,12 +134,14 @@ def test_run_matrix_times_every_backend_on_every_frame_and_aggregates() -> None:
     summary = matrix.aggregate(rows)
 
     assert set(lifecycle) == {"napa", "blind"} and "first_call_ms" in lifecycle["napa"]
-    assert len(rows) == 6 and all(len(str(row["samples_ns"]).split(";")) == 3 for row in rows)
-    results = {row["backend"]: row for row in summary["results"]}
+    assert len(rows) == 8 and all(len(str(row["samples_ns"]).split(";")) == 3 for row in rows)
+    results = {row["backend"]: row for row in summary["results"] if row["scenario"] == "one-tag"}
     assert results["napa"]["found"] == results["napa"]["tags"] == 3
     assert results["blind"]["found"] == 0 and results["blind"]["recall"] == 0.0
     overall = next(row for row in summary["speedups"] if row["scenario"] == "all")
     assert overall["versus"] == "blind" and overall["frames"] == 3
+    exposed = next(row for row in summary["speedups"] if row["scenario"] == "steep-overexposed")
+    assert exposed["frames"] == 1
     assert "| one-tag | 3 | 3 |" in matrix.markdown_summary({**summary, "scenarios": ["one-tag"]}, versus="blind")
 
 

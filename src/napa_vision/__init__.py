@@ -187,11 +187,12 @@ __all__ = [*_EXPORT_MODULES, "__version__"]
 
 def _import_cv2() -> ModuleType:
     try:
-        return import_module("cv2")
+        import cv2
     except ModuleNotFoundError as exc:
         if exc.name == "cv2":
             raise RuntimeError(_OPENCV_INSTALL_HINT) from exc
         raise
+    return cv2
 
 
 def __getattr__(name: str) -> Any:

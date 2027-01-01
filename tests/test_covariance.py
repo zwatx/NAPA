@@ -7,6 +7,7 @@ import math
 import pickle
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import cv2
@@ -22,15 +23,19 @@ from napa_vision import (
     SingleTagPoseSolver,
     TagAngleSolver,
     VisionProcessor,
+    _pose_core,
     camera_pose_covariance,
+    solvers,
 )
 from napa_vision.covariance import (
     CORRELATION_SLACK,
     _rotation_matrices,
+    _solution_pairs,
     center_angle_covariances,
     mirror_path_pose,
     mixture_pose,
     pose_difference,
+    reprojection_covariances,
 )
 from napa_vision.geometry import (
     WPILIB_TO_OPENCV_ROTATION,
@@ -40,7 +45,7 @@ from napa_vision.geometry import (
     tag_object_points,
     transform_matrix,
 )
-from tests._helpers import example_calibration
+from napa_vision.types import FrameResult, TagAngleObservation
 
 TAG_SIZE_M = 0.1651
 CAMERA = SimpleNamespace(
@@ -338,33 +343,6 @@ def test_planar_multi_tag_covariance_is_never_overconfident(wall, field_to_camer
     _assert_consistent(_wall_samples(wall, field_to_camera, seed=9, count=300, sigma=sigma, camera=camera))
 
 
-@pytest.mark.parametrize("tag_count", [2, 16, 64])
-def test_planar_covariance_matches_full_svd_for_large_layouts(monkeypatch, tag_count: int) -> None:
-    wall = _wall(*[[8.0, (index % 8 - 3.5) * 0.4, 0.4 + (index // 8) * 0.2] for index in range(tag_count)])
-    rng = np.random.default_rng(17)
-    observations = [
-        FiducialImageObservation(
-            tag_id,
-            project_field_tag(HEAD_ON, tag, TAG_SIZE_M, CAMERA.calibration_matrix, CAMERA.distortion_coefficients)
-            + rng.normal(0.0, 0.1, (4, 2)),
-        )
-        for tag_id, tag in wall.items()
-    ]
-    solver = CameraPoseSolver()
-    current = solver.solve(observations, [], CAMERA, TAG_SIZE_M, wall)
-    assert current is not None and current.tag_ids == list(wall)
-    current_covariance = current.covariance_0
-    assert current_covariance is not None
-
-    # Compare thin SVD against full-matrix SVD, including mirror selection and the deferred mirror path.
-    svd = np.linalg.svd
-    with monkeypatch.context() as patch:
-        patch.setattr(np.linalg, "svd", lambda matrix, **kwargs: svd(matrix, full_matrices=True))
-        baseline = solver.solve(observations, [], CAMERA, TAG_SIZE_M, wall)
-        assert baseline is not None and baseline.covariance_0 is not None
-        np.testing.assert_allclose(current_covariance, baseline.covariance_0, rtol=1e-10, atol=1e-12)
-
-
 def test_far_oblique_pair_covers_its_mirror_solution() -> None:
     # Two tags 10 m away at 54 degrees: on some frames the solved pose is the mirror, 16 m and 108 degrees off.
     wall = _wall([10.0, -0.4, 0.8], [10.0, 0.4, 0.8])
@@ -540,12 +518,10 @@ def test_pose_difference_uses_parent_frame_translation_and_left_rotation() -> No
 
 
 def test_covariances_are_computed_only_when_read(monkeypatch: pytest.MonkeyPatch) -> None:
-    import pickle
-
     import napa_vision.solvers as solvers
 
     calls = {"poses": 0, "angles": 0}
-    angles = solvers.center_angle_covariances
+    angles = _pose_core.tag_angle_covariances
 
     def counted(function):
         def counted_reprojection(*args, **kwargs):
@@ -558,18 +534,14 @@ def test_covariances_are_computed_only_when_read(monkeypatch: pytest.MonkeyPatch
         calls["angles"] += 1
         return angles(*args, **kwargs)
 
-    for name in ("reprojection_covariances", "_reprojection_fit", "mirror_path_pose"):
+    for name in ("_solution_pairs", "_mirror_path"):
         monkeypatch.setattr(solvers, name, counted(getattr(solvers, name)))
-    monkeypatch.setattr(solvers, "center_angle_covariances", counted_angles)
+    monkeypatch.setattr(_pose_core, "tag_angle_covariances", counted_angles)
     observations = [FiducialImageObservation(tag_id, _project(FIELD_TO_CAMERA, tag_id)) for tag_id in LAYOUT]
     singles = SingleTagPoseSolver().solve_many(observations, CAMERA, TAG_SIZE_M)
     tag_angles = TagAngleSolver().solve_many(observations, CAMERA, singles)
     pose = CameraPoseSolver().solve(observations, singles, CAMERA, TAG_SIZE_M, LAYOUT)
     assert pose is not None and calls == {"poses": 0, "angles": 0}
-
-    # Deferred work survives pickling, as for results sent to another process.
-    restored = pickle.loads(pickle.dumps((singles, tag_angles, pose)))
-    assert restored[2].field_to_camera().covariance == pytest.approx(pose.field_to_camera().covariance)
 
     # The first tag read computes every tag's covariance in one batch.
     calls["poses"] = 0
@@ -578,6 +550,7 @@ def test_covariances_are_computed_only_when_read(monkeypatch: pytest.MonkeyPatch
     assert all(single.covariance_0 is not None for single in singles) and calls["poses"] == 1
     assert tag_angles[0].center_covariance is not None and calls["angles"] == 1
     assert all(angle.center_covariance is not None for angle in tag_angles) and calls["angles"] == 1
+    assert not tag_angles[0].center_covariance.flags.writeable
 
     # An assigned covariance replaces the solver's.
     tag_angles[0].center_covariance = np.eye(2)
@@ -608,6 +581,134 @@ def test_deferred_covariances_ignore_later_changes_to_their_inputs() -> None:
     assert all(single.covariance_0 is not None and np.all(np.isfinite(single.covariance_0)) for single in singles)
     for single, expected in zip(singles, expected_singles, strict=True):
         assert single.covariance_0 == pytest.approx(expected)
+
+
+def test_editing_the_layout_in_place_moves_the_next_pose() -> None:
+    layout = {tag_id: transform.copy() for tag_id, transform in LAYOUT.items()}
+    observations = [FiducialImageObservation(tag_id, _project(FIELD_TO_CAMERA, tag_id)) for tag_id in LAYOUT]
+    solver = CameraPoseSolver()
+    before = solver.solve(observations, [], CAMERA, TAG_SIZE_M, layout)
+    assert before is not None and before.covariance_0 is not None
+    shift = np.array([0.5, -0.25, 0.1])
+    for transform in layout.values():
+        transform[:3, 3] += shift
+    after = solver.solve(observations, [], CAMERA, TAG_SIZE_M, layout)
+    assert after is not None
+    assert after.field_to_camera_0[:3, 3] == pytest.approx(before.field_to_camera_0[:3, 3] + shift, abs=1e-4)
+
+    layout[1][0, 0] = 5.0
+    with pytest.raises(ValueError, match=r"tag_layout\[1\] must be a finite rigid 4x4 transform"):
+        solver.solve(observations, [], CAMERA, TAG_SIZE_M, layout)
+
+
+@pytest.mark.parametrize("tag_count", [1, 2])
+def test_writing_to_results_leaves_the_layout_caches_alone(tag_count: int) -> None:
+    wall = _wall([5.0, 0.2, 0.8], [5.0, -0.2, 0.8])
+    observations = [
+        FiducialImageObservation(
+            tag_id,
+            project_field_tag(HEAD_ON, wall[tag_id], TAG_SIZE_M, CAMERA.calibration_matrix, np.zeros(5)),
+        )
+        for tag_id in list(wall)[:tag_count]
+    ]
+
+    def solve():
+        singles = SingleTagPoseSolver().solve_many(observations, CAMERA, TAG_SIZE_M)
+        pose = CameraPoseSolver().solve(observations, singles, CAMERA, TAG_SIZE_M, wall)
+        assert pose is not None
+        return pose, singles
+
+    pose, singles = solve()
+    expected = pose.field_to_camera_0.copy(), pose.covariance_0.copy()
+    for array in (pose.field_to_camera_0, pose.field_to_camera_1, singles[0].pose_0_rvec, singles[0].pose_0_tvec):
+        if array is not None:
+            array[...] = np.nan
+    again, _ = solve()
+    np.testing.assert_array_equal(again.field_to_camera_0, expected[0])
+    np.testing.assert_array_equal(again.covariance_0, expected[1])
+
+
+def test_layout_cache_is_read_only_and_bounded() -> None:
+    wall = _wall([5.0, 0.2, 0.8])
+    assert all(type(cached) is bytes for cached in solvers._field_tag(wall, 1, TAG_SIZE_M))
+    assert solvers._checked_field_tag.cache_info().maxsize == 1024
+    # True equals 1.0, but it is no tag size, and the entry for 1.0 must not hide that.
+    solvers._field_tag(wall, 1, 1.0)
+    with pytest.raises(ValueError, match="tag_size_m"):
+        solvers._field_tag(wall, 1, True)
+    with pytest.raises(ValueError, match="tag_layout"):  # the same bytes in another shape
+        solvers._field_tag({1: wall[1].reshape(2, 8)}, 1, 1.0)
+
+
+@pytest.mark.parametrize("bad", [1e200, math.nan])
+def test_a_rotation_without_a_value_is_not_in_front(bad: float) -> None:
+    vectors = np.array([0.0, bad, 0.0, 0.0, 0.0, 10.0] * 2)
+    assert _pose_core.camera_from_tag(vectors.tobytes(), TAG_SIZE_M, np.eye(4).tobytes())[1] == 0
+
+
+@pytest.mark.filterwarnings("error")
+def test_an_overflowed_covariance_is_refused() -> None:
+    points = np.concatenate([tag_field_corners(LAYOUT[tag_id], TAG_SIZE_M) for tag_id in (1, 2)])
+    with pytest.raises(ValueError, match="finite 6x6"):
+        camera_pose_covariance(
+            FIELD_TO_CAMERA, points, CAMERA.calibration_matrix, CAMERA.distortion_coefficients, 1e200
+        )
+
+
+def test_solutions_a_half_turn_apart_each_cover_the_other() -> None:
+    # A half turn has the same rotation vector in both directions, so the two offsets are not opposite.
+    points = tag_object_points(TAG_SIZE_M)
+    first, second = np.eye(4), np.diag([-1.0, -1.0, 1.0, 1.0])
+    first[:3, 3], second[:3, 3] = [0.1, 0.2, 2.0], [0.4, 0.1, 2.5]
+    first[:3, :3] = cv2.Rodrigues(np.array([0.5, 0.0, 0.0]))[0]
+    second[:3, :3] = second[:3, :3] @ first[:3, :3]
+    camera = CAMERA.calibration_matrix, CAMERA.distortion_coefficients
+    # Halfway between the two projections, both fit equally well.
+    pixels = (
+        sum(cv2.projectPoints(points, cv2.Rodrigues(p[:3, :3])[0], p[:3, 3], *camera)[0] for p in (first, second)) / 2
+    )
+    (pair,) = _solution_pairs(
+        np.array([first, second]).tobytes(),
+        [2],
+        points.tobytes(),
+        pixels.tobytes(),
+        _pose_core.packed_camera(*camera),
+        1.0,
+    )
+    own = reprojection_covariances(np.stack((first, second)), points, *camera, 1.0)
+    offset = np.array([0.3, -0.1, 0.5, 0.0, 0.0, math.pi])
+    for pose, difference in zip(map(pair.pose, (0, 1)), (offset, offset * [-1, -1, -1, 1, 1, 1]), strict=True):
+        expected = 0.5 * (own[0] + own[1] + np.outer(difference, difference))
+        np.fill_diagonal(expected, expected.diagonal() * (1.0 + CORRELATION_SLACK))
+        np.testing.assert_allclose(pose.covariance, expected, atol=1e-10)
+
+
+def test_solving_and_reading_covariances_from_several_threads() -> None:
+    # Different layouts, so cache entries are also added while others are read.
+    def solve(index: int):
+        layout = {
+            tag_id: transform_matrix([index * 0.01, 0.0, 0.0], [0.0, 0.0, 0.0]) @ transform
+            for tag_id, transform in LAYOUT.items()
+        }
+        seen = [1] if index % 3 == 0 else list(LAYOUT)
+        observations = [FiducialImageObservation(tag_id, _project(FIELD_TO_CAMERA, tag_id)) for tag_id in seen]
+        singles = SingleTagPoseSolver().solve_many(observations, CAMERA, TAG_SIZE_M)
+        pose = CameraPoseSolver().solve(observations, singles, CAMERA, TAG_SIZE_M, layout)
+        assert pose is not None
+        return pose, singles
+
+    def read(result):
+        pose, singles = result
+        return [pose.field_to_camera_0, pose.covariance_0, *(single.covariance_0 for single in singles)]
+
+    expected = [read(solve(index)) for index in range(100)]
+    with ThreadPoolExecutor(8) as pool:
+        solved = list(pool.map(solve, range(100)))
+        # Every result is read by two threads at once.
+        read_twice = list(pool.map(read, [result for result in solved for _ in range(2)]))
+    for index, values in enumerate(read_twice):
+        for value, wanted in zip(values, expected[index // 2], strict=True):
+            np.testing.assert_array_equal(value, wanted)
 
 
 def test_copies_and_replacements_keep_uncertainty_consistent() -> None:
@@ -657,23 +758,88 @@ def test_pose_difference_half_turn_works_without_opencv() -> None:
     assert proc.returncode == 0, proc.stderr
 
 
-def test_center_angle_covariances_isolates_singular_tag(monkeypatch: pytest.MonkeyPatch) -> None:
-    cal = example_calibration()
-    valid_angles = np.array(
-        [
-            [[-0.1, -0.1], [0.1, -0.1], [0.1, 0.1], [-0.1, 0.1]],
-            [[-0.1, -0.1], [0.1, -0.1], [0.1, 0.1], [-0.1, 0.1]],
-        ]
+@pytest.mark.parametrize("noise", [0.0, -0.2, math.nan, math.inf, -math.inf])
+@pytest.mark.parametrize("operation", ["angles", "reprojection", "mirror"])
+def test_direct_covariance_noise_is_finite_and_non_negative(operation: str, noise: float) -> None:
+    matrix, distortion = CAMERA.calibration_matrix, CAMERA.distortion_coefficients
+    pose = transform_matrix([0.1, 0.2, 2.0], [0.2, 0.3, 0.4])
+    points = tag_object_points(TAG_SIZE_M)
+
+    def covariance():
+        if operation == "angles":
+            angles = np.zeros((2, 4, 2))
+            angles[1, 0, 0] = np.nan
+            return center_angle_covariances(angles, matrix, distortion, noise)
+        if operation == "reprojection":
+            return reprojection_covariances(pose[None], points, matrix, distortion, noise)[0]
+        result = mirror_path_pose(pose, None, points, None, matrix, distortion, noise)
+        return None if result is None else result.covariance
+
+    if noise == 0.0:
+        result = covariance()
+        assert result is not None
+        if operation == "angles":
+            assert np.isnan(result[1]).all()
+            result = result[0]
+        np.testing.assert_array_equal(result, 0.0)
+    else:
+        with pytest.raises(ValueError, match="corner_noise_px must be finite and non-negative"):
+            covariance()
+
+
+@pytest.mark.parametrize("read_before_saving", [False, True])
+def test_pose_pickles_store_results_without_solver_helpers(read_before_saving: bool) -> None:
+    detections = [FiducialImageObservation(tag_id, _project(FIELD_TO_CAMERA, tag_id)) for tag_id in LAYOUT]
+    singles = SingleTagPoseSolver().solve_many(detections, CAMERA, TAG_SIZE_M)
+    angles = TagAngleSolver().solve_many(detections, CAMERA, singles)
+    pose = CameraPoseSolver().solve(detections, singles, CAMERA, TAG_SIZE_M, LAYOUT)
+    assert pose is not None
+    frame = FrameResult(
+        0.0, image_observations=detections, single_tag_poses=singles, camera_pose=pose, tag_angles=angles
     )
-    real_project = cv2.projectPoints
 
-    def singular_second(points, rvec, tvec, k, d):
-        projected, jac = real_project(points, rvec, tvec, k, d)
-        jac = jac.copy()
-        jac[8:16, 3:5] = 0.0
-        return projected, jac
+    if read_before_saving:
+        _ = singles[0].covariance_1, pose.covariance_0, angles[0].center_covariance
+    saved = pickle.dumps(frame, protocol=4)
+    assert b"napa_vision.solvers" not in saved
 
-    monkeypatch.setattr(cv2, "projectPoints", singular_second)
-    covs = center_angle_covariances(valid_angles, cal.camera_matrix, cal.distortion_coefficients, 0.5)
-    assert np.all(np.isfinite(covs[0]))
-    assert np.all(np.isnan(covs[1]))
+    restored = pickle.loads(saved)
+    np.testing.assert_array_equal(restored.camera_pose.field_to_camera().covariance, pose.field_to_camera().covariance)
+    for before, after in zip(singles, restored.single_tag_poses, strict=True):
+        for solution in (0, 1):
+            expected, actual = before.camera_to_tag(solution), after.camera_to_tag(solution)
+            np.testing.assert_array_equal(actual.transform, expected.transform)
+            np.testing.assert_array_equal(actual.covariance, expected.covariance)
+    for before, after in zip(angles, restored.tag_angles, strict=True):
+        np.testing.assert_array_equal(after.center_covariance, before.center_covariance)
+        assert not after.center_covariance.flags.writeable
+
+
+def test_legacy_resolved_pose_and_lazy_angle_pickles_fail_at_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    observation = FiducialImageObservation(1, _project(FIELD_TO_CAMERA, 1))
+    pose = SingleTagPoseSolver().solve(observation, CAMERA, TAG_SIZE_M)
+    assert pose is not None
+
+    class LegacyResolvedPose:
+        def __reduce__(self):
+            attributes, slots = object.__getstate__(pose)
+            c0, c1 = pose.covariance_0, pose.covariance_1
+            slots.update(_source=None, _state=((None, None), (c0, c1)))
+            return object.__new__, (type(pose),), (attributes, slots)
+
+    with monkeypatch.context() as legacy:
+        intrinsics = type("_Intrinsics", (), {"__module__": solvers.__name__})
+        legacy.setattr(solvers, "_Intrinsics", intrinsics, raising=False)
+        angle = TagAngleObservation(1, np.zeros((4, 2)), 0.0, 0.0, 1.0, np.ones(3))
+
+        class LegacyLazyAngle:
+            def __reduce__(self):
+                attributes, slots = object.__getstate__(angle)
+                slots["_center_source"] = intrinsics()
+                return object.__new__, (TagAngleObservation,), (attributes, slots)
+
+        lazy_angle = pickle.dumps(LegacyLazyAngle())
+
+    for saved in (pickle.dumps(LegacyResolvedPose()), lazy_angle):
+        with pytest.raises(pickle.UnpicklingError, match="solve again from the saved detections"):
+            pickle.loads(saved)

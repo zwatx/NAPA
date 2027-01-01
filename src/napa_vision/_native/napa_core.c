@@ -2,6 +2,10 @@
  * SPDX-License-Identifier: GPL-3.0-only. Also available under a commercial license: see NOTICE.
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
 
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <assert.h>
 #include <limits.h>
 #include <math.h>
@@ -122,6 +126,7 @@
 #include "core/detect_tone.c"
 #include "core/detect_outline.c"
 #include "core/detect_fine.c"
+#include "core/payload_read.c"
 #include "core/detect_memo.c"
 #include "core/lanes.c"
 #include "core/edge_response.c"
@@ -130,4 +135,6 @@
 #include "core/detect_refine.c"
 #include "core/detect_pass.c"
 #include "core/detect_soft.c"
+#include "core/pose.c"
+#include "core/pose_several.c"
 #include "core/api.c"

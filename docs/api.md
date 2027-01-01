@@ -92,12 +92,12 @@ feature the loaded native library does not have raises `NativeLibraryError`.
 | `soft_decode` | `bool` | Experimental, tag36h11 only. Add tiny tags (about 8 to 19 px) read as a whole picture, and tags with a flat patch over part of the payload. They carry `soft_decoded=True` and `hamming=None`. Non-tags can pass. |
 | `align_corners` | `bool` | Experimental, tag36h11 only. Move blurred tags' corners onto their own picture after decoding. Costs time on blurred tags. |
 | `recover_small_tags` | `bool` | Experimental, tag36h11 only. Append guarded reads of undersized candidates from the ordinary scan. Has no effect when the correction budget is below two bits. |
-| `fit_tag_edges` | `bool` | Experimental, tag36h11 only. Re-fit each decoded tag's corners to its outer and interior edges, or to its whole picture when blurred or cluttered. Never changes which tags are found or their IDs, and `hamming` never rises (`decision_margin` is re-measured). Costs 0.1 to 0.2 ms per decoded tag on real frames on a Raspberry Pi 5. See [Tag edge fit](detection.md#tag-edge-fit). |
+| `fit_tag_edges` | `bool` | Experimental, tag36h11 only. Re-fit each decoded tag's corners to its outer and interior edges, or to its whole picture when small, blurred or cluttered. Never changes which tags are found or their IDs, and `hamming` never rises (`decision_margin` is re-measured). Costs about 0.2 ms per decoded tag on a Raspberry Pi 5. See [Tag edge fit](detection.md#tag-edge-fit). |
 | `camera_gamma` | `None`, 1 to 4 | Experimental, tag36h11 only. The gamma of a camera that stores gamma-encoded video. Corners are then fitted in linear light. Leave unset for a linear camera. `None` and 1.0 are the same: NAPA estimates a curve per blurred tag. A value above 1 replaces that estimate. |
 | `tag_shape` | `None`, `"tall"`, `"wide"` | `"tall"` halves the rows the search samples, for tags turned about the vertical axis. `"wide"` halves the columns, for a camera on its side. Fitting and decoding read the whole frame. Needs `min_tag_px` of 31 or less for tag36h11. The exact limit depends on the family's width and is reported in the `ValueError`. |
 | `fast_lens_guide` | `bool` | Experimental, off by default. Speed up large, sparse lens-calibration frames by searching the rectangle around sampled contrast. It can miss tags between samples or change detections within the cropped search. |
 | `regrow_small_tags` | `bool` | Off by default. Regrow small fragmented candidates (up to about 28 px) at full resolution and try fitting and decoding again, with a budget of 32 attempts per pass. |
-| `fine_search` | `bool` | Off by default. Look again at full resolution where the every-other-pixel search saw a blob of 8 to 64 px it could not read, under the rules of `min_tag_px=8`, and append what reads. Ordinary results are unchanged. Needs a `min_tag_px` that samples every other pixel (22 to 31 for tag36h11; the `ValueError` names the range for other families) and no `tag_shape`. It does nothing for tag16h5 and tagCircle21h7, or on a frame `fast_lens_guide` crops. See [Fine search](detection.md#fine-search). |
+| `fine_search` | `bool` | Off by default. Look again at full resolution where the every-other-pixel search saw a blob of 8 to 64 px it could not read, under the rules of `min_tag_px=8` and then once more with a threshold nearer white, and append what reads. Ordinary results are unchanged. Needs a `min_tag_px` that samples every other pixel (22 to 31 for tag36h11; the `ValueError` names the range for other families) and no `tag_shape`. It does nothing for tag16h5 and tagCircle21h7, or on a frame `fast_lens_guide` crops. See [Fine search](detection.md#fine-search). |
 | `camera` | `None`, `CameraCalibration`, `(camera_matrix, distortion)`, `(camera_matrix, distortion, "fisheye")` | The camera's lens. Each tag side is fitted as a straight line through it (a tag the frame cuts is fitted in pixels), so corners on distorted tags land where the lens put them; corners stay in the frame's pixels. OpenCV conventions: the standard model takes 4, 5, 8, 12, or 14 coefficients (tilt terms 0), `"fisheye"` takes `cv2.fisheye`'s 4. A `CameraCalibration` that records `image_size` makes `detect` reject frames of another size. See [Lens distortion](detection.md#lens-distortion). |
 | `threads` | 1 to 16 | Threads one `detect` call may use, the caller's included. Results are identical at every count; only latency changes. See [Threads](detection.md#threads). |
 | `work_budget` | `None`, 16 to 65535 | Off by default; 128 recommended. tag36h11 only. Each search level tries its candidates most tag-like first and stops after this many failed fits and decodes since its last decoded tag, plus 16 per decoded tag, which bounds the time of cluttered frames. Frames where no level stops are unchanged. `work_budget_cut` holds the candidates the last call left untried. `split_touching=True`, `tag_shape`, `camera_gamma`, `soft_decode` and `regrow_small_tags` turn it off. See [Work budget](detection.md#work-budget). |
@@ -131,6 +131,7 @@ One detected tag. A mutable dataclass.
 | `soft_decoded` | `bool` | True for a tag from `soft_decode=True`, read from its whole picture rather than bit by bit |
 | `decision_margin` | `float` or `None` | The smaller of the white and black payload bits' mean distance from the decision threshold, in grey levels, as upstream. `None` when a custom detector does not report it. |
 | `family` | `str` | The tag family. `"tag36h11"` unless the detector reads another. |
+| `corner_noise_px` | `float` or `None` | Standard deviation of each corner coordinate in pixels, for a pose solver that weighs tags. `None` without `fit_tag_edges`. See [Corner noise](detection.md#corner-noise). |
 
 | Property | Type | Meaning |
 | --- | --- | --- |
@@ -203,9 +204,9 @@ A `typing.Protocol`: anything with `detect(image) -> list[FiducialImageObservati
 
 ### `native_available() -> bool`
 
-Whether the compiled C core loads on this platform. When it does not, `NapaDetector()` raises `NativeLibraryError`
-(a `RuntimeError`) explaining why. Set `NAPA_CORE_LIBRARY` to load a library you built yourself. An explicit path
-that fails to load raises instead of falling back.
+Whether the compiled C core loads on this platform. When it does not, `NapaDetector()` raises `NativeLibraryError` (a
+`RuntimeError`) explaining why, and so do solving a pose and reading its covariance. Set `NAPA_CORE_LIBRARY` to load a
+library you built yourself. An explicit path that fails to load raises instead of falling back.
 
 ## Pose processing
 
@@ -322,8 +323,9 @@ The camera's pose in the field, from every accepted tag.
 
 With one tag, a pose is reported when the better IPPE solution is within `max_reprojection_error_px` and inside the
 bounds. The mirror solution is kept with its own error, however large, and may lie outside the bounds or have
-`covariance_1` set to `None`. With two or more, NAPA solves all corners jointly (SQPnP), falls back to RANSAC when three
-or more tags disagree, and drops the worst tag and retries until every tag is within the limits.
+`covariance_1` set to `None`. With two or more, NAPA solves all corners jointly for the pose of least cost, as SQPnP
+measures it, falls back to RANSAC when three or more tags disagree, and drops the worst tag and retries until every tag
+is within the limits.
 
 **Error units.** Pose errors and rejection limits use the RMS Euclidean distance per corner,
 `sqrt(mean(dx**2 + dy**2))`. Single-tag errors, multi-tag errors, and diagnostics all use it. OpenCV's returned
@@ -454,8 +456,8 @@ Monte Carlo checks (single tags 1-4 m, walls to 10 m, 0.3-1 px noise): a correct
 NAPA excluded 1% in median geometry, 9-12% in the worst (tiny distant tags). Typical std devs run ~5% wide.
 
 Covariances are lazy: computed on first read, batched per frame, free if never read. Results stay picklable and are
-safe to read from several threads. Rough cost on one Apple-silicon core: solving 0.03-0.3 ms for 1-8 tags, plus
-0.1-0.4 ms if you read the covariances.
+safe to read from several threads. Rough cost on one Raspberry Pi 5 core: solving 0.06-0.16 ms for 1-8 tags, plus
+0.06-0.16 ms if you read the covariances.
 
 Tune `corner_noise_px` on the processor, not by rescaling output. Scaling it by k scales unwidened covariances by k².
 Measure it from a stationary robot's pose scatter, and remember calibration error repeats every frame, which no

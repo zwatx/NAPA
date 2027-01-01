@@ -224,21 +224,49 @@ static void tone_fit(const float y[NAPA_SOFT_AREA], int step, int n, const float
         if (n == 2) {
             tone_blur_row(across[1], kernel[1], r, columns, values[1]);
 #if defined(NAPA_NEON64) || defined(NAPA_SSE2)
-            for (int i = 0; i < columns; i++) {
 #ifdef NAPA_NEON64
+            int i = 0;
+            for (; i + 4 <= columns; i += 4) {
+                const float32x4_t v0 = vld1q_f32(values[0] + i), v1 = vld1q_f32(values[1] + i);
+                const float32x4_t p01 = vzip1q_f32(v0, v1), p23 = vzip2q_f32(v0, v1);
+                float32x4_t yv;
+                if (step == 2) yv = vld2q_f32(row + 2 * i).val[0];
+                else if (step == 1) yv = vld1q_f32(row + i);
+                else if (step == 3) yv = vld3q_f32(row + 3 * i).val[0];
+                else {
+                    const float tmp[4] = {row[i * step], row[(i + 1) * step], row[(i + 2) * step], row[(i + 3) * step]};
+                    yv = vld1q_f32(tmp);
+                }
+                const float64x2_t y01 = vcvt_f64_f32(vget_low_f32(yv)), y23 = vcvt_f64_f32(vget_high_f32(yv));
+                const float64x2_t t0 = vaddq_f64(vmulq_f64(half, vcvt_f64_f32(vget_low_f32(p01))), half), t0_2 = vmulq_f64(t0, t0);
+                const float64x2_t t1 = vaddq_f64(vmulq_f64(half, vcvt_f64_f32(vget_high_f32(p01))), half), t1_2 = vmulq_f64(t1, t1);
+                const float64x2_t t2 = vaddq_f64(vmulq_f64(half, vcvt_f64_f32(vget_low_f32(p23))), half), t2_2 = vmulq_f64(t2, t2);
+                const float64x2_t t3 = vaddq_f64(vmulq_f64(half, vcvt_f64_f32(vget_high_f32(p23))), half), t3_2 = vmulq_f64(t3, t3);
+                const float64x2_t yd0 = vdupq_laneq_f64(y01, 0), yd1 = vdupq_laneq_f64(y01, 1);
+                const float64x2_t yd2 = vdupq_laneq_f64(y23, 0), yd3 = vdupq_laneq_f64(y23, 1);
+                s1 = vaddq_f64(vaddq_f64(vaddq_f64(vaddq_f64(s1, t0), t1), t2), t3);
+                s2 = vaddq_f64(vaddq_f64(vaddq_f64(vaddq_f64(s2, t0_2), t1_2), t2_2), t3_2);
+                s3 = vaddq_f64(vaddq_f64(vaddq_f64(vaddq_f64(s3, vmulq_f64(t0_2, t0)), vmulq_f64(t1_2, t1)), vmulq_f64(t2_2, t2)), vmulq_f64(t3_2, t3));
+                s4 = vaddq_f64(vaddq_f64(vaddq_f64(vaddq_f64(s4, vmulq_f64(t0_2, t0_2)), vmulq_f64(t1_2, t1_2)), vmulq_f64(t2_2, t2_2)), vmulq_f64(t3_2, t3_2));
+                sy1 = vaddq_f64(vaddq_f64(vaddq_f64(vaddq_f64(sy1, vmulq_f64(yd0, t0)), vmulq_f64(yd1, t1)), vmulq_f64(yd2, t2)), vmulq_f64(yd3, t3));
+                sy2 = vaddq_f64(vaddq_f64(vaddq_f64(vaddq_f64(sy2, vmulq_f64(yd0, t0_2)), vmulq_f64(yd1, t1_2)), vmulq_f64(yd2, t2_2)), vmulq_f64(yd3, t3_2));
+            }
+            for (; i < columns; i++) {
                 const float32x2_t value = vld1_lane_f32(values[1] + i, vld1_dup_f32(values[0] + i), 1);
                 const float64x2_t t = vaddq_f64(vmulq_f64(half, vcvt_f64_f32(value)), half), t2 = vmulq_f64(t, t);
                 const float64x2_t yi = vdupq_n_f64(row[i * step]);
                 s1 = vaddq_f64(s1, t), s2 = vaddq_f64(s2, t2), s3 = vaddq_f64(s3, vmulq_f64(t2, t)), s4 = vaddq_f64(s4, vmulq_f64(t2, t2));
                 sy1 = vaddq_f64(sy1, vmulq_f64(yi, t)), sy2 = vaddq_f64(sy2, vmulq_f64(yi, t2));
+            }
 #else
+            for (int i = 0; i < columns; i++) {
                 const __m128 value = _mm_unpacklo_ps(_mm_load_ss(values[0] + i), _mm_load_ss(values[1] + i));
                 const __m128d t = _mm_add_pd(_mm_mul_pd(half, _mm_cvtps_pd(value)), half), t2 = _mm_mul_pd(t, t);
                 const __m128d yi = _mm_set1_pd(row[i * step]);
                 s1 = _mm_add_pd(s1, t), s2 = _mm_add_pd(s2, t2), s3 = _mm_add_pd(s3, _mm_mul_pd(t2, t)), s4 = _mm_add_pd(s4, _mm_mul_pd(t2, t2));
                 sy1 = _mm_add_pd(sy1, _mm_mul_pd(yi, t)), sy2 = _mm_add_pd(sy2, _mm_mul_pd(yi, t2));
-#endif
             }
+#endif
             continue;
 #endif
         }

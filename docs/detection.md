@@ -43,7 +43,7 @@ On a Raspberry Pi 5, one core, that takes 1.05 ms per 1280x960 robot-camera fram
 | You want | Use |
 | --- | --- |
 | Most cameras | `NapaDetector()` |
-| More small and distant tags for a quarter to a third more time | `NapaDetector(fine_search=True)` |
+| More small and distant tags for about 45% more time | `NapaDetector(fine_search=True)` |
 | Only large tags, at about NAPA 0.5.1's speed | `NapaDetector(min_tag_px=32)` |
 | Tags in shade or against a bright window | `NapaDetector(recover_shadows=True, shadow_min_tag_px=64)` |
 | Calibration boards, tags touching other tags | `NapaDetector(min_tag_px=16, split_touching=True, max_detections=256)` |
@@ -95,7 +95,7 @@ for poses.
 | `soft_decode` | `False` | Read tiny or patched-over tags as whole pictures. tag36h11, experimental. |
 | `align_corners` | `False` | Re-fit blurred tags' corners onto their picture. tag36h11, experimental. |
 | `recover_small_tags` | `False` | Retry undersized fits and append guarded tag36h11 detections. Experimental. |
-| `fit_tag_edges` | `False` | Re-fit corners to every outer and interior edge, or the whole tag when blurred or cluttered. tag36h11, experimental. See [Tag edge fit](#tag-edge-fit). |
+| `fit_tag_edges` | `False` | Re-fit corners to every outer and interior edge, or the whole tag when small, blurred or cluttered. tag36h11, experimental. See [Tag edge fit](#tag-edge-fit). |
 | `camera_gamma` | `None` | Fit corners in linear light for gamma-encoded cameras. tag36h11, experimental. |
 | `tag_shape` | `None` | `"tall"`/`"wide"`: halve sampled rows/columns for turned tags. Needs `min_tag_px` ≤ 31. |
 | `fast_lens_guide` | `False` | Crop large, sparse frames to a contrast-guided search rectangle. Can miss tags. Experimental. See [Fast lens guide](#fast-lens-guide). |
@@ -137,7 +137,7 @@ from `min_tag_px=16` up; below 16 it still runs for eligible configurations up t
 tags below the default's band (11-13 px) are read too (adding 857 labelled tags on ICRA forward boards in isolation,
 before board-lattice recovery).
 
-On the [Locus AprilGrid renders](../benchmarks/results/2026-10-31_split_touching/report.md) (single-threaded on a
+On the [Locus AprilGrid renders](https://github.com/zwatx/NAPA/blob/master/benchmarks/results/2026-10-31_split_touching/report.md) (single-threaded on a
 12th-generation laptop CPU, `min_tag_px=16`, `split_touching=True`), this found 96.9% of tags (AprilTag full
 resolution: 98.0%), 96.2% vs 96.1% under Brown-Conrady distortion at a fifth of the time (15.2 vs 76 ms median), and
 80.5% vs 94.1% on fisheye. Use `True` when auto misses a board; otherwise leave the default.
@@ -186,31 +186,39 @@ every one that passes the quick screens is fitted and decoded: the slowest 1% of
 the median. `NapaDetector(work_budget=128)` bounds that. Each search level scores its candidates from what is known
 before the first fit (the quiet zone's contrast on all four sides and its weakest side, how full the outline is, how
 square it is), tries them best first, and stops once 128 fits and decodes have failed since its last decoded tag. Every
-decoded tag allows 16 more, so a board of tags is read to the end. Detections are still reported in the usual order,
-and they are identical at every thread count.
+decoded tag allows 16 more, so a board of tags is read to the end. A level where fewer than 128 candidates pass the
+quick screens is also read to the end.
+
+Before a level gives up a candidate, it reads the 36 payload cells at the rough outline, and still tries the candidate
+if they are close to a codeword. Only the least tag-like and those under 10 pixels a side go without this read.
+Detections are still reported in the usual order, and they are identical at every thread count.
 
 A frame where no level stops gives exactly the results it gives without the budget. After each call
-`detector.work_budget_cut` is the number of candidates left untried: 0 means nothing was skipped. When it is not 0,
-any tag that scored below that much clutter on its level is missing, unless another level read it. On the benchmark's
-41,000 frames at `min_tag_px` 22 and 8, 128 changed no detection (the largest allowance any tag needed was 77), while
-600 to 1,000 frames stopped early. Scenes built to defeat it do lose tags: a half-contrast tag among a hundred crisp
-black squares, or a 16-pixel tag inside a page of dense text. Check `work_budget_cut` where a missed tag matters, and
-call again without the budget if it is not 0.
+`detector.work_budget_cut` is the number of candidates left untried: 0 means nothing was skipped. When it is not 0, a
+tag that scored below that much clutter on its level, and whose rough payload could not be read, is missing unless
+another level read it. On the benchmark's 29,074 labelled frames, 128 changed no detection at `min_tag_px` 22 or 8,
+though about 200 and 800 of them stopped early. On 276 frames built to defeat it, 128 lost 13 detections at
+`min_tag_px=22` and 9 at 8. The tags at risk are mostly 11 to 21 pixels wide, inside a page of dense text or among a
+hundred other tags. Larger ones are at risk when very dim among hundreds of black squares, or when shaded, with a light
+margin that touches dark clutter on a bright background. Lower budgets lose more. Check `work_budget_cut` where a
+missed tag matters, and call again without the budget if it is not 0.
 
-On the 48 slowest-scene frames of the latency pack (1280x720 and 1920x1080 texture, noise, JPEG and blur), 128 took
-the 95th-percentile frame from 2.62 to 1.79 ms and the slowest from 2.81 to 2.08 ms on an i7-12700H, one thread, with
-the same detections; 64 took them to 1.53 and 1.69 ms. It shortens only frames whose time goes to clutter: a frame of
-several megapixels or a board of a hundred tags takes as long as before, and ordinary footage runs about 0.5% slower
-with the budget on (1% with four threads).
+On the 48 slowest-scene frames of the latency pack (1280x720 and 1920x1080 texture, noise, JPEG and blur), one thread
+and the same detections, 128 cut the total time by 12% and the 95th-percentile frame by 23% on an i7-12700H, and by 9%
+and 17% on a Raspberry Pi 5 with `fit_tag_edges`. With four threads the totals fell by 4% and 3%. It shortens only
+frames whose time goes to clutter: a frame of several megapixels or a board of a hundred tags takes as long as before.
+Ordinary footage takes as long with the budget on, or about 1% longer with four threads.
 
 The budget covers tag36h11's ordinary pass only. These settings turn it off for the whole frame, so every candidate
 is verified and `work_budget_cut` stays 0: `split_touching=True`, `tag_shape`, `camera_gamma`, `soft_decode`, and
 `regrow_small_tags` on every frame that does not use up its 32 regrowth attempts, which is nearly every frame. With
 the default `split_touching`, a frame that needs the pass that splits touching tags is read again in full by that
-pass, and `recover_shadows` adds a shadow pass that verifies everything: neither frame is bounded. `fine_search`'s
-second look verifies every blob it takes, but it takes only blobs the ordinary pass tried, so a candidate the budget
-left untried gets no second look. The one [gamma 2.2](#camera-gamma) retry of a candidate that decoded but could not be
-refined is not counted, and a candidate left untried gets none.
+pass, and `recover_shadows` adds a shadow pass that verifies everything: neither frame is bounded. The splitting pass
+runs only if the board is tried before the budget runs out, so in clutter a low budget can lose a whole board of
+touching tags. Pass `split_touching=True` for such boards. `fine_search`'s second look verifies every blob it takes, but
+it takes only blobs the ordinary pass tried, so a candidate the budget left untried gets no second look. The one
+[gamma 2.2](#camera-gamma) retry of a candidate that decoded but could not be refined is not counted, and a candidate
+left untried gets none.
 
 ## Tag families
 
@@ -230,30 +238,33 @@ detector = NapaDetector(fine_search=True)
 
 After the ordinary pass, the pixels around each blob of 8 to 64 px that failed to fit or decode, was set aside as too
 small, or was one sample too small to propose are thresholded and grouped at full resolution, and what forms there
-is read under the rules of `min_tag_px=8`. This runs last, after shadow recovery, `soft_decode` and
+is read under the rules of `min_tag_px=8`. The same windows are then looked at once more with a threshold nearer
+white, which reads small tags whose thin black border blur or overexposure has turned grey; `min_tag_px=8` alone
+misses those. This runs last, after shadow recovery, `soft_decode` and
 `recover_small_tags`, and new tags are appended: everything the detector finds without the setting, with the same
 other options, stays exactly as it was and in the same order, so this setting cannot lose a tag.
 
 | Footage | Default | `fine_search=True` | `min_tag_px=8` |
 | --- | ---: | ---: | ---: |
-| GoPro hallway video, 1,040 frames, sightings of the wall's tags | 5,197 | 6,020 | 6,513 |
-| VI-Sensor, 993 frames | 694 | 834 | 1,043 |
-| Tango fisheye, top camera, 521 frames | 244 | 337 | 430 |
-| ICRA forward, 15,400 labelled tags | 9,612 | 11,198 | 13,851 |
-| Roboflow FRC boxes, 2,108 labelled | 825 | 945 | 1,001 |
-| Time on real footage, one core: 12th-generation laptop, Pi 5 | 1x | 1.23x, 1.24x | 1.96x, 1.89x |
+| GoPro hallway video, 1,040 frames, sightings of the wall's tags | 5,216 | 6,212 | 6,550 |
+| VI-Sensor, 993 frames | 695 | 948 | 1,044 |
+| Tango fisheye, top camera, 521 frames | 244 | 340 | 430 |
+| ICRA forward, 15,400 labelled tags | 9,612 | 11,215 | 13,851 |
+| Roboflow FRC boxes, 2,108 labelled | 833 | 1,011 | 1,009 |
+| Time on real footage, one core: 12th-generation laptop, Pi 5 | 1x | 1.44x, 1.43x | 1.98x, 1.84x |
 
-On one core of a Raspberry Pi 5, `fine_search=True` adds about 24% over the default (1.24x across six paired runs of
+On one core of a Raspberry Pi 5, `fine_search=True` adds about 43% over the default (1.43x across six paired runs of
 real footage). The laptop and `min_tag_px=8` ratios in the table are comparable single-core ratios on the same pack.
 
-Across 58 labelled and reference sets it lost no tag, and it added no read on 692 tag-free frames. On frames with
+Across 59 labelled and reference sets it lost no tag, and it added no read on 1,888 tag-free frames. On frames with
 nothing to find it still costs its share: budget for the time whether or not small tags are in view. With
-`threads=4` the share is somewhat larger (1.33x on the laptop): the second look's windows are copied, thresholded and
-read on the worker threads, but finding the windows runs on the calling thread. `regrow_small_tags` adds little on
-top of it (about 0.5% more sightings on the hallway video, for about 3% more time).
+`threads=4` the share is somewhat larger (1.56x on the laptop, 1.49x on the Pi): the second look's windows are
+copied, thresholded and read on the worker threads, but finding the windows runs on the calling thread. With
+`fit_tag_edges=True` as well, a Pi frame takes 1.38x on one core. `regrow_small_tags` adds little on top of it
+(about 0.5% more sightings on the hallway video, for about 3% more time).
 
 What it does not find: a tag whose quiet zone is narrower than the default's two-pixel step, beside another dark
-shape. The coarser grid merges the two, and only a search of every pixel separates them. That is about a third of
+shape. The coarser grid merges the two, and only a search of every pixel separates them. That is about a quarter of
 what `min_tag_px=8` adds on the hallway video and most of what it adds on boards whose tags touch.
 
 It is skipped on a frame where the blobs to look at again would cover more than a quarter of it (text, dense
@@ -367,12 +378,12 @@ tag on a Raspberry Pi 5 is too much. Gains on real footage are not established, 
 outer sides measure edge blur per direction. When the widest edge is at most 0.5 cell, an edge-by-edge fit measures
 stations along every outer and interior cell edge the decoded code predicts (up to 32 per outer side and 2 per cell of
 an interior edge), estimates blur per axis and the clipped white level between passes, and fits one homography plus one
-shift per tag axis toward the dark side to absorb what the blur model misses. Where the probes fail, the edges are wider
-than 0.3 cell or the white margin is cluttered, and the edge fit is not run or does not hold, a whole-tag fit runs
-instead if no lens bends the tag: it fits the decoded tag's whole picture to its pixels by Gauss-Newton for the
-homography, blur covariance (including a motion streak), dark and light levels and a camera tone curve. With `camera`,
-the edge fit runs in the lens' undistorted plane while stations are still measured in pixels; the whole-tag fit is not
-used through a lens that bends the tag. Without `camera`, the edge fit refuses bowed sides from an uncalibrated lens.
+shift per tag axis toward the dark side to absorb what the blur model misses. Where the edge fit does not hold, or
+cannot run because the probes fail, the edges are too wide or the cells are under 3 px, a whole-tag fit can take over:
+for cells under 4 px, edges wider than 0.3 cell or a cluttered white margin. It fits the decoded tag's whole picture to
+its pixels by Gauss-Newton for the homography, blur covariance (including a motion streak), dark and light levels, a
+camera tone curve and how the light slopes across the tag. With `camera`, both fits run in the lens' undistorted plane
+while the picture is still read in pixels. Without `camera`, the edge fit refuses bowed sides from an uncalibrated lens.
 The whole-tag fit assumes a flat tag with straight sides and has no such check: it skips tags read as curved, but a
 blurred tag the edge fit does not take, or refuses for a reason other than bowed sides, can still reach it and take some
 of the lens' bend into its corners. The fitted corners replace the ordinary ones only when `detect` returns, so which
@@ -381,11 +392,11 @@ result. `decision_margin` is measured again at the fitted corners and can move s
 can keep or drop a different tag.
 
 It keeps the ordinary corners for tags cut by or touching the frame, uncertain reads, tags read only after NAPA assumed
-a gamma for them, cells under 3 px, ordinary side edges wider than 3 cells, and whenever the fit fails its checks (tags
-read as curved get the edge fit only, which refuses bowed sides). [How it works](how-it-works.md#tag-edge-fit) lists the
-checks. Because the edge fit uses one shift per axis across border and interior edges alike, even ink spread is absorbed
-into that shift, so corners land on the square as designed rather than on the slightly larger black square as printed.
-If you measure the printed square for `tag_size_m`, the ordinary corners match it better.
+a gamma for them, cells under 1.5 px, ordinary side edges wider than 3 cells, and whenever the fit fails its checks
+(tags read as curved get the edge fit only, which refuses bowed sides). [How it works](how-it-works.md#tag-edge-fit)
+lists the checks. Because the edge fit uses one shift per axis across border and interior edges alike, even ink spread
+is absorbed into that shift, so corners land on the square as designed rather than on the slightly larger black square
+as printed. If you measure the printed square for `tag_size_m`, the ordinary corners match it better.
 
 Across 17 rendered scenarios (including blur, motion blur, overexposure, underexposure, noise, JPEG, uneven light, steep
 angle and small tags) at 640x480, 1280x720 and 1920x1080 (50 frames each, `min_tag_px=16`), the fit improved both median
@@ -415,12 +426,60 @@ size (48 tags), 0.040 px (p95 0.100 px) against 0.094 px (p95 0.254 px). Agreeme
 share, and tags fitted at one size only are not in it. At full size the fit moved corners outward by a median 0.07 px.
 This suggests, but does not prove, that fitted corners are closer to the truth on real footage.
 
-Every eligible decoded tag pays the fitting cost whether kept or refused. On one core of a Raspberry Pi 5, that added
-0.1 to 0.2 ms per decoded tag on real FRC, robot-camera and GoPro frames (frame time 1.2 to 1.5 times as long), about
-0.15 ms per tag on clean rendered frames (1.5 to 2 times), and about 0.23 ms per tag on gamma-encoded motion-streaked
-tags (1.3 times). The worst case seen was busy benchmark frames full of tags whose white clips: frame time about 5.8
-times as long on one core (3.7 times with four threads), with nearly every one of those tags refused. A plate warped too
-little for the checks to notice still biases the corners. Test on your footage before relying on it.
+The figures above were measured when only tags with cells of 3 px or more were fitted, and mostly in light that is even
+over each tag. Smaller cells and uneven light were measured apart, on 17,924 tags in rendered 1280x800 views of an FRC
+field: sharp, out of focus, streaked by motion, noisy, dim, gamma-encoded and through a fisheye lens. Uneven means that
+each tag had a slope of light, the soft edge of a shadow or a spot of glare across it. Corner error, median / p95, px:
+
+| Cell size | Even light: ordinary | Fitted | Uneven light: ordinary | Fitted |
+| --- | --- | --- | --- | --- |
+| 1.5 to 2 px | 0.187 / 0.37 | 0.042 / 0.31 | 0.196 / 0.46 | 0.121 / 0.38 |
+| 2 to 2.5 px | 0.098 / 0.37 | 0.023 / 0.15 | 0.158 / 0.48 | 0.053 / 0.31 |
+| 2.5 to 3 px | 0.080 / 0.38 | 0.019 / 0.12 | 0.154 / 0.52 | 0.046 / 0.32 |
+| 3 to 4 px | 0.064 / 0.31 | 0.016 / 0.09 | 0.124 / 0.56 | 0.042 / 0.34 |
+| 4 to 6 px | 0.052 / 0.21 | 0.018 / 0.09 | 0.098 / 0.50 | 0.044 / 0.33 |
+| Over 6 px | 0.025 / 0.12 | 0.013 / 0.06 | 0.050 / 0.31 | 0.030 / 0.22 |
+
+A slope of light is part of the whole-tag fit, and costs it little. A shadow's edge or glare is not, and can leave
+fitted corners several tenths of a pixel off.
+
+On a real global-shutter camera (497 reads from two PennCOSYVIO walks, most of them small tags), 68% of the tags were
+fitted. How far the four corners were from any view of a flat square, a check that needs no tag map, fell from a median
+of 0.18 to 0.11 px (90th percentile 0.48 to 0.36 px). On that set's phone-like camera, which sharpens its picture, only
+3% were fitted.
+
+Every eligible decoded tag pays the fitting cost whether kept or refused. On one core of a Raspberry Pi 5 that added
+0.17 to 0.19 ms per decoded tag on rendered 1280x800 field views, sharp, noisy, blurred or unevenly lit: frame time rose
+from 1.18 to 1.37 ms with one near tag and from 1.89 to 3.23 ms with eight. On real 752x480 frames with one small tag it
+added about 0.2 ms (0.57 to 0.79 ms). The worst case seen, before small cells were fitted, was busy benchmark frames
+full of tags whose white clips: frame time about 5.8 times as long on one core (3.7 times with four threads), with
+nearly every one of those tags refused. A plate warped too little for the checks to notice still biases the corners.
+Test on your footage before relying on it.
+
+### Corner noise
+
+With `fit_tag_edges=True`, every detection also has `corner_noise_px`: the standard deviation of its corner coordinates,
+in pixels. For a fitted tag it follows from how well the fit explains the tag's pixels and each of its lines, so a
+shadow across the tag raises it. A tag that kept its ordinary corners gets a typical 0.2 px. Without `fit_tag_edges` it
+is `None`.
+
+Give it to a pose solver that weighs tags, such as [napa-solver](https://github.com/zwatx/napa-solver), so that a near,
+sharp tag counts for more than a far or blurred one:
+
+```python
+import numpy as np
+
+tags = detector.detect(frame)
+noise = np.hypot([tag.corner_noise_px for tag in tags], 0.1)
+pose = solver.solve([tag.tag_id for tag in tags], from_opencv([tag.corners for tag in tags]), noise)
+```
+
+The 0.1 px is for what the fit cannot see: errors the whole tag shares, such as an inexact lens calibration, a tag that
+is not flat, or glare. Without it the noise is too small for a good part of tags in uneven light: in the rendered views
+above, the corners of 7% of the fitted tags under a slope of light, and of 17 to 18% under a shadow or glare, were more
+than twice as far off as stated, and of 0.2% in even light. With it, at most 1.2% were. Fitted corners on the real
+global-shutter camera above needed about as much. A phone that sharpens its picture needed about 0.2 px, and its tags
+are seldom fitted. With one tag in view the noise does not move the pose, but it does set its uncertainty.
 
 ### Camera gamma
 

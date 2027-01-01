@@ -17,13 +17,14 @@ class BuildNative(build_ext):
             if self.compiler.compiler_type == "msvc":
                 extension.extra_compile_args = ["/O2"]
             else:
-                # -ffp-contract=off keeps FP deterministic across CPUs; -fno-wrapv and -g0 override Python CFLAGS.
+                # Disable FP contraction and override Python's overflow and debug flags.
                 extension.extra_compile_args = [
                     "-O3",
                     "-g0",
                     "-std=c99",
                     "-ffp-contract=off",
                     "-fvisibility=hidden",
+                    "-fstrict-overflow",
                     "-fno-wrapv",
                     "-pthread",
                 ]

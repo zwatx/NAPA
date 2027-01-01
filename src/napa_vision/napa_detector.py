@@ -6,9 +6,11 @@ import ctypes
 import os
 import warnings
 import weakref
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from functools import cache
+from numbers import Real
 from pathlib import Path
 from typing import Any
 
@@ -247,6 +249,9 @@ def _library() -> ctypes.CDLL:
                 ctypes.c_int,
                 ctypes.c_uint,
             ]
+        if hasattr(library, "napa_corner_noise"):
+            library.napa_corner_noise.restype = ctypes.c_int
+            library.napa_corner_noise.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
         return library
     detail = "; ".join(errors) if errors else f"no compiled library in {native_dir}"
     raise NativeLibraryError(
@@ -316,15 +321,17 @@ class NapaDetector:
 
     ``fit_tag_edges=True`` (experimental, tag36h11 only, off by default) re-fits each decoded tag's corners after
     ordinary refinement: to all its outer and interior cell edges, with blur and shift estimates per tag axis and
-    one clipped-white estimate, or, when the edges are wide or the white margin is cluttered, to the tag's whole
-    picture with a blur and tone model. It keeps the ordinary corners for tags touching the frame, uncertain reads,
-    reads made only after assuming a gamma, cells under 3 pixels and side edges over 3 cells wide, and whenever
-    each fit tried fails its checks: a corner moved too far for the edges' blur (at most 1 pixel by the edge fit,
-    1.5 by the whole-tag fit), sides or interior lines left unexplained, bowed or unsupported, or too few edge
-    points. With ``camera`` the edge fit runs in the lens' undistorted plane; leave the option off with an
-    uncalibrated distorting lens. It never changes which tags are found or their IDs. Every eligible tag pays,
-    fitted or refused: 0.1 to 0.2 ms per tag on real frames on a Raspberry Pi 5, and more on blurred gamma-encoded
-    tags. See the detection guide's Tag edge fit section.
+    one clipped-white estimate, or, when the edges are wide, the cells are small (under 4 pixels) or the white margin
+    is cluttered, to the tag's whole picture with a blur and tone model. It keeps the ordinary corners for tags
+    touching the frame, uncertain reads, reads made only after assuming a gamma, cells under 1.5 pixels and side
+    edges over 3 cells wide, and whenever each fit tried fails its checks: a corner moved too far for the edges' blur
+    (at most 1 pixel by the edge fit, 1.5 by the whole-tag fit), sides or interior lines left unexplained, bowed or
+    unsupported, or too few edge points. With ``camera`` the edge fit runs in the lens' undistorted plane; leave the
+    option off with an uncalibrated distorting lens. It never changes which tags are found or their IDs. Every
+    eligible tag pays, fitted or refused: about 0.2 ms per tag on a Raspberry Pi 5. See the detection
+    guide's Tag edge fit section.
+
+    It also reports how well each tag's corners are known, in ``FiducialImageObservation.corner_noise_px``.
 
     ``camera_gamma`` (experimental, tag36h11 only, unset by default) is the gamma of a camera that outputs
     gamma-encoded video, such as most USB and sRGB cameras. Corners are then refined in linear light, which removes
@@ -349,9 +356,10 @@ class NapaDetector:
     match footage for about 2% more time, with no false detections in the benchmark; see the detection guide.
 
     ``fine_search=True`` (off by default) gives every blob the every-other-pixel search could not read a second look
-    at full resolution, under the rules of ``min_tag_px=8``, and appends what reads after every other option has run:
-    everything the detector finds without it, with the same other options, stays exactly as it was. It finds part of
-    what ``min_tag_px=8`` adds for a fraction of its extra time. It needs a ``min_tag_px`` that samples every other
+    at full resolution, under the rules of ``min_tag_px=8`` and then once more with a threshold nearer white, and
+    appends what reads after every other option has run: everything the detector finds without it, with the same
+    other options, stays exactly as it was. It finds part of what ``min_tag_px=8`` adds for less extra time, and some
+    tags with a washed-out border that ``min_tag_px=8`` misses. It needs a ``min_tag_px`` that samples every other
     pixel (22 to 31 for tag36h11) and no ``tag_shape``. It does nothing for tag16h5 and tagCircle21h7, whose codes
     random patterns match too easily, or on a frame ``fast_lens_guide`` crops, and it skips frames too cluttered to
     look at again cheaply; see the detection guide.
@@ -424,8 +432,15 @@ class NapaDetector:
             or not 0 <= min_border_cells <= _BORDER_CELLS
         ):
             raise ValueError(f"min_border_cells must be an integer from 0 to {_BORDER_CELLS}")
-        if not 0.0 <= float(sharpening) <= 1.0:
-            raise ValueError("sharpening must be between 0 and 1")
+        sharpening_error = "sharpening must be a number from 0 to 1"
+        if isinstance(sharpening, bool) or not isinstance(sharpening, (Real, Decimal)):
+            raise ValueError(sharpening_error)
+        try:
+            sharpening = float(sharpening)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(sharpening_error) from exc
+        if not 0.0 <= sharpening <= 1.0:
+            raise ValueError(sharpening_error)
         if isinstance(max_detections, bool) or not isinstance(max_detections, int) or max_detections < 1:
             raise ValueError("max_detections must be a positive integer")
         if not isinstance(split_touching, bool) and split_touching != "auto":
@@ -441,6 +456,9 @@ class NapaDetector:
                 raise ValueError(f"shadow_min_tag_px must be an integer from min_tag_px to {_MAX_SIDE}, or None")
             if not recover_shadows:
                 raise ValueError("shadow_min_tag_px requires recover_shadows=True")
+        available_families = families()
+        if not isinstance(family, str) or family not in available_families:
+            raise ValueError(f"family must be one of {', '.join(available_families)}")
         if not isinstance(soft_decode, bool):
             raise ValueError("soft_decode must be True or False")
         if soft_decode and family != "tag36h11":
@@ -519,8 +537,6 @@ class NapaDetector:
             )
             self._extra_args = (int(recover_shadows), shadow_min_tag_px or 0, options)
             self._detect = library.napa_detect_options
-        if not isinstance(family, str) or family not in families():
-            raise ValueError(f"family must be one of {', '.join(families())}")
         layout = _FamilyLayout()
         _accepted(library.napa_family_info(family.encode(), ctypes.byref(layout)), "family")
         if tag_shape is not None and _search_stride(min_tag_px, layout.width) > 2:
@@ -547,7 +563,7 @@ class NapaDetector:
                 pixel = ctypes.c_uint8()
                 probe_params = _Params(22, 0, 20, 22, 25, 2)
                 status = self._detect(self._handle, ctypes.byref(pixel), 1, 1, 1, probe_params, None, 0, 0, 0, flag)
-                if status != 0:
+                if status != 0 or (fit_tag_edges and not hasattr(library, "napa_corner_noise")):
                     raise NativeLibraryError(f"{name} requires an updated native library; rebuild napa-vision")
             if camera_gamma is not None:
                 if not hasattr(library, "napa_set_camera_gamma"):
@@ -594,11 +610,20 @@ class NapaDetector:
             max_hamming,
             min_contrast,
             min_border_cells,
-            round(float(sharpening) * 100),
+            round(sharpening * 100),
             2 if split_touching == "auto" else int(split_touching),
         )
+        self._params_ref = ctypes.byref(self._params)
+        self._max_detections = max_detections
         self._results = (_Detection * max_detections)()
-        self._rows = np.ctypeslib.as_array(self._results)
+        # Derive the field offsets from ctypes, including the padding before the doubles.
+        rows = np.frombuffer(self._results, dtype=np.dtype(_Detection))
+        self._corners_all = rows["corners"].reshape(max_detections, 4, 2)
+        self._ids_all = rows["id"]
+        self._hamming_all = rows["hamming"]
+        self._margin_all = rows["decision_margin"]
+        self._corner_noise = np.zeros(max_detections) if fit_tag_edges else None
+        self._gray_buf: np.ndarray | None = None
         self.min_tag_px = min_tag_px
         self.max_hamming = max_hamming
         self.split_touching = split_touching
@@ -614,7 +639,8 @@ class NapaDetector:
         self.regrow_small_tags = regrow_small_tags
         self.fine_search = fine_search
         self.camera = camera
-        self._camera_size = getattr(camera, "image_size", None)
+        camera_size = getattr(camera, "image_size", None)
+        self._camera_size = None if camera_size is None else tuple(camera_size)
         self.threads = threads
         self.work_budget = work_budget
         self.work_budget_cut = 0
@@ -629,24 +655,39 @@ class NapaDetector:
         """
         if not self._finalizer.alive:
             raise RuntimeError("NapaDetector.detect() called after close()")
-        gray = _grayscale(image, self._handle)
-        if self._camera_size is not None and (gray.shape[1], gray.shape[0]) != tuple(self._camera_size):
+        if (
+            type(image) is np.ndarray
+            and image.dtype == np.uint8
+            and image.ndim == 2
+            and image.strides[1] == 1
+            and image.shape[1] <= image.strides[0] <= _MAX_STRIDE
+            and image.shape[0] <= _MAX_SIDE
+            and image.shape[1] <= _MAX_SIDE
+        ):
+            gray = image
+        else:
+            arr = image if type(image) is np.ndarray else np.asarray(image)
+            gray = _grayscale(arr, self._handle, out=self._gray_buf)
+            if gray is not arr and gray.size and gray.flags.writeable and gray.flags.c_contiguous:
+                self._gray_buf = gray
+        height, width = gray.shape
+        if self._camera_size is not None and (width, height) != self._camera_size:
             raise ValueError(
                 f"camera calibration was measured at {self._camera_size[0]}x{self._camera_size[1]}, "
-                f"not {gray.shape[1]}x{gray.shape[0]}"
+                f"not {width}x{height}"
             )
         self.work_budget_cut = 0
-        if gray.shape[0] < 16 or gray.shape[1] < 16:
+        if height < 16 or width < 16:
             return []
         count = self._detect(
             self._handle,
             gray.ctypes.data,
-            gray.shape[1],
-            gray.shape[0],
+            width,
+            height,
             gray.strides[0],
-            ctypes.byref(self._params),
+            self._params_ref,
             self._results,
-            len(self._results),
+            self._max_detections,
             *self._extra_args,
         )
         if count == -2:
@@ -655,7 +696,7 @@ class NapaDetector:
             raise RuntimeError(f"the native detector rejected the frame or settings (status {count})")
         if self._budget_cut is not None:
             self.work_budget_cut = self._budget_cut(self._handle)
-        if count == len(self._results):
+        if count == self._max_detections:
             warnings.warn(
                 f"a frame filled all {count} results (max_detections), so any further tags in it were dropped; "
                 "pass a larger max_detections to keep them",
@@ -664,25 +705,45 @@ class NapaDetector:
             )
         if count == 0:
             return []
-        rows = self._rows[:count]
-        corners = rows["corners"].reshape(count, 4, 2).copy()
+        corners = self._corners_all[:count].copy()
+        ids = self._ids_all[:count].tolist()
+        hammings = self._hamming_all[:count].tolist()
+        margins = self._margin_all[:count].tolist()
+        family = self.family
+        noise: Sequence[float | None] = [None] * count
+        if self._corner_noise is not None:
+            self._library.napa_corner_noise(self._handle, self._corner_noise.ctypes.data, count)
+            noise = self._corner_noise[:count].tolist()
+        if self.soft_decode:
+            return [
+                FiducialImageObservation(
+                    tag_id,
+                    tag_corners,
+                    hamming=None if hamming < 0 else hamming,
+                    decision_margin=margin,
+                    family=family,
+                    soft_decoded=hamming < 0,
+                    corner_noise_px=px,
+                )
+                for tag_id, tag_corners, hamming, margin, px in zip(ids, corners, hammings, margins, noise, strict=True)
+            ]
         return [
             FiducialImageObservation(
                 tag_id,
                 tag_corners,
-                hamming=None if self.soft_decode and hamming < 0 else hamming,
+                hamming=hamming,
                 decision_margin=margin,
-                family=self.family,
-                soft_decoded=self.soft_decode and hamming < 0,
+                family=family,
+                soft_decoded=False,
+                corner_noise_px=px,
             )
-            for tag_id, tag_corners, hamming, margin in zip(
-                rows["id"].tolist(), corners, rows["hamming"].tolist(), rows["decision_margin"].tolist(), strict=True
-            )
+            for tag_id, tag_corners, hamming, margin, px in zip(ids, corners, hammings, margins, noise, strict=True)
         ]
 
     def close(self) -> None:
         """Release native buffers now instead of at garbage collection."""
 
+        self._gray_buf = None
         self._finalizer()
 
     def __enter__(self) -> NapaDetector:
@@ -803,55 +864,76 @@ def estimate_camera_gamma(
     return CameraGammaEstimate(crossing(np.arange(used)), low, high, used, tags, means)
 
 
-def _grayscale(image: np.ndarray, handle: ctypes.c_void_p | None = None) -> np.ndarray:
+def _grayscale(
+    image: np.ndarray, handle: ctypes.c_void_p | None = None, *, out: np.ndarray | None = None
+) -> np.ndarray:
     """A uint8 greyscale frame with contiguous rows: grey as given, BGR(A) converted with OpenCV's BGR2GRAY values.
 
     Strided greyscale views, such as the luma of a YUYV frame (``frame[..., 0]``; ``frame[..., 1]`` for UYVY), are
     copied natively. ``handle`` lends a detector's threads to large colour frames.
     """
 
-    image = np.asarray(image)
+    if type(image) is not np.ndarray:
+        image = np.asarray(image)
     if image.dtype != np.uint8:
         raise ValueError("AprilTag detection requires an 8-bit image")
-    colour = image.ndim == 3 and image.shape[2] in {3, 4}
-    if image.ndim != 2 and not colour:
+    ndim = image.ndim
+    shape = image.shape
+    colour = ndim == 3 and (shape[2] == 3 or shape[2] == 4)
+    if ndim != 2 and not colour:
         raise ValueError("AprilTag detection requires a grayscale, BGR, or BGRA image")
-    height, width = image.shape[:2]
+    height, width = shape[0], shape[1]
     if height > _MAX_SIDE or width > _MAX_SIDE:
         raise ValueError(f"frames larger than {_MAX_SIDE} pixels per side are not supported")
     if height == 0 or width == 0:
         return np.empty((height, width), dtype=np.uint8)
     if colour:
-        return _native_gray(image, colour=True, handle=handle)
-    if image.strides[1] != 1 or not image.shape[1] <= image.strides[0] <= _MAX_STRIDE:
-        return _native_gray(image, colour=False, handle=handle)
+        return _native_gray(image, colour=True, handle=handle, out=out)
+    strides = image.strides
+    if strides[1] != 1 or not width <= strides[0] <= _MAX_STRIDE:
+        return _native_gray(image, colour=False, handle=handle, out=out)
     return image
 
 
-def _native_gray(image: np.ndarray, *, colour: bool, handle: ctypes.c_void_p | None) -> np.ndarray:
+def _native_gray(
+    image: np.ndarray, *, colour: bool, handle: ctypes.c_void_p | None, out: np.ndarray | None = None
+) -> np.ndarray:
     """Greyscale through napa_gray_from_pixels, for views it can read in place; anything else is copied first."""
 
-    height, width = image.shape[:2]
+    height, width = image.shape[0], image.shape[1]
     try:
         library = _library()
     except NativeLibraryError:
         library = None
     if library is None or not hasattr(library, "napa_gray_from_pixels"):
         return _bgr_to_gray(image) if colour else np.ascontiguousarray(image)
-    step = image.strides[1]
+    strides = image.strides
+    step = strides[1]
     readable = (
-        0 < image.strides[0] <= _MAX_STRIDE
-        and step in ((3, 4) if colour else (1, 2, 3, 4))
-        and (not colour or image.strides[2] == 1)
-        and image.strides[0] >= (width - 1) * step + (3 if colour else 1)
+        0 < strides[0] <= _MAX_STRIDE
+        and (step == 3 or step == 4 if colour else 1 <= step <= 4)
+        and (not colour or strides[2] == 1)
+        and strides[0] >= (width - 1) * step + (3 if colour else 1)
     )
     if not readable:
         # Copy even a view NumPy marks contiguous: its singleton axes may still carry arbitrary strides.
         image = np.array(image, copy=True, order="C")
-        step = image.strides[1]
-    gray = np.empty((height, width), np.uint8)
+        strides = image.strides
+        step = strides[1]
+    if (
+        out is not None
+        and out is not image
+        and image.base is not out
+        and out.shape == (height, width)
+        and out.dtype == np.uint8
+        and out.flags.c_contiguous
+        and out.flags.writeable
+    ):
+        gray = out
+    else:
+        gray = np.empty((height, width), np.uint8)
     status = library.napa_gray_from_pixels(
-        handle, image.ctypes.data, width, height, image.strides[0], step, int(colour), gray.ctypes.data, width
+        handle, image.ctypes.data, width, height, strides[0], step, int(colour), gray.ctypes.data, width
     )
     if status != 0:
         raise RuntimeError(f"napa_gray_from_pixels failed with status {status}")

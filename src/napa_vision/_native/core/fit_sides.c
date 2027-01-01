@@ -429,6 +429,7 @@ static NAPA_FORCE_INLINE int fit_sides_impl(const image_view *im, const vec2 in[
 #ifdef NAPA_AVX2_DISPATCH
     const int use_avx2 = im->avx2;
 #endif
+    const int defer_alt = alternate != NULL && !use_lens && !track_lens && levels != NULL && levels->defer_alt;
     double side_width[4] = {0, 0, 0, 0};
     int side_widths[4] = {0, 0, 0, 0};
     for (int k = 0; k < 4; k++) {
@@ -786,8 +787,11 @@ have_profile:
             good++;
         }
         if (alternate != NULL && late > 0 && levels->model_pending) {
-            refresh_edge_light(im, in, levels, 0);
-            levels->model_pending = 0;
+            if (defer_alt) levels->alt_deferred = 1;
+            else {
+                refresh_edge_light(im, in, levels, 0);
+                levels->model_pending = 0;
+            }
         }
         enum { ROUND = 16 };
         int active[MAXP], na = late;
@@ -869,30 +873,33 @@ have_profile:
         }
         int alternate_ok = 0;
         if (alternate != NULL && late > 0 && levels->has_model) {
-            double apx[MAXP], apy[MAXP];
-            memcpy(apx, px, (size_t)good * sizeof(double));
-            memcpy(apy, py, (size_t)good * sizeof(double));
-            double model_mid[MAXP], acj[MAXP];
-            int crossed = 0;
-            for (int m = 0; m < late; m++) {
-                model_mid[m] = (levels->midpoint[0] +
-                    levels->midpoint[1] * (late_x[m] - levels->cx) / levels->scale +
-                    levels->midpoint[2] * (late_y[m] - levels->cy) / levels->scale) * 16777216.0;
-                acj[m] = lobe_crossing(late_prof[m], K, late_left[m], late_right[m], model_mid[m], late_mass[m]);
-                pick[crossed] = m, crossed += !(acj[m] < 0);
+            if (defer_alt) levels->alt_deferred = 1;
+            else {
+                double apx[MAXP], apy[MAXP];
+                memcpy(apx, px, (size_t)good * sizeof(double));
+                memcpy(apy, py, (size_t)good * sizeof(double));
+                double model_mid[MAXP], acj[MAXP];
+                int crossed = 0;
+                for (int m = 0; m < late; m++) {
+                    model_mid[m] = (levels->midpoint[0] +
+                        levels->midpoint[1] * (late_x[m] - levels->cx) / levels->scale +
+                        levels->midpoint[2] * (late_y[m] - levels->cy) / levels->scale) * 16777216.0;
+                    acj[m] = lobe_crossing(late_prof[m], K, late_left[m], late_right[m], model_mid[m], late_mass[m]);
+                    pick[crossed] = m, crossed += !(acj[m] < 0);
+                }
+                if (crossed > 0 && cell_len >= NAPA_BALANCE_MIN_CELL)
+                    balanced_crossings((const uint32_t (*)[KPAD])late_prof, K, balance_h, pick, crossed, model_mid, acj);
+                for (int j = 0; j < crossed; j++) {
+                    const int m = pick[j], n = late_at[m], i = late_index[m];
+                    const double apos = -r_out + acj[m] * step;
+                    if (use_lens)
+                        apx[n] = lprof.q[i].x + lprof.back[i].x * apos, apy[n] = lprof.q[i].y + lprof.back[i].y * apos;
+                    else apx[n] = late_x[m] + late_nx[m] * apos, apy[n] = late_y[m] + late_ny[m] * apos;
+                }
+                any_alternate |= crossed > 0;
+                if (crossed > 0)
+                    alternate_ok = fit_side_line_soft(apx, apy, wt, good, reach, &alx[k], &aly[k], &adx[k], &ady[k]);
             }
-            if (crossed > 0 && cell_len >= NAPA_BALANCE_MIN_CELL)
-                balanced_crossings((const uint32_t (*)[KPAD])late_prof, K, balance_h, pick, crossed, model_mid, acj);
-            for (int j = 0; j < crossed; j++) {
-                const int m = pick[j], n = late_at[m], i = late_index[m];
-                const double apos = -r_out + acj[m] * step;
-                if (use_lens)
-                    apx[n] = lprof.q[i].x + lprof.back[i].x * apos, apy[n] = lprof.q[i].y + lprof.back[i].y * apos;
-                else apx[n] = late_x[m] + late_nx[m] * apos, apy[n] = late_y[m] + late_ny[m] * apos;
-            }
-            any_alternate |= crossed > 0;
-            if (crossed > 0)
-                alternate_ok = fit_side_line_soft(apx, apy, wt, good, reach, &alx[k], &aly[k], &adx[k], &ady[k]);
         }
         if (curved != NULL) fit_curve_side(&curves[k], fit_a, use_lens ? plane[(k + 1) & 3] : b, px, py, wt, good);
         if (track_lens) {
@@ -1088,6 +1095,8 @@ static NAPA_NOINLINE int fit_independent_alternate(const image_view *im, const v
     edge_levels independent = *levels;
     memcpy(independent.midpoint, levels->independent_midpoint, sizeof independent.midpoint);
     independent.model_pending = 0;
+    independent.defer_alt = 0;
+    independent.alt_deferred = 0;
     vec2 ordinary[4];
     double width = 0;
     return fit_sides_alternate(im, in, ordinary, reach, reach, min_edge, NAPA_FINAL_POINTS,

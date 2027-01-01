@@ -130,3 +130,147 @@ def test_narrow_tall_frame_threaded() -> None:
             assert detector.detect(image) == []
         finally:
             detector.close()
+
+
+def test_listed_pair_box_assembly_matches_serial() -> None:
+    # Exercise the listed 8-byte pair_box + tail packing and SIMD skip_unsized_boxes screen
+    # on a dense 1080p scene with oversized clutter, multi-prong shapes, and tags across thread counts.
+    height, width = 1080, 1920
+    image = np.full((height, width), 240, dtype=np.uint8)
+    image[10 : height - 10, 10:26] = 20
+    image[10 : height - 10, width - 26 : width - 10] = 20
+    for x in range(40, width - 40, 6):
+        image[20 : height - 20, x : x + 2] = 25
+    for y in (300, 600, 900):
+        image[y : y + 4, 40 : width - 40] = 25
+    for y in range(64, height - 64, 32):
+        for k in range(8):
+            x0 = 100 + k * 210
+            image[y - 24 : y + 24, x0 : x0 + 60] = 240
+            image[y - 14 : y + 6, x0 + 4 : x0 + 10] = 20
+            image[y - 14 : y + 6, x0 + 24 : x0 + 30] = 20
+            image[y + 2 : y + 8, x0 + 4 : x0 + 30] = 20
+    placements = [
+        (120, 160, 4),
+        (244, 320, 5),
+        (252, 520, 4),
+        (380, 720, 6),
+        (500, 200, 5),
+        (508, 420, 4),
+        (516, 640, 3),
+        (632, 860, 5),
+        (756, 1080, 4),
+        (764, 1300, 6),
+        (890, 1520, 5),
+        (180, 1400, 4),
+    ]
+    for idx, (y, x, cell) in enumerate(placements):
+        tile = tag_image(idx + 1, cell_px=cell)
+        side = tile.shape[0]
+        image[y - 10 : y + side + 10, x - 10 : x + side + 10] = 245
+        image[y : y + side, x : x + side] = tile
+
+    for min_tag_px in (22, 16, 8):
+        with NapaDetector(min_tag_px=min_tag_px, max_detections=256, threads=1) as serial:
+            expected = _results(serial, image)
+        assert len(expected) >= 10
+        for threads in (2, 3, 4, 8):
+            with NapaDetector(min_tag_px=min_tag_px, max_detections=256, threads=threads) as threaded:
+                assert _results(threaded, image) == expected
+
+
+def test_changing_sizes_and_concurrent_color_frames() -> None:
+    # Two concurrent detectors switching between large (>= 2 MiB, probing gray_bw/place_bw/rake_cap)
+    # and small frames plus runtime thread-count changes must match serial detection exactly.
+    large = _busy_frame(seed=13, size=(1920, 1080))
+    medium = _busy_frame(seed=19, size=(1280, 960))
+    small = medium[:360, :480].copy()
+    large_bgr = np.repeat(large[:, :, None], 3, axis=2)
+    frames = [large, large_bgr, small, medium, large, large_bgr, small, large]
+    with NapaDetector(min_tag_px=16, max_detections=256, threads=1) as serial:
+        expected = [_results(serial, frame) for frame in frames]
+    assert len(expected[0]) >= 5
+
+    def worker(seed: int) -> None:
+        with NapaDetector(min_tag_px=16, max_detections=256, threads=4) as detector:
+            for round_idx in range(3):
+                if round_idx == 2:
+                    assert detector._library.napa_set_threads(detector._handle, 3 if seed == 0 else 8) == 0
+                for idx, frame in enumerate(frames):
+                    assert _results(detector, frame) == expected[idx]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for future in [pool.submit(worker, s) for s in range(2)]:
+            future.result()
+
+
+def test_parallel_restore_corner_and_failed_before_matches_serial() -> None:
+    # Exercise parallel memo_restore_fit (dark corner spurs/notches on real tags) and
+    # multi-level failed_before filtering (decoy quads failing decode across pyramid levels).
+    rng = np.random.default_rng(42)
+    height, width = 720, 1280
+    image = np.full((height, width), 235, dtype=np.uint8)
+    for idx in range(12):
+        tile = tag_image(idx + 5, cell_px=6 + (idx % 4))
+        side = tile.shape[0]
+        y = 50 + (idx // 4) * 210
+        x = 60 + (idx % 4) * 280
+        image[y : y + side, x : x + side] = tile
+        # Add a small dark ear at one corner so initial rough_pick misses and restore_rough_corner rescues it.
+        if idx % 2 == 0:
+            image[y - 3 : y + 4, x - 3 : x + 4] = 15
+    # Add decoy tag-sized dark frames with random invalid payloads that fit cleanly but fail decode at s=1/s=2.
+    for idx in range(20):
+        side = 28 + (idx % 5) * 14
+        y = 140 + (idx // 5) * 145
+        x = 170 + (idx % 5) * 215
+        if y + side + 6 >= height or x + side + 6 >= width:
+            continue
+        image[y : y + side, x : x + side] = 20
+        cell = max(2, side // 8)
+        for r in range(1, 7):
+            for c in range(1, 7):
+                if rng.integers(0, 2):
+                    image[y + r * cell : y + (r + 1) * cell, x + c * cell : x + (c + 1) * cell] = 230
+
+    for min_tag_px in (22, 16, 8):
+        with NapaDetector(min_tag_px=min_tag_px, max_detections=256, threads=1) as serial:
+            expected = _results(serial, image)
+        assert len(expected) >= 8
+        for threads in (2, 3, 4, 8):
+            with NapaDetector(min_tag_px=min_tag_px, max_detections=256, threads=threads) as threaded:
+                assert _results(threaded, image) == expected
+
+
+@pytest.mark.parametrize("threads", [1, 2, 4])
+def test_close_up_grid_touching_the_top_edge(threads: int) -> None:
+    """The 8x level must not fuse-read pixels from the lent parent buffer it writes labels into."""
+    image = np.full((1200, 1920), 230, np.uint8)
+    image[:8, np.arange(1920) // 8 % 2 == 1] = 0
+    side, gap, top = 800, 240, 16
+    for tag_id, left in enumerate((40, 40 + side + gap)):
+        tile = tag_image(tag_id, cell_px=100)
+        margin = (tile.shape[0] - side) // 2
+        tag = tile[margin : margin + side, margin : margin + side]
+        image[top : top + side, left : left + side] = np.where(tag > 127, 230, 0)
+        for y in (top - gap, top + side):
+            for x in (left - gap, left + side):
+                image[max(y, 0) : y + gap, max(x, 0) : x + gap] = 0
+    with NapaDetector(threads=threads) as detector:
+        assert sorted(o.tag_id for o in detector.detect(image)) == [0, 1]
+
+
+def test_odd_width_tight_stride_fused_levels() -> None:
+    """Odd widths 32*k-1 have lw = (w+1)/2 > w/2, exercising non-pair tail gathers under ASan."""
+    for width in (63, 191, 319, 639, 1023, 1439):
+        for height in (97, 273):
+            ys = np.arange(height, dtype=np.int32)[:, None] // 12
+            xs = np.arange(width + 5, dtype=np.int32)[None, :] // 12
+            padded = np.where((xs ^ ys) & 1, 220, 20).astype(np.uint8)
+            tight = np.ascontiguousarray(padded[:, :width])
+            for frame in (tight, padded[:, :width]):
+                for min_tag_px in (8, 15, 22):
+                    with NapaDetector(min_tag_px=min_tag_px, threads=1) as serial:
+                        expected = _results(serial, frame)
+                    with NapaDetector(min_tag_px=min_tag_px, threads=4) as threaded:
+                        assert _results(threaded, frame) == expected
