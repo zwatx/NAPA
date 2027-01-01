@@ -46,6 +46,24 @@ def test_rejected_two_tag_pose_does_not_require_opencv(monkeypatch: pytest.Monke
     assert solver.last_diagnostics.rejection_reason == "could not solve a physically valid multi-tag pose"
 
 
+@pytest.mark.parametrize("shape", [(1, 1, 4), (1, 2, 2)])
+def test_pose_camera_accepts_a_row_of_multichannel_distortion_coefficients(shape: tuple[int, ...]) -> None:
+    profile = example_profile()
+    matrix = profile.camera.calibration_matrix
+    distortion = np.array([-0.15, 0.03, 0.002, -0.003])
+    points = tag_object_points(profile.tag_size_m)
+    corners, _ = cv2.projectPoints(points, np.array([0.2, 0.3, 0.4]), np.array([0.1, 0.1, 2.0]), matrix, distortion)
+    observation = FiducialImageObservation(7, corners.reshape(4, 2))
+    camera = SimpleNamespace(calibration_matrix=matrix, distortion_coefficients=distortion)
+    solver = SingleTagPoseSolver()
+    flat = solver.solve(observation, camera, profile.tag_size_m)
+    camera.distortion_coefficients = distortion.reshape(shape)
+    channels = solver.solve(observation, camera, profile.tag_size_m)
+    assert flat is not None and channels is not None
+    np.testing.assert_array_equal(channels.pose_0_tvec, flat.pose_0_tvec)
+    np.testing.assert_array_equal(channels.covariance_0, flat.covariance_0)
+
+
 @pytest.mark.parametrize("count", [0, 1, 4, 64])
 def test_transform_points_matches_homogeneous_coordinates(count: int) -> None:
     rng = np.random.default_rng(12)

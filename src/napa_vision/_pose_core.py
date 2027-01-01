@@ -82,7 +82,8 @@ def _packed(matrix: bytes, matrix_shape: tuple[int, ...], distortion: bytes, sha
     size = len(distortion) // 8
     if matrix_shape != (3, 3) or size not in _COEFFICIENT_COUNTS:
         return None
-    if size and (len(shape) > 3 or size != max(shape[:2])):  # OpenCV takes a third dimension as channels
+    # The third dimension is OpenCV's channel count. A row of multichannel entries is a coefficient vector.
+    if size and (len(shape) > 3 or (size != max(shape[:2]) and not (len(shape) == 3 and shape[0] == 1))):
         return None
     given = np.frombuffer(matrix)
     return given[[0, 4, 2, 5]].tobytes() + distortion + bytes(8 * (14 - size))
