@@ -6,10 +6,11 @@ import numpy as np
 import pytest
 from conftest import example_profile, project_field_tag
 
+from napa_vision import _pose_core
 from napa_vision.geometry import (
     transform_matrix,
 )
-from napa_vision.solvers import CameraPoseSolver
+from napa_vision.solvers import CameraPoseSolver, _field_tag
 from napa_vision.types import CameraPoseBounds, FiducialImageObservation
 
 
@@ -124,18 +125,18 @@ def test_multi_tag_solver_explains_failure_when_two_tags_disagree() -> None:
     assert solver.last_diagnostics.overall_rms_reprojection_error_px is not None
 
 
-def test_two_tag_solver_does_not_repeat_identical_generic_solve(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_two_tag_solver_does_not_repeat_an_identical_solve(monkeypatch: pytest.MonkeyPatch) -> None:
     profile, _, layout, observations = _scene()
     solver = CameraPoseSolver(max_reprojection_error_px=2.0)
-    original = solver._generic_candidate
+    original = _pose_core.camera_pose
     calls = 0
 
-    def counted_candidate(*args: object, **kwargs: object) -> tuple[np.ndarray, np.ndarray] | None:
+    def counted(*args: bytes) -> _pose_core.CameraFit | None:
         nonlocal calls
         calls += 1
-        return original(*args, **kwargs)  # type: ignore[arg-type]
+        return original(*args)
 
-    monkeypatch.setattr(solver, "_generic_candidate", counted_candidate)
+    monkeypatch.setattr(_pose_core, "camera_pose", counted)
 
     result = solver.solve(observations[:2], [], profile.camera, profile.tag_size_m, layout)
 
@@ -148,9 +149,9 @@ def test_clean_multi_tag_solver_skips_ransac(monkeypatch: pytest.MonkeyPatch) ->
     solver = CameraPoseSolver(max_reprojection_error_px=2.0, max_tag_reprojection_error_px=3.0)
 
     def unexpected_ransac(*_args: object, **_kwargs: object) -> None:
-        pytest.fail("clean generic pose should not invoke RANSAC")
+        pytest.fail("a clean pose should not invoke RANSAC")
 
-    monkeypatch.setattr(solver, "_ransac_candidate", unexpected_ransac)
+    monkeypatch.setattr(solver, "_ransac_fit", unexpected_ransac)
 
     result = solver.solve(observations, [], profile.camera, profile.tag_size_m, layout)
 
@@ -159,15 +160,14 @@ def test_clean_multi_tag_solver_skips_ransac(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_field_corner_cache_refreshes_after_layout_mutation() -> None:
-    profile, _, layout, observations = _scene()
-    solver = CameraPoseSolver()
-    original_points, _ = solver._multi_points(observations[:2], profile.tag_size_m, layout)
+    profile, _, layout, _ = _scene()
+    original = [_field_tag(layout, tag_id, profile.tag_size_m) for tag_id in (1, 2)]
 
     layout[1][1, 3] += 0.25
-    updated_points, _ = solver._multi_points(observations[:2], profile.tag_size_m, layout)
+    updated = [_field_tag(layout, tag_id, profile.tag_size_m) for tag_id in (1, 2)]
 
-    assert not np.array_equal(updated_points[:4], original_points[:4])
-    assert np.array_equal(updated_points[4:], original_points[4:])
+    assert all(after != before for after, before in zip(updated[0], original[0], strict=True))
+    assert updated[1] == original[1]
 
 
 @pytest.mark.parametrize("corners", [np.full((4, 2), np.nan), np.zeros((3, 2))], ids=["nonfinite", "wrong-shape"])

@@ -8,7 +8,7 @@ from typing import Any, Protocol
 
 import numpy as np
 
-from .covariance import PoseWithCovariance
+from .covariance import Distributions, PoseWithCovariance
 from .geometry import OPENCV_TO_WPILIB_ROTATION, rvec_tvec_to_transform, tag_homography
 
 
@@ -61,9 +61,6 @@ class FiducialDetector(Protocol):
     def detect(self, image: np.ndarray) -> list[FiducialImageObservation]: ...
 
 
-Distributions = tuple[PoseWithCovariance | None, PoseWithCovariance | None]
-
-
 def _solution(solution: int) -> int:
     if isinstance(solution, bool) or not isinstance(solution, Integral):
         raise ValueError("solution must be 0 or 1")
@@ -73,16 +70,16 @@ def _solution(solution: int) -> int:
     return index
 
 
-Fingerprint = tuple[tuple[bytes, ...] | None, tuple[bytes, ...] | None]
+Fingerprint = tuple[bytes | None, bytes | None]
 CovarianceState = tuple[Distributions, tuple[np.ndarray | None, np.ndarray | None]]
 
 
-def fingerprint(*values: np.ndarray | None) -> tuple[bytes, ...] | None:
+def fingerprint(*values: np.ndarray | None) -> bytes | None:
     """A solution's public pose values as float64 bytes, an immutable copy to recognize the solution by later."""
 
     if any(value is None for value in values):
         return None
-    return tuple(np.asarray(value, dtype=np.float64).tobytes() for value in values)
+    return b"".join([np.asarray(value, dtype=np.float64).tobytes() for value in values])
 
 
 class _DeferredCovariances:
@@ -95,14 +92,11 @@ class _DeferredCovariances:
 
     __slots__ = ()
 
-    def _defer(self, source: Callable[[], Distributions], solved: Fingerprint) -> None:
-        self._source, self._solved, self._state = source, solved, None
-
     def _resolved(self) -> CovarianceState:
         state = self._state
         if state is None:
-            distributions = self._source() if self._source is not None else (None, None)
-            state = (distributions, tuple(None if pose is None else pose.covariance for pose in distributions))
+            distributions = self._source() if self._source is not None else Distributions()
+            state = (distributions, distributions.covariances)
             self._state = state
         return state
 
@@ -137,14 +131,14 @@ class _DeferredCovariances:
         covariance = covariances[solution]
         if covariance is None:
             raise ValueError(f"solution {solution} has no covariance")
-        stored, solved = distributions[solution], self._solved[solution] if self._solved else None
+        computed, solved = distributions.covariances[solution], self._solved[solution] if self._solved else None
         if (
-            stored is not None
+            computed is not None
             and solved is not None
-            and np.array_equal(stored.covariance, covariance)
+            and np.array_equal(computed, covariance)
             and solved == fingerprint(*current)
         ):
-            return stored
+            return distributions.pose(solution)
         return PoseWithCovariance(transform, covariance)
 
 

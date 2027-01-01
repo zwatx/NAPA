@@ -135,4 +135,6 @@
 #include "core/detect_refine.c"
 #include "core/detect_pass.c"
 #include "core/detect_soft.c"
+#include "core/pose.c"
+#include "core/pose_several.c"
 #include "core/api.c"
