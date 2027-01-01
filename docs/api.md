@@ -203,9 +203,9 @@ A `typing.Protocol`: anything with `detect(image) -> list[FiducialImageObservati
 
 ### `native_available() -> bool`
 
-Whether the compiled C core loads on this platform. When it does not, `NapaDetector()` raises `NativeLibraryError`
-(a `RuntimeError`) explaining why. Set `NAPA_CORE_LIBRARY` to load a library you built yourself. An explicit path
-that fails to load raises instead of falling back.
+Whether the compiled C core loads on this platform. When it does not, `NapaDetector()` raises `NativeLibraryError` (a
+`RuntimeError`) explaining why, and so do solving a pose and reading its covariance. Set `NAPA_CORE_LIBRARY` to load a
+library you built yourself. An explicit path that fails to load raises instead of falling back.
 
 ## Pose processing
 
@@ -454,8 +454,8 @@ Monte Carlo checks (single tags 1-4 m, walls to 10 m, 0.3-1 px noise): a correct
 NAPA excluded 1% in median geometry, 9-12% in the worst (tiny distant tags). Typical std devs run ~5% wide.
 
 Covariances are lazy: computed on first read, batched per frame, free if never read. Results stay picklable and are
-safe to read from several threads. Rough cost on one Apple-silicon core: solving 0.03-0.3 ms for 1-8 tags, plus
-0.1-0.4 ms if you read the covariances.
+safe to read from several threads. Rough cost on one Raspberry Pi 5 core: solving 0.2-0.5 ms for 1-8 tags, plus
+0.1-0.3 ms if you read the covariances.
 
 Tune `corner_noise_px` on the processor, not by rescaling output. Scaling it by k scales unwidened covariances by k².
 Measure it from a stationary robot's pose scatter, and remember calibration error repeats every frame, which no

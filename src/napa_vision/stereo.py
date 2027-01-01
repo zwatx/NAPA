@@ -11,6 +11,7 @@ from typing import Literal
 import numpy as np
 
 from . import _import_cv2
+from ._pose_core import packed_camera, square_poses
 from .covariance import (
     DEFAULT_CORNER_NOISE_PX,
     PoseWithCovariance,
@@ -24,11 +25,12 @@ from .covariance import (
 )
 from .geometry import (
     WPILIB_TO_OPENCV_ROTATION,
+    _rebased_to_wpilib,
     _rigid_transform,
     invert_transform,
     opencv_pose_to_wpilib_transform,
+    rvec_tvec_to_transform,
     tag_field_corners,
-    tag_object_points,
     wpilib_points_to_opencv,
 )
 from .solvers import CameraPoseSolver, SingleTagPoseSolver, _Intrinsics
@@ -246,35 +248,31 @@ class StereoPoseSolver:
 
     def _seeds(self, views: Sequence[_View]) -> list[np.ndarray]:
         seeds = []
-        single_solver = SingleTagPoseSolver(max_reprojection_error_px=math.inf)
         generic_solver = CameraPoseSolver()
         for view in views:
             if not view.observations:
                 continue
-            pairs = [
-                (
-                    observation,
-                    single_solver._ippe_solutions(observation, view.camera, tag_object_points(self.tag_size_m)),
-                )
-                for observation in view.observations
-            ]
-            pairs = [(obs, pair) for obs, pair in pairs if pair]
-            if pairs:
-                observation, pair = min(pairs, key=lambda item: item[1][0][2])
-                for rvec, tvec, _ in pair:
-                    field_to_camera = self._layout[observation.tag_id] @ invert_transform(
-                        opencv_pose_to_wpilib_transform(rvec, tvec)
-                    )
-                    seeds.append(view.rig_to_camera @ invert_transform(field_to_camera))
+            camera = packed_camera(view.camera.calibration_matrix, view.camera.distortion_coefficients)
+            if camera is not None:
+                corners = view.pixels.reshape(-1, 4, 2)
+                vectors, _, solutions = square_poses(corners, self.tag_size_m, camera, math.inf)
+                solved = [index for index, count in enumerate(solutions) if count]
+                if solved:
+                    best = min(solved, key=lambda index: vectors[index, 0, 6])
+                    for solution in vectors[best, : solutions[best]]:
+                        field_to_camera = self._layout[view.observations[best].tag_id] @ invert_transform(
+                            opencv_pose_to_wpilib_transform(solution[:3], solution[3:6])
+                        )
+                        seeds.append(view.rig_to_camera @ invert_transform(field_to_camera))
             if len(view.observations) > 1:
                 points = wpilib_points_to_opencv(view.points)
                 candidate = generic_solver._generic_candidate(points, view.pixels, view.camera)
                 if candidate is not None:
-                    candidates = [candidate]
-                    mirror = generic_solver._planar_alternative(points, view.pixels, *candidate, view.camera)
+                    candidates = [rvec_tvec_to_transform(*candidate)]
+                    mirror = generic_solver._planar_alternative(points, view.pixels, candidates[0], view.camera)
                     if mirror is not None:
                         candidates.append(mirror)
-                    seeds.extend(view.rig_to_camera @ opencv_pose_to_wpilib_transform(*pose) for pose in candidates)
+                    seeds.extend(view.rig_to_camera @ _rebased_to_wpilib(pose) for pose in candidates)
         return seeds
 
     def _refine(self, seed: np.ndarray, views: Sequence[_View]) -> _Fit | None:
