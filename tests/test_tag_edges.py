@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import itertools
 import re
 from contextlib import closing
 from pathlib import Path
@@ -500,6 +502,7 @@ def test_small_recovery_reads_are_fitted() -> None:
     assert [(d.tag_id, d.hamming) for d in off] == [(d.tag_id, d.hamming) for d in on] == [(226, 2)]
     assert not np.array_equal(on[0].corners, off[0].corners)
     assert _errors(on[0], truth).max() < 0.4 * _errors(off[0], truth).max()  # measured 0.0518 -> 0.0177 px
+    assert 0 < on[0].corner_noise_px < 0.1
 
     # One bright pixel on the border leaves the fitted corners one dark border cell short of what a recovery needs, so
     # the recovery guard must reject the edge fit and keep the ordinary corners.
@@ -512,6 +515,7 @@ def test_small_recovery_reads_are_fitted() -> None:
         g_off, g_on = off_detector.detect(guarded), on_detector.detect(guarded)
     assert [(d.tag_id, d.hamming) for d in g_off] == [(d.tag_id, d.hamming) for d in g_on] == [(226, 2)]
     np.testing.assert_array_equal(g_on[0].corners, g_off[0].corners)
+    assert g_on[0].corner_noise_px == 0.2
 
 
 def test_auto_split_memo_replay_keeps_fitted_corners() -> None:
@@ -726,10 +730,58 @@ def test_corner_noise_follows_its_tag() -> None:
     assert all(tag.corner_noise_px is None for tag in ordinary)
 
 
+def test_corner_noise_belongs_to_its_tag() -> None:
+    # A sharp tag, a small noisy one and one no fit takes, in every order: each keeps the noise it has alone.
+    crops = {
+        99: _render(99, _tag_corners(120, 12), sigma=0.7),
+        7: _noisy(_render(7, _tag_corners(24, 25), sigma=0.8), 3, sd=6.0),
+        311: _render(311, _tag_corners(150, -23), sigma=0.8, strip=(1.0, 4.06, 7.0, 4.06)),
+    }
+    with closing(NapaDetector(min_tag_px=16, fit_tag_edges=True)) as detector:
+        alone = {}
+        for tag_id, crop in crops.items():
+            [tag] = detector.detect(crop)
+            assert tag.tag_id == tag_id
+            alone[tag_id] = tag.corner_noise_px
+        assert alone[311] == 0.2 and 4 * alone[99] < alone[7] < 0.1
+        for order in itertools.permutations(crops):
+            tags = detector.detect(np.hstack([crops[tag_id] for tag_id in order]))
+            assert {tag.tag_id: tag.corner_noise_px for tag in tags} == pytest.approx(alone, rel=0.05)
+
+
 def test_corners_no_fit_took_have_a_typical_noise() -> None:
     with closing(NapaDetector(min_tag_px=16, fit_tag_edges=True)) as detector:
         [tag] = detector.detect(_corner_outside_frame())
     assert tag.corner_noise_px == 0.2
+
+
+def test_corner_noise_call_reports_the_last_detection_only() -> None:
+    image = np.ascontiguousarray(_board(5))
+    height, width = image.shape
+    with closing(NapaDetector(min_tag_px=16, fit_tag_edges=True)) as detector:
+        library, handle, fit_edges = detector._library, detector._handle, 8
+        params, rows = napa_detector._Params(16, 0, 20, 22, 25, 0), (napa_detector._Detection * 64)()
+        noise = (ctypes.c_double * 64)()
+
+        def detect(options: int, stride: int = width) -> int:
+            return library.napa_detect_options(
+                handle, image.ctypes.data, width, height, stride, ctypes.byref(params), rows, 64, 0, 0, options
+            )
+
+        count = detect(fit_edges)
+        assert count > 8 and library.napa_corner_noise(handle, noise, 64) == count
+        every = noise[:count]
+        assert min(every) > 0 and noise[count] == 0
+        noise[2] = -1
+        assert library.napa_corner_noise(handle, noise, 2) == 2 and noise[:3] == [*every[:2], -1]
+        assert library.napa_corner_noise(handle, None, 0) == 0
+        for bad in ((None, noise, 64), (handle, None, 64), (handle, noise, -1)):
+            assert library.napa_corner_noise(*bad) == -1
+
+        assert detect(0) == count and library.napa_corner_noise(handle, noise, 64) == 0
+        for options, stride in ((fit_edges | 1 << 20, width), (fit_edges, width - 1)):
+            assert detect(fit_edges) == count
+            assert detect(options, stride) < 0 and library.napa_corner_noise(handle, noise, 64) == 0
 
 
 def test_keyword_is_a_tag36h11_bool() -> None:

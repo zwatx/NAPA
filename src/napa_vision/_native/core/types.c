@@ -288,6 +288,7 @@ typedef struct {
 
 typedef struct {
     napa_detection from, to;
+    double noise_px; /* of to's corners, as napa_corner_noise reports it */
 } placed_read;
 
 typedef struct {
