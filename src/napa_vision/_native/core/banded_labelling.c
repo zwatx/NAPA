@@ -176,7 +176,7 @@ static int threshold_banded_from(napa_detector *det, int lw, int lh, int factor,
                det->place_bw.cap > 0 && det->place_bw.cap + 1 < det->threads) {
         active_t = det->place_bw.cap + 1;
     }
-    int bands = active_t * BANDS_PER_THREAD;
+    int bands = active_t * (det->gather_src ? 2 : BANDS_PER_THREAD);
     if (bands > rem_th / MIN_BAND_TILE_ROWS) bands = rem_th / MIN_BAND_TILE_ROWS;
     if (bands < 2) {
         if (start_ty == 0)

@@ -208,6 +208,10 @@ typedef struct {
 typedef struct {
     const uint8_t *level, *floors, *level_extrema_in;
     size_t borrowed; /* a borrowed level's row pitch; 0: the owned level, pitch lw */
+    const uint8_t *gather_src;
+    size_t gather_pitch;
+    int gather_sw;
+    uint8_t *gather_next;
     int floor_cols, floor_rows, floor_uniform;
     uint8_t level_contrast_min, rescue_floor, rescue_delta, quiet_budget;
     const struct image_view *boxed_source;
@@ -218,7 +222,7 @@ typedef struct {
     int32_t *parent; /* >= 0 is a union-find link; < 0 is -component_index - 1 after aggregation. */
     const label_scratch *scratch;
     uint64_t *level_bits;
-    int popcnt, avx2;
+    int ssse3, popcnt, avx2;
     const uint8_t *tile_mask; /* for threshold_masked: 0xff keeps a tile's threshold, 0 clears it */
     int lifted;               /* for threshold_masked: threshold nearer the brightest pixel than halfway */
     const napa_pool *yield_pool;
@@ -361,6 +365,10 @@ struct napa_detector {
     uint8_t *level;
     const uint8_t *level_view;
     size_t level_view_pitch;
+    const uint8_t *gather_src;
+    size_t gather_pitch;
+    int gather_sw;
+    uint8_t *gather_next;
     uint8_t *contour_tiles;
     size_t contour_capacity;
     int contour_width, contour_bit_stride;

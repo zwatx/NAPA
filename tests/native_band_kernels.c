@@ -53,6 +53,31 @@ static unsigned long check_dark_bits(int avx2) {
                 assert(((first[1 + x / 64] >> (x % 64)) & 1) == (unsigned)(row[x] < thr[x]));
                 assert(((second[1 + x / 64] >> (x % 64)) & 1) == (unsigned)(other[x] < thr[x]));
             }
+#if defined(NAPA_NEON64_LE)
+            if ((width & 3) == 0) {
+                const uint32_t saved_state = state;
+                uint8_t tile_thr[80] = {0}, tile_exp[256] = {0};
+                const int tw = width / TILE;
+                for (int tx = 0; tx < tw; tx++) tile_thr[tx] = mode == 0 ? 0 : mode == 1 ? 255 : next_byte();
+                for (int x = 0; x < rounded; x++) tile_exp[x] = x < width ? tile_thr[x / TILE] : 0;
+                uint64_t tfirst[6], tsecond[6];
+                for (int j = 0; j < 6; j++) tfirst[j] = tsecond[j] = UINT64_C(0xa57ca57ca57ca57c);
+                dark_bits_pair_tiles(row, other, tile_thr, width, tfirst + 1, tsecond + 1);
+                dark_bits_pair(row, other, tile_exp, width, first + 1, second + 1);
+                assert(tfirst[0] == UINT64_C(0xa57ca57ca57ca57c) && tsecond[0] == UINT64_C(0xa57ca57ca57ca57c));
+                assert(tfirst[rounded / 64 + 1] == UINT64_C(0xa57ca57ca57ca57c));
+                assert(tsecond[rounded / 64 + 1] == UINT64_C(0xa57ca57ca57ca57c));
+                for (int x = 0; x < rounded; x++) {
+                    const unsigned e0 = (unsigned)(x < width && row[x] < tile_exp[x]);
+                    const unsigned e1 = (unsigned)(x < width && other[x] < tile_exp[x]);
+                    assert(((tfirst[1 + x / 64] >> (x % 64)) & 1) == e0);
+                    assert(((tsecond[1 + x / 64] >> (x % 64)) & 1) == e1);
+                    assert(tfirst[1 + x / 64] == first[1 + x / 64]);
+                    assert(tsecond[1 + x / 64] == second[1 + x / 64]);
+                }
+                state = saved_state;
+            }
+#endif
 #endif
             assert(memcmp(row, saved_row, sizeof row) == 0);
             assert(memcmp(thr, saved_thr, sizeof thr) == 0);
@@ -364,6 +389,140 @@ static void check_streamed_band_joins(int avx2) {
         free(runs), free(roots), free(bits);
     }
     napa_destroy(det);
+}
+
+/* Fused stride-2 gather + threshold + labelling must produce the exact runs, component roots (including
+ * diagonal filled-corner separations), and pre-gathered next level as gathering first and thresholding unfused. */
+static unsigned long check_fused_threshold(int avx2) {
+    static const int dims[][2] = {{63, 97}, {127, 131}, {131, 139}, {191, 195}, {256, 192}, {800, 600}};
+    unsigned long cases = 0, corner_splits = 0;
+    for (size_t di = 0; di < sizeof dims / sizeof dims[0]; di++) {
+        const int sw = dims[di][0], sh = dims[di][1];
+        const int lw = (sw + 1) / 2, lh = (sh + 1) / 2;
+        const int next_lw = (lw + 1) / 2, next_lh = (lh + 1) / 2;
+        for (int pad = 0; pad <= 1; pad++) {
+            const size_t pitch = (size_t)sw + (size_t)(pad * 7);
+            const size_t src_bytes = (size_t)(sh - 1) * pitch + (size_t)sw;
+            uint8_t *src = (uint8_t *)malloc(src_bytes);
+            assert(src);
+            /* Fill odd-indexed pixels with inverted noise so any step-1 or wrong-row read in
+             * filled_corner_contact(..., step=2) immediately sees contradictory values. */
+            for (int y = 0; y < sh; y++)
+                for (int x = 0; x < sw; x++)
+                    src[(size_t)y * pitch + (size_t)x] = ((x & 1) || (y & 1)) ? (uint8_t)(240 - (next_byte() & 15)) : 220;
+            /* Plant 2x2 diagonal dark blocks touching at a single corner in level coordinates (both orientations)
+             * with white opposite corners, plus contrasting odd-column/row neighbours. */
+            for (int by = 6; by + 6 < lh; by += 10) {
+                for (int bx = 6; bx + 6 < lw; bx += 10) {
+                    const int ul = ((bx + by) / 10) & 1;
+                    const int x0 = ul ? bx : bx + 2, x1 = ul ? bx + 2 : bx;
+                    for (int dy = 0; dy < 2; dy++)
+                        for (int dx = 0; dx < 2; dx++) {
+                            src[(size_t)(2 * (by + dy)) * pitch + (size_t)(2 * (x0 + dx))] = 20;
+                            src[(size_t)(2 * (by + 2 + dy)) * pitch + (size_t)(2 * (x1 + dx))] = 20;
+                            /* Put bright pixels at the odd-step neighbors right beside the contact so step=1 fails. */
+                            if (2 * (x0 + dx) + 1 < sw) src[(size_t)(2 * (by + dy)) * pitch + (size_t)(2 * (x0 + dx) + 1)] = 245;
+                            if (2 * (by + dy) + 1 < sh) src[(size_t)(2 * (by + dy) + 1) * pitch + (size_t)(2 * (x0 + dx))] = 245;
+                        }
+                }
+            }
+            /* Also add speckled texture near the bottom-right so random runs and tails are covered. */
+            for (int y = lh / 2; y < lh; y++)
+                for (int x = lw / 2; x < lw; x++)
+                    if ((next_byte() & 3) == 0) src[(size_t)(2 * y) * pitch + (size_t)(2 * x)] = (uint8_t)(next_byte() % 60);
+
+            napa_detector *det = napa_create();
+            const size_t pixels = (size_t)lw * (size_t)lh;
+            const size_t tiles = (size_t)((lw + TILE - 1) / TILE) * (size_t)((lh + TILE - 1) / TILE);
+            assert(det && ensure_buffers(det, pixels, tiles, (size_t)lw, pixels / 2 + (size_t)lh + 1) == 0);
+            det->avx2 = avx2;
+            uint8_t *ref_level = (uint8_t *)malloc(pixels);
+            uint8_t *ref_next = (uint8_t *)malloc((size_t)next_lw * (size_t)next_lh);
+            uint8_t *got_next = (uint8_t *)malloc((size_t)next_lw * (size_t)next_lh + 64);
+            assert(ref_level && ref_next && got_next);
+            for (int y = 0; y < lh; y++)
+                for (int x = 0; x < lw; x++)
+                    ref_level[(size_t)y * (size_t)lw + (size_t)x] = src[(size_t)(2 * y) * pitch + (size_t)(2 * x)];
+            for (int y = 0; y < next_lh; y++)
+                for (int x = 0; x < next_lw; x++)
+                    ref_next[(size_t)y * (size_t)next_lw + (size_t)x] = ref_level[(size_t)(2 * y) * (size_t)lw + (size_t)(2 * x)];
+
+            for (int regional = 0; regional <= 1; regional++) {
+                const int cols = regional ? (lw * 2 + NAPA_REGION - 1) / NAPA_REGION : 1;
+                const int rows = regional ? (lh * 2 + NAPA_REGION - 1) / NAPA_REGION : 1;
+                free(det->floors);
+                det->floors = (uint8_t *)malloc((size_t)cols * (size_t)rows);
+                assert(det->floors);
+                for (int i = 0; i < cols * rows; i++) det->floors[i] = (uint8_t)(regional ? 15 + (i * 11) % 35 : 20);
+                det->floor_cols = cols, det->floor_rows = rows, det->floor_uniform = !regional;
+                det->level_contrast_min = 20, det->rescue_floor = 0, det->level_half = 0;
+
+                /* Unfused reference */
+                memcpy(det->level, ref_level, pixels);
+                det->level_view = NULL, det->gather_src = NULL, det->gather_next = NULL;
+                const int ref_n = threshold_rows(det, lw, lh, 2, 0, 0);
+                assert(ref_n > 0);
+                napa_run *ref_runs = (napa_run *)malloc((size_t)ref_n * sizeof(*ref_runs));
+                int32_t *ref_roots = (int32_t *)malloc((size_t)ref_n * sizeof(*ref_roots));
+                assert(ref_runs && ref_roots);
+                memcpy(ref_runs, det->runs, (size_t)ref_n * sizeof(*ref_runs));
+                for (int i = 0; i < ref_n; i++) ref_roots[i] = find_root(det->parent, i);
+
+                /* Verify both orientations (ul=1 at bx=6,by=6 and ul=0 at bx=16,by=6) stayed separated in the reference. */
+                if (!regional && lw >= 32 && lh >= 32) {
+                    int top_ul1 = -1, bot_ul1 = -1, top_ul0 = -1, bot_ul0 = -1;
+                    for (int i = 0; i < ref_n; i++) {
+                        if (ref_runs[i].y <= 7 && ref_runs[i].y + ref_runs[i].rows > 7) {
+                            if (ref_runs[i].x0 <= 6 && ref_runs[i].x1 >= 7) top_ul1 = i;
+                            if (ref_runs[i].x0 <= 18 && ref_runs[i].x1 >= 19) top_ul0 = i;
+                        }
+                        if (ref_runs[i].y == 8) {
+                            if (ref_runs[i].x0 <= 8 && ref_runs[i].x1 >= 9) bot_ul1 = i;
+                            if (ref_runs[i].x0 <= 16 && ref_runs[i].x1 >= 17) bot_ul0 = i;
+                        }
+                    }
+                    assert(top_ul1 >= 0 && bot_ul1 >= 0 && ref_roots[top_ul1] != ref_roots[bot_ul1]);
+                    assert(top_ul0 >= 0 && bot_ul0 >= 0 && ref_roots[top_ul0] != ref_roots[bot_ul0]);
+                    corner_splits += 2;
+                }
+
+                for (int with_next = 0; with_next <= 1; with_next++) {
+                    const int max_t = pixels >= NAPA_THREAD_MIN_SAMPLES ? 4 : 1;
+                    for (int threads = 1; threads <= max_t; threads *= 2) {
+                        assert(napa_set_threads(det, threads) == 0);
+                        /* Poison det->level so any accidental read from det->level instead of gather_src fails. */
+                        memset(det->level, 0xa5, pixels);
+                        memset(got_next, 0x5a, (size_t)next_lw * (size_t)next_lh + 64);
+                        det->level_view = NULL;
+                        det->gather_src = src;
+                        det->gather_pitch = pitch;
+                        det->gather_sw = sw;
+                        det->gather_next = with_next ? got_next : NULL;
+                        const int got_n = threads == 1 ? threshold_rows(det, lw, lh, 2, 0, 0)
+                                                       : threshold_level(det, lw, lh, 2, 0, 0);
+                        det->gather_src = NULL, det->gather_next = NULL;
+                        assert(got_n == ref_n);
+                        for (int i = 0; i < ref_n; i++) {
+                            assert(det->runs[i].x0 == ref_runs[i].x0 && det->runs[i].x1 == ref_runs[i].x1 &&
+                                   det->runs[i].y == ref_runs[i].y && det->runs[i].rows == ref_runs[i].rows);
+                            assert(find_root(det->parent, i) == ref_roots[i]);
+                        }
+                        if (with_next) {
+                            const size_t nb = (size_t)next_lw * (size_t)next_lh;
+                            assert(memcmp(got_next, ref_next, nb) == 0);
+                            for (size_t k = 0; k < 64; k++) assert(got_next[nb + k] == 0x5a);
+                        }
+                        cases++;
+                    }
+                }
+                free(ref_runs), free(ref_roots);
+            }
+            free(ref_level), free(ref_next), free(got_next), free(src);
+            napa_destroy(det);
+        }
+    }
+    assert(corner_splits > 0);
+    return cases;
 }
 
 static void check_tone_estimate_gamma(void) {
@@ -1067,6 +1226,7 @@ int main(void) {
         unsigned long halves = check_half_extrema(avx2), levels = check_half_level(avx2);
         printf("%lu tile rows paired from exact half-tile extrema, %lu half-tile levels match the definition\n", halves, levels);
         printf("%lu hinted stride-2 gathers match the definition\n", check_hinted_gather(avx2));
+        printf("%lu fused threshold levels match unfused runs, roots and next level\n", check_fused_threshold(avx2));
     }
     printf("%lu colour-to-gray pixels match exact Q15\n", check_gray_colour());
     if (cpu_avx2) printf("AVX2 kernels checked\n");

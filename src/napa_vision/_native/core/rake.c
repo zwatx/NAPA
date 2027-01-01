@@ -513,6 +513,28 @@ static void dark_bits_pair(const uint8_t *r0, const uint8_t *r1, const uint8_t *
         b1[w] = vgetq_lane_u64(w01, 1);
     }
 }
+
+static void dark_bits_pair_tiles(const uint8_t *r0, const uint8_t *r1, const uint8_t *tt, int lw, uint64_t *b0,
+                                 uint64_t *b1) {
+    static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t wv = vld1q_u8(weights);
+    const int words = (lw + 63) / 64;
+    for (int w = 0; w < words; w++) {
+        const uint8x16_t v = vld1q_u8(tt + 16 * w);
+        if (neon_is_zero_u8(v)) {
+            b0[w] = b1[w] = 0;
+            continue;
+        }
+        const uint8x16_t lo = vzip1q_u8(v, v), hi = vzip2q_u8(v, v);
+        const uint8x16_t t0 = vzip1q_u8(lo, lo), t1 = vzip2q_u8(lo, lo);
+        const uint8x16_t t2 = vzip1q_u8(hi, hi), t3 = vzip2q_u8(hi, hi);
+        const uint8x16_t q0 = dark_word_q_neon(r0 + 64 * w, t0, t1, t2, t3, wv);
+        const uint8x16_t q1 = dark_word_q_neon(r1 + 64 * w, t0, t1, t2, t3, wv);
+        const uint64x2_t w01 = vreinterpretq_u64_u8(vpaddq_u8(q0, q1));
+        b0[w] = vgetq_lane_u64(w01, 0);
+        b1[w] = vgetq_lane_u64(w01, 1);
+    }
+}
 #elif defined(NAPA_SSE2)
 static void dark_bits_pair_x86(const uint8_t *r0, const uint8_t *r1, const uint8_t *thr, int lw, uint64_t *b0,
                                uint64_t *b1, int avx2) {

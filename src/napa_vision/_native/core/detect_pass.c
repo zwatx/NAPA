@@ -30,6 +30,7 @@ typedef struct {
     int lw;
     int floor_stride, contrast;
     int boxed;
+    int pregathered_s;
 } level_sampling;
 
 typedef struct {
@@ -132,7 +133,8 @@ typedef struct next_level_job {
     const void *pool_ctx;
     memo_job coarse;
     uint8_t *coarse_dst;
-    int yield_stage, yield_y, yield_ty, yield_n;
+    int yield_stage, yield_y, yield_ty, yield_n, yield_fused;
+    int yield_gather_sw;
 } next_level_job;
 
 typedef struct {
@@ -263,15 +265,17 @@ static int sample_threshold_tail(napa_detector *det, const pass_config *config, 
             }
     }
     level->boxed_outlines = det->boxed_source && det->quiet_budget > QUIET_BASE_BUDGET;
-    const napa_pool *ypool = yield_job && !streamed && !split && !shadow && pixels >= YIELD_MIN_PIXELS ? det->pool : NULL;
+    const size_t yield_min = det->gather_src ? YIELD_MIN_PIXELS / 2 : YIELD_MIN_PIXELS;
+    const napa_pool *ypool = yield_job && !streamed && !split && !shadow && pixels >= yield_min ? det->pool : NULL;
     int stopped_ty = 0;
     if (ypool != NULL) {
         const int th = (level->lh + TILE - 1) / TILE;
-        const int min_rem_rows = (int)((YIELD_MIN_PIXELS + (size_t)level->lw - 1) / (size_t)level->lw);
+        const int min_rem_rows = (int)((yield_min + (size_t)level->lw - 1) / (size_t)level->lw);
         int min_rem_ty = (min_rem_rows + TILE - 1) / TILE;
         if (min_rem_ty < 2 * MIN_BAND_TILE_ROWS) min_rem_ty = 2 * MIN_BAND_TILE_ROWS;
         if (th >= min_rem_ty && pool_others_done(ypool)) {
             det->boxed_source = NULL, det->level_view = NULL;
+            det->gather_src = NULL, det->gather_next = NULL;
             det->level_extrema_out = NULL, det->level_extrema_in = NULL;
             yield_job->yield_stage = NEXT_THRESH;
             yield_job->yield_ty = 0;
@@ -294,6 +298,7 @@ static int sample_threshold_tail(napa_detector *det, const pass_config *config, 
     det->boxed_source = NULL;
     if (stopped_ty > 0) {
         det->level_view = NULL;
+        det->gather_src = NULL, det->gather_next = NULL;
         det->level_extrema_out = NULL, det->level_extrema_in = NULL;
         if (level->nruns < 0) return -2;
         yield_job->yield_stage = NEXT_THRESH;
@@ -302,7 +307,17 @@ static int sample_threshold_tail(napa_detector *det, const pass_config *config, 
         return 0;
     }
     if (level->nruns >= 0 && det->level_extrema_out) saved->valid = 1;
+    if (level->nruns >= 0 && det->gather_src) {
+        if (det->gather_next) {
+            sampling->gray = det->gather_next;
+            sampling->pitch = (size_t)((level->lw + 1) / 2);
+            sampling->pregathered_s = level->s * 2;
+        } else {
+            sampling->pregathered_s = 0;
+        }
+    }
     det->level_view = NULL;
+    det->gather_src = NULL, det->gather_next = NULL;
     det->level_extrema_out = NULL, det->level_extrema_in = NULL;
     return level->nruns < 0 ? -2 : 0;
 }
@@ -318,12 +333,14 @@ static int sample_threshold_level_yield(napa_detector *det, const pass_config *c
     int lazy_rows = 0;
     gather_job rake = {det, pimg, pw, pstride, level->lw, level->lh, level->s, view.invert};
     det->rake_deferred = 0;
+    det->gather_src = NULL, det->gather_next = NULL;
 
     size_t pixels = (size_t)level->lw * level->lh;
     size_t tiles = (size_t)((level->lw + TILE - 1) / TILE) * ((level->lh + TILE - 1) / TILE);
     if (ensure_buffers(det, pixels, tiles, (size_t)level->lw, pixels / 2 + (size_t)level->lh + 1) != 0) return -2;
 
     if (level->s == base) {
+        sampling->pregathered_s = 0;
         if (level->s == 1 && !view.invert) sampling->gray = pimg, sampling->pitch = (size_t)pstride;
         else {
             lazy_rows = level->s > 1 && level->s <= 16;
@@ -342,32 +359,51 @@ static int sample_threshold_level_yield(napa_detector *det, const pass_config *c
             if (view.invert && !lazy_rows) invert_bytes(det->level, pixels);
             sampling->gray = det->level, sampling->pitch = (size_t)level->lw;
         }
+    } else if (sampling->pregathered_s == level->s && (!coarse || coarse == sampling->gray)) {
+        sampling->pregathered_s = 0;
     } else {
+        sampling->pregathered_s = 0;
         if (!coarse) coarse = det->level;
-        const int hint = level->lw <= sampling->lw / 2 && gather_pf_sized((size_t)sampling->lw * level->lh);
-        const napa_pool *ypool = yield_job && pixels >= YIELD_MIN_PIXELS ? det->pool : NULL;
-        const int can_par_gather = ypool != NULL && coarse != sampling->gray;
-        for (int y = 0; y < level->lh; y++) {
-            if (can_par_gather && y > 0 && (y & 31) == 0 && level->lh - y >= 64 && pool_others_done(ypool)) {
+        const int noisy_s2 = base == 1 && level->s == 2 && sampling->contrast > NAPA_NOISY_FLOOR;
+        const int can_fuse = !noisy_s2 && !sampling->boxed && !config->split && !config->shadow &&
+                             sampling->gray != (const uint8_t *)det->parent && /* the labels would overwrite it */
+                             (level->last || (coarse == det->level && sampling->gray != det->level));
+        if (can_fuse) {
+            det->gather_src = sampling->gray;
+            det->gather_pitch = sampling->pitch;
+            det->gather_sw = sampling->lw;
+            det->gather_next = level->last ? NULL : coarse;
+            if (yield_job) {
+                yield_job->coarse_dst = det->gather_next;
+                yield_job->yield_fused = 1;
+                yield_job->yield_gather_sw = sampling->lw;
+            }
+        } else {
+            const int hint = level->lw <= sampling->lw / 2 && gather_pf_sized((size_t)sampling->lw * level->lh);
+            const napa_pool *ypool = yield_job && pixels >= YIELD_MIN_PIXELS ? det->pool : NULL;
+            const int can_par_gather = ypool != NULL && coarse != sampling->gray;
+            for (int y = 0; y < level->lh; y++) {
+                if (can_par_gather && y > 0 && (y & 31) == 0 && level->lh - y >= 64 && pool_others_done(ypool)) {
+                    yield_job->coarse_dst = coarse;
+                    yield_job->yield_stage = NEXT_GATHER;
+                    yield_job->yield_y = y;
+                    return 0;
+                }
+                const uint8_t *src = sampling->gray + (size_t)(2 * y) * sampling->pitch;
+                if (sampling->gray == det->level) gather2(coarse + (size_t)y * level->lw, src, level->lw, det->avx2);
+                else if (hint && y + 2 < level->lh)
+                    gather2_pf(coarse + (size_t)y * level->lw, src, src + 4 * sampling->pitch, level->lw, det->avx2);
+                /* Borrowed input lacks the spare trailing byte gather2 reads on odd widths. */
+                else gather_row(coarse + (size_t)y * level->lw, src, level->lw, 2, det->ssse3, det->avx2);
+            }
+            if (ypool != NULL && pool_others_done(ypool)) {
                 yield_job->coarse_dst = coarse;
                 yield_job->yield_stage = NEXT_GATHER;
-                yield_job->yield_y = y;
+                yield_job->yield_y = level->lh;
                 return 0;
             }
-            const uint8_t *src = sampling->gray + (size_t)(2 * y) * sampling->pitch;
-            if (sampling->gray == det->level) gather2(coarse + (size_t)y * level->lw, src, level->lw, det->avx2);
-            else if (hint && y + 2 < level->lh)
-                gather2_pf(coarse + (size_t)y * level->lw, src, src + 4 * sampling->pitch, level->lw, det->avx2);
-            /* Borrowed input lacks the spare trailing byte gather2 reads on odd widths. */
-            else gather_row(coarse + (size_t)y * level->lw, src, level->lw, 2, det->ssse3, det->avx2);
+            sampling->gray = coarse, sampling->pitch = (size_t)level->lw;
         }
-        if (ypool != NULL && pool_others_done(ypool)) {
-            yield_job->coarse_dst = coarse;
-            yield_job->yield_stage = NEXT_GATHER;
-            yield_job->yield_y = level->lh;
-            return 0;
-        }
-        sampling->gray = coarse, sampling->pitch = (size_t)level->lw;
     }
     return sample_threshold_tail(det, config, outputs, sampling, level, lazy_rows, &rake, yield_job, 0, 0, 0, 0);
 }
@@ -402,6 +438,13 @@ static int finish_next_level(next_level_job *job) {
         return sample_threshold_tail(det, job->config, job->outputs, sampling, level, 0, NULL, NULL, 0, 0, 0, 1);
     }
     if (stage == NEXT_THRESH) {
+        if (job->yield_fused) {
+            det->gather_src = sampling->gray;
+            det->gather_pitch = sampling->pitch;
+            det->gather_sw = job->yield_gather_sw;
+            det->gather_next = job->coarse_dst;
+            job->yield_fused = 0;
+        }
         return sample_threshold_tail(det, job->config, job->outputs, sampling, level, 0, NULL, NULL,
                                      job->yield_ty, job->yield_n, 1, 1);
     }
@@ -1895,7 +1938,7 @@ static int detect_pass(napa_detector *det, const uint8_t *img, int width, int he
     const int overlap = det->pool != NULL && !split && !shadow && !det->fine.pass;
 start:;
     outputs.fate_off = 0;
-    level_sampling sampling = {NULL, 0, 0, base, params->min_contrast, 0};
+    level_sampling sampling = {NULL, 0, 0, base, params->min_contrast, 0, 0};
     candidate_level ahead;
     int sampled_ahead = 0, assembled_ahead = 0, memo_ahead = 0;
     for (int s = base;; s *= 2) {
