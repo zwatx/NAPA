@@ -1399,7 +1399,7 @@ static int check_lens_cubic(void) {
         }
         lens_frame lf;
         edge_frame f;
-        edge_anchor middle, at;
+        edge_anchor middle, near, at;
         if (!lens_frame_build(&L, in, &lf, plane)) continue; /* past what the lens can map */
         for (int k = 0; k < 4; k++) q[2 * k] = plane[k].x, q[2 * k + 1] = plane[k].y;
         assert(tag_edge_frame(q, &f, norm));
@@ -1422,8 +1422,8 @@ static int check_lens_cubic(void) {
             if (f.reach > 0) off = fmax(off, by);
             else assert(by == 0 && !memcmp(J, K, sizeof J));
             for (int c = 0; c < 4; c++) slope = fmax(slope, fabs(J[c] - K[c]) * f.inv_s);
-            at = middle;
-            assert(tag_edge_unproject(&f, want, &at, &X, &Y) && tag_edge_project(&f, X, Y, &p, NULL));
+            near = middle;
+            assert(tag_edge_unproject(&f, want, &near, &at, &X, &Y) && tag_edge_project(&f, X, Y, &p, NULL));
             back = fmax(back, vec_length(p.x - want.x, p.y - want.y));
         }
         const uint64_t drawn = state;
@@ -1435,11 +1435,21 @@ static int check_lens_cubic(void) {
     return cases;
 }
 
+/* How far off its pixel (x, y) a placed row's frame point lies, px. */
+static double placed_off(const edge_frame *f, const edge_row *row, double x, double y) {
+    vec2 p;
+    assert(tag_edge_pixel(f, row->x, row->y, &p, NULL));
+    return vec_length(p.x - x, p.y - y);
+}
+
 /* A tag 3 px inside the fold of a barrel lens (r = 325.3 px), whose right side's stations can read past it, where no
- * frame point maps. Such a point fails and leaves the chord's anchor as it was, so the next one, back inside, lands
- * where it does without the failure. From where the failed search ended it lay 0.3-160 px off or was lost. */
+ * frame point maps. Such a point fails, whether it is the side's first or follows others up to the fold, and leaves the
+ * chord's anchor as it was, so the next one, back inside, lands on its pixel. So does a point from 0.01 px inside the
+ * fold, and it leaves the anchor too. Without that, points up to 0.5 px past the fold were taken, or up to 0.95 px after
+ * others, and the next one then lay up to 66 px off. */
 static int check_anchor_kept(void) {
-    static const double past[7] = {966.075, 966.5, 967, 968, 970, 975, 990};
+    static const double fold = 965.300024, by[4] = {0.01, 0.03, 0.1, 0.3}, far[6] = {966.5, 967, 968, 970, 975, 990};
+    static const vec2 walk[5] = {{961.8, 468}, {962.5, 470.5}, {963.1, 473}, {963.7, 475.5}, {964.3, 478.5}};
     const napa_lens L = {NAPA_LENS_BROWN_CONRADY, 500, 500, 640, 480, 0, {-0.35}, 0, 0, NULL, NULL};
     const vec2 in[4] = {{932, 465}, {962, 465}, {962, 495}, {932, 495}};
     const edge_segment s = {8, 0, 8, -1};
@@ -1448,23 +1458,32 @@ static int check_anchor_kept(void) {
     edge_frame f;
     edge_grid grid;
     edge_chord c;
+    edge_row row;
     vec2 plane[4], norm[4];
+    int cases = 0;
     assert(lens_frame_build(&L, in, &lf, plane));
     for (int k = 0; k < 4; k++) q[2 * k] = plane[k].x, q[2 * k + 1] = plane[k].y;
     assert(tag_edge_frame(q, &f, norm));
     tag_edge_through(&f, &lf, NULL);
     tag_edge_grid(&f, &grid);
     assert(tag_edge_chord(&f, &grid, &s, 0.5, &c));
-    for (int k = 0; k < 7; k++) {
-        edge_chord failed = c, fresh = c;
-        edge_row row, want;
-        assert(!tag_edge_place(&f, past[k], 480, &s, 1, &failed, &row));
-        assert(!memcmp(&failed.near, &c.near, sizeof c.near));
-        assert(tag_edge_place(&f, 964.8746, 480.4, &s, 1, &failed, &row));
-        assert(tag_edge_place(&f, 964.8746, 480.4, &s, 1, &fresh, &want));
-        assert(row.x == want.x && row.y == want.y && row.k == want.k && row.along == want.along);
+    for (int walked = 0; walked < 2; walked++) {
+        for (int k = 0; k < 5 * walked; k++) {
+            assert(tag_edge_place(&f, walk[k].x, walk[k].y, &s, 1, &c, &row));
+            assert(placed_off(&f, &row, walk[k].x, walk[k].y) < 0.03);
+        }
+        for (int k = 0; k < 35; k++, cases++) {
+            const int inside = k >= 31;
+            const double x = k < 21 ? 965.35 + 0.05 * k : k < 27 ? far[k - 21] : fold + (inside ? -by[k - 31] : by[k - 27]);
+            edge_chord next = c;
+            assert(tag_edge_place(&f, x, 480, &s, 1, &next, &row) == inside);
+            if (inside) assert(placed_off(&f, &row, x, 480) < 1e-5);
+            assert(!memcmp(&next.near, &c.near, sizeof c.near));
+            assert(tag_edge_place(&f, 964.8746, 480.4, &s, 1, &next, &row));
+            assert(placed_off(&f, &row, 964.8746, 480.4) < 1e-5);
+        }
     }
-    return 7;
+    return cases;
 }
 
 /* The cubic over tags 40-160 px wide along a wide lens whose terms past a cubic change sign on the way, where those in x
