@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import warnings
+from decimal import Decimal
 
 import cv2
 import numpy as np
@@ -95,6 +96,34 @@ def test_rejects_invalid_images_and_parameters() -> None:
     ):
         with pytest.raises(ValueError):
             NapaDetector(**kwargs)
+
+
+@pytest.mark.parametrize("sharpening", [None, "0.25", True, np.bool_(False), float("nan"), -0.01, 1.01])
+def test_sharpening_rejects_invalid_values(sharpening: object) -> None:
+    with pytest.raises(ValueError, match="sharpening must be a number from 0 to 1"):
+        NapaDetector(sharpening=sharpening)
+
+
+@pytest.mark.parametrize("sharpening", [0, 1, 0.5, np.float32(0.25), np.int64(1), Decimal("0.25")])
+def test_sharpening_accepts_real_numbers(sharpening: float | Decimal) -> None:
+    with NapaDetector(sharpening=sharpening) as detector:
+        assert detector._params.sharpening_x100 == round(float(sharpening) * 100)
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("soft_decode", True),
+        ("recover_small_tags", True),
+        ("align_corners", True),
+        ("fit_tag_edges", True),
+        ("camera_gamma", 2.2),
+        ("work_budget", 128),
+    ],
+)
+def test_unknown_family_takes_precedence_over_family_options(option: str, value: bool | int | float) -> None:
+    with pytest.raises(ValueError, match="family must be one of tag36h11"):
+        NapaDetector(family="tag99h9", **{option: value})
 
 
 def test_no_false_positives_on_noise_text_and_flat_frames() -> None:
