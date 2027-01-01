@@ -203,9 +203,9 @@ A `typing.Protocol`: anything with `detect(image) -> list[FiducialImageObservati
 
 ### `native_available() -> bool`
 
-Whether the compiled C core loads on this platform. When it does not, `NapaDetector()` raises `NativeLibraryError`
-(a `RuntimeError`) explaining why. Set `NAPA_CORE_LIBRARY` to load a library you built yourself. An explicit path
-that fails to load raises instead of falling back.
+Whether the compiled C core loads on this platform. When it does not, `NapaDetector()` raises `NativeLibraryError` (a
+`RuntimeError`) explaining why, and so do solving a pose and reading its covariance. Set `NAPA_CORE_LIBRARY` to load a
+library you built yourself. An explicit path that fails to load raises instead of falling back.
 
 ## Pose processing
 

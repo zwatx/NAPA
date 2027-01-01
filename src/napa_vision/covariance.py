@@ -476,7 +476,8 @@ def reprojection_covariances(
 
     ``camera_from_points`` is ``(M, 4, 4)`` and ``points`` is ``(K, 3)``, shared by every pose, or ``(M, K, 3)``.
     The camera frame is OpenCV's unless ``opencv_from_camera`` rotates it there. Each covariance is in the camera
-    frame; it is ``None`` where the corners don't constrain all six degrees of freedom.
+    frame; it is ``None`` where the corners don't constrain all six degrees of freedom. Raises ``ValueError`` when the
+    noise makes one that is not finite.
     """
 
     poses = np.asarray(camera_from_points, dtype=np.float64).reshape(-1, 4, 4)

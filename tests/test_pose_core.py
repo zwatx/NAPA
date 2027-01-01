@@ -10,9 +10,12 @@ import pytest
 from napa_vision import CameraPoseSolver, FiducialImageObservation, SingleTagPoseSolver, _pose_core, napa_detector
 from napa_vision.covariance import (
     _rotation_matrices,
+    camera_pose_covariance,
     likelihood_weights,
+    mirror_path_pose,
     pose_difference,
     reprojection_covariances,
+    solution_pairs,
 )
 from napa_vision.geometry import WPILIB_TO_OPENCV_ROTATION, tag_object_points
 from napa_vision.solvers import _tag_corners
@@ -244,6 +247,98 @@ def test_two_solutions_are_weighted_by_their_tempered_likelihoods(tempering: flo
     )
     assert defined == [2] and 0.05 < parts.weights[0, 1] < 0.45
     np.testing.assert_allclose(parts.weights[0], likelihood_weights(costs, 0.5, tempering), rtol=1e-9)
+
+
+def _malformed() -> dict[str, tuple]:
+    """Calls with one array of the wrong shape or length, which C would read past the end of."""
+
+    camera, points, pixels = _pose_core.packed_camera(MATRIX, None), np.ones((16, 3)), np.ones((16, 2))
+    lens, eye, pair, seen = np.zeros(4), np.eye(4), np.tile(np.eye(4), (1, 2, 1, 1)), np.ones((1, 16, 2))
+    wall = (eye, points, points, np.eye(3), np.zeros(3), pixels, camera)
+    calls = {
+        "covariance points": (reprojection_covariances, eye, np.zeros((4, 2)), MATRIX, lens, 1.0),
+        "covariance flat points": (reprojection_covariances, eye, np.zeros(3), MATRIX, lens, 1.0),
+        "camera covariance pose": (camera_pose_covariance, np.eye(3), points, MATRIX, lens),
+        "path pose": (mirror_path_pose, np.eye(3), None, points, None, MATRIX, lens, 1.0),
+        "path mirror": (mirror_path_pose, eye, np.eye(3), points, pixels, MATRIX, lens, 1.0),
+        "path pixels": (mirror_path_pose, eye, eye, points, pixels[:1], MATRIX, lens, 1.0),
+        "path without pixels": (mirror_path_pose, eye, eye, points, None, MATRIX, lens, 1.0),
+        "pair transforms": (solution_pairs, eye[None], [2], points, seen, camera, 1.0),
+        "pair solutions": (solution_pairs, pair, [], points, seen, camera, 1.0),
+        "pair points": (solution_pairs, pair, [2], points[:, :2], seen, camera, 1.0),
+        "pair pixels": (solution_pairs, pair, [2], points, seen[:, :4], camera, 1.0),
+        "pair camera": (solution_pairs, pair, [2], points, seen, camera[:5], 1.0),
+        "square corners": (_pose_core.square_poses, np.ones((1, 3, 2)), SIZE, camera, 1.0),
+        "square camera": (_pose_core.square_poses, np.ones((1, 4, 2)), SIZE, camera[:5], 1.0),
+        "error pose": (_pose_core.tag_errors, np.eye(3), points, pixels, camera),
+        "error points": (_pose_core.tag_errors, eye, points[:15], pixels[:15], camera),
+        "error pixels": (_pose_core.tag_errors, eye, points, pixels[:1], camera),
+        "error camera": (_pose_core.tag_errors, eye, points, pixels, camera[:5]),
+        "too few mirror points": (
+            _pose_core.mirrored_pose,
+            eye,
+            points[:3],
+            points[:3],
+            *wall[3:5],
+            pixels[:3],
+            camera,
+        ),
+    }
+    for index, values in enumerate(wall):
+        calls[f"mirror input {index}"] = (_pose_core.mirrored_pose, *wall[:index], values[:-1], *wall[index + 1 :])
+    return calls
+
+
+@pytest.mark.parametrize("name", _malformed())
+def test_arrays_of_the_wrong_shape_are_refused(name: str) -> None:
+    function, *arguments = _malformed()[name]
+    with pytest.raises(ValueError):
+        function(*arguments)
+
+
+def test_axes_of_the_wrong_shape_are_refused() -> None:
+    with pytest.raises(ValueError, match=r"opencv_from_camera must have shape \(3, 3\), not \(2, 2\)"):
+        reprojection_covariances(np.eye(4), np.ones((4, 3)), MATRIX, np.zeros(4), 1.0, opencv_from_camera=np.eye(2))
+
+
+def test_no_points_or_no_targets_give_no_covariances() -> None:
+    camera, lens, none = _pose_core.packed_camera(MATRIX, None), np.zeros(4), np.empty((0, 3))
+    assert camera_pose_covariance(np.eye(4), none, MATRIX, lens) is None
+    assert reprojection_covariances(np.eye(4), none, MATRIX, lens, 1.0) == [None]
+    assert mirror_path_pose(np.eye(4), np.eye(4), none, np.empty((0, 2)), MATRIX, lens, 1.0) is None
+    pair = np.tile(np.eye(4), (1, 2, 1, 1))
+    assert solution_pairs(pair, [2], none, np.empty((1, 0, 2)), camera, 1.0) == [(None, None)]
+    assert solution_pairs(pair[:0], [], np.ones((4, 3)), np.empty((0, 4, 2)), camera, 1.0) == []
+    assert _pose_core.square_poses(np.empty((0, 4, 2)), SIZE, camera, math.inf)[2] == []
+    assert len(_pose_core.tag_errors(np.eye(4), none, np.empty((0, 2)), camera)) == 0
+
+
+@pytest.mark.parametrize("layout", ["read-only", "strided", "Fortran order", "big-endian"])
+def test_arrays_of_any_layout_are_accepted(layout: str) -> None:
+    def laid_out(array: np.ndarray) -> np.ndarray:
+        if layout == "strided":
+            return np.repeat(array, 2, axis=-1)[..., ::2]
+        array = array.astype(">f8") if layout == "big-endian" else np.array(array, order="F")
+        array.setflags(write=layout != "read-only")
+        return array
+
+    points, camera = tag_object_points(SIZE), _pose_core.packed_camera(MATRIX, LENSES["brown"])
+    corners = np.array(
+        [
+            cv2.projectPoints(points, vector, position, MATRIX, LENSES["brown"])[0].reshape(4, 2)
+            for vector, position in zip(*_views(3), strict=True)
+        ]
+    )
+    expected = _pose_core.square_poses(corners, SIZE, camera, math.inf)
+    given = _pose_core.square_poses(laid_out(corners), SIZE, laid_out(camera), math.inf)
+    for array, other in zip(given, expected, strict=True):
+        np.testing.assert_array_equal(array, other)
+    pairs = solution_pairs(*expected[1:], points, corners, camera, 1.0)
+    others = solution_pairs(
+        laid_out(expected[1]), expected[2], laid_out(points), laid_out(corners), laid_out(camera), 1.0
+    )
+    for pair, other in zip(pairs, others, strict=True):
+        np.testing.assert_array_equal(pair[0].covariance, other[0].covariance)
 
 
 @pytest.mark.parametrize("focal", [1e-82, 1.0, 1e85])

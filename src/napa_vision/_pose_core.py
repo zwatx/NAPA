@@ -10,20 +10,21 @@ from typing import NamedTuple
 import numpy as np
 
 _COEFFICIENT_COUNTS = (0, 4, 5, 8, 12, 14)
-_DOUBLES = ctypes.POINTER(ctypes.c_double)
+_INPUT = ctypes.c_char_p  # float64 numbers as the bytes from _numbers
+_OUTPUT = ctypes.POINTER(ctypes.c_double)
 _SIGNATURES = {
-    "napa_pose_squares": [_DOUBLES, ctypes.c_int, ctypes.c_double, _DOUBLES, ctypes.c_double]
-    + [_DOUBLES, _DOUBLES, ctypes.POINTER(ctypes.c_int)],
-    "napa_pose_pairs": [_DOUBLES, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
-    + [_DOUBLES, _DOUBLES, _DOUBLES, ctypes.c_int, _DOUBLES]
+    "napa_pose_squares": [_INPUT, ctypes.c_int, ctypes.c_double, _INPUT, ctypes.c_double]
+    + [_OUTPUT, _OUTPUT, ctypes.POINTER(ctypes.c_int)],
+    "napa_pose_pairs": [_INPUT, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+    + [_INPUT, _INPUT, _INPUT, ctypes.c_int, _INPUT]
     + [ctypes.c_double] * 3
-    + [_DOUBLES] * 3,
-    "napa_pose_path": [_DOUBLES, _DOUBLES, ctypes.c_int, _DOUBLES, _DOUBLES, _DOUBLES, ctypes.c_int, _DOUBLES]
+    + [_OUTPUT] * 3,
+    "napa_pose_path": [_INPUT, _INPUT, ctypes.c_int, _INPUT, _INPUT, _INPUT, ctypes.c_int, _INPUT]
     + [ctypes.c_double] * 5
-    + [_DOUBLES, ctypes.c_int, ctypes.c_int]
-    + [_DOUBLES] * 4,
-    "napa_pose_mirror": [*[_DOUBLES] * 6, ctypes.c_int, _DOUBLES, _DOUBLES],
-    "napa_pose_errors": [_DOUBLES, _DOUBLES, _DOUBLES, ctypes.c_int, _DOUBLES, _DOUBLES],
+    + [_INPUT, ctypes.c_int, ctypes.c_int]
+    + [_OUTPUT] * 4,
+    "napa_pose_mirror": [*[_INPUT] * 6, ctypes.c_int, _INPUT, _OUTPUT],
+    "napa_pose_errors": [_INPUT, _INPUT, _INPUT, ctypes.c_int, _INPUT, _OUTPUT],
 }
 
 
@@ -40,14 +41,19 @@ def _library() -> ctypes.CDLL:
     return library
 
 
-def _doubles(array: np.ndarray | None) -> ctypes.c_double | None:
-    """A C-ordered, writeable float64 array as a pointer argument; it is several times faster than ``array.ctypes``."""
+def _numbers(name: str, values: np.ndarray, *shape: int) -> bytes:
+    """A snapshot of an array of this shape as C reads it: float64 in C order, whatever the array's layout and flags."""
 
-    return None if array is None else ctypes.c_double.from_buffer(array)
+    array = np.asarray(values, dtype=np.float64)
+    if array.shape != shape:
+        raise ValueError(f"{name} must have shape {shape}, not {array.shape}")
+    return array.tobytes()
 
 
-def _copied(values: np.ndarray) -> np.ndarray:
-    return np.array(values, dtype=np.float64, order="C")
+def _written(array: np.ndarray) -> ctypes.c_double | None:
+    """A new float64 array as an argument for C to write to, several times faster than ``array.ctypes``."""
+
+    return ctypes.c_double.from_buffer(array) if array.size else None
 
 
 def packed_camera(camera_matrix: np.ndarray, distortion_coefficients: np.ndarray | None) -> np.ndarray | None:
@@ -76,15 +82,16 @@ def square_poses(
     """
 
     count = len(corners)
+    inputs = _numbers("corners", corners, count, 4, 2), _numbers("camera", camera, 18)
     vectors, transforms, solutions = np.empty((count, 2, 7)), np.empty((count, 2, 4, 4)), (ctypes.c_int * count)()
     status = _library().napa_pose_squares(
-        _doubles(corners),
+        inputs[0],
         count,
         tag_size_m,
-        _doubles(camera),
+        inputs[1],
         max_error_px,
-        _doubles(vectors),
-        _doubles(transforms),
+        _written(vectors),
+        _written(transforms),
         solutions,
     )
     _check(status)
@@ -119,23 +126,31 @@ def pair_mixtures(
     poses in the points' frame rather than the reverse.
     """
 
-    count = len(transforms)
-    result = Mixtures(_copied(transforms), np.empty((count, 2, 6, 6)), np.empty((count, 2)), np.empty((count, 2, 6, 6)))
+    count, size = len(transforms), len(points)
+    if len(solutions) != count:
+        raise ValueError(f"solutions must have one entry for each of {count} transforms, not {len(solutions)}")
+    poses = _numbers("transforms", transforms, count, 2, 4, 4)
+    result = Mixtures(
+        np.frombuffer(poses).reshape(count, 2, 4, 4),
+        np.empty((count, 2, 6, 6)),
+        np.empty((count, 2)),
+        np.empty((count, 2, 6, 6)),
+    )
     defined = (ctypes.c_int * count)(*solutions)
     status = _library().napa_pose_pairs(
-        _doubles(result.transforms),
+        poses,
         defined,
         count,
         inverse,
-        None if opencv_from_camera is None else _doubles(_copied(opencv_from_camera)),
-        _doubles(_copied(points)),
-        _doubles(_copied(pixels)),
-        len(points),
-        _doubles(camera),
+        None if opencv_from_camera is None else _numbers("opencv_from_camera", opencv_from_camera, 3, 3),
+        _numbers("points", points, size, 3),
+        _numbers("pixels", pixels, count, size, 2),
+        size,
+        _numbers("camera", camera, 18),
         corner_noise_px,
         tempering,
         slack,
-        *map(_doubles, result[1:]),
+        *map(_written, result[1:]),
     )
     _check(status)
     return result, defined[:]
@@ -163,26 +178,26 @@ def path_mixture(
     The result has one pose: arrays ``(M, 4, 4)``, ``(M, 6, 6)``, ``(M,)`` and ``(6, 6)``.
     """
 
-    size = len(steps)
+    count, size = len(points), len(steps)
     result = Mixtures(np.empty((size, 4, 4)), np.empty((size, 6, 6)), np.empty(size), np.empty((6, 6)))
     status = _library().napa_pose_path(
-        _doubles(_copied(camera_from_points)),
-        None if mirror is None else _doubles(_copied(mirror)),
+        _numbers("camera_from_points", camera_from_points, 4, 4),
+        None if mirror is None else _numbers("mirror", mirror, 4, 4),
         inverse,
-        None if opencv_from_camera is None else _doubles(_copied(opencv_from_camera)),
-        _doubles(_copied(points)),
-        None if pixels is None else _doubles(_copied(pixels)),
-        len(points),
-        _doubles(camera),
+        None if opencv_from_camera is None else _numbers("opencv_from_camera", opencv_from_camera, 3, 3),
+        _numbers("points", points, count, 3),
+        None if pixels is None else _numbers("pixels", pixels, count, 2),
+        count,
+        _numbers("camera", camera, 18),
         corner_noise_px,
         tempering,
         slack,
         skip_sigmas,
         skip_ssr,
-        (ctypes.c_double * size)(*steps),
+        _numbers("steps", steps, size),
         size,
         iterations,
-        *map(_doubles, result),
+        *map(_written, result),
     )
     _check(status)
     if status == 0:
@@ -201,10 +216,17 @@ def mirrored_pose(
 ) -> np.ndarray | None:
     """The pose of a plane's points, in OpenCV's camera axes, that mirrors the given one, or ``None`` without one."""
 
-    mirror = np.empty((4, 4))
-    inputs = (camera_from_points, points, plane_points, plane_axes, centroid, pixels)
+    mirror, count = np.empty((4, 4)), len(points)
     status = _library().napa_pose_mirror(
-        *[_doubles(_copied(values)) for values in inputs], len(points), _doubles(camera), _doubles(mirror)
+        _numbers("camera_from_points", camera_from_points, 4, 4),
+        _numbers("points", points, count, 3),
+        _numbers("plane_points", plane_points, count, 3),
+        _numbers("plane_axes", plane_axes, 3, 3),
+        _numbers("centroid", centroid, 3),
+        _numbers("pixels", pixels, count, 2),
+        count,
+        _numbers("camera", camera, 18),
+        _written(mirror),
     )
     _check(status)
     return mirror if status else None
@@ -215,10 +237,15 @@ def tag_errors(
 ) -> np.ndarray:
     """Each tag's mean squared corner error in px^2, from four points each; infinite with a corner behind the camera."""
 
-    errors = np.empty(len(points) // 4)
-    inputs = (camera_from_points, points, pixels)
+    count = len(points) // 4
+    errors = np.empty(count)
     status = _library().napa_pose_errors(
-        *[_doubles(_copied(values)) for values in inputs], len(errors), _doubles(camera), _doubles(errors)
+        _numbers("camera_from_points", camera_from_points, 4, 4),
+        _numbers("points", points, 4 * count, 3),
+        _numbers("pixels", pixels, 4 * count, 2),
+        count,
+        _numbers("camera", camera, 18),
+        _written(errors),
     )
     _check(status)
     return errors
