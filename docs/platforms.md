@@ -123,8 +123,8 @@ and Windows x64 runners. Android wheels are cross-compiled with the NDK, and the
 (`tests/test_mobile.py`). Run by hand, the workflow uploads the wheels and sdist as artifacts. On a `v*` tag it also
 publishes them to PyPI through trusted publishing and creates the GitHub release with the Android library attached.
 Before creating a release tag, set `src/napa_vision/_version.py` to a new version on PyPI and use the matching tag.
-Both the Python distribution and CMake package read that file. The workflow uses the tag as a trigger and does not
-compare it to the version in the files.
+Both the Python distribution and CMake package read that file. On a tag push, the workflow checks that the tag
+matches the package version before starting the builds.
 
 CI runs on Python 3.11 to 3.14. Its oldest tested OpenCV is 4.7.0.72 with NumPy 1.x on Python 3.11. To use
 that OpenCV wheel, install `numpy>=1.24,<2` in the same environment. The other jobs resolve OpenCV from PyPI.
