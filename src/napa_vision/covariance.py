@@ -106,6 +106,11 @@ def validate_corner_noise(value: float) -> float:
     return float(value)
 
 
+def _check_covariance_noise(value: float) -> None:
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError("corner_noise_px must be finite and non-negative")
+
+
 def _rotation_vectors(rotations: np.ndarray) -> np.ndarray:
     """Rotation vectors of stacked rotation matrices, accurate for tiny angles (OpenCV's ``Rodrigues`` zeroes them)."""
 
@@ -506,6 +511,7 @@ def reprojection_covariances(
     noise makes one that is not finite.
     """
 
+    _check_covariance_noise(corner_noise_px)
     poses = np.asarray(camera_from_points, dtype=np.float64).reshape(-1, 4, 4)
     points = np.asarray(points, dtype=np.float64)
     camera = _packed_camera(camera_matrix, distortion_coefficients)
@@ -643,6 +649,7 @@ def mirror_path_pose(
     Returns ``None`` when the covariance is undefined.
     """
 
+    _check_covariance_noise(corner_noise_px)
     numbers, count = _pose_core.numbers, len(points)
     distributions = _mirror_path(
         numbers("camera_from_points", camera_from_points, 4, 4),
@@ -668,6 +675,7 @@ def center_angle_covariances(
 ) -> np.ndarray:
     """2x2 covariances of tags' mean corner angles, from ``(T, 4, 2)`` undistorted corner angles in radians."""
 
+    _check_covariance_noise(corner_noise_px)
     angles = np.asarray(corner_angles, dtype=np.float64).reshape(-1, 4, 2)
     return _pose_core.tag_angle_covariances(
         angles.tobytes(), _packed_camera(camera_matrix, distortion_coefficients), corner_noise_px

@@ -474,13 +474,14 @@ int napa_pose_pairs(const double *poses, int *solutions, int count, int inverse,
     pose_camera_init(&lens, camera);
     for (size_t i = 0; i < (size_t)count; i++) {
         const double *pair = poses + 32 * i;
+        const double *tag_pixels = pixels ? pixels + 2 * i * (size_t)point_count : NULL;
         double *own = covariances + 72 * i, *weight = weights + 2 * i, costs[2], N[36], g[6];
         int valid = 0;
         for (int s = 0; s < solutions[i] && s < 2 && valid == s; s++) {
             double seen[16];
             if (inverse) pose_inverse(pair + 16 * s, seen);
             else memcpy(seen, pair + 16 * s, sizeof seen);
-            costs[s] = pose_normal(&lens, axes, seen, points, pixels + 2 * i * (size_t)point_count, point_count, -HUGE_VAL, N, g);
+            costs[s] = pose_normal(&lens, axes, seen, points, tag_pixels, point_count, -HUGE_VAL, N, g);
             if (!pose_covariance(N, noise, own + 36 * s)) break;
             if (inverse) covariance_of_inverse(seen, own + 36 * s);
             valid++;

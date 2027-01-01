@@ -30,6 +30,7 @@ from napa_vision import (
 from napa_vision.covariance import (
     CORRELATION_SLACK,
     _rotation_matrices,
+    center_angle_covariances,
     mirror_path_pose,
     mixture_pose,
     pose_difference,
@@ -760,3 +761,32 @@ def test_pose_difference_half_turn_works_without_opencv() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize("noise", [0.0, -0.2, math.nan, math.inf, -math.inf])
+@pytest.mark.parametrize("operation", ["angles", "reprojection", "mirror"])
+def test_direct_covariance_noise_is_finite_and_non_negative(operation: str, noise: float) -> None:
+    matrix, distortion = CAMERA.calibration_matrix, CAMERA.distortion_coefficients
+    pose = transform_matrix([0.1, 0.2, 2.0], [0.2, 0.3, 0.4])
+    points = tag_object_points(TAG_SIZE_M)
+
+    def covariance():
+        if operation == "angles":
+            angles = np.zeros((2, 4, 2))
+            angles[1, 0, 0] = np.nan
+            return center_angle_covariances(angles, matrix, distortion, noise)
+        if operation == "reprojection":
+            return reprojection_covariances(pose[None], points, matrix, distortion, noise)[0]
+        result = mirror_path_pose(pose, None, points, None, matrix, distortion, noise)
+        return None if result is None else result.covariance
+
+    if noise == 0.0:
+        result = covariance()
+        assert result is not None
+        if operation == "angles":
+            assert np.isnan(result[1]).all()
+            result = result[0]
+        np.testing.assert_array_equal(result, 0.0)
+    else:
+        with pytest.raises(ValueError, match="corner_noise_px must be finite and non-negative"):
+            covariance()

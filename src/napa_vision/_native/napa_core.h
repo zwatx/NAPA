@@ -232,13 +232,15 @@ NAPA_API int napa_tag36h11_code(int id, uint64_t *code);
 /* The pose arithmetic of the Python package, which these serve: they may change between releases. None of them keeps
  * state or allocates. Poses are row-major 4x4 rigid transforms; covariances are row-major 6x6, translation first, then a
  * small rotation applied on the left, both in the pose's outer frame. camera is fx, fy, cx, cy and OpenCV's 14 distortion
- * coefficients, pixels are x, y pairs and points x, y, z triples. All return -1 on invalid input.
+ * coefficients, pixels are x, y pairs and points x, y, z triples. The routines return -1 for rejected pointer, count
+ * or option arguments. They do not validate all numeric inputs. Supply a valid camera and finite model parameters.
+ * An unsolved or undefined result is reported as described for each routine below.
  *
  * Both poses of each of count square tags seen at four corners each, in OpenCV's SOLVEPNP_IPPE_SQUARE order, the one with
  * the lower error first. out receives NAPA_POSE_SQUARE numbers a tag: each pose's rotation vector and translation (12), their
  * RMS corner errors in pixels (2), how many of the two are in front of the camera (1), the first one's distance (1) and both as
  * transforms (32). That count is 0 when the tag has no pose or the better one's error is over max_error, and what a missing
- * pose has is 0. */
+ * pose has is 0. Returns 0 after processing the batch, including batches with no solved poses. */
 #define NAPA_POSE_SQUARE 48
 NAPA_API int napa_pose_squares(const double *pixels, int count, double size, const double *camera, double max_error,
                                double *out);
@@ -256,7 +258,8 @@ NAPA_API int napa_pose_camera(const double *points, const double *pixels, int ta
 /* The covariances of count tags' poses, two per tag of which solutions are set, for noise px of corner noise. Each of a
  * tag's poses also covers the other, by its likelihood: weights and covariances receive both parts and summaries the whole.
  * solutions receives how many have a covariance. With inverse set, poses are the camera's in the points' frame, else the
- * points' in the camera's. axes turns the camera's axes into OpenCV's, or is NULL. -2 if a covariance overflowed. */
+ * points' in the camera's. axes turns the camera's axes into OpenCV's, or is NULL. Returns 0 after processing the
+ * batch, including batches with no defined covariances, or -2 if a mixture is not finite. */
 NAPA_API int napa_pose_pairs(const double *poses, int *solutions, int count, int inverse, const double *axes,
                              const double *points, const double *pixels, int point_count, const double *camera,
                              double noise, double tempering, double slack, double *covariances, double *weights,
@@ -275,7 +278,8 @@ NAPA_API int napa_pose_path(const double *start, const double *mirror, int inver
 NAPA_API int napa_pose_mirror(const double *pose, const double *points, const double *pixels, int count,
                               const double *camera, double *mirror);
 /* The viewing angles of count tags' corners from the optical axis, right and down, in radians: 10 numbers a tag, x and y of
- * each corner and then of their mean. And from those corner angles the 2x2 covariance of the mean ones, NaN without one. */
+ * each corner and then of their mean. And from those corner angles the 2x2 covariance of the mean ones, NaN without
+ * one. Both return 0 after processing the batch. Covariances accept finite non-negative noise, including zero. */
 NAPA_API int napa_tag_angles(const double *pixels, int count, const double *camera, double *out);
 NAPA_API int napa_tag_angle_covariances(const double *angles, int count, const double *camera, double noise, double *out);
 

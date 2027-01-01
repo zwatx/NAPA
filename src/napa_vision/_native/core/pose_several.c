@@ -275,7 +275,7 @@ int napa_tag_angles(const double *pixels, int count, const double *camera, doubl
 
 int napa_tag_angle_covariances(const double *angles, int count, const double *camera, double noise, double *out) {
     if (count < 0 || camera == NULL || (count > 0 && (angles == NULL || out == NULL))) return -1;
-    if (!(noise > 0 && isfinite(noise))) return -1;
+    if (noise < 0 || !isfinite(noise)) return -1;
     pose_camera lens;
     pose_camera_init(&lens, camera);
     for (size_t i = 0; i < (size_t)count; i++, out += 4) {
