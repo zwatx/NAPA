@@ -502,7 +502,9 @@ static double blur_moved(const edge_frame *f, vec2 a, vec2 b) {
 }
 
 /* The contrast a picture shows of a tag's levels, less what clipping hides. */
-static double blur_visible(double dark, double contrast) { return dark + contrast > 255 ? 255 - dark : contrast; }
+static double blur_visible(double dark, double contrast) {
+    return fmin(dark + contrast, 255) - fmax(dark, 0);
+}
 
 /* The homography taking the image over a tag to its lens' plane, corners onto corners: Hq and Hp take the unit square to
  * the tag there. */
@@ -582,7 +584,10 @@ static NAPA_NOINLINE int fit_tag_blur(const edge_frame *init, const image_view *
             if (batched < BLUR_BATCH) memset(batch[batched], 0, sizeof batch[0] * (size_t)(BLUR_BATCH - batched));
             blur_accumulate(N, batch), batched = 0;
         }
-        rms = sqrt(four_total(squares) / four_total(read)), scale = blur_visible(dark, contrast);
+        const double seen = four_total(read); /* pixels neither clipped nor padding */
+        scale = blur_visible(dark, contrast);
+        if (!(seen > BLUR_PARAMS) || !(scale >= NAPA_EDGE_MIN_DELTA)) return 0;
+        rms = sqrt(four_total(squares) / seen);
         const double over = rms / (NAPA_BLUR_RESIDUAL * scale);
         if (every == 1 && over > NAPA_BLUR_FULL_OVER) return 0;
         stray = 0;

@@ -2727,6 +2727,32 @@ static int check_degenerate(const family_layout *L) {
     return cases;
 }
 
+/* What clipping leaves of a tag's contrast, and a picture clipped whole: with no pixel left to read, its fit divides by
+ * none and is refused. */
+static int check_clipped(const family_layout *L) {
+    enum { W = 96 };
+    static uint8_t img[W * W];
+    static const double V[3] = {0.9, 0, 0.9};
+    static const double levels[5][3] = {
+        {30, 200, 200}, {-40, 200, 160}, {100, 300, 155}, {-40, 400, 255}, {260, 50, -5}}; /* dark, contrast, visible */
+    const image_view im = {img, W, W, W, 0, NULL, 0, 0, 0, 0, 0, 0, 0};
+    const napa_detection d = {.corners = {20, 20, 60, 20, 60, 60, 20, 60}, .id = 5};
+    edge_frame f;
+    edge_segment seg[EDGE_MAX_SEGMENTS];
+    vec2 norm[4], out[4];
+    for (int k = 0; k < 5; k++) assert(fabs(blur_visible(levels[k][0], levels[k][1]) - levels[k][2]) < 1e-12);
+    memset(img, 255, sizeof img);
+    assert(tag_edge_frame(d.corners, &f, norm));
+    f.lens = NULL;
+    tag_edge_template(L, d.id, f.colour);
+    const int nseg = tag_edge_segments(f.colour, seg);
+    feclearexcept(FE_ALL_EXCEPT);
+    for (int small = 0; small < 2; small++)
+        assert(!fit_tag_blur(&f, &im, seg, nseg, &d, 254, 280, V, small, out, &fit_noise));
+    assert(!fetestexcept(FE_DIVBYZERO | FE_INVALID));
+    return 7;
+}
+
 /* A tag slid down until its bottom side lies past the image's last row, in a buffer exactly the image's size: rows
  * the edge crosses outside the image are skipped, not read (ASan catches a read past the buffer). */
 static int check_image_border(const family_layout *L) {
@@ -3115,7 +3141,8 @@ int main(void) {
     const int eligibility = check_eligibility(), reads = check_reads(L), chords = check_chords(L);
     const int crossed = check_rows(L), tiles = check_tile(), settle = check_sharpen_rendered(L);
     const int sharp = check_small_sharp(L);
-    const int degenerate = check_degenerate(L) + check_image_border(L) + check_curved_whole(L) + check_curved_near(L);
+    const int degenerate = check_degenerate(L) + check_clipped(L) + check_image_border(L) + check_curved_whole(L) +
+                           check_curved_near(L);
     const int probes = check_width_probes(L) + check_width_scale(L) + check_lens_straight(L) + check_min_contrast(L) +
                        check_lens_unmapped(L) + check_lens_stretch(L) + check_fresh_table(L);
     const int soft = check_soft_candidates(L), bowed = check_lens_bow(L), gain_s = check_gain_search(L);
