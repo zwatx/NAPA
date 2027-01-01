@@ -85,6 +85,7 @@ class Scenario:
     name: str
     description: str
     render: Callable[[np.random.Generator, int, int], tuple[np.ndarray, list[TagTruth], dict[str, object]]]
+    in_main_corpus: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -486,6 +487,14 @@ def _mild_noise(rng: np.random.Generator, image: np.ndarray, details: dict[str, 
     return add_noise(rng, image, 1.5)
 
 
+def _overexpose_steep_angle(rng: np.random.Generator, image: np.ndarray, details: dict[str, object]) -> np.ndarray:
+    # JackS applied exposure to finished 8-bit frames: https://github.com/jsneer23/frc-vision
+    gray = _to_uint8(_mild_noise(rng, image, details)).astype(np.float32)
+    gain = float(rng.uniform(1.3, 1.8))
+    details["exposure"] = gain
+    return gray * gain + 20.0  # render_frame rounds and clips the exposed image
+
+
 def _edge_scene(rng: np.random.Generator, width: int, height: int):
     """Tags whose quiet zone touches the frame edge."""
 
@@ -655,10 +664,18 @@ SCENARIOS: tuple[Scenario, ...] = (
         lambda rng, width, height: _tags_scene(rng, width, height, background="uniform"),
     ),
     Scenario("dark-background", "1-3 tags on a dark or mid-grey background, 36-140 px", _dark_background),
+    # Append scenarios to keep every existing per-scenario seed stable.
+    Scenario(
+        "steep-overexposed",
+        "1-3 tags tilted 40-65 degrees, rendered to 8-bit and then exposed at 1.3-1.8x plus 20 with clipping",
+        _degraded(_overexpose_steep_angle, min_tilt_deg=40.0, max_tilt_deg=65.0),
+        in_main_corpus=False,
+    ),
 )
 
-SCENARIO_NAMES = tuple(scenario.name for scenario in SCENARIOS)
+SCENARIO_NAMES = tuple(scenario.name for scenario in SCENARIOS if scenario.in_main_corpus)
 _SCENARIO_BY_NAME = {scenario.name: scenario for scenario in SCENARIOS}
+_ALL_SCENARIO_NAMES = tuple(_SCENARIO_BY_NAME)
 
 
 def iter_frames(
@@ -683,7 +700,7 @@ def render_frame(name: str, index: int, resolution: tuple[int, int], seed: int =
     """Render one frame. Its seed depends only on its scenario, index, and resolution."""
 
     width, height = resolution
-    rng = np.random.default_rng((seed, SCENARIO_NAMES.index(name), width, height, index))
+    rng = np.random.default_rng((seed, _ALL_SCENARIO_NAMES.index(name), width, height, index))
     image, tags, details = _SCENARIO_BY_NAME[name].render(rng, width, height)
     return Frame(name, index, resolution, _to_uint8(image), tags, details)
 
@@ -1043,8 +1060,11 @@ def _speedups(rows: Sequence[dict[str, object]], baseline: str) -> list[dict[str
             if name == baseline:
                 continue
             ratio = float(row["median_ms"]) / max(float(base["median_ms"]), 1e-9)
-            ratios[(str(row["scenario"]), str(row["resolution"]), name)].append(ratio)
-            ratios[("all", "all", name)].append(ratio)
+            scenario_name = str(row["scenario"])
+            ratios[(scenario_name, str(row["resolution"]), name)].append(ratio)
+            scenario = _SCENARIO_BY_NAME.get(scenario_name)
+            if scenario is None or scenario.in_main_corpus:
+                ratios[("all", "all", name)].append(ratio)
     report = []
     for (scenario, resolution, versus), values in sorted(ratios.items()):
         array = np.asarray(values)
@@ -1244,7 +1264,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--scenarios",
         type=_name_list,
         default=SCENARIO_NAMES,
-        help=f"Comma-separated subset of: {','.join(SCENARIO_NAMES)}",
+        help=f"Comma-separated subset of: {','.join(_ALL_SCENARIO_NAMES)} (steep-overexposed is opt-in)",
     )
     parser.add_argument(
         "--backends",
