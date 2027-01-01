@@ -264,6 +264,88 @@ def test_a_distant_wall_is_solved_on_its_better_side() -> None:
         assert cost <= _object_space_cost(cv2.Rodrigues(rvec)[0], tvec, points, rays) * (1.0 + 1e-9)
 
 
+def _seen_wall(random: np.random.Generator, count: int, depth: float, tilt: float) -> tuple[np.ndarray, np.ndarray]:
+    """A wall of ``(N, 4, 3)`` tag corners in its own frame, and where the camera sees them."""
+
+    centres = np.column_stack((random.uniform(-0.35, 0.35, (count, 2)) * depth, np.zeros(count)))
+    around, points = random.uniform(0.0, math.tau), tag_object_points(SIZE) + centres[:, None]
+    turn = cv2.Rodrigues(tilt * np.array([math.cos(around), math.sin(around), 0.0]))[0] @ np.diag([1.0, -1.0, -1.0])
+    seen = cv2.projectPoints(points.reshape(-1, 3), cv2.Rodrigues(turn)[0], np.array([0, 0, depth]), MATRIX, None)[0]
+    return points, seen.reshape(count, 4, 2)
+
+
+def _assert_no_worse_than_opencv(points: np.ndarray, seen: np.ndarray) -> None:
+    points, seen = points.reshape(-1, 3), seen.reshape(-1, 2)
+    rays = (seen - MATRIX[:2, 2]) / MATRIX.diagonal()[:2]
+    solved, rvec, tvec = cv2.solvePnP(points, seen, MATRIX, None, flags=cv2.SOLVEPNP_SQPNP)
+    turn = cv2.Rodrigues(rvec)[0]
+    if not solved or min(points @ turn[2] + tvec[2]) <= 0.0:
+        return
+    fit = _pose_core.camera_pose(_raw(points), _raw(seen), _pose_core.packed_camera(MATRIX, None))
+    assert fit is not None
+    pose = fit.camera_from_points
+    assert min(points @ pose[2, :3] + pose[2, 3]) > 0.0
+    cost = _object_space_cost(pose[:3, :3], pose[:3, 3], points, rays)
+    assert cost <= _object_space_cost(turn, tvec, points, rays) * (1.0 + 1e-9) + 1e-20
+
+
+def _wall_with_a_bad_tag(seed: int) -> tuple[np.ndarray, np.ndarray]:
+    random = np.random.default_rng(seed)
+    points, seen = _seen_wall(random, int(random.integers(3, 7)), random.uniform(1.0, 8.0), random.uniform(0.0, 1.2))
+    if seed % 2:
+        seen[0] += random.uniform(-200.0, 200.0, 2)
+    else:
+        points[0] += random.normal(scale=0.4, size=3)
+    return points, seen
+
+
+# No pose fits well with a bad tag. In the first two a start settles behind the camera, and the best pose is its twin in
+# front. In the others only the mirror of the first result leads there.
+@pytest.mark.parametrize("seed", [102, 3192, 1011, 1400])
+def test_a_bad_tag_does_not_hide_the_least_cost_pose(seed: int) -> None:
+    _assert_no_worse_than_opencv(*_wall_with_a_bad_tag(seed))
+
+
+def test_the_pose_of_least_cost_tells_the_bad_tag_from_the_good_ones() -> None:
+    points, seen = _wall_with_a_bad_tag(3782)
+    layout = {
+        index: transform_matrix(own.mean(axis=0) @ WPILIB_TO_OPENCV_ROTATION, np.zeros(3))
+        for index, own in enumerate(points)
+    }
+    camera = SimpleNamespace(calibration_matrix=MATRIX, distortion_coefficients=None)
+    observations = [FiducialImageObservation(index, own) for index, own in enumerate(seen)]
+    found = CameraPoseSolver().solve(observations, [], camera, SIZE, layout)
+    assert found is not None and found.tag_ids == [1, 2]
+
+
+def test_tags_after_the_sixteenth_are_used_when_the_first_give_no_start() -> None:
+    points = _field(20, wall=False).reshape(-1, 3)
+    seen = cv2.projectPoints(points, np.zeros(3), np.zeros(3), MATRIX, None)[0].reshape(-1, 2)
+    seen[:64] = MATRIX[:2, 2]
+    fit = _pose_core.camera_pose(_raw(points), _raw(seen), _pose_core.packed_camera(MATRIX, None))
+    assert fit is not None
+
+
+def test_a_wall_that_fits_two_mirrored_poses_alike_is_solved_to_the_end() -> None:
+    # Head-on, between the two, the cost curves down one way: without its full curvature the solver stops short.
+    random = np.random.default_rng(0)
+    for _ in range(200):
+        points, _ = _seen_wall(random, int(random.integers(2, 6)), 1.0, 0.0)
+        points[..., :2] *= 3.0
+        depth, tilt = random.uniform(2.0, 15.0), random.uniform(0.05, 1.1)
+        views = [
+            cv2.projectPoints(
+                points.reshape(-1, 3),
+                cv2.Rodrigues(cv2.Rodrigues(np.array([0.0, side, 0.0]))[0] @ np.diag([1.0, -1.0, -1.0]))[0],
+                np.array([0.0, 0.0, depth]),
+                MATRIX,
+                None,
+            )[0]
+            for side in (tilt, -tilt)
+        ]
+        _assert_no_worse_than_opencv(points, (views[0] + views[1]) / 2.0)
+
+
 @pytest.mark.parametrize("skewed", [1e-9, 1e-6, 1e-4, 1e-3])
 def test_map_tags_slightly_off_square_keep_the_least_cost_pose(skewed: float) -> None:
     # Starts from the tags' own edges, which are then not quite at right angles, must still end as true rotations.
@@ -428,6 +510,7 @@ def _malformed() -> dict[str, tuple]:
 
     camera, points, pixels = _pose_core.packed_camera(MATRIX, None), np.ones((16, 3)), np.ones((16, 2))
     lens, eye = np.zeros(4), np.eye(4)
+    path = (_raw(eye), _raw(eye), _raw(points), _raw(pixels), camera, 1.0, 2.0, 0.1)
     calls = {
         "covariance points": (reprojection_covariances, eye, np.zeros((4, 2)), MATRIX, lens, 1.0),
         "covariance flat points": (reprojection_covariances, eye, np.zeros(3), MATRIX, lens, 1.0),
@@ -448,7 +531,7 @@ def _malformed() -> dict[str, tuple]:
         _pose_core.camera_from_tag: (bytes(96), SIZE, _raw(eye)),
         _pose_core.camera_pose: (_raw(points), _raw(pixels), camera),
         _pose_core.pair_mixtures: (bytes(256), [2], _raw(points), _raw(pixels), camera, 1.0, 2.0, 0.1),
-        _pose_core.path_mixture: (_raw(eye), _raw(eye), _raw(points), _raw(pixels), camera, 1.0, 2.0, 0.1),
+        _pose_core.path_mixture: path,
         _pose_core.mirrored_pose: (_raw(eye), _raw(points), _raw(pixels), camera),
         _pose_core.tag_angles: (_raw(pixels), camera),
         _pose_core.tag_angle_covariances: (_raw(pixels), camera, 1.0),

@@ -85,9 +85,6 @@ static int descent3(const double H[9], const double g[3], double x[3]) {
     return all_finite(x, 3);
 }
 
-/* Which of the three numbers on A's diagonal is least. */
-static int least3(const double A[9]) { return A[0] < A[4] ? A[0] < A[8] ? 0 : 2 : A[4] < A[8] ? 1 : 2; }
-
 /* Newton's method from R to the nearest least cost, which it returns. */
 static double several_refine(const several_terms *s, double R[9]) {
     double Ar[9], cost = several_cost(s, R, Ar);
@@ -114,16 +111,9 @@ static double several_refine(const several_terms *s, double R[9]) {
             for (int b = 0; b < 3; b++)
                 N[3 * a + b] = H[3 * a + b] - (a == b ? cost : 0)
                                + (dot3(R + 3 * a, Ar + 3 * b) + dot3(R + 3 * b, Ar + 3 * a)) / 2;
-        const int curved = descent3(N, g, x); /* up every way, as at a least cost: no ridge or saddle */
-        if (!curved && !descent3(H, g, x)) break;
-        double step = sqrt(dot3(x, x));
-        if (!curved && step < 1e-3) { /* a saddle has no slope to follow: leave it along its steepest way down */
-            double V[9];
-            eigenvalues(N, V, 3);
-            const double *down = V + 3 * least3(N);
-            step = .1;
-            for (int r = 0; r < 3; r++) x[r] = (dot3(down, g) > 0 ? -step : step) * down[r];
-        }
+        /* N only leads down where the cost curves up every way, as near a least one. */
+        if (!descent3(N, g, x) && !descent3(H, g, x)) break;
+        const double step = sqrt(dot3(x, x));
         double lower = cost;
         if (step < 1e-6) { /* the last: what is left is its square, less than the cost can tell */
             rotation_from_vector(x, E);
@@ -161,7 +151,9 @@ static void several_normal(const double *points, const double middle[3], size_t 
         for (int r = 0; r < 3; r++)
             for (int c = 0; c < 3; c++) scatter[3 * r + c] += (points[3 * i + r] - middle[r]) * (points[3 * i + c] - middle[c]);
     eigenvalues(scatter, V, 3);
-    memcpy(normal, V + 3 * least3(scatter), 3 * sizeof *normal);
+    const double a = scatter[0], b = scatter[4], c = scatter[8]; /* the eigenvalues, now */
+    const int least = a < b ? a < c ? 0 : 2 : b < c ? 1 : 2;
+    memcpy(normal, V + 3 * least, 3 * sizeof *normal);
 }
 
 /* Half a turn about v. */
@@ -177,9 +169,9 @@ static int several_pose(const pose_camera *lens, const double *points, const dou
     if (!several_init(&s, lens, points, pixels, 4 * (size_t)tags)) return 0;
     double normal[3], facing[9];
     several_normal(points, s.middle, 4 * (size_t)tags, normal), half_turn(normal, facing);
-    for (int i = 0; i < tags && i < SEVERAL_TAGS; i++) {
+    for (int i = 0; i < tags && starts < 2 * SEVERAL_TAGS; i++) {
         const double *corner = points + 12 * i;
-        double q[4][2], R[2][9], t[2][3], axes[9], turned[9];
+        double q[4][2], R[2][9], t[2][3], axes[9];
         for (int k = 0; k < 4; k++) pose_undistort(lens, pixels + 8 * i + 2 * k, q[k]);
         for (int r = 0; r < 3; r++) axes[r] = corner[3 + r] - corner[r], axes[3 + r] = corner[r] - corner[9 + r];
         /* Right angles to the last digit, whatever the corners': each start's are kept to the end. */
@@ -191,12 +183,7 @@ static int several_pose(const pose_camera *lens, const double *points, const dou
         }
         if (!square_poses((const double (*)[2])q, side / 2, R, t)) continue;
         for (int k = 0; k < 2; k++) {
-            double middle[3];
-            product3(R[k], axes, turned);
-            several_shift(&s, turned, middle);
-            /* Behind the camera, a flat target has a twin in front, as its points through the lens centre. */
-            if (middle[2] < 0) product3(turned, facing, start[starts + k]);
-            else memcpy(start[starts + k], turned, sizeof turned);
+            product3(R[k], axes, start[starts + k]);
             cost[starts + k] = several_cost(&s, start[starts + k], Ar);
         }
         if (cost[starts] < HUGE_VAL && cost[starts + 1] < HUGE_VAL) starts += 2;
@@ -226,11 +213,17 @@ static int several_pose(const pose_camera *lens, const double *points, const dou
             used[next] = 1;
             memcpy(R, start[next], sizeof found[try]);
         }
-        const double reached = several_refine(&s, R);
+        double reached = several_refine(&s, R);
+        several_shift(&s, R, t);
+        if (t[2] < 0) { /* settled behind the camera: on from its twin in front, a flat target's points through the lens */
+            double twin[9];
+            product3(R, facing, twin), memcpy(R, twin, sizeof twin);
+            reached = several_refine(&s, R);
+            several_shift(&s, R, t);
+        }
         if (!(reached < least)) continue;
         double own[16] = {0};
         int ahead = 1;
-        several_shift(&s, R, t);
         for (int r = 0; r < 3; r++) {
             memcpy(own + 4 * r, R + 3 * r, 3 * sizeof *R);
             own[4 * r + 3] = t[r] - dot3(R + 3 * r, s.middle);
