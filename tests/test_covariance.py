@@ -45,6 +45,7 @@ from napa_vision.geometry import (
     tag_object_points,
     transform_matrix,
 )
+from napa_vision.types import FrameResult, TagAngleObservation
 
 TAG_SIZE_M = 0.1651
 CAMERA = SimpleNamespace(
@@ -517,8 +518,6 @@ def test_pose_difference_uses_parent_frame_translation_and_left_rotation() -> No
 
 
 def test_covariances_are_computed_only_when_read(monkeypatch: pytest.MonkeyPatch) -> None:
-    import pickle
-
     import napa_vision.solvers as solvers
 
     calls = {"poses": 0, "angles": 0}
@@ -543,10 +542,6 @@ def test_covariances_are_computed_only_when_read(monkeypatch: pytest.MonkeyPatch
     tag_angles = TagAngleSolver().solve_many(observations, CAMERA, singles)
     pose = CameraPoseSolver().solve(observations, singles, CAMERA, TAG_SIZE_M, LAYOUT)
     assert pose is not None and calls == {"poses": 0, "angles": 0}
-
-    # Deferred work survives pickling, as for results sent to another process.
-    restored = pickle.loads(pickle.dumps((singles, tag_angles, pose)))
-    assert restored[2].field_to_camera().covariance == pytest.approx(pose.field_to_camera().covariance)
 
     # The first tag read computes every tag's covariance in one batch.
     calls["poses"] = 0
@@ -790,3 +785,61 @@ def test_direct_covariance_noise_is_finite_and_non_negative(operation: str, nois
     else:
         with pytest.raises(ValueError, match="corner_noise_px must be finite and non-negative"):
             covariance()
+
+
+@pytest.mark.parametrize("read_before_saving", [False, True])
+def test_pose_pickles_store_results_without_solver_helpers(read_before_saving: bool) -> None:
+    detections = [FiducialImageObservation(tag_id, _project(FIELD_TO_CAMERA, tag_id)) for tag_id in LAYOUT]
+    singles = SingleTagPoseSolver().solve_many(detections, CAMERA, TAG_SIZE_M)
+    angles = TagAngleSolver().solve_many(detections, CAMERA, singles)
+    pose = CameraPoseSolver().solve(detections, singles, CAMERA, TAG_SIZE_M, LAYOUT)
+    assert pose is not None
+    frame = FrameResult(
+        0.0, image_observations=detections, single_tag_poses=singles, camera_pose=pose, tag_angles=angles
+    )
+
+    if read_before_saving:
+        _ = singles[0].covariance_1, pose.covariance_0, angles[0].center_covariance
+    saved = pickle.dumps(frame, protocol=4)
+    assert b"napa_vision.solvers" not in saved
+
+    restored = pickle.loads(saved)
+    np.testing.assert_array_equal(restored.camera_pose.field_to_camera().covariance, pose.field_to_camera().covariance)
+    for before, after in zip(singles, restored.single_tag_poses, strict=True):
+        for solution in (0, 1):
+            expected, actual = before.camera_to_tag(solution), after.camera_to_tag(solution)
+            np.testing.assert_array_equal(actual.transform, expected.transform)
+            np.testing.assert_array_equal(actual.covariance, expected.covariance)
+    for before, after in zip(angles, restored.tag_angles, strict=True):
+        np.testing.assert_array_equal(after.center_covariance, before.center_covariance)
+        assert not after.center_covariance.flags.writeable
+
+
+def test_legacy_resolved_pose_and_lazy_angle_pickles_fail_at_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    observation = FiducialImageObservation(1, _project(FIELD_TO_CAMERA, 1))
+    pose = SingleTagPoseSolver().solve(observation, CAMERA, TAG_SIZE_M)
+    assert pose is not None
+
+    class LegacyResolvedPose:
+        def __reduce__(self):
+            attributes, slots = object.__getstate__(pose)
+            c0, c1 = pose.covariance_0, pose.covariance_1
+            slots.update(_source=None, _state=((None, None), (c0, c1)))
+            return object.__new__, (type(pose),), (attributes, slots)
+
+    with monkeypatch.context() as legacy:
+        intrinsics = type("_Intrinsics", (), {"__module__": solvers.__name__})
+        legacy.setattr(solvers, "_Intrinsics", intrinsics, raising=False)
+        angle = TagAngleObservation(1, np.zeros((4, 2)), 0.0, 0.0, 1.0, np.ones(3))
+
+        class LegacyLazyAngle:
+            def __reduce__(self):
+                attributes, slots = object.__getstate__(angle)
+                slots["_center_source"] = intrinsics()
+                return object.__new__, (TagAngleObservation,), (attributes, slots)
+
+        lazy_angle = pickle.dumps(LegacyLazyAngle())
+
+    for saved in (pickle.dumps(LegacyResolvedPose()), lazy_angle):
+        with pytest.raises(pickle.UnpicklingError, match="solve again from the saved detections"):
+            pickle.loads(saved)

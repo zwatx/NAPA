@@ -4,6 +4,7 @@ import math
 from collections.abc import Sequence
 from functools import lru_cache, partial
 from numbers import Real
+from pickle import UnpicklingError
 from typing import Any, NamedTuple, Protocol
 
 import numpy as np
@@ -28,6 +29,7 @@ from .geometry import (
     wpilib_points_to_opencv,
 )
 from .types import (
+    _OLD_POSE_PICKLE,
     CameraPoseBounds,
     CameraPoseObservation,
     FiducialImageObservation,
@@ -38,6 +40,13 @@ from .types import (
 
 _OPENCV_FROM_WPILIB = WPILIB_TO_OPENCV_ROTATION.tobytes()
 _NO_CORNERS = np.full(8, np.nan).tobytes()
+
+
+class _Intrinsics:
+    """Recognize the camera snapshot embedded in v1.1.0 solver pickles."""
+
+    def __new__(cls) -> _Intrinsics:
+        raise UnpicklingError(_OLD_POSE_PICKLE)
 
 
 class CameraGeometry(Protocol):

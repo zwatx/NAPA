@@ -4,6 +4,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from numbers import Integral, Real
+from pickle import UnpicklingError
 from typing import Any, Protocol
 
 import numpy as np
@@ -85,6 +86,20 @@ def _solution(solution: int) -> int:
 
 Fingerprint = tuple[bytes | None, bytes | None]
 CovarianceState = tuple[Distributions, tuple[np.ndarray | None, np.ndarray | None]]
+_OLD_POSE_PICKLE = (
+    "This pose or angle was saved with an older NAPA version. "
+    "Load it with that version, then solve again from the saved detections."
+)
+
+
+def _restore_pose_slots(observation: object, state: tuple) -> None:
+    if len(state) != 3 or state[0] != 1:
+        raise UnpicklingError(_OLD_POSE_PICKLE)
+    _, attributes, slots = state
+    if attributes is not None:
+        vars(observation).update(attributes)
+    for name, value in slots.items():
+        setattr(observation, name, value)
 
 
 def fingerprint(*values: np.ndarray | None) -> bytes | None:
@@ -104,6 +119,14 @@ class _DeferredCovariances:
     """
 
     __slots__ = ()
+
+    def __getstate__(self) -> tuple:
+        attributes, slots = object.__getstate__(self)
+        slots.update(_state=self._resolved(), _source=None)
+        return 1, attributes, slots
+
+    def __setstate__(self, state: tuple) -> None:
+        _restore_pose_slots(self, state)
 
     def _resolved(self) -> CovarianceState:
         state = self._state
@@ -356,6 +379,24 @@ class TagAngleObservation:
     camera_to_tag_translation: np.ndarray
     _center_source: Callable[[], np.ndarray | None] | None = _private(default=None)
     _center_state: tuple[np.ndarray | None] | None = _private(default=None)
+
+    def __getstate__(self) -> tuple:
+        attributes, slots = object.__getstate__(self)
+        covariance = self.center_covariance
+        slots.update(
+            _center_state=(covariance,),
+            _center_source=None,
+            _center_readonly=covariance is not None and not covariance.flags.writeable,
+        )
+        return 1, attributes, slots
+
+    def __setstate__(self, state: tuple) -> None:
+        if len(state) == 3 and state[0] == 1:
+            _, _, slots = state
+            if slots.pop("_center_readonly"):
+                (covariance,) = slots["_center_state"]
+                covariance.setflags(write=False)
+        _restore_pose_slots(self, state)
 
     @property
     def center_covariance(self) -> np.ndarray | None:
