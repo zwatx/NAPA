@@ -137,7 +137,7 @@ from `min_tag_px=16` up; below 16 it still runs for eligible configurations up t
 tags below the default's band (11-13 px) are read too (adding 857 labelled tags on ICRA forward boards in isolation,
 before board-lattice recovery).
 
-On the [Locus AprilGrid renders](../benchmarks/results/2026-10-31_split_touching/report.md) (single-threaded on a
+On the [Locus AprilGrid renders](https://github.com/zwatx/NAPA/blob/master/benchmarks/results/2026-10-31_split_touching/report.md) (single-threaded on a
 12th-generation laptop CPU, `min_tag_px=16`, `split_touching=True`), this found 96.9% of tags (AprilTag full
 resolution: 98.0%), 96.2% vs 96.1% under Brown-Conrady distortion at a fifth of the time (15.2 vs 76 ms median), and
 80.5% vs 94.1% on fisheye. Use `True` when auto misses a board; otherwise leave the default.

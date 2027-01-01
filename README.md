@@ -66,27 +66,27 @@ frame.
 On matched tags, NAPA 1.0 defaults had a median/p95 worst-corner error of 0.0294/0.1074 px on `range` and
 0.0188/0.0794 px on `vkapriltag` (AprilTag 3 full resolution: 0.0504/0.2693 px and 0.0383/0.1413 px; ArUco Nano:
 0.0488/0.2403 px and 0.0391/0.1979 px). Corner error uses the best of 8 corner orderings and counts only matched tags.
-The [v1.0.0 benchmark report](benchmarks/results/2026-12-20_v1_release/report.md) has the figures, Locus, hard-frame
+The [v1.0.0 benchmark report](https://github.com/zwatx/NAPA/blob/master/benchmarks/results/2026-12-20_v1_release/report.md) has the figures, Locus, hard-frame
 corner error, and timing caveats.
 
 NAPA 1.1 improves the opt-in [`fit_tag_edges`](docs/detection.md#tag-edge-fit) option, which trades time for
 tighter corners. On `vkapriltag` it cuts median/p95 worst-corner error to 0.0092/0.0424 px. On rendered overexposed
 frames p95 falls from 0.2708 to 0.0312 px. Real footage has no exact corners to score against, so no gain is shown
-there. The [edge fit report](benchmarks/results/2026-12-22_tag_edge_fit/report.md) has every scenario and the Raspberry
+there. The [edge fit report](https://github.com/zwatx/NAPA/blob/master/benchmarks/results/2026-12-22_tag_edge_fit/report.md) has every scenario and the Raspberry
 Pi 5 cost, which is high on frames full of tags.
 
 On a Raspberry Pi 5 across 26 datasets of camera footage and rendered frames, v1.0.0 cuts geometric-mean frame time by
 20.3% on one core and 46.1% with four threads compared to v0.6.2 at default settings (`min_tag_px=22`), and by 24.5%
 (one core) and 40.2% (four threads) at `min_tag_px=8`. Across all labelled datasets it lost 0 tags and added 0 wrong
 IDs, gaining 1,396 tags at `min_tag_px=22` and 2,179 at `min_tag_px=8`. The
-[Pi report](benchmarks/results/2026-12-20_pi_v1_release_ab/report.md) has both settings, thread counts, and scorecards.
+[Pi report](https://github.com/zwatx/NAPA/blob/master/benchmarks/results/2026-12-20_pi_v1_release_ab/report.md) has both settings, thread counts, and scorecards.
 
-The [benchmark guide](benchmarks/README.md#latest-results) has the full method.
+The [benchmark guide](https://github.com/zwatx/NAPA/blob/master/benchmarks/README.md#latest-results) has the full method.
 For results on your camera and hardware, [measure your own footage](docs/measuring.md).
 
 ## How it works
 
-![NAPA on one frame, stage by stage: it samples a sparse grid, skips flat tiles, groups dark samples into blobs, drops shapes that cannot be tags, then fits edges and decodes only the tags, at full resolution.](docs/napa-pipeline.webp)
+![NAPA on one frame, stage by stage: it samples a sparse grid, skips flat tiles, groups dark samples into blobs, drops shapes that cannot be tags, then fits edges and decodes only the tags, at full resolution.](https://raw.githubusercontent.com/zwatx/NAPA/master/docs/napa-pipeline.webp)
 
 [How NAPA works](docs/how-it-works.md) walks through each stage, plus what blocks it: a hidden border, a missing
 quiet zone, and motion blur longer than one cell.
@@ -103,7 +103,7 @@ quiet zone, and motion blur longer than one cell.
 - [Measuring on your own footage](docs/measuring.md). Scoring NAPA on images you label yourself.
 - [How NAPA works](docs/how-it-works.md). The pipeline, obstructions, and limits.
 - [API reference](docs/api.md). Every class, method, and field.
-- [Benchmarks](benchmarks/README.md). How the comparison above was built, and every result.
+- [Benchmarks](https://github.com/zwatx/NAPA/blob/master/benchmarks/README.md). How the comparison above was built, and every result.
 
 ## Command-line tools
 

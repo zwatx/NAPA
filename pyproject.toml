@@ -53,18 +53,17 @@ napa-benchmark = "napa_vision.benchmark:main"
 napa-calibrate = "napa_vision.workflows:calibration_main"
 napa-tag = "napa_vision.workflows:tag_main"
 
+# The sdist includes the native sources. Wheels need only Python, the library, and the type marker.
+[tool.setuptools]
+include-package-data = false
+
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["napa_vision*"]
+namespaces = false
 
 [tool.setuptools.package-data]
 napa_vision = ["py.typed"]
-
-# The C sources and code tables are built into the library: the sdist carries them, wheels don't need them.
-[tool.setuptools.exclude-package-data]
-"napa_vision._native" = ["*.c", "*.h", "core/*.c", "families/*.h"]
-"napa_vision._native.core" = ["*.c"]
-"napa_vision._native.families" = ["*.h"]
 
 [tool.setuptools.dynamic]
 version = { attr = "napa_vision._version.__version__" }

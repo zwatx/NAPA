@@ -40,4 +40,4 @@ the `FiducialDetector` protocol. That is the way to run the same corpus through 
 you wrap yourself.
 
 To compare NAPA with other detectors on synthetic scenes with exact corner truth, see the
-[benchmark guide](../benchmarks/README.md).
+[benchmark guide](https://github.com/zwatx/NAPA/blob/master/benchmarks/README.md).

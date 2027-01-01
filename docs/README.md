@@ -13,4 +13,4 @@ method, and field.
 - [Measuring on your own footage](measuring.md). Scoring NAPA on images you label yourself.
 - [How NAPA works](how-it-works.md). The pipeline, obstructions, and limits.
 - [API reference](api.md). Every class, method, and field.
-- [Benchmarks](../benchmarks/README.md). How the comparison with other detectors was built, and every result.
+- [Benchmarks](https://github.com/zwatx/NAPA/blob/master/benchmarks/README.md). How the comparison with other detectors was built, and every result.
