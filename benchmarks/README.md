@@ -64,6 +64,12 @@ the frame (48 to 170 px at 480 lines). Every scenario except `noise-free` adds a
 about 1.5 grey levels), as a real sensor would. The default run renders 50 frames per scenario at each of 640x480,
 1280x720, and 1920x1080: 3,000 frames in all.
 
+Select `--scenarios steep-overexposed` to test tags tilted 40 to 65 degrees with clipped highlights. Each finished
+8-bit frame gets a seeded gain of 1.3 to 1.8 and a 20-level offset before rounding and clipping again. The recipe
+comes from [JackS's frc-vision benchmark](https://github.com/jsneer23/frc-vision), which applies it to the published
+`steep-angle` subset. The generated scenario has its own frame seeds and sits outside the default corpus and its
+overall scores.
+
 The [published fixed corpus](https://huggingface.co/datasets/zwatx/napa-apriltag-benchmark) can also carry per-tag
 projection metadata. Each tag uses an independent virtual pinhole camera; there is no shared image-wide camera
 calibration. Translation is measured in black-square tag widths, with a unit square centred at the tag origin.
