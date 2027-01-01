@@ -412,7 +412,7 @@ static void soft_detection(const family_layout *L, int code, const vec2 q[4], do
     d->decision_margin = (float)(white_margin < black_margin ? white_margin : black_margin);
 }
 
-static int soft_pass(napa_detector *det, const image_view *view, napa_detection *out, int n, int max_out) {
+static NAPA_NOINLINE int soft_pass(napa_detector *det, const image_view *view, napa_detection *out, int n, int max_out) {
     if (det->soft_count == 0 || n >= max_out) return n;
     if (!soft_prepare(det)) return -2;
     const family_layout *L = &det->fam;
