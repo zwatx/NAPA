@@ -126,6 +126,7 @@
 #include "core/detect_tone.c"
 #include "core/detect_outline.c"
 #include "core/detect_fine.c"
+#include "core/payload_read.c"
 #include "core/detect_memo.c"
 #include "core/lanes.c"
 #include "core/edge_response.c"

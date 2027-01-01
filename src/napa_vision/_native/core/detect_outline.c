@@ -456,7 +456,7 @@ static int restore_rough_corner(const component *comp, int pick[4][2], double st
 #define QUIET_SIDE_SHARE 0.25
 #define QUIET_STRICT_SUM(shadow) ((shadow) ? 6.0 : 4.8)
 
-static void quiet_sides8(const image_view *view, const double H[9], double sides[4]) {
+static void quiet_sides8(const image_view *view, const double H[9], double sides[4], double *middle) {
     static const double u[16] = {.25,.25,.75,.75, 1.0625,.9375,1.0625,.9375,
                                  .25,.25,.75,.75, -.0625,.0625,-.0625,.0625};
     static const double v[16] = {-.0625,.0625,-.0625,.0625, .25,.25,.75,.75,
@@ -465,6 +465,10 @@ static void quiet_sides8(const image_view *view, const double H[9], double sides
     sample_points(view, H, u, v, 16, values);
     for (int k = 0; k < 4; k++)
         sides[k] = (values[4 * k] - values[4 * k + 1]) + (values[4 * k + 2] - values[4 * k + 3]);
+    if (middle != NULL) {
+        *middle = 0;
+        for (int k = 0; k < 16; k++) *middle += values[k] / 16;
+    }
 }
 
 static int quiet_sides8_pass(const double sides[4], int min_contrast, int strict, int shadow) {
@@ -485,7 +489,7 @@ static NAPA_NOINLINE int quiet_zone_passes(const image_view *view, const vec2 ro
     square_to_quad(q, H);
     if (cells == 8) {
         double sides[4];
-        quiet_sides8(view, H, sides);
+        quiet_sides8(view, H, sides, NULL);
         return quiet_sides8_pass(sides, min_contrast, strict, shadow);
     }
     int good_sides = 0;

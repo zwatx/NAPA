@@ -96,6 +96,20 @@ typedef struct {
     uint32_t *list[6];
 } code_index;
 
+/* For each 9-bit block of a 36-bit code: the other 27 bits of every codeword with the same block, in groups of four. */
+typedef struct {
+    uint16_t *start; /* 4 blocks of 513 numbers of groups past the first eight */
+    uint32_t *rest;
+} codeword_groups;
+
+enum { READ_CELLS = 36, READ_BORDER = 16 };
+
+/* Places in the unit square: the payload cells, lowest bit of the code first, and pairs across the border of a tag whose
+ * light margin of one cell is part of the quad. */
+typedef struct {
+    float u[READ_CELLS + READ_BORDER], v[READ_CELLS + READ_BORDER];
+} read_places;
+
 enum { BORDER_PROFILE_SAMPLES = 33 };
 
 typedef struct {
@@ -118,6 +132,8 @@ typedef struct {
     int32_t *ids;
     int8_t *rotations;
     code_index index3, index5;
+    codeword_groups groups; /* this and places: tag36h11 only */
+    read_places places;
     uint32_t *stamp;
     uint32_t stamp_now;
     double cell_center[18];

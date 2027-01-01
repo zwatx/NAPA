@@ -181,8 +181,9 @@ NAPA_API int napa_set_regrow_small_tags(napa_detector *det, int on);
 /* Nonzero budgets are tag36h11 only; 0 (the default) leaves the search unbounded on any family.
  * NAPA_MIN_WORK_BUDGET to NAPA_MAX_WORK_BUDGET (128 recommended) bounds a cluttered frame's time: each search level
  * tries its most tag-like candidates first and stops after that many failed fits and decodes since its last decoded
- * tag, with 16 more for each decoded tag. Applies to every later call on this detector. 0, or -1 for another value
- * or family. */
+ * tag, with 16 more for each decoded tag. A level where fewer than 128 candidates pass the quick screens is tried in
+ * full, and so is a later candidate whose rough payload is close to a codeword. Applies to every later call on this
+ * detector. 0, or -1 for another value or family. */
 #define NAPA_MIN_WORK_BUDGET 16
 #define NAPA_MAX_WORK_BUDGET 65535
 NAPA_API int napa_set_work_budget(napa_detector *det, int failures);

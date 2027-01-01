@@ -550,14 +550,14 @@ static void keep_uncovered(napa_detector *det, const pass_config *config, const 
     if (memo && can_decode_ahead(det)) {
         const int limit = level_budget(det, config, level);
         const int entrants = limit > 0 ? rank_entrants(det->memo, n, det->memo_order) : 0;
-        if (limit > 0 && 2 * entrants >= limit) {
+        if (limit > 0 && budget_can_stop(entrants, limit)) {
             budget_walk walk = walk_for(det, n, limit);
             walk.n = walk.slots = entrants, walk.ready = 1;
             memo_job job = memo_job_for(det, config, level, n, NULL);
             job.walk = &walk;
             prepare_workers(det);
             pool_run(det->pool, memo_candidates, &job, entrants);
-            walk_cut(&walk);
+            walk_cut(&job, &walk);
             return;
         }
         for (int ci = 0; ci < n; ci++) {
@@ -1494,7 +1494,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
     det->dmemo_n = terminal_level ? det->dmemo_ready : 0;
     const size_t pending = terminal_level ? outputs->fine_whole_count : 0;
     const int allowance = memo_ready ? 0 : level_budget(det, config, level);
-    const int bounded = allowance > 0 && 2 * ncand >= allowance && can_decode_ahead(det);
+    const int bounded = allowance > 0 && budget_can_stop(ncand, allowance) && can_decode_ahead(det);
     if (memo_ready) {
         memo_level = 1;
     } else if (bounded || level->extremes_deferred || level_pre_pass(det, level) ||
@@ -1553,7 +1553,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
             if (early) cand_set_swap(det);
             pool_run(det->pool, memo_candidates, &job, jobs);
             if (early) cand_set_swap(det);
-            if (bounded) walk_cut(&walk);
+            if (bounded) walk_cut(&job, &walk);
             if (level->contours_deferred && wholes_now) {
                 int kept = ready;
                 for (int ci = 0; ci < ncand; ci++) {

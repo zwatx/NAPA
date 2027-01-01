@@ -186,31 +186,39 @@ every one that passes the quick screens is fitted and decoded: the slowest 1% of
 the median. `NapaDetector(work_budget=128)` bounds that. Each search level scores its candidates from what is known
 before the first fit (the quiet zone's contrast on all four sides and its weakest side, how full the outline is, how
 square it is), tries them best first, and stops once 128 fits and decodes have failed since its last decoded tag. Every
-decoded tag allows 16 more, so a board of tags is read to the end. Detections are still reported in the usual order,
-and they are identical at every thread count.
+decoded tag allows 16 more, so a board of tags is read to the end. A level where fewer than 128 candidates pass the
+quick screens is also read to the end.
+
+Before a level gives up a candidate, it reads the 36 payload cells at the rough outline, and still tries the candidate
+if they are close to a codeword. Only the least tag-like and those under 10 pixels a side go without this read.
+Detections are still reported in the usual order, and they are identical at every thread count.
 
 A frame where no level stops gives exactly the results it gives without the budget. After each call
-`detector.work_budget_cut` is the number of candidates left untried: 0 means nothing was skipped. When it is not 0,
-any tag that scored below that much clutter on its level is missing, unless another level read it. On the benchmark's
-41,000 frames at `min_tag_px` 22 and 8, 128 changed no detection (the largest allowance any tag needed was 77), while
-600 to 1,000 frames stopped early. Scenes built to defeat it do lose tags: a half-contrast tag among a hundred crisp
-black squares, or a 16-pixel tag inside a page of dense text. Check `work_budget_cut` where a missed tag matters, and
-call again without the budget if it is not 0.
+`detector.work_budget_cut` is the number of candidates left untried: 0 means nothing was skipped. When it is not 0, a
+tag that scored below that much clutter on its level, and whose rough payload could not be read, is missing unless
+another level read it. On the benchmark's 29,074 labelled frames, 128 changed no detection at `min_tag_px` 22 or 8,
+though about 200 and 800 of them stopped early. On 276 frames built to defeat it, 128 lost 13 detections at
+`min_tag_px=22` and 9 at 8. The tags at risk are mostly 11 to 21 pixels wide, inside a page of dense text or among a
+hundred other tags. Larger ones are at risk when very dim among hundreds of black squares, or when shaded, with a light
+margin that touches dark clutter on a bright background. Lower budgets lose more. Check `work_budget_cut` where a
+missed tag matters, and call again without the budget if it is not 0.
 
-On the 48 slowest-scene frames of the latency pack (1280x720 and 1920x1080 texture, noise, JPEG and blur), 128 took
-the 95th-percentile frame from 2.62 to 1.79 ms and the slowest from 2.81 to 2.08 ms on an i7-12700H, one thread, with
-the same detections; 64 took them to 1.53 and 1.69 ms. It shortens only frames whose time goes to clutter: a frame of
-several megapixels or a board of a hundred tags takes as long as before, and ordinary footage runs about 0.5% slower
-with the budget on (1% with four threads).
+On the 48 slowest-scene frames of the latency pack (1280x720 and 1920x1080 texture, noise, JPEG and blur), one thread
+and the same detections, 128 cut the total time by 12% and the 95th-percentile frame by 23% on an i7-12700H, and by 9%
+and 17% on a Raspberry Pi 5 with `fit_tag_edges`. With four threads the totals fell by 4% and 3%. It shortens only
+frames whose time goes to clutter: a frame of several megapixels or a board of a hundred tags takes as long as before.
+Ordinary footage takes as long with the budget on, or about 1% longer with four threads.
 
 The budget covers tag36h11's ordinary pass only. These settings turn it off for the whole frame, so every candidate
 is verified and `work_budget_cut` stays 0: `split_touching=True`, `tag_shape`, `camera_gamma`, `soft_decode`, and
 `regrow_small_tags` on every frame that does not use up its 32 regrowth attempts, which is nearly every frame. With
 the default `split_touching`, a frame that needs the pass that splits touching tags is read again in full by that
-pass, and `recover_shadows` adds a shadow pass that verifies everything: neither frame is bounded. `fine_search`'s
-second look verifies every blob it takes, but it takes only blobs the ordinary pass tried, so a candidate the budget
-left untried gets no second look. The one [gamma 2.2](#camera-gamma) retry of a candidate that decoded but could not be
-refined is not counted, and a candidate left untried gets none.
+pass, and `recover_shadows` adds a shadow pass that verifies everything: neither frame is bounded. The splitting pass
+runs only if the board is tried before the budget runs out, so in clutter a low budget can lose a whole board of
+touching tags. Pass `split_touching=True` for such boards. `fine_search`'s second look verifies every blob it takes, but
+it takes only blobs the ordinary pass tried, so a candidate the budget left untried gets no second look. The one
+[gamma 2.2](#camera-gamma) retry of a candidate that decoded but could not be refined is not counted, and a candidate
+left untried gets none.
 
 ## Tag families
 
