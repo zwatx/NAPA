@@ -8,7 +8,12 @@ import numpy as np
 import pytest
 
 from napa_vision import CameraPoseSolver, FiducialImageObservation, SingleTagPoseSolver, _pose_core, napa_detector
-from napa_vision.covariance import _rotation_matrices, pose_difference, reprojection_covariances
+from napa_vision.covariance import (
+    _rotation_matrices,
+    likelihood_weights,
+    pose_difference,
+    reprojection_covariances,
+)
 from napa_vision.geometry import WPILIB_TO_OPENCV_ROTATION, tag_object_points
 from napa_vision.solvers import _tag_corners
 
@@ -210,6 +215,65 @@ def test_a_camera_opencv_refuses_has_no_poses_and_keeps_its_error(matrix: np.nda
     assert SingleTagPoseSolver().solve(FiducialImageObservation(0, corners[:, 0]), camera, SIZE) is None
     with pytest.raises((cv2.error, ValueError)):
         reprojection_covariances(np.eye(4), tag_object_points(SIZE), matrix, lens, 1.0)
+
+
+def test_a_lens_that_folds_back_on_itself_matches_opencv() -> None:
+    points, folding = tag_object_points(SIZE), np.array([-0.5, 0.0, 0.0, 0.0])
+    position = np.array([1.5, 0.3, 1.0])
+    corners = cv2.projectPoints(points, np.array([2.8, 0.3, 0.1]), position, MATRIX, None)[0].reshape(4, 2)
+    # Past the fold OpenCV gives up and returns the distorted point.
+    given_up = cv2.undistortPoints(corners[:, None], MATRIX, folding).reshape(4, 2)
+    np.testing.assert_allclose(given_up, (corners - MATRIX[:2, 2]) / MATRIX[[0, 1], [0, 1]], rtol=1e-12)
+    poses, _, (count,) = _pose_core.square_poses(
+        corners[None], SIZE, _pose_core.packed_camera(MATRIX, folding), math.inf
+    )
+    _, rvecs, tvecs, _ = cv2.solvePnPGeneric(points, corners, MATRIX, folding, flags=cv2.SOLVEPNP_IPPE_SQUARE)
+    assert count == len(tvecs) == 2
+    for pose, rvec, tvec in zip(poses[0], rvecs, tvecs, strict=True):
+        np.testing.assert_allclose(pose[:6], np.concatenate((rvec, tvec)).ravel(), atol=1e-6)
+
+
+@pytest.mark.parametrize("tempering", [1.0, 2.0, 3.5])
+def test_two_solutions_are_weighted_by_their_tempered_likelihoods(tempering: float) -> None:
+    points, camera = tag_object_points(SIZE), _pose_core.packed_camera(MATRIX, None)
+    corners = cv2.projectPoints(points, np.array([2.7, 0.2, 0.1]), np.array([0.2, 0.1, 4.0]), MATRIX, None)[0]
+    vectors, transforms, solutions = _pose_core.square_poses(corners.reshape(1, 4, 2), SIZE, camera, math.inf)
+    costs = 4.0 * vectors[0, :, 6] ** 2
+    parts, defined = _pose_core.pair_mixtures(
+        transforms, solutions, points, corners.reshape(1, 4, 2), camera, 0.5, tempering, 0.1
+    )
+    assert defined == [2] and 0.05 < parts.weights[0, 1] < 0.45
+    np.testing.assert_allclose(parts.weights[0], likelihood_weights(costs, 0.5, tempering), rtol=1e-9)
+
+
+@pytest.mark.parametrize("focal", [1e-82, 1.0, 1e85])
+def test_an_unconstrained_pose_has_no_covariance_at_any_scale(focal: float) -> None:
+    turned = cv2.Rodrigues(np.array([0.0, 0.0, math.pi / 4.0]))[0]
+    line = np.array([[-1.0, 1e-7, 1.0], [1.0, 1e-7, 1.0], [1.0, -1e-7, 1.0], [-1.0, -1e-7, 1.0]]) @ turned.T
+    square = np.array([[-1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, -1.0, 1.0], [-1.0, -1.0, 1.0]])
+    matrix = np.diag([focal, focal, 1.0])
+    assert reprojection_covariances(np.eye(4), line, matrix, np.zeros(4), 1.0) == [None]
+    assert reprojection_covariances(np.eye(4), square, matrix, np.zeros(4), 1.0)[0] is not None
+
+
+def test_the_mirror_of_a_vanishing_wall_is_a_rotation_or_none() -> None:
+    random, camera = np.random.default_rng(1), _pose_core.packed_camera(MATRIX, None)
+    found = []
+    for size in np.geomspace(1e-160, 1.0, 400):
+        points = tag_object_points(1.0) * size
+        pixels = random.uniform(50.0, 600.0, (4, 2))
+        mirror = _pose_core.mirrored_pose(np.eye(4), points, points, np.eye(3), np.zeros(3), pixels, camera)
+        found.append(mirror is not None)
+        if mirror is not None:
+            np.testing.assert_allclose(mirror[:3, :3] @ mirror[:3, :3].T, np.eye(3), atol=1e-6)
+    assert {True, False} == set(found)
+
+
+def test_noise_without_a_finite_covariance_is_refused() -> None:
+    points = tag_object_points(SIZE) + [0.0, 0.0, 1.0]
+    for noise in (math.nan, math.inf, 1e200):
+        with pytest.raises(ValueError, match="finite"):
+            reprojection_covariances(np.eye(4), points, MATRIX, np.zeros(4), noise)
 
 
 def test_an_older_native_library_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:

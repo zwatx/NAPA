@@ -166,7 +166,7 @@ static double pose_normal(const pose_camera *c, const double *axes, const double
                           const double *pixels, int count, double depth, double N[36], double g[6]) {
     double cost = 0;
     memset(N, 0, 36 * sizeof *N), memset(g, 0, 6 * sizeof *g);
-    for (int i = 0; i < count; i++) {
+    for (size_t i = 0; i < (size_t)count; i++) {
         double turned[3], p[3], q[3], at[2], D[2][3];
         for (int r = 0; r < 3; r++) turned[r] = dot3(pose + 4 * r, points + 3 * i), p[r] = turned[r] + pose[4 * r + 3];
         memcpy(q, p, sizeof q);
@@ -201,7 +201,7 @@ static void eigenvalues(double *A, double *V, int n) {
             for (int q = p + 1; q < n; q++) {
                 const double App = A[n * p + p], Aqq = A[n * q + q], Apq = A[n * p + q], h = 0.5 * (Aqq - App);
                 if (!(fabs(Apq) > 1e-17 * sqrt(fabs(App)) * sqrt(fabs(Aqq)))) continue;
-                const double t = Apq / (h + copysign(sqrt(h * h + Apq * Apq), h)), c = 1 / sqrt(1 + t * t), s = t * c;
+                const double by = h / Apq, t = 1 / (by + copysign(sqrt(by * by + 1), by)), c = 1 / sqrt(1 + t * t), s = t * c;
                 turned = 1;
                 for (int k = 0; k < n; k++) {
                     const double x = A[n * k + p], y = A[n * k + q];
@@ -249,7 +249,10 @@ static int pose_covariance(const double N[36], double noise, double *C) {
     double A[36], least = HUGE_VAL, most = 0;
     memcpy(A, N, sizeof A);
     eigenvalues(A, NULL, 6);
-    for (int i = 0; i < 6; i++) least = fmin(least, A[7 * i]), most = fmax(most, A[7 * i]);
+    for (int i = 0; i < 6; i++) {
+        if (!isfinite(A[7 * i])) return 0;
+        least = fmin(least, A[7 * i]), most = fmax(most, A[7 * i]);
+    }
     return least > POSE_MIN_EIGENVALUE * most;
 }
 
@@ -316,7 +319,7 @@ static int plane_rotations(const double p[2], const double slope[2][2], double R
     const double a = A[0][0] * A[0][0] + A[0][1] * A[0][1], b = A[0][0] * A[1][0] + A[0][1] * A[1][1];
     const double c = A[1][0] * A[1][0] + A[1][1] * A[1][1];
     const double scale = sqrt(0.5 * (a + c + sqrt((a - c) * (a - c) + 4 * b * b)));
-    if (!(scale >= 1.1920928955078125e-07)) return 0; /* OpenCV's limit */
+    if (!(scale >= 1.1920928955078125e-07 && scale < HUGE_VAL)) return 0; /* the lower is OpenCV's limit */
     for (int i = 0; i < 2; i++)
         for (int j = 0; j < 2; j++) A[i][j] /= scale;
     /* The columns' third parts make them unit and square to each other; their common sign is free: two poses. */
@@ -389,7 +392,7 @@ int napa_pose_squares(const double *pixels, int count, double size, const double
     pose_camera lens;
     pose_camera_init(&lens, camera);
     const double half = size / 2;
-    for (int i = 0; i < count; i++) {
+    for (size_t i = 0; i < (size_t)count; i++) {
         const double *seen = pixels + 8 * i;
         double q[4][2], R[2][9], t[2][3], found[2][7];
         int kept = 0, from[2] = {0, 1};
@@ -430,11 +433,12 @@ int napa_pose_squares(const double *pixels, int count, double size, const double
 int napa_pose_pairs(const double *poses, int *solutions, int count, int inverse, const double *axes, const double *points,
                     const double *pixels, int point_count, const double *camera, double noise, double tempering, double slack,
                     double *covariances, double *weights, double *summaries) {
-    if (count < 0 || point_count < 0 || camera == NULL || points == NULL || pixels == NULL) return -1;
+    if (count < 0 || point_count < 0 || camera == NULL) return -1;
+    if (count > 0 && point_count > 0 && (points == NULL || pixels == NULL)) return -1;
     if (count > 0 && (poses == NULL || solutions == NULL || covariances == NULL || weights == NULL || summaries == NULL)) return -1;
     pose_camera lens;
     pose_camera_init(&lens, camera);
-    for (int i = 0; i < count; i++) {
+    for (size_t i = 0; i < (size_t)count; i++) {
         const double *pair = poses + 32 * i;
         double *own = covariances + 72 * i, *weight = weights + 2 * i, costs[2], N[36], g[6];
         int valid = 0;
@@ -442,7 +446,7 @@ int napa_pose_pairs(const double *poses, int *solutions, int count, int inverse,
             double seen[16];
             if (inverse) pose_inverse(pair + 16 * s, seen);
             else memcpy(seen, pair + 16 * s, sizeof seen);
-            costs[s] = pose_normal(&lens, axes, seen, points, pixels + 2 * point_count * i, point_count, -HUGE_VAL, N, g);
+            costs[s] = pose_normal(&lens, axes, seen, points, pixels + 2 * i * (size_t)point_count, point_count, -HUGE_VAL, N, g);
             if (!pose_covariance(N, noise, own + 36 * s)) break;
             if (inverse) covariance_of_inverse(seen, own + 36 * s);
             valid++;
@@ -460,8 +464,8 @@ int napa_pose_path(const double *start, const double *mirror, int inverse, const
                    const double *pixels, int point_count, const double *camera, double noise, double tempering, double slack,
                    double skip_sigmas, double skip_cost, const double *steps, int step_count, int rounds, double *poses,
                    double *covariances, double *weights, double *summary) {
-    if (start == NULL || points == NULL || point_count < 0 || camera == NULL || poses == NULL || covariances == NULL ||
-        weights == NULL || summary == NULL || step_count < 1 || step_count > POSE_MAX_STEPS) return -1;
+    if (start == NULL || point_count < 0 || (point_count > 0 && points == NULL) || camera == NULL || poses == NULL ||
+        covariances == NULL || weights == NULL || summary == NULL || step_count < 1 || step_count > POSE_MAX_STEPS) return -1;
     if (mirror != NULL && (pixels == NULL || steps == NULL || steps[0] != 0)) return -1;
     pose_camera lens;
     pose_camera_init(&lens, camera);
@@ -548,11 +552,11 @@ int napa_pose_mirror(const double *pose, const double *points, const double *pla
     pose_camera lens;
     pose_camera_init(&lens, camera);
     double q[2], mean[2] = {0, 0}, shape[2] = {0, 0}, moment[3] = {0, 0, 0}, across[4] = {0, 0, 0, 0};
-    for (int i = 0; i < count; i++) {
+    for (size_t i = 0; i < (size_t)count; i++) {
         pose_undistort(&lens, pixels + 2 * i, q);
         for (int j = 0; j < 2; j++) mean[j] += q[j] / count;
     }
-    for (int i = 0; i < count; i++) {
+    for (size_t i = 0; i < (size_t)count; i++) {
         const double *X = plane_points + 3 * i;
         pose_undistort(&lens, pixels + 2 * i, q);
         for (int j = 0; j < 2; j++) {
@@ -562,9 +566,9 @@ int napa_pose_mirror(const double *pose, const double *points, const double *pla
     }
     /* The homography from the plane to the image (Harker and O'Leary, "Computation of Homographies", BMVC 2005), as in
      * OpenCV's IPPE, with both sides scaled: its last row is the eigenvector of S, and the others follow from it. */
-    const double a = sqrt(2 * count / shape[0]), b = sqrt(2 * count / shape[1]);
+    const double a = sqrt(2.0 * count / shape[0]), b = sqrt(2.0 * count / shape[1]);
     double S[9] = {0}, V[9], G[2][2][3] = {{{0}}}, F[2][2][3];
-    for (int i = 0; i < count; i++) {
+    for (size_t i = 0; i < (size_t)count; i++) {
         const double A[2] = {a * plane_points[3 * i], a * plane_points[3 * i + 1]};
         pose_undistort(&lens, pixels + 2 * i, q);
         moment[0] += A[0] * A[0], moment[1] += A[0] * A[1], moment[2] += A[1] * A[1];
@@ -602,7 +606,7 @@ int napa_pose_mirror(const double *pose, const double *points, const double *pla
     for (int s = 0; s < 2; s++) {
         plane_shift shift = {{0, 0}, 0, 0};
         double found[16] = {0}, t[3], own = 0;
-        for (int i = 0; i < count; i++) {
+        for (size_t i = 0; i < (size_t)count; i++) {
             pose_undistort(&lens, pixels + 2 * i, q);
             plane_shift_add(&shift, R[s], plane_points[3 * i], plane_points[3 * i + 1], q, mean);
         }
@@ -616,7 +620,7 @@ int napa_pose_mirror(const double *pose, const double *points, const double *pla
         }
         found[15] = 1;
         int ahead = all_finite(found, 16);
-        for (int i = 0; i < count; i++) ahead = ahead && dot3(found + 8, points + 3 * i) + found[11] > 0;
+        for (size_t i = 0; i < (size_t)count; i++) ahead = ahead && dot3(found + 8, points + 3 * i) + found[11] > 0;
         /* own is the trace of the turn from pose: the less, the farther. */
         if (ahead && own < far) far = own, memcpy(mirror, found, sizeof found);
     }
@@ -629,9 +633,9 @@ int napa_pose_errors(const double *pose, const double *points, const double *pix
     if (count > 0 && (points == NULL || pixels == NULL || errors == NULL)) return -1;
     pose_camera lens;
     pose_camera_init(&lens, camera);
-    for (int i = 0; i < count; i++) {
+    for (size_t i = 0; i < (size_t)count; i++) {
         double sum = 0;
-        for (int k = 4 * i; k < 4 * i + 4; k++) {
+        for (size_t k = 4 * i; k < 4 * i + 4; k++) {
             double p[3], at[2];
             for (int r = 0; r < 3; r++) p[r] = dot3(pose + 4 * r, points + 3 * k) + pose[4 * r + 3];
             pose_project(&lens, p, at, NULL);
