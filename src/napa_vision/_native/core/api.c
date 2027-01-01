@@ -693,7 +693,8 @@ static int lattice_recover(napa_detector *det, const image_view *view, const nap
             if (work[i].status == 0) continue;
             if (recovery_duplicate(out, n, &work[i].result.d)) continue;
             if (!save_center(&det->out_centers, &det->out_center_capacity, n, &work[i].result.d) ||
-                (soft && !keep_soft_replaceable(det, &work[i].result.d)) || !note_placed(det, &work[i].result)) {
+                (soft && !keep_soft_replaceable(det, &work[i].result.d)) ||
+                !note_placed(det, &work[i].result, NAPA_NOISE_ORDINARY_PX)) {
                 free(work), free(sites), free(tried), free(snext), free(tnext);
                 return -2;
             }
@@ -770,7 +771,7 @@ typedef struct {
 } edge_fit_job;
 
 static int fit_tag_edges_one(napa_detector *det, const image_view *base_view, const edge_fit_spec *spec,
-                             napa_detection *slot) {
+                             napa_detection *slot, double *noise_px) {
     image_view v = *base_view;
     napa_lens lin_lens;
     const int ox = spec->linear ? spec->lin_box[0] : 0, oy = spec->linear ? spec->lin_box[1] : 0;
@@ -800,8 +801,9 @@ static int fit_tag_edges_one(napa_detector *det, const image_view *base_view, co
     memcpy(e.corners, spec->start_corners, sizeof e.corners);
     const decode_policy policy = {&spec->decode_params, &spec->decode_params, 0, 0, -1};
     vec2 fitted[4];
+    double noise;
     if (fit_tag_edges(&det->fam, &trial.view, &e, spec->black, spec->white, spec->min_contrast, spec->side_width,
-                      spec->curved, &det->edge_tile, fitted)) {
+                      spec->curved, &det->edge_tile, fitted, &noise)) {
         int near = 1;
         if (spec->curved) {
             for (int k = 0; k < 4; k++)
@@ -813,6 +815,7 @@ static int fit_tag_edges_one(napa_detector *det, const image_view *base_view, co
                 for (int k = 0; k < 4; k++) e.corners[2 * k] += ox, e.corners[2 * k + 1] += oy;
             }
             *slot = e;
+            if (noise < HUGE_VAL) *noise_px = noise;
         }
     }
     end_trial(det, &trial);
@@ -822,7 +825,8 @@ static int fit_tag_edges_one(napa_detector *det, const image_view *base_view, co
 static void fit_tag_edges_worker(void *arg, int k, int worker) {
     edge_fit_job *j = (edge_fit_job *)arg;
     napa_detector *wd = thread_detector(j->det, worker);
-    if (!fit_tag_edges_one(wd, j->view, j->matches[k].spec, &j->out[j->matches[k].out_idx])) {
+    const int at = j->matches[k].out_idx;
+    if (!fit_tag_edges_one(wd, j->view, j->matches[k].spec, &j->out[at], &j->det->corner_noise[at])) {
         napa_mutex_lock(&j->det->pool->lock);
         j->failed = 1;
         napa_mutex_unlock(&j->det->pool->lock);
@@ -881,7 +885,8 @@ static int fit_tag_edges_pass(napa_detector *det, const image_view *view, napa_d
         ok = !job.failed;
     } else {
         for (int k = 0; k < todo; k++)
-            if (!fit_tag_edges_one(det, view, matches[k].spec, &out[matches[k].out_idx])) {
+            if (!fit_tag_edges_one(det, view, matches[k].spec, &out[matches[k].out_idx],
+                                   &det->corner_noise[matches[k].out_idx])) {
                 ok = 0;
                 break;
             }
@@ -913,15 +918,16 @@ static int replay_small_candidates(napa_detector *det, const image_view *view, c
         }
         if (result.decoded && result.refined == REFINE_ACCEPTED && result.d.hamming <= 2 &&
             !recovery_duplicate(out, n, &result.d)) {
+            double noise = NAPA_NOISE_ORDINARY_PX;
             if (det->edge_spec_n > spec_before) {
                 /* Re-decode while recovery_support is active so small-tag recovery guards still apply. */
                 const edge_fit_spec spec = det->edge_specs[--det->edge_spec_n];
-                if (!fit_tag_edges_one(det, view, &spec, &result.placed)) {
+                if (!fit_tag_edges_one(det, view, &spec, &result.placed, &noise)) {
                     n = -2;
                     break;
                 }
             }
-            if (!note_placed(det, &result)) {
+            if (!note_placed(det, &result, noise)) {
                 n = -2;
                 break;
             }
@@ -940,8 +946,9 @@ int napa_detect_options(napa_detector *det, const uint8_t *img, int width, int h
                         int shadow_min_tag_px, unsigned options) {
     const unsigned known = NAPA_OPTION_SOFT_DECODE | NAPA_OPTION_ALIGN_CORNERS | NAPA_OPTION_RECOVER_SMALL_TAGS |
                            NAPA_OPTION_FIT_TAG_EDGES;
-    if (det == NULL || (recover_shadows != 0 && recover_shadows != 1) || (options & ~known) != 0 ||
-        !det->fam.is_tag36h11) return -1;
+    if (det == NULL) return -1;
+    det->corner_noise_n = 0;
+    if ((recover_shadows != 0 && recover_shadows != 1) || (options & ~known) != 0 || !det->fam.is_tag36h11) return -1;
     const int soft = (options & NAPA_OPTION_SOFT_DECODE) != 0;
     const int recover_small = (options & NAPA_OPTION_RECOVER_SMALL_TAGS) != 0 &&
         params != NULL && params->max_hamming >= 2 && max_out > 0;
@@ -971,8 +978,29 @@ int napa_detect_options(napa_detector *det, const uint8_t *img, int width, int h
     det->fine.defer = 0, det->align_corners = align, det->fit_tag_edges = edges;
     n = fine_search_pass(det, img, width, height, stride, params, out, max_out, n, centred);
     det->align_corners = 0, det->fit_tag_edges = 0;
+    if (n > 0 && edges) {
+        if (det->corner_noise_capacity < (size_t)n) {
+            double *noise = (double *)grown(det->corner_noise, &det->corner_noise_capacity, (size_t)n, sizeof *noise);
+            if (noise == NULL) return -2;
+            det->corner_noise = noise;
+        }
+        for (int k = 0; k < n; k++) {
+            const placed_read *p = find_placed(det, &out[k]); /* small-tag recovery has already fitted its tags */
+            det->corner_noise[k] = p != NULL ? p->noise_px : NAPA_NOISE_ORDINARY_PX;
+        }
+    }
     substitute_placed(det, out, n);
-    if (n > 0 && edges && !fit_tag_edges_pass(det, &view, out, n)) n = -2;
+    if (n > 0 && edges) {
+        if (!fit_tag_edges_pass(det, &view, out, n)) return -2;
+        det->corner_noise_n = (size_t)n;
+    }
+    return n;
+}
+
+int napa_corner_noise(const napa_detector *det, double *out, int max_out) {
+    if (det == NULL || max_out < 0 || (out == NULL && max_out > 0)) return -1;
+    const int n = det->corner_noise_n < (size_t)max_out ? (int)det->corner_noise_n : max_out;
+    if (n > 0) memcpy(out, det->corner_noise, (size_t)n * sizeof *out);
     return n;
 }
 

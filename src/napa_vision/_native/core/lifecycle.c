@@ -148,6 +148,7 @@ void napa_destroy(napa_detector *det) {
     free(det->out_centers);
     free(det->placed);
     free(det->edge_specs);
+    free(det->corner_noise);
     free(det->piece_centers);
     free(det->fates);
     free(det->first_fits.entries), free(det->first_fits.slots);

@@ -1457,7 +1457,7 @@ static int append_extra(napa_detection **list, size_t *capacity, vec2 **centers,
     return 1;
 }
 
-static int note_placed(napa_detector *det, const candidate_outcome *o) {
+static int note_placed(napa_detector *det, const candidate_outcome *o, double noise_px) {
     if (o->placed.id < 0) return 1;
     if (det->placed_n == det->placed_capacity) {
         placed_read *p = (placed_read *)grown(det->placed, &det->placed_capacity,
@@ -1465,18 +1465,23 @@ static int note_placed(napa_detector *det, const candidate_outcome *o) {
         if (p == NULL) return 0;
         det->placed = p;
     }
-    det->placed[det->placed_n++] = (placed_read){o->d, o->placed};
+    det->placed[det->placed_n++] = (placed_read){o->d, o->placed, noise_px};
     return 1;
 }
 
+static const placed_read *find_placed(const napa_detector *det, const napa_detection *d) {
+    for (size_t i = 0; i < det->placed_n; i++)
+        if (det->placed[i].from.id == d->id && det->placed[i].from.hamming == d->hamming &&
+            !memcmp(det->placed[i].from.corners, d->corners, sizeof d->corners))
+            return &det->placed[i];
+    return NULL;
+}
+
 static void substitute_placed(const napa_detector *det, napa_detection *out, int n) {
-    for (int k = 0; k < n; k++)
-        for (size_t i = 0; i < det->placed_n; i++)
-            if (det->placed[i].from.id == out[k].id && det->placed[i].from.hamming == out[k].hamming &&
-                !memcmp(det->placed[i].from.corners, out[k].corners, sizeof out[k].corners)) {
-                out[k] = det->placed[i].to;
-                break;
-            }
+    for (int k = 0; k < n; k++) {
+        const placed_read *p = find_placed(det, &out[k]);
+        if (p != NULL) out[k] = p->to;
+    }
 }
 
 static int process_level_candidates(napa_detector *det, const pass_config *config, pass_outputs *outputs,
@@ -1730,7 +1735,7 @@ static int process_level_candidates(napa_detector *det, const pass_config *confi
                 !remember_blurred_fit(det, &initial, piece)) return -2;
             continue;
         }
-        if (!note_placed(det, outcome)) return -2;
+        if (!note_placed(det, outcome, NAPA_NOISE_ORDINARY_PX)) return -2;
         napa_detection d = outcome->d;
         const int limit = bit_limit == 0 && outcome->confirmed_one_bit ? 1 : bit_limit;
         if ((shadow && d.hamming != 0) || (limit >= 0 && d.hamming > limit && !outcome->weighed)) continue;

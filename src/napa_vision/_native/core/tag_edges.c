@@ -47,7 +47,7 @@
 #define NAPA_EDGE_NEAR_PX 0.5       /* stations this near their predicted place feed the blur equations */
 #define NAPA_EDGE_AGREE_SE 3.0      /* NAPA_EDGE_AGREE_PX's allowance, in the interior lines' standard errors */
 #define NAPA_EDGE_SUPPORT_PX 0.08   /* NAPA_EDGE_SUPPORT_SE's allowance, px */
-#define NAPA_EDGE_MIN_CELL_PX 3.0   /* smallest cell of a tag tried, px */
+#define NAPA_EDGE_MIN_CELL_PX 3.0   /* smallest cell whose edges are fitted one by one, px */
 #define NAPA_EDGE_CLEAN 0.6         /* level, from dark to light, a pixel of the white margin reads above */
 #define NAPA_EDGE_GAIN_SETTLED 0.05 /* gain step under which the gain has settled */
 #define NAPA_EDGE_BLUR_SETTLED 0.2  /* blur variance step, over the variance, plus ... */
@@ -109,6 +109,7 @@ enum {
     EDGE_STRIP = 384, /* ... of at most this many pixels, less 8 */
     EDGE_TILE_BYTES = 1 << 15, /* largest edge_tile: well within a Cortex-A76's second-level cache */
     EDGE_PARAMS = 10,
+    EDGE_MAX_PARAMS = 16, /* the whole-tag fit's (tag_edge_blur.c) */
     EDGE_PRIORS = 8 /* two outer lines through each given corner */
 };
 
@@ -1592,6 +1593,30 @@ static int tag_edge_solve(edge_frame *f, const edge_row *rows, int n, int last, 
     return 1;
 }
 
+/* L of A = L L^T, by rows, its diagonal inverted, for n normal equations A of n + 1 columns. 0 unless A is positive
+ * definite. */
+static int tag_edge_cholesky(const double *A, int n, double *L) {
+    for (int p = 0; p < n; p++)
+        for (int q = 0; q <= p; q++) {
+            double v = A[p * (n + 1) + q];
+            for (int k = 0; k < q; k++) v -= L[p * n + k] * L[q * n + k];
+            if (q < p) L[p * n + q] = v * L[q * n + q];
+            else if (v > 0) L[p * n + p] = 1 / sqrt(v);
+            else return 0;
+        }
+    return 1;
+}
+
+/* |L^-1 g|^2, the variance at unit noise of what g holds the derivatives of. Overwrites g. */
+static double tag_edge_variance(const double *L, int n, double *g) {
+    double var = 0;
+    for (int p = 0; p < n; p++) {
+        for (int q = 0; q < p; q++) g[p] -= L[p * n + q] * g[q];
+        g[p] *= L[p * n + p], var += g[p] * g[p];
+    }
+    return var;
+}
+
 /* The largest standard error, px, to which the stations, with normal equations A at robust scale sigma, locate a fitted
  * frame corner, as its root-mean-square distance in the image: sigma |L^-1 g| over both pixel coordinates, with L the
  * Cholesky factor of A and g a coordinate's derivatives; HUGE_VAL when A is not positive definite. Along a direction
@@ -1601,15 +1626,8 @@ static double tag_edge_located(const edge_frame *f, const edge_lines *ls, double
                                const vec2 corner[4], double sigma) {
     const double none[2] = {0, 0};
     double most = 0;
-    double L[EDGE_PARAMS][EDGE_PARAMS];
-    for (int p = 0; p < EDGE_PARAMS; p++)
-        for (int q = 0; q <= p; q++) {
-            double v = A[p][q];
-            for (int k = 0; k < q; k++) v -= L[p][k] * L[q][k];
-            if (q < p) L[p][q] = v * L[q][q];
-            else if (v > 0) L[p][p] = 1 / sqrt(v); /* the diagonal holds its inverse */
-            else return HUGE_VAL;
-        }
+    double L[EDGE_PARAMS * EDGE_PARAMS];
+    if (!tag_edge_cholesky(&A[0][0], EDGE_PARAMS, L)) return HUGE_VAL;
     for (int k = 0; k < 4; k++) {
         const int lines[2] = {k == 1 || k == 2 ? 8 : 0, k >= 2 ? 17 : 9};
         const double *m = ls->n[lines[0]], *n = ls->n[lines[1]], cross = 1 / (m[0] * n[1] - m[1] * n[0]);
@@ -1629,11 +1647,7 @@ static double tag_edge_located(const edge_frame *f, const edge_lines *ls, double
                 for (int a = 0; a < 5; a++) g[c][at[a]] += step * coeff[a] * u[edge_pick[a]];
             }
         }
-        for (int c = 0; c < 2; c++)
-            for (int p = 0; p < EDGE_PARAMS; p++) {
-                for (int q = 0; q < p; q++) g[c][p] -= L[p][q] * g[c][q];
-                g[c][p] *= L[p][p], var += g[c][p] * g[c][p];
-            }
+        for (int c = 0; c < 2; c++) var += tag_edge_variance(L, EDGE_PARAMS, g[c]);
         if (!(var <= HUGE_VAL)) return HUGE_VAL; /* NaN */
         if (var > most) most = var;
     }
@@ -2094,6 +2108,37 @@ static void tag_edge_turn(const image_view *im, const double q[8], double sd, by
         }
 }
 
+#define NAPA_NOISE_SHARED 1.6       /* variance of the corners over what stations or pixels that share readings tell,
+                                     * from rendered tags */
+#define NAPA_NOISE_LEAST_PX 0.005   /* least noise of a station taken from its residuals, px: a render's can be 0 */
+#define NAPA_NOISE_ORDINARY_PX 0.2  /* typical error of a corner coordinate no fit replaced, px */
+
+/* Standard deviation of a fitted corner coordinate, px, as the root mean square over all eight, from the n normal
+ * equations A a tag fit solved, G's first 8 entries (tag_edges.c) first, and its residuals' variance. The shifts, blur,
+ * light and tone solved for alongside count as unknown. HUGE_VAL when A or the lens cannot tell. */
+static double tag_edge_noise(const edge_frame *f, const double *A, int n, double variance) {
+    static const double tu[4] = {-1, 1, 1, -1}, tv[4] = {-1, -1, 1, 1};
+    double L[EDGE_MAX_PARAMS * EDGE_MAX_PARAMS], sum = 0;
+    const double *G = f->G, unit = G[0] * f->H[0] + G[1] * f->H[3] + G[2] * f->H[6]; /* G H = unit I */
+    if (!tag_edge_cholesky(A, n, L)) return HUGE_VAL;
+    for (int k = 0; k < 4; k++) {
+        double x, y, D[4];
+        vec2 p;
+        tag_edge_point(f->H, 4 + 4 * tu[k], 4 + 4 * tv[k], &x, &y);
+        if (!tag_edge_pixel(f, x, y, &p, D)) return HUGE_VAL;
+        for (int c = 0; c < 2; c++) {
+            double g[EDGE_MAX_PARAMS] = {0}; /* the coordinate's derivatives: G + dG takes the corner from x - G^-1 dG x */
+            for (int a = 0; a < 8; a++) {
+                const double *col = f->H + a / 3, by = -(a % 3 == 0 ? x : a % 3 == 1 ? y : 1) / unit;
+                g[a] = by * (D[2 * c] * (col[0] - x * col[6]) + D[2 * c + 1] * (col[3] - y * col[6]));
+            }
+            sum += tag_edge_variance(L, n, g);
+        }
+    }
+    const double noise = sqrt(variance * sum / 8);
+    return noise > 0 ? noise : HUGE_VAL;
+}
+
 /* Fitted corners from the points on the tag's edges, or 0: a fit that runs off or misfits, is far moved,
  * shifts past half its axis' edge width, lost half the stations of an outer side or of an axis' interior lines, leaves
  * stations unexplained, puts a corner where the outer sides' own stations do not, or whose interior lines alone cannot
@@ -2101,7 +2146,7 @@ static void tag_edge_turn(const image_view *im, const double q[8], double sd, by
 static NAPA_NOINLINE int fit_tag_lines(const edge_frame *init, const vec2 norm[4], const image_view *im,
                                        const edge_segment *seg, int nseg, const napa_detection *d, double black,
                                        double white, const double axis[2], double min_delta, byte_buffer *turned,
-                                       int *whole, vec2 fitted[4]) {
+                                       int *whole, vec2 fitted[4], double *noise_px) {
     edge_frame f = *init;
     edge_run run[EDGE_MAX_SEGMENTS];
     edge_row rows[EDGE_MAX_STATIONS + EDGE_PRIORS];
@@ -2186,5 +2231,10 @@ static NAPA_NOINLINE int fit_tag_lines(const edge_frame *init, const vec2 norm[4
     const double error = tag_edge_located(&f, &ls, A, corner, sigma_r);
     if (!(error <= NAPA_EDGE_LOCATE_PX)) return 0;
     const double agree = NAPA_EDGE_AGREE_SE * error;
-    return tag_edge_disagreement(&f, A, fitted) <= sqrt(NAPA_EDGE_AGREE_PX * NAPA_EDGE_AGREE_PX + agree * agree);
+    if (!(tag_edge_disagreement(&f, A, fitted) <= sqrt(NAPA_EDGE_AGREE_PX * NAPA_EDGE_AGREE_PX + agree * agree)))
+        return 0;
+    const double noise = tag_edge_scale(z, n, NAPA_NOISE_LEAST_PX, w);
+    tag_edge_normal(&ls, inset, rows, n, n, sigma_r, 1, 1, w, A);
+    *noise_px = tag_edge_noise(&f, &A[0][0], EDGE_PARAMS, NAPA_NOISE_SHARED * noise * noise);
+    return 1;
 }

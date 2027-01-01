@@ -6,7 +6,7 @@ import ctypes
 import os
 import warnings
 import weakref
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import cache
@@ -249,6 +249,9 @@ def _library() -> ctypes.CDLL:
                 ctypes.c_int,
                 ctypes.c_uint,
             ]
+        if hasattr(library, "napa_corner_noise"):
+            library.napa_corner_noise.restype = ctypes.c_int
+            library.napa_corner_noise.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
         return library
     detail = "; ".join(errors) if errors else f"no compiled library in {native_dir}"
     raise NativeLibraryError(
@@ -318,15 +321,17 @@ class NapaDetector:
 
     ``fit_tag_edges=True`` (experimental, tag36h11 only, off by default) re-fits each decoded tag's corners after
     ordinary refinement: to all its outer and interior cell edges, with blur and shift estimates per tag axis and
-    one clipped-white estimate, or, when the edges are wide or the white margin is cluttered, to the tag's whole
-    picture with a blur and tone model. It keeps the ordinary corners for tags touching the frame, uncertain reads,
-    reads made only after assuming a gamma, cells under 3 pixels and side edges over 3 cells wide, and whenever
-    each fit tried fails its checks: a corner moved too far for the edges' blur (at most 1 pixel by the edge fit,
-    1.5 by the whole-tag fit), sides or interior lines left unexplained, bowed or unsupported, or too few edge
-    points. With ``camera`` the edge fit runs in the lens' undistorted plane; leave the option off with an
-    uncalibrated distorting lens. It never changes which tags are found or their IDs. Every eligible tag pays,
-    fitted or refused: 0.1 to 0.2 ms per tag on real frames on a Raspberry Pi 5, and more on blurred gamma-encoded
-    tags. See the detection guide's Tag edge fit section.
+    one clipped-white estimate, or, when the edges are wide, the cells are small (under 4 pixels) or the white margin
+    is cluttered, to the tag's whole picture with a blur and tone model. It keeps the ordinary corners for tags
+    touching the frame, uncertain reads, reads made only after assuming a gamma, cells under 1.5 pixels and side
+    edges over 3 cells wide, and whenever each fit tried fails its checks: a corner moved too far for the edges' blur
+    (at most 1 pixel by the edge fit, 1.5 by the whole-tag fit), sides or interior lines left unexplained, bowed or
+    unsupported, or too few edge points. With ``camera`` the edge fit runs in the lens' undistorted plane; leave the
+    option off with an uncalibrated distorting lens. It never changes which tags are found or their IDs. Every
+    eligible tag pays, fitted or refused: about 0.2 ms per tag on a Raspberry Pi 5. See the detection
+    guide's Tag edge fit section.
+
+    It also reports how well each tag's corners are known, in ``FiducialImageObservation.corner_noise_px``.
 
     ``camera_gamma`` (experimental, tag36h11 only, unset by default) is the gamma of a camera that outputs
     gamma-encoded video, such as most USB and sRGB cameras. Corners are then refined in linear light, which removes
@@ -558,7 +563,7 @@ class NapaDetector:
                 pixel = ctypes.c_uint8()
                 probe_params = _Params(22, 0, 20, 22, 25, 2)
                 status = self._detect(self._handle, ctypes.byref(pixel), 1, 1, 1, probe_params, None, 0, 0, 0, flag)
-                if status != 0:
+                if status != 0 or (fit_tag_edges and not hasattr(library, "napa_corner_noise")):
                     raise NativeLibraryError(f"{name} requires an updated native library; rebuild napa-vision")
             if camera_gamma is not None:
                 if not hasattr(library, "napa_set_camera_gamma"):
@@ -616,6 +621,7 @@ class NapaDetector:
         self._ids_all = self._rows["id"]
         self._hamming_all = self._rows["hamming"]
         self._margin_all = self._rows["decision_margin"]
+        self._corner_noise = np.zeros(max_detections) if fit_tag_edges else None
         self._gray_buf: np.ndarray | None = None
         self.min_tag_px = min_tag_px
         self.max_hamming = max_hamming
@@ -703,6 +709,10 @@ class NapaDetector:
         hammings = self._hamming_all[:count].tolist()
         margins = self._margin_all[:count].tolist()
         family = self.family
+        noise: Sequence[float | None] = [None] * count
+        if self._corner_noise is not None:
+            self._library.napa_corner_noise(self._handle, self._corner_noise.ctypes.data, count)
+            noise = self._corner_noise[:count].tolist()
         if self.soft_decode:
             return [
                 FiducialImageObservation(
@@ -712,8 +722,9 @@ class NapaDetector:
                     decision_margin=margin,
                     family=family,
                     soft_decoded=hamming < 0,
+                    corner_noise_px=px,
                 )
-                for tag_id, tag_corners, hamming, margin in zip(ids, corners, hammings, margins, strict=True)
+                for tag_id, tag_corners, hamming, margin, px in zip(ids, corners, hammings, margins, noise, strict=True)
             ]
         return [
             FiducialImageObservation(
@@ -723,8 +734,9 @@ class NapaDetector:
                 decision_margin=margin,
                 family=family,
                 soft_decoded=False,
+                corner_noise_px=px,
             )
-            for tag_id, tag_corners, hamming, margin in zip(ids, corners, hammings, margins, strict=True)
+            for tag_id, tag_corners, hamming, margin, px in zip(ids, corners, hammings, margins, noise, strict=True)
         ]
 
     def close(self) -> None:
