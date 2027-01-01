@@ -371,28 +371,32 @@ typedef struct {
     vec2 p;
 } edge_anchor;
 
-/* 0 when the lens cannot map frame point (x, y) or folds there. */
+/* 0, leaving at as it was, when the lens cannot map frame point (x, y) or folds there. */
 static int tag_edge_anchor(const edge_frame *f, double x, double y, edge_anchor *at) {
+    vec2 p;
     double J[4];
-    if (!tag_edge_pixel(f, x, y, &at->p, J)) return 0;
+    if (!tag_edge_pixel(f, x, y, &p, J)) return 0;
     const double det = J[0] * J[3] - J[1] * J[2];
     if (!(det > 0)) return 0;
     const double inv = 1 / det;
-    at->x = x, at->y = y;
+    at->x = x, at->y = y, at->p = p;
     at->back[0] = J[3] * inv, at->back[1] = -J[1] * inv, at->back[2] = -J[2] * inv, at->back[3] = J[0] * inv;
     return 1;
 }
 
-/* The frame point (x, y) of a pixel, by the slope at `at`, which moves there until it lies NAPA_EDGE_ANCHOR_PX away at
- * most: once for a pixel some px off, so points in turn along an edge cost one look through the lens each. 0 when the
- * lens cannot map a point on the way. */
-static int tag_edge_unproject(const edge_frame *f, vec2 pixel, edge_anchor *at, double *x, double *y) {
+/* The frame point (x, y) of a pixel, by the slope at `near`, which moves there until it lies NAPA_EDGE_ANCHOR_PX away at
+ * most: once for a pixel some px off, so points in turn along an edge cost one look through the lens each. 0, leaving
+ * near as it was, when the lens cannot map a point on the way: past a fold the way can end anywhere. */
+static int tag_edge_unproject(const edge_frame *f, vec2 pixel, edge_anchor *near, double *x, double *y) {
+    edge_anchor at = *near;
     for (int look = 0;; look++) {
-        const double ex = pixel.x - at->p.x, ey = pixel.y - at->p.y;
-        *x = at->x + at->back[0] * ex + at->back[1] * ey, *y = at->y + at->back[2] * ex + at->back[3] * ey;
-        if (ex * ex + ey * ey <= NAPA_EDGE_ANCHOR_PX * NAPA_EDGE_ANCHOR_PX) return 1;
-        if (look == EDGE_LOOKS || !tag_edge_anchor(f, *x, *y, at)) return 0;
+        const double ex = pixel.x - at.p.x, ey = pixel.y - at.p.y;
+        *x = at.x + at.back[0] * ex + at.back[1] * ey, *y = at.y + at.back[2] * ex + at.back[3] * ey;
+        if (ex * ex + ey * ey <= NAPA_EDGE_ANCHOR_PX * NAPA_EDGE_ANCHOR_PX) break;
+        if (look == EDGE_LOOKS || !tag_edge_anchor(f, *x, *y, &at)) return 0;
     }
+    *near = at;
+    return 1;
 }
 
 /* The edge_ray of frame point (x, y) and unit frame normal (mx, my): n along J^-T m, which is normal to the line's
