@@ -14,6 +14,7 @@ from typing import NamedTuple
 import numpy as np
 
 _COEFFICIENT_COUNTS = (0, 4, 5, 8, 12, 14)
+# C reads these bytes as doubles: CPython aligns a bytes object to 8 or more, and its data starts a multiple of 8 in.
 _IN = ctypes.c_char_p
 _OUT = ctypes.POINTER(ctypes.c_double)
 _INT, _DOUBLE = ctypes.c_int, ctypes.c_double

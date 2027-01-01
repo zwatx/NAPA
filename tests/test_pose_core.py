@@ -274,7 +274,9 @@ def _seen_wall(random: np.random.Generator, count: int, depth: float, tilt: floa
     return points, seen.reshape(count, 4, 2)
 
 
-def _assert_no_worse_than_opencv(points: np.ndarray, seen: np.ndarray) -> None:
+def _assert_least_cost(points: np.ndarray, seen: np.ndarray) -> None:
+    """No turn or shift of the pose lowers its cost to first order, nor does OpenCV's pose have a lower one."""
+
     points, seen = points.reshape(-1, 3), seen.reshape(-1, 2)
     rays = (seen - MATRIX[:2, 2]) / MATRIX.diagonal()[:2]
     solved, rvec, tvec = cv2.solvePnP(points, seen, MATRIX, None, flags=cv2.SOLVEPNP_SQPNP)
@@ -287,6 +289,12 @@ def _assert_no_worse_than_opencv(points: np.ndarray, seen: np.ndarray) -> None:
     assert min(points @ pose[2, :3] + pose[2, 3]) > 0.0
     cost = _object_space_cost(pose[:3, :3], pose[:3, 3], points, rays)
     assert cost <= _object_space_cost(turn, tvec, points, rays) * (1.0 + 1e-9) + 1e-20
+    for step in np.eye(6) * 1e-5:
+        ahead, back = (
+            _object_space_cost(cv2.Rodrigues(way[:3])[0] @ pose[:3, :3], pose[:3, 3] + way[3:], points, rays)
+            for way in (step, -step)
+        )
+        assert abs(ahead - back) / 2e-5 < 1e-8
 
 
 def _wall_with_a_bad_tag(seed: int) -> tuple[np.ndarray, np.ndarray]:
@@ -303,7 +311,7 @@ def _wall_with_a_bad_tag(seed: int) -> tuple[np.ndarray, np.ndarray]:
 # front. In the others only the mirror of the first result leads there.
 @pytest.mark.parametrize("seed", [102, 3192, 1011, 1400])
 def test_a_bad_tag_does_not_hide_the_least_cost_pose(seed: int) -> None:
-    _assert_no_worse_than_opencv(*_wall_with_a_bad_tag(seed))
+    _assert_least_cost(*_wall_with_a_bad_tag(seed))
 
 
 def test_the_pose_of_least_cost_tells_the_bad_tag_from_the_good_ones() -> None:
@@ -326,8 +334,18 @@ def test_tags_after_the_sixteenth_are_used_when_the_first_give_no_start() -> Non
     assert fit is not None
 
 
+def test_more_starts_are_tried_while_no_pose_has_every_corner_in_front() -> None:
+    # Each tag is taken for another, and what the first five starts lead to has corners behind the camera.
+    points, order = _field(7, wall=False).reshape(-1, 3), [3, 5, 4, 6, 0, 1, 2]
+    seen = cv2.projectPoints(points, np.zeros(3), np.zeros(3), MATRIX, None)[0].reshape(7, 4, 2)[order]
+    fit = _pose_core.camera_pose(_raw(points), _raw(seen), _pose_core.packed_camera(MATRIX, None))
+    assert fit is not None
+    assert min(points @ fit.camera_from_points[2, :3] + fit.camera_from_points[2, 3]) > 0.0
+
+
 def test_a_wall_that_fits_two_mirrored_poses_alike_is_solved_to_the_end() -> None:
-    # Head-on, between the two, the cost curves down one way: without its full curvature the solver stops short.
+    # Head-on, between the two, the cost curves down one way: without its full curvature the solver stops short, as
+    # OpenCV's does.
     random = np.random.default_rng(0)
     for _ in range(200):
         points, _ = _seen_wall(random, int(random.integers(2, 6)), 1.0, 0.0)
@@ -343,7 +361,7 @@ def test_a_wall_that_fits_two_mirrored_poses_alike_is_solved_to_the_end() -> Non
             )[0]
             for side in (tilt, -tilt)
         ]
-        _assert_no_worse_than_opencv(points, (views[0] + views[1]) / 2.0)
+        _assert_least_cost(points, (views[0] + views[1]) / 2.0)
 
 
 @pytest.mark.parametrize("skewed", [1e-9, 1e-6, 1e-4, 1e-3])
