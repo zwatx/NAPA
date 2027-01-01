@@ -2,13 +2,14 @@
 
 `pip install napa-vision` installs a prebuilt wheel on:
 
-- Linux, glibc, x86-64 and ARM64. That covers a Raspberry Pi or Orange Pi running a 64-bit OS.
-- macOS, Apple silicon and Intel.
+- Linux, glibc 2.17 or newer, x86-64 and ARM64. That covers a Raspberry Pi or Orange Pi running a 64-bit glibc-based OS.
+- macOS, Apple silicon (macOS 11 or newer) and Intel (macOS 10.9 or newer).
 - Windows x64.
 - Android, ARM64 and x86-64.
 
-Anywhere else, pip compiles the C core from source. That needs a C99 compiler. Without one the install fails. It
-does not leave you with a package that has no detector.
+Where pip cannot find a compatible wheel, it attempts a source build with a C99 compiler. Use
+`python -m pip install --only-binary=:all: napa-vision` to require wheels for NAPA and its dependencies. NumPy
+and the optional OpenCV packages have their own platform requirements.
 
 ## C and C++
 
@@ -18,9 +19,9 @@ reads another family. `napa_family_count`, `napa_family_name`, and `napa_family_
 and `napa_family_code` returns a code for drawing tags. The library uses the C standard library,
 `libm`, and POSIX or Windows threads.
 
-Initialise `napa_params` with designated initialisers or zeros, as `examples/c/detect_pgm.c` does. Fields added in
-later versions (such as `split_touching`) then start at 0, which is off. Rebuild against the new header when you
-update the library. When you compile `napa_core.c` yourself, keep the `core/` directory beside it (the file
+Use designated initialisers for `napa_params` and set at least `min_tag_px` and `min_contrast` to values in
+the ranges in the header, as `examples/c/detect_pgm.c` does. Other fields start at 0 when omitted. Build against
+the header shipped with the library. When you compile `napa_core.c` yourself, keep the `core/` directory beside it (the file
 `#include`s its parts from there, so it is still the only file to compile), and pass `-ffp-contract=off` (as
 `CMakeLists.txt` does): results are bit-identical across platforms only without fused multiply-adds. The core
 computes its own exp, log, erf, atan2, sin and cos, so results do not depend on how the platform `libm` rounds.
@@ -49,7 +50,8 @@ Experimental options have separate entry points:
 before detection.
 
 Calling one of the newer symbols needs a newer library. From Python, asking for a feature an old library lacks
-raises `NativeLibraryError` and tells you to rebuild. The header documents each function's return values. In short,
+raises `NativeLibraryError` and tells you to rebuild. For example, a v1.1.0 library can still detect tags with
+the default settings, but cannot provide corner noise or run the native pose routines. The header documents each function's return values. In short,
 detect calls return the number of detections written, -1 for invalid input or parameters, and -2 when allocation
 fails. A detector handle is not thread-safe: use one per thread or camera stream. With `napa_set_threads`, the
 detector owns its worker threads and joins them in `napa_destroy`; the library then needs pthreads, which CMake and
@@ -73,7 +75,8 @@ target_link_libraries(your_app PRIVATE napa::napa)
 The build is static by default. Pass `-DBUILD_SHARED_LIBS=ON` for a shared library; `find_package(napa)` sets the
 matching Windows import macro, and projects that link the DLL without CMake define `NAPA_SHARED`. Build with
 `-DNAPA_BUILD_EXAMPLES=ON` to get `examples/c/detect_pgm.c` as a runnable program that detects tags in a PGM image
-and prints them.
+and prints them. `find_package` checks the package version. The shared library has no versioned filename or ABI major.
+The `napa_pose_*` and `napa_tag_angle*` symbols in the header serve the Python bindings and may change between releases.
 
 ## Android and Meta Quest
 
@@ -119,8 +122,13 @@ The Wheels workflow builds and tests wheels with cibuildwheel on native Linux x8
 and Windows x64 runners. Android wheels are cross-compiled with the NDK, and the x86-64 one is tested on an emulator
 (`tests/test_mobile.py`). Run by hand, the workflow uploads the wheels and sdist as artifacts. On a `v*` tag it also
 publishes them to PyPI through trusted publishing and creates the GitHub release with the Android library attached.
+Before creating a release tag, set `src/napa_vision/_version.py` to a new version on PyPI and use the matching tag.
+Both the Python distribution and CMake package read that file. The workflow uses the tag as a trigger and does not
+compare it to the version in the files.
 
-CI runs on Python 3.11 to 3.14 and on OpenCV 4.7 through the current release. It builds the C core on Linux, macOS,
+CI runs on Python 3.11 to 3.14. Its oldest tested OpenCV is 4.7.0.72 with NumPy 1.x on Python 3.11. To use
+that OpenCV wheel, install `numpy>=1.24,<2` in the same environment. The other jobs resolve OpenCV from PyPI.
+CI builds the C core on Linux, macOS,
 and Windows, builds and installs it with CMake, links an installed `find_package(napa)` consumer, runs the C example,
 runs a fresh wheel's detector (including BGR conversion) without OpenCV installed, and smoke-tests the command-line
 tools. A sanitizer job compiles the core with strict C99 and GNU17 `-O2 -pedantic -Werror` warnings, fuzzes every C
