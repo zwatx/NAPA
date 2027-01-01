@@ -8,6 +8,7 @@
 #define POSE_MIN_DEPTH 1e-3      /* a point nearer than this ends a step along the mirror path */
 #define POSE_MIN_EIGENVALUE 1e-12 /* of the information, over the largest: less leaves a direction unconstrained */
 #define POSE_MAX_STEPS 16
+#define POSE_FLAT 0.25 /* points whose depth over their width is less lie near enough one plane to have a mirrored pose */
 
 typedef struct {
     napa_lens brown;
@@ -34,7 +35,8 @@ static int all_finite(const double *v, int n) {
 
 /* portable_sincos, for an angle that may be anything. */
 static void angle_sincos(double x, double *sine, double *cosine) {
-    if (fabs(x) < 1e6) portable_sincos(x, sine, cosine);
+    if (!(fabs(x) < 1e6)) x = fmod(x, 6.283185307179586);
+    if (isfinite(x)) portable_sincos(x, sine, cosine);
     else *sine = *cosine = NAN;
 }
 
@@ -157,6 +159,18 @@ static void pose_inverse(const double *pose, double *out) {
     }
     T[15] = 1;
     memcpy(out, T, sizeof T);
+}
+
+/* The same transform with both sides' axes turned from OpenCV's (x right, y down, z ahead) to WPILib's (x ahead, y left,
+ * z up). */
+static void rebase_to_wpilib(const double *pose, double *out) {
+    static const int axis[3] = {2, 0, 1};
+    static const double sign[3] = {1, -1, -1};
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++) out[4 * r + c] = sign[r] * sign[c] * pose[4 * axis[r] + axis[c]] + 0.0; /* no -0 */
+        out[4 * r + 3] = sign[r] * pose[4 * axis[r] + 3] + 0.0;
+    }
+    out[12] = out[13] = out[14] = 0, out[15] = 1;
 }
 
 /* A pose's squared residual in px^2, the information of its error for 1 px of noise (N) and its pull (g). axes, unless
@@ -385,24 +399,21 @@ static int square_poses(const double q[4][2], double half, double R[2][9], doubl
     return 1;
 }
 
-int napa_pose_squares(const double *pixels, int count, double size, const double *camera, double max_error, double *vectors,
-                      double *poses, int *solutions) {
-    if (count < 0 || camera == NULL) return -1;
-    if (count > 0 && (pixels == NULL || vectors == NULL || poses == NULL || solutions == NULL)) return -1;
+int napa_pose_squares(const double *pixels, int count, double size, const double *camera, double max_error, double *out) {
+    if (count < 0 || camera == NULL || (count > 0 && (pixels == NULL || out == NULL))) return -1;
     pose_camera lens;
     pose_camera_init(&lens, camera);
     const double half = size / 2;
-    for (size_t i = 0; i < (size_t)count; i++) {
+    for (size_t i = 0; i < (size_t)count; i++, out += NAPA_POSE_SQUARE) {
         const double *seen = pixels + 8 * i;
-        double q[4][2], R[2][9], t[2][3], found[2][7];
+        double q[4][2], R[2][9], t[2][3], vectors[2][6], errors[2];
         int kept = 0, from[2] = {0, 1};
-        memset(vectors + 14 * i, 0, 14 * sizeof *vectors), memset(poses + 32 * i, 0, 32 * sizeof *poses);
-        solutions[i] = 0;
+        memset(out, 0, NAPA_POSE_SQUARE * sizeof *out);
         if (!all_finite(seen, 8)) continue;
         for (int k = 0; k < 4; k++) pose_undistort(&lens, seen + 2 * k, q[k]);
         if (!square_poses((const double (*)[2])q, half, R, t)) continue;
         for (int s = 0; s < 2; s++) {
-            double sum = 0, *f = found[s];
+            double sum = 0;
             int ahead = t[s][2] > 0;
             for (int k = 0; k < 4; k++) {
                 const double X = half * TAG_CORNER[k][0], Y = half * TAG_CORNER[k][1];
@@ -412,22 +423,45 @@ int napa_pose_squares(const double *pixels, int count, double size, const double
                 pose_project(&lens, p, at, NULL);
                 sum += (at[0] - seen[2 * k]) * (at[0] - seen[2 * k]) + (at[1] - seen[2 * k + 1]) * (at[1] - seen[2 * k + 1]);
             }
-            rotation_to_vector(R[s], f);
-            memcpy(f + 3, t[s], sizeof t[s]);
-            f[6] = sqrt(sum / 4);
-            if (ahead && all_finite(f, 7)) from[kept++] = s;
+            rotation_to_vector(R[s], vectors[s]);
+            memcpy(vectors[s] + 3, t[s], sizeof t[s]);
+            errors[s] = sqrt(sum / 4);
+            if (ahead && all_finite(vectors[s], 6) && isfinite(errors[s])) from[kept++] = s;
         }
-        if (kept == 2 && found[1][6] < found[0][6]) from[0] = 1, from[1] = 0;
-        if (kept == 0 || found[from[0]][6] > max_error) continue;
+        if (kept == 2 && errors[1] < errors[0]) from[0] = 1, from[1] = 0;
+        if (kept == 0 || errors[from[0]] > max_error) continue;
         for (int s = 0; s < kept; s++) {
-            double *pose = poses + 32 * i + 16 * s;
-            memcpy(vectors + 14 * i + 7 * s, found[from[s]], sizeof found[0]);
+            double *pose = out + 16 + 16 * s;
+            memcpy(out + 6 * s, vectors[from[s]], sizeof vectors[0]), out[12 + s] = errors[from[s]];
             for (int r = 0; r < 3; r++) memcpy(pose + 4 * r, R[from[s]] + 3 * r, 3 * sizeof *pose), pose[4 * r + 3] = t[from[s]][r];
             pose[15] = 1;
         }
-        solutions[i] = kept;
+        out[14] = kept, out[15] = sqrt(dot3(out + 3, out + 3));
     }
     return 0;
+}
+
+int napa_pose_from_tag(const double *vectors, double size, const double *field_from_tag, double *field_from_camera) {
+    if (vectors == NULL || field_from_tag == NULL || field_from_camera == NULL) return -1;
+    if (!all_finite(vectors, 12)) return 0;
+    for (int s = 0; s < 2; s++) {
+        const double *t = vectors + 6 * s + 3;
+        double R[9], W[16] = {0}, back[16], *out = field_from_camera + 16 * s;
+        rotation_from_vector(vectors + 6 * s, R);
+        int ahead = t[2] > 0;
+        for (int k = 0; k < 4; k++) ahead = ahead && size / 2 * (R[6] * TAG_CORNER[k][0] + R[7] * TAG_CORNER[k][1]) + t[2] > 0;
+        if (!ahead) return 0;
+        for (int r = 0; r < 3; r++) memcpy(W + 4 * r, R + 3 * r, 3 * sizeof *W), W[4 * r + 3] = t[r];
+        rebase_to_wpilib(W, back);
+        pose_inverse(back, back);
+        for (int r = 0; r < 3; r++)
+            for (int c = 0; c < 4; c++) {
+                out[4 * r + c] = c == 3 ? field_from_tag[4 * r + 3] : 0;
+                for (int k = 0; k < 3; k++) out[4 * r + c] += field_from_tag[4 * r + k] * back[4 * k + c];
+            }
+        out[12] = out[13] = out[14] = 0, out[15] = 1;
+    }
+    return all_finite(field_from_camera, 32) ? 1 : -2;
 }
 
 int napa_pose_pairs(const double *poses, int *solutions, int count, int inverse, const double *axes, const double *points,
@@ -545,19 +579,42 @@ int napa_pose_path(const double *start, const double *mirror, int inverse, const
     return pose_mixture(poses, covariances, weights, count, 0, slack, summary) ? count : -2;
 }
 
-int napa_pose_mirror(const double *pose, const double *points, const double *plane_points, const double *plane_axes,
-                     const double *centroid, const double *pixels, int count, const double *camera, double *mirror) {
-    if (pose == NULL || points == NULL || plane_points == NULL || plane_axes == NULL || centroid == NULL || pixels == NULL ||
-        camera == NULL || mirror == NULL || count < 4) return -1;
+static void flattened(const double *point, const double *centroid, const double *axes, double X[2]) {
+    const double from[3] = {point[0] - centroid[0], point[1] - centroid[1], point[2] - centroid[2]};
+    X[0] = dot3(axes, from), X[1] = dot3(axes + 3, from);
+}
+
+int napa_pose_mirror(const double *pose, const double *points, const double *pixels, int count, const double *camera,
+                     double *mirror) {
+    if (pose == NULL || points == NULL || pixels == NULL || camera == NULL || mirror == NULL || count < 4) return -1;
     pose_camera lens;
     pose_camera_init(&lens, camera);
+    /* The plane: its axes, the normal last, are the eigenvectors of the points' scatter about their centroid. */
+    double centroid[3] = {0, 0, 0}, scatter[9] = {0}, turned[9], plane_axes[9];
+    for (size_t i = 0; i < (size_t)count; i++)
+        for (int r = 0; r < 3; r++) centroid[r] += points[3 * i + r] / count;
+    for (size_t i = 0; i < (size_t)count; i++)
+        for (int r = 0; r < 3; r++)
+            for (int c = 0; c < 3; c++)
+                scatter[3 * r + c] += (points[3 * i + r] - centroid[r]) * (points[3 * i + c] - centroid[c]);
+    if (!all_finite(scatter, 9)) return 0;
+    eigenvalues(scatter, turned, 3);
+    int normal = 0, widest = 0;
+    for (int i = 1; i < 3; i++) {
+        if (scatter[4 * i] < scatter[4 * normal]) normal = i;
+        if (scatter[4 * i] > scatter[4 * widest]) widest = i;
+    }
+    if (!(scatter[4 * normal] <= POSE_FLAT * POSE_FLAT * scatter[4 * widest])) return 0;
+    for (int k = 0; k < 2; k++) memcpy(plane_axes + 3 * k, turned + 3 * ((normal + 1 + k) % 3), 3 * sizeof *turned);
+    cross3(plane_axes, plane_axes + 3, plane_axes + 6);
     double q[2], mean[2] = {0, 0}, shape[2] = {0, 0}, moment[3] = {0, 0, 0}, across[4] = {0, 0, 0, 0};
     for (size_t i = 0; i < (size_t)count; i++) {
         pose_undistort(&lens, pixels + 2 * i, q);
         for (int j = 0; j < 2; j++) mean[j] += q[j] / count;
     }
     for (size_t i = 0; i < (size_t)count; i++) {
-        const double *X = plane_points + 3 * i;
+        double X[2];
+        flattened(points + 3 * i, centroid, plane_axes, X);
         pose_undistort(&lens, pixels + 2 * i, q);
         for (int j = 0; j < 2; j++) {
             shape[0] += X[j] * X[j], shape[1] += (q[j] - mean[j]) * (q[j] - mean[j]);
@@ -569,7 +626,9 @@ int napa_pose_mirror(const double *pose, const double *points, const double *pla
     const double a = sqrt(2.0 * count / shape[0]), b = sqrt(2.0 * count / shape[1]);
     double S[9] = {0}, V[9], G[2][2][3] = {{{0}}}, F[2][2][3];
     for (size_t i = 0; i < (size_t)count; i++) {
-        const double A[2] = {a * plane_points[3 * i], a * plane_points[3 * i + 1]};
+        double A[2];
+        flattened(points + 3 * i, centroid, plane_axes, A);
+        A[0] *= a, A[1] *= a;
         pose_undistort(&lens, pixels + 2 * i, q);
         moment[0] += A[0] * A[0], moment[1] += A[0] * A[1], moment[2] += A[1] * A[1];
         for (int j = 0; j < 2; j++) {
@@ -607,8 +666,10 @@ int napa_pose_mirror(const double *pose, const double *points, const double *pla
         plane_shift shift = {{0, 0}, 0, 0};
         double found[16] = {0}, t[3], own = 0;
         for (size_t i = 0; i < (size_t)count; i++) {
+            double X[2];
+            flattened(points + 3 * i, centroid, plane_axes, X);
             pose_undistort(&lens, pixels + 2 * i, q);
-            plane_shift_add(&shift, R[s], plane_points[3 * i], plane_points[3 * i + 1], q, mean);
+            plane_shift_add(&shift, R[s], X[0], X[1], q, mean);
         }
         plane_shift_solve(&shift, mean, count, t);
         for (int r = 0; r < 3; r++) {
@@ -625,24 +686,4 @@ int napa_pose_mirror(const double *pose, const double *points, const double *pla
         if (ahead && own < far) far = own, memcpy(mirror, found, sizeof found);
     }
     return far < HUGE_VAL;
-}
-
-int napa_pose_errors(const double *pose, const double *points, const double *pixels, int count, const double *camera,
-                     double *errors) {
-    if (pose == NULL || camera == NULL || count < 0) return -1;
-    if (count > 0 && (points == NULL || pixels == NULL || errors == NULL)) return -1;
-    pose_camera lens;
-    pose_camera_init(&lens, camera);
-    for (size_t i = 0; i < (size_t)count; i++) {
-        double sum = 0;
-        for (size_t k = 4 * i; k < 4 * i + 4; k++) {
-            double p[3], at[2];
-            for (int r = 0; r < 3; r++) p[r] = dot3(pose + 4 * r, points + 3 * k) + pose[4 * r + 3];
-            pose_project(&lens, p, at, NULL);
-            const double x = at[0] - pixels[2 * k], y = at[1] - pixels[2 * k + 1];
-            sum += p[2] > 0 ? x * x + y * y : HUGE_VAL;
-        }
-        errors[i] = sum / 4;
-    }
-    return 0;
 }

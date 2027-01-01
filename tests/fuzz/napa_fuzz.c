@@ -25,7 +25,7 @@
 #endif
 
 static long detections_seen; /* reported by the random driver: the drawn tags must reach decoding */
-static long threaded_comparisons, nonempty_comparisons, pose_parts, mirrors;
+static long threaded_comparisons, nonempty_comparisons, pose_parts, mirrors, cameras;
 static uint64_t output_hash = 14695981039346656037ull;
 
 static void hash_bytes(const void *p, size_t n) {
@@ -211,20 +211,32 @@ static void fuzz_poses(const uint8_t *data, size_t size) {
     double *object = pose_doubles(data, size, &at, 3 * points, NULL, .5);
     double *pixels = pose_doubles(data, size, &at, 2 * points * (count > 0 ? count : 1), NULL, 600);
     double *axes = byte_at(data, size, 7) & 2 ? pose_doubles(data, size, &at, 9, axes_about, 0) : NULL;
-    double *vectors = (double *)malloc(14 * sizeof(double) * (size_t)count), *found = (double *)malloc(32 * sizeof(double) * (size_t)count);
+    double *found = (double *)malloc(NAPA_POSE_SQUARE * sizeof(double) * (size_t)count);
+    double *angles = (double *)malloc(10 * sizeof(double) * (size_t)count), *fit = (double *)malloc(35 * sizeof(double));
     double *covariances = (double *)malloc(72 * sizeof(double) * 4), *weights = (double *)malloc(8 * sizeof(double));
     double *summaries = (double *)malloc(72 * sizeof(double) * 4), *path = (double *)malloc(7 * 16 * sizeof(double));
-    int solutions[4] = {0}, defined[4];
+    int defined[4];
     check(covariances != NULL && weights != NULL && summaries != NULL && path != NULL, "pose output alloc");
-    check(napa_pose_squares(corners, count, .1651, camera, inverse ? 5 : INFINITY, vectors, found, solutions) == 0, "pose squares");
+    check(napa_pose_squares(corners, count, .1651, camera, inverse ? 5 : INFINITY, found) == 0, "pose squares");
     for (int i = 0; i < count; i++) {
-        check(solutions[i] >= 0 && solutions[i] <= 2, "pose solutions");
-        for (int k = 0; k < 7 * solutions[i]; k++) check(isfinite(vectors[14 * i + k]), "pose finite");
-        for (int s = 0; s < solutions[i]; s++) check(vectors[14 * i + 7 * s + 5] > 0, "pose in front");
-        if (solutions[i] == 2) check(vectors[14 * i + 6] <= vectors[14 * i + 13], "pose order");
+        const double *tag = found + NAPA_POSE_SQUARE * i, solutions = tag[14];
+        check(solutions == 0 || solutions == 1 || solutions == 2, "pose solutions");
+        for (int k = 0; k < NAPA_POSE_SQUARE; k++) check(isfinite(tag[k]), "pose finite");
+        for (int k = 0; k < solutions; k++) check(tag[6 * k + 5] > 0, "pose in front");
+        if (solutions == 2) check(tag[12] <= tag[13], "pose order");
         defined[i] = byte_at(data, size, 13 + (size_t)i) % 3;
+        const int seen = napa_pose_from_tag(tag, .1651, start, path);
+        check(seen == 1 || seen == 0 || seen == -2, "pose from tag");
+        for (int k = 0; k < 32 && seen == 1; k++) check(isfinite(path[k]), "pose from tag finite");
+        hash_bytes(&seen, sizeof seen);
+        if (seen == 1) hash_doubles(path, 32);
     }
-    hash_bytes(solutions, sizeof solutions), hash_doubles(vectors, 14 * (size_t)count), hash_doubles(found, 32 * (size_t)count);
+    hash_doubles(found, NAPA_POSE_SQUARE * (size_t)count);
+    check(napa_tag_angles(corners, count, camera, angles) == 0, "tag angles");
+    hash_doubles(angles, 10 * (size_t)count);
+    for (int i = 0; i < count; i++) memmove(angles + 8 * i, angles + 10 * i, 8 * sizeof(double));
+    check(napa_tag_angle_covariances(angles, count, camera, noise, covariances) == 0, "tag angle covariances");
+    hash_doubles(covariances, 4 * (size_t)count);
     int status = napa_pose_pairs(poses, defined, count, inverse, axes, object, pixels, points, camera, noise, 2, .1,
                                  covariances, weights, summaries);
     check(status == 0 || status == -2, "pose pairs");
@@ -238,16 +250,26 @@ static void fuzz_poses(const uint8_t *data, size_t size) {
     hash_bytes(&status, sizeof status);
     pose_parts += status > 1;
     if (points >= 4) {
-        /* The points double as their own flattened copies, since any numbers must do. */
-        status = napa_pose_mirror(start, object, object, axes_about, mirror, pixels, points, camera, path);
+        status = napa_pose_mirror(start, object, pixels, points, camera, path);
         check(status == 0 || status == 1, "pose mirror");
         for (int k = 0; k < 16 * status; k++) check(isfinite(path[k]), "pose mirror finite");
         hash_bytes(&status, sizeof status), hash_doubles(path, 16 * (size_t)status);
         mirrors += status;
     }
-    check(napa_pose_errors(start, object, pixels, points / 4, camera, weights) == 0, "pose errors");
-    hash_doubles(weights, (size_t)(points / 4));
-    free(path), free(summaries), free(weights), free(covariances), free(found), free(vectors), free(axes), free(pixels);
+    int finite = 1;
+    for (int k = 0; k < 16; k++) finite = finite && isfinite(start[k]);
+    for (int k = 0; k < points / 4 * 12; k++) finite = finite && isfinite(object[k]);
+    for (int k = 0; k < points / 4 * 8; k++) finite = finite && isfinite(pixels[k]);
+    for (int solve = 0; solve < 2 && points >= 4; solve++) {
+        memcpy(fit, start, 16 * sizeof(double));
+        status = napa_pose_camera(object, pixels, points / 4, camera, solve, fit);
+        check(solve ? status == 0 || status == 1 : status == finite, "pose camera");
+        for (int k = 0; k < 16 && status; k++) check(isfinite(fit[k]), "pose camera finite");
+        hash_bytes(&status, sizeof status);
+        if (status) hash_doubles(fit, 33 + (size_t)points / 4);
+        cameras += solve && status;
+    }
+    free(path), free(summaries), free(weights), free(covariances), free(fit), free(angles), free(found), free(axes), free(pixels);
     free(object), free(mirror), free(start), free(poses), free(corners), free(camera);
 }
 
@@ -481,8 +503,8 @@ int main(int argc, char **argv) {
             free(buf);
         }
         printf("%ld random fuzz inputs passed, %ld detections, %ld threaded comparisons (%ld non-empty), "
-               "%ld large threaded, %ld mirrors, %ld mirror paths, hash %016llx\n", iterations, detections_seen, threaded_comparisons,
-               nonempty_comparisons, large_threaded, mirrors, pose_parts, (unsigned long long)output_hash);
+               "%ld large threaded, %ld mirrors, %ld mirror paths, %ld cameras, hash %016llx\n", iterations, detections_seen, threaded_comparisons,
+               nonempty_comparisons, large_threaded, mirrors, pose_parts, cameras, (unsigned long long)output_hash);
         return 0;
     }
     for (int a = 1; a < argc; a++) { /* replay files, e.g. libFuzzer crash reproducers */

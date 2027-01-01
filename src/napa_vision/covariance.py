@@ -30,8 +30,9 @@ MIRROR_PATH_STEPS = (-0.25, 0.0, 0.25, 0.5, 0.75, 1.0, 1.25)
 MIRROR_SKIP_SIGMAS = 30.0
 MIRROR_SKIP_SSR = 100.0
 
+_MIRROR_PATH = np.array(sorted(MIRROR_PATH_STEPS, key=lambda step: step != 0.0)).tobytes()  # the pose's own first
+
 Component = tuple[np.ndarray, np.ndarray, float]
-Distributions = tuple["PoseWithCovariance | None", "PoseWithCovariance | None"]
 
 
 _GENERATORS = np.array(
@@ -404,6 +405,31 @@ def _summarized(components: _Components, covariance: np.ndarray) -> PoseWithCova
     return pose
 
 
+class Distributions:
+    """A target's two solutions, each a mixture that also covers the other, or ``None`` for one without a covariance.
+
+    ``covariances`` has both. The poses are made when asked for: their parts are views of the arrays given, read-only.
+    """
+
+    __slots__ = ("_components", "covariances")
+
+    def __init__(
+        self, covariances: tuple[np.ndarray | None, np.ndarray | None] = (None, None), *components: np.ndarray
+    ) -> None:
+        for array in (*covariances, *components):
+            if array is not None:
+                array.setflags(write=False)
+        self.covariances = covariances
+        self._components = components  # of the first solution: the second's are the same in reverse
+
+    def pose(self, solution: int) -> PoseWithCovariance:
+        step = -1 if solution else 1
+        return _summarized(_Components(*[part[::step] for part in self._components]), self.covariances[solution])
+
+    def __reduce__(self) -> tuple:
+        return Distributions, (self.covariances, *self._components)  # NumPy unpickles arrays writeable
+
+
 def mixture_pose(components: Sequence[Component]) -> PoseWithCovariance:
     """A pose summarizing weighted solutions: the first solution's transform, with the mixture's spread about it.
 
@@ -483,16 +509,25 @@ def reprojection_covariances(
     poses = np.asarray(camera_from_points, dtype=np.float64).reshape(-1, 4, 4)
     points = np.asarray(points, dtype=np.float64)
     camera = _packed_camera(camera_matrix, distortion_coefficients)
+    axes = None if opencv_from_camera is None else _pose_core.numbers("opencv_from_camera", opencv_from_camera, 3, 3)
     fits = [
         _pose_core.path_mixture(
-            pose, None, own, None, camera, corner_noise_px, 1.0, 0.0, opencv_from_camera=opencv_from_camera
+            pose.tobytes(),
+            None,
+            _pose_core.numbers("points", own, len(own), 3),
+            None,
+            camera,
+            corner_noise_px,
+            1.0,
+            0.0,
+            opencv_from_camera=axes,
         )
         for pose, own in zip(poses, np.broadcast_to(points, (len(poses), *points.shape[-2:])), strict=True)
     ]
     return [None if fit is None else fit.covariances[0] for fit in fits]
 
 
-def _packed_camera(camera_matrix: np.ndarray, distortion_coefficients: np.ndarray) -> np.ndarray:
+def _packed_camera(camera_matrix: np.ndarray, distortion_coefficients: np.ndarray | None) -> bytes:
     """``_pose_core.packed_camera``, or the error OpenCV gives for a camera it refuses."""
 
     camera = _pose_core.packed_camera(camera_matrix, distortion_coefficients)
@@ -500,33 +535,34 @@ def _packed_camera(camera_matrix: np.ndarray, distortion_coefficients: np.ndarra
         _import_cv2().projectPoints(
             np.ones((1, 1, 3)), np.zeros(3), np.zeros(3), camera_matrix, distortion_coefficients
         )
-        raise ValueError("the camera matrix must be 3x3 with 4, 5, 8, 12 or 14 distortion coefficients")
+        raise ValueError("the camera matrix must be 3x3 with 4, 5, 8, 12 or 14 distortion coefficients in a row")
     return camera
 
 
 def solution_pairs(
-    transforms: np.ndarray,
+    transforms: bytes,
     solutions: Sequence[int],
-    points: np.ndarray,
-    image_points: np.ndarray,
-    camera: np.ndarray,
+    points: bytes,
+    image_points: bytes,
+    camera: bytes,
     corner_noise_px: float,
     *,
     inverse: bool = False,
-    opencv_from_camera: np.ndarray | None = None,
+    opencv_from_camera: bytes | None = None,
 ) -> list[Distributions]:
     """Each planar target's two solutions as poses whose covariances also cover the other, or ``None`` without one.
 
     Takes ``(N, 2, 4, 4)`` transforms, of which each target's first ``solutions`` are used, the targets' shared
-    ``(K, 3)`` points, ``(N, K, 2)`` image points and a packed camera. With ``inverse``, the transforms are the camera's
-    poses in the points' frame, and the solutions are inverted exactly before mixing.
+    ``(K, 3)`` points and ``(N, K, 2)`` image points, all as ``_pose_core.numbers``, and a packed camera. With
+    ``inverse``, the transforms are the camera's poses in the points' frame, and the solutions are inverted exactly
+    before mixing.
 
     Solutions are weighted by ``likelihood_weights``. A clearly worse alternative adds nothing; an equally good one adds
     the full spread, which also covers the linearization's failure when the target is seen nearly head-on. When only the
     first solution's covariance is defined, it stands alone.
     """
 
-    parts, defined = _pose_core.pair_mixtures(
+    (poses, covariances, weights, summaries), defined = _pose_core.pair_mixtures(
         transforms,
         solutions,
         points,
@@ -538,20 +574,50 @@ def solution_pairs(
         inverse=inverse,
         opencv_from_camera=opencv_from_camera,
     )
-    for array in parts:
-        array.setflags(write=False)
-    pairs: list[Distributions] = []
-    for transform, covariance, weights, summary, count in zip(*parts, defined, strict=True):
-        if count == 2:
-            first = _Components(transform, covariance, weights)
-            second = _Components(transform[::-1], covariance[::-1], weights[::-1])
-            pairs.append((_summarized(first, summary[0]), _summarized(second, summary[1])))
-        elif count == 1:
-            alone = _Components(transform[:1], covariance[:1], weights[:1])
-            pairs.append((_summarized(alone, summary[0]), None))
-        else:
-            pairs.append((None, None))
-    return pairs
+    return [
+        Distributions(
+            (summaries[index, 0], summaries[index, 1] if count == 2 else None),
+            poses[index, :count],
+            covariances[index, :count],
+            weights[index, :count],
+        )
+        if count
+        else Distributions()
+        for index, count in enumerate(defined)
+    ]
+
+
+def _mirror_path(
+    camera_from_points: bytes,
+    mirror: bytes | None,
+    points: bytes,
+    image_points: bytes | None,
+    camera: bytes,
+    corner_noise_px: float,
+    *,
+    opencv_from_camera: bytes | None = None,
+    iterations: int = 3,
+    inverse: bool = False,
+) -> Distributions:
+    """``mirror_path_pose`` of ``_pose_core.numbers`` and a packed camera, as a target's only solution."""
+
+    parts = _pose_core.path_mixture(
+        camera_from_points,
+        mirror,
+        points,
+        image_points,
+        camera,
+        corner_noise_px,
+        MIRROR_PATH_TEMPERING,
+        CORRELATION_SLACK,
+        steps=_MIRROR_PATH,
+        skip_sigmas=MIRROR_SKIP_SIGMAS,
+        skip_ssr=MIRROR_SKIP_SSR,
+        iterations=iterations,
+        inverse=inverse,
+        opencv_from_camera=opencv_from_camera,
+    )
+    return Distributions() if parts is None else Distributions((parts.summaries, None), *parts[:3])
 
 
 def mirror_path_pose(
@@ -577,27 +643,21 @@ def mirror_path_pose(
     Returns ``None`` when the covariance is undefined.
     """
 
-    parts = _pose_core.path_mixture(
-        camera_from_points,
-        mirror,
-        points,
-        image_points,
+    numbers, count = _pose_core.numbers, len(points)
+    distributions = _mirror_path(
+        numbers("camera_from_points", camera_from_points, 4, 4),
+        None if mirror is None else numbers("mirror", mirror, 4, 4),
+        numbers("points", points, count, 3),
+        None if image_points is None else numbers("image_points", image_points, count, 2),
         _packed_camera(camera_matrix, distortion_coefficients),
         corner_noise_px,
-        MIRROR_PATH_TEMPERING,
-        CORRELATION_SLACK,
-        steps=sorted(MIRROR_PATH_STEPS, key=lambda step: step != 0.0),
-        skip_sigmas=MIRROR_SKIP_SIGMAS,
-        skip_ssr=MIRROR_SKIP_SSR,
+        opencv_from_camera=None
+        if opencv_from_camera is None
+        else numbers("opencv_from_camera", opencv_from_camera, 3, 3),
         iterations=iterations,
         inverse=inverse,
-        opencv_from_camera=opencv_from_camera,
     )
-    if parts is None:
-        return None
-    for array in parts:
-        array.setflags(write=False)
-    return _summarized(_Components(*parts[:3]), parts.summaries)
+    return None if distributions.covariances[0] is None else distributions.pose(0)
 
 
 def center_angle_covariances(
@@ -608,32 +668,10 @@ def center_angle_covariances(
 ) -> np.ndarray:
     """2x2 covariances of tags' mean corner angles, from ``(T, 4, 2)`` undistorted corner angles in radians."""
 
-    cv2 = _import_cv2()
     angles = np.asarray(corner_angles, dtype=np.float64).reshape(-1, 4, 2)
-    normalized = np.tan(angles).reshape(-1, 2)
-    points = np.column_stack((normalized, np.ones(len(normalized))))
-    _, jacobian = cv2.projectPoints(
-        points.reshape(-1, 1, 3), np.zeros(3), np.zeros(3), camera_matrix, distortion_coefficients
+    return _pose_core.tag_angle_covariances(
+        angles.tobytes(), _packed_camera(camera_matrix, distortion_coefficients), corner_noise_px
     )
-    pixel_from_norm = jacobian[:, 3:5].reshape(-1, 2, 2)
-    det = pixel_from_norm[:, 0, 0] * pixel_from_norm[:, 1, 1] - pixel_from_norm[:, 0, 1] * pixel_from_norm[:, 1, 0]
-    valid = (
-        np.all(np.isfinite(normalized), axis=1)
-        & np.all(np.isfinite(pixel_from_norm), axis=(1, 2))
-        & (np.abs(det) > 1e-12)
-    )
-    safe_det = np.where(valid, det, 1.0)
-    inv = np.empty_like(pixel_from_norm)
-    inv[:, 0, 0] = pixel_from_norm[:, 1, 1] / safe_det
-    inv[:, 0, 1] = -pixel_from_norm[:, 0, 1] / safe_det
-    inv[:, 1, 0] = -pixel_from_norm[:, 1, 0] / safe_det
-    inv[:, 1, 1] = pixel_from_norm[:, 0, 0] / safe_det
-    angle_from_pixel = inv / (1.0 + normalized**2)[:, :, None]
-    per_corner = angle_from_pixel @ angle_from_pixel.transpose(0, 2, 1)
-    covariances = corner_noise_px * corner_noise_px * per_corner.reshape(len(angles), 4, 2, 2).sum(axis=1) / 16.0
-    tag_valid = valid.reshape(len(angles), 4).all(axis=1)
-    covariances[~tag_valid] = np.nan
-    return covariances
 
 
 def camera_pose_covariance(

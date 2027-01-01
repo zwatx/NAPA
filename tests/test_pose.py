@@ -16,6 +16,7 @@ from napa_vision import (
     SingleTagPoseObservation,
     SingleTagPoseSolver,
     TagAngleSolver,
+    _pose_core,
     geometry,
 )
 from napa_vision.calibration import undistorted_corner_angles
@@ -140,14 +141,14 @@ def test_tag_angle_solver_batches_corner_undistortion(monkeypatch: pytest.Monkey
         for observation, single in zip(observations, singles, strict=True)
     ]
     calls = 0
-    original = undistorted_corner_angles
+    original = _pose_core.tag_angles
 
-    def counted(*args: object, **kwargs: object) -> np.ndarray:
+    def counted(*args: bytes) -> tuple[np.ndarray, np.ndarray]:
         nonlocal calls
         calls += 1
-        return original(*args, **kwargs)  # type: ignore[arg-type]
+        return original(*args)
 
-    monkeypatch.setattr("napa_vision.solvers.undistorted_corner_angles", counted)
+    monkeypatch.setattr(_pose_core, "tag_angles", counted)
 
     results = TagAngleSolver().solve_many(observations, camera, singles)  # type: ignore[arg-type]
 
