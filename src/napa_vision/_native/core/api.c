@@ -152,13 +152,16 @@ int napa_gray_from_pixels(napa_detector *det, const uint8_t *src, int width, int
     if (pixel_bytes < 1 || pixel_bytes > 4 || (colour && pixel_bytes < 3) || dst_stride < width) return -1;
     if (stride < (width - 1) * pixel_bytes + (colour ? 3 : 1)) return -1;
     const size_t pixels = (size_t)width * height;
-    int chunks = colour && det != NULL && pool_for(det, pixels) ? det->threads * 2 : 1;
-#ifdef NAPA_LINUX_AARCH64
-    /* Past L3 (~2 MB on Pi 5), two cores saturate LPDDR4X; more cores thrash DRAM for worse latency and CPU. */
-    if (chunks > 2 && pixels * (size_t)(pixel_bytes + 1) >= (2u << 20)) chunks = 2;
-#endif
+    napa_pool *pool = colour && det != NULL ? pool_for(det, pixels) : NULL;
+    int max_t = pool ? det->threads : 1;
+    const size_t ws = pixels * (size_t)(pixel_bytes + 1);
+    const int probe = pool != NULL && det->threads > 2 && ws >= NAPA_BW_MIN_BYTES;
+    if (probe) max_t = bw_pick_threads(det->threads, &det->gray_bw, 2);
+    int chunks = max_t > 1 ? max_t * 2 : 1;
     gray_job job = {src, dst, width, height, stride, dst_stride, pixel_bytes, colour != 0, chunks, det != NULL && det->ssse3};
-    pool_run(chunks > 1 ? det->pool : NULL, gray_rows, &job, chunks);
+    const uint64_t t0 = (probe && det->gray_bw.state != 2) ? napa_mono_ns() : 0;
+    pool_run_max(chunks > 1 ? pool : NULL, gray_rows, &job, chunks, max_t);
+    if (t0) bw_record(&det->gray_bw, (uint64_t)ws, napa_mono_ns() - t0, 2, 3, 1.02, 2, 0);
     return 0;
 }
 
@@ -175,6 +178,9 @@ int napa_set_threads(napa_detector *det, int threads) {
     free_workers(det);
     det->pool = pool, det->threads = threads;
     det->workers = workers, det->worker_count = threads - 1;
+    det->rake_cap = 0, det->rake_cool = 0, det->rake_low = 0;
+    memset(&det->gray_bw, 0, sizeof det->gray_bw);
+    memset(&det->place_bw, 0, sizeof det->place_bw);
     return 0;
 }
 

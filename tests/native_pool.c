@@ -164,6 +164,106 @@ static int contended_runs(void) {
     return c[0].failures + c[1].failures;
 }
 
+typedef struct {
+    napa_pool *pool;
+    int max_t;
+    int init_n;
+    int ext1, ext2;
+    int hits[256];
+    int worker[256];
+    int over_cap;
+    int saw_idle;
+    napa_mutex_t lock;
+} cap_job;
+
+static void cap_work(void *ctx, int index, int worker) {
+    cap_job *j = (cap_job *)ctx;
+    j->hits[index]++;
+    j->worker[index] = worker;
+    const int bad_worker = worker < 0 || worker >= j->max_t;
+    const int idle = j->max_t > 1 && j->init_n > 1 && !pool_busy(j->pool);
+    if (index == 0 && j->ext1 > 0) pool_extend(j->pool, j, j->ext1);
+    volatile long long spin = 0;
+    for (int k = 0; k < (index * 3571) % 1500; k++) spin += k;
+    if (index == j->init_n - 1 && j->ext2 > 0) pool_extend(j->pool, j, j->ext2);
+    if (bad_worker || idle) {
+        napa_mutex_lock(&j->lock);
+        j->over_cap += bad_worker;
+        j->saw_idle += idle;
+        napa_mutex_unlock(&j->lock);
+    }
+}
+
+/* Capped dispatch + pool_extend: helpers above max_threads stay parked and are never admitted even after extend,
+ * and alternating capped/uncapped jobs never miss a wake-up. */
+static void check_pool_caps_and_extend(void) {
+    static const int caps[] = {2, 2, 8, 3, 1, 4, 2, 8, 5, 2, 3, 8};
+    napa_pool *pool = pool_create(7);
+    assert(pool != NULL);
+    cap_job j;
+    napa_mutex_init(&j.lock);
+    j.pool = pool;
+    long runs = 0;
+    for (int round = 0; round < 240; round++) {
+        const int max_t = caps[round % (int)(sizeof caps / sizeof caps[0])];
+        const int init_n = 2 + (round * 7) % 31;
+        const int ext1 = (round % 3) ? 24 : 0;
+        const int ext2 = (round % 2) ? 16 : 0;
+        const int total = max_t > 1 ? init_n + ext1 + ext2 : init_n;
+        memset(j.hits, 0, sizeof j.hits);
+        memset(j.worker, 0, sizeof j.worker);
+        j.max_t = max_t, j.init_n = init_n, j.ext1 = ext1, j.ext2 = ext2;
+        j.over_cap = 0, j.saw_idle = 0;
+        pool_run_max(pool, cap_work, &j, init_n, max_t);
+        assert(!pool_busy(pool) && j.over_cap == 0 && j.saw_idle == 0);
+        for (int i = 0; i < 256; i++) assert(j.hits[i] == (i < total));
+        for (int i = 0; i < total; i++) assert(j.worker[i] >= 0 && j.worker[i] < max_t);
+        runs++;
+    }
+    napa_mutex_destroy(&j.lock);
+    pool_destroy(pool);
+    printf("%ld capped pool_run_max + pool_extend jobs passed\n", runs);
+}
+
+static void check_bw_probe(void) {
+    /* 1. Fast copy (< 80 us, < 1.5 ns/work): never marks mem_bound even if fewer threads match wall time. */
+    napa_bw_probe p;
+    memset(&p, 0, sizeof p);
+    for (int step = 0; step < 30 && p.state != 2; step++) {
+        (void)bw_pick_threads(4, &p, 2);
+        bw_record(&p, 50000, 20000, 2, 3, 1.02, 2, 3);
+    }
+    assert(p.state == 2 && p.mem_bound == 0);
+
+    /* 2. Slow DRAM-bound copy (>= 80 us, >= 1.5 ns/work) with a 10x single-frame preemption spike on 1 of 3 pairs:
+     * per-pair median ignores the spike, steps down to cap=2, and marks mem_bound=1. */
+    memset(&p, 0, sizeof p);
+    for (int step = 0; step < 30 && p.state != 2; step++) {
+        const int t = bw_pick_threads(4, &p, 2);
+        const int spike = (step == 3 || step == 9);
+        const uint64_t ns = spike ? 3000000ULL : (t == 4 ? 300000ULL : 298000ULL);
+        bw_record(&p, 100000, ns, 2, 3, 1.02, 2, 3);
+    }
+    assert(p.state == 2 && p.cap == 2 && p.mem_bound == 1);
+
+    /* 3. Compute-scaling workload (4T clearly faster than 3T): stays at cap=4, mem_bound=0. */
+    memset(&p, 0, sizeof p);
+    for (int step = 0; step < 30 && p.state != 2; step++) {
+        const int t = bw_pick_threads(4, &p, 2);
+        const uint64_t ns = t == 4 ? 200000ULL : 270000ULL;
+        bw_record(&p, 100000, ns, 2, 3, 1.02, 2, 3);
+    }
+    assert(p.state == 2 && p.cap == 4 && p.mem_bound == 0);
+
+    /* 4. That choice stands for NAPA_BW_KEEP_USES uses, then is measured again and follows the machine. */
+    for (int k = 0; k < NAPA_BW_KEEP_USES; k++) assert(bw_pick_threads(4, &p, 2) == 4 && p.state == 2);
+    for (int step = 0; step < 30 && (step == 0 || p.state != 2); step++) {
+        const int t = bw_pick_threads(4, &p, 2);
+        bw_record(&p, 100000, t == 4 ? 300000ULL : 298000ULL, 2, 3, 1.02, 2, 3);
+    }
+    assert(p.state == 2 && p.cap == 2 && p.mem_bound == 1);
+}
+
 int main(void) {
     static tally t;
     napa_mutex_init(&t.lock);
@@ -204,6 +304,8 @@ int main(void) {
     napa_mutex_destroy(&t.lock);
     assert(contended_runs() == 0);
     printf("%ld pool jobs at 1-8 threads, %d thread settings, 800 contended jobs passed\n", jobs, NAPA_MAX_THREADS);
+    check_pool_caps_and_extend();
+    check_bw_probe();
     check_banded_labels();
     return 0;
 }
