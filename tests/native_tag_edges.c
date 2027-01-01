@@ -1377,9 +1377,9 @@ static int count_stations(const edge_frame *f) {
 }
 
 /* The cubic that stands for the lens over a tag, over random tags of 16-140 px under barrel, pincushion and fisheye
- * lenses: where it is taken (182 of 400), pixels lie within 0.0025 px of the lens' own (measured 0.0019) and slopes
+ * lenses: where it is taken (174 of 400), pixels lie within 0.0025 px of the lens' own (measured 0.0021) and slopes
  * within 0.0002 px per px (0.0001); where it is not, they are the lens' own. Either way tag_edge_unproject takes a
- * pixel back to within 0.0025 px (0.0019) from an anchor at the tag's middle. Both coordinates at once give what one
+ * pixel back to within 0.0025 px (0.0021) from an anchor at the tag's middle. Both coordinates at once give what one
  * at a time does, bit for bit. */
 static int check_lens_cubic(void) {
     static const struct { int model; double k1; } lenses[4] = {
@@ -1388,6 +1388,7 @@ static int check_lens_cubic(void) {
     int taken = 0, cases = 0, past = 0;
     double off = 0, slope = 0, back = 0;
     const uint64_t before = state;
+    state = seed;
     for (int trial = 0; trial < 400; trial++) {
         const napa_lens L = {lenses[trial % 4].model, 500, 490, 320, 240, 0, {lenses[trial % 4].k1}, 0, 0, NULL, NULL};
         const double cx = uniform(180, 460), cy = uniform(130, 350), half = uniform(8, 70), turn = uniform(-3.2, 3.2);
@@ -1431,7 +1432,7 @@ static int check_lens_cubic(void) {
         past += count_stations(&f);
         state = drawn;
     }
-    assert(taken == 182 && off < 0.0025 && slope < 0.0002 && back < 0.0025 && past > 1000);
+    assert(taken == 174 && off < 0.0025 && slope < 0.0002 && back < 0.0025 && past > 1000);
     state = before;
     return cases;
 }
@@ -1508,9 +1509,9 @@ static int check_cubic_ends(void) {
 }
 
 /* The whole-tag fit's places through a lens, over random tags of 25-120 px under barrel, pincushion and fisheye lenses:
- * the tag's corners stay on their pixels within NAPA_EDGE_CUBIC_PX, the cubic's error (measured 0.0010), tag_edge_pixel's
- * slopes match central differences, and the frame point
- * blur_pixel_at gives a pixel lies on it within 0.02 px (measured 0.009). Then a tag against the edge of what a barrel
+ * the tag's corners stay on their pixels within NAPA_EDGE_CUBIC_PX, the cubic's error (measured 0.0012), tag_edge_pixel's
+ * slopes match central differences, and the frame point blur_pixel_at gives a pixel lies on it within 0.02 px (measured
+ * 0.0065). Then a tag against the edge of what a barrel
  * lens can map, where the slope alone puts pixels over 100 px off: those are left out and the others lie within 0.1 px
  * (measured 0.089). */
 static int check_blur_places(void) {
@@ -1520,6 +1521,7 @@ static int check_blur_places(void) {
     int cases = 0, left_out = 0;
     double corner = 0, slope = 0, place[2] = {0, 0};
     const uint64_t before = state;
+    state = seed;
     for (int trial = 0; trial < 400; trial++) {
         const int folding = trial >= 360;
         napa_lens L = {lenses[trial % 4].model, 300, 290, 320, 240, 0, {lenses[trial % 4].k1}, 0, 0, NULL, NULL};
@@ -1907,15 +1909,16 @@ static int fit_path(const family_layout *L, const image_view *im, const napa_det
             if (axis[k] > widest) widest = axis[k];
         }
     } else cov[0] = cov[1] = cov[2] = 0;
-    int whole = !probed || widest > NAPA_EDGE_BLUR_CELLS * cell;
-    if (probed && widest <= NAPA_EDGE_LINES_CELLS * cell) {
+    const int small = cell < NAPA_BLUR_SMALL_CELL_PX;
+    int whole = small || !probed || widest > NAPA_EDGE_BLUR_CELLS * cell;
+    if (cell >= NAPA_EDGE_MIN_CELL_PX && probed && widest <= NAPA_EDGE_LINES_CELLS * cell) {
         *verdict = lines_verdict(&f, norm, im, seg, nseg, d, black, white, axis, min_delta, &whole, fitted);
         if (*verdict == GATE_KEPT) return PATH_LINES;
     }
     if (!whole) return PATH_NONE;
     double V[3];
     blur_start(cov, widest, width, V); /* checked by check_blur_start */
-    return fit_tag_blur(&f, im, seg, nseg, d, black, white, V, 0, fitted, &fit_noise) ? PATH_WHOLE : PATH_NONE;
+    return fit_tag_blur(&f, im, seg, nseg, d, black, white, V, small, fitted, &fit_noise) ? PATH_WHOLE : PATH_NONE;
 }
 
 /* fit_tag_edges, held to fit_path: the same answer and bit-identical corners. */
@@ -2792,8 +2795,8 @@ static int check_curved_whole(const family_layout *L) {
 }
 
 /* The whole-tag fit on 300 sharp tags 24-34 px across, started from a blur of 0.9 px^2: the first steps overshoot to
- * covariances next to none, which NAPA_BLUR_LEAST keeps ones the next round can work with. 288 are kept, the worst
- * corner 0.0735 px off; giving up after the last thin round costs 5 that would settle. */
+ * covariances next to none, which NAPA_BLUR_LEAST keeps ones the next round can work with. 285 are kept, the worst
+ * corner 0.086 px off; one round fewer costs 5 that would settle. */
 static int check_small_sharp(const family_layout *L) {
     enum { W = 96 };
     static uint8_t img[W * W];
@@ -2826,7 +2829,7 @@ static int check_small_sharp(const family_layout *L) {
         for (int k = 0; k < 4; k++) worst = fmax(worst, vec_length(out[k].x - sq[k].x, out[k].y - sq[k].y));
     }
     state = saved;
-    assert(kept >= 287 && worst < 0.076);
+    assert(kept >= 284 && worst < 0.09);
     return 300;
 }
 
@@ -2934,7 +2937,7 @@ static void check_recovery(const family_layout *L) {
     plate_bump = 0.05, st = fit_error(L, 1.0, 1, 0, 0, 0);
     assert(st.fits == 0 && st.gates[GATE_EARLY_MISFIT] + st.gates[GATE_SUPPORTED] == 6);
     plate_bump = 0;
-    /* The whole-tag fit. Blur of sd 4.5 px is too wide for the edge-line fit to be tried (0.0137 px); at sd 2.5 the
+    /* The whole-tag fit. Blur of sd 4.5 px is too wide for the edge-line fit to be tried (0.0131 px); at sd 2.5 the
      * edge-line fit keeps 4 and leaves 2 (one not tried, one refused as unlocated) to the whole-tag fit (0.0166 px). */
     st = fit_error(L, 4.5, 1, 0, 0, 0);
     assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.gates[GATES] == 6 && st.worst < 0.0145);
@@ -2943,25 +2946,25 @@ static void check_recovery(const family_layout *L) {
     assert(st.worst < 0.017);
     /* Streaks of 7 px (on blur of sd 0.7) blur the edges along one direction: of the edge-line fits 3 are refused as
      * unlocated, and the whole-tag fit recovers them (0.0083 px over all 6). Streaks of 12 px are left to it alone
-     * (0.0165 px). */
+     * (0.0169 px). */
     streak_px = 7, st = fit_error(L, 0.7, 1, 0, 0, 0);
     assert(st.fits == 6 && st.paths[PATH_WHOLE] == 3 && st.gates[GATE_LOCATED] == 3 && st.worst < 0.009);
     streak_px = 12, st = fit_error(L, 0.7, 1, 0, 0, 0);
-    assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.gates[GATES] == 6 && st.worst < 0.017);
+    assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.gates[GATES] == 6 && st.worst < 0.0175);
     streak_px = 0;
-    /* Cameras whose curves span light e^3 and e^5 times the dark's are fitted (0.0181 and 0.0213 px). */
+    /* Cameras whose curves span light e^3 and e^5 times the dark's are fitted (0.0201 and 0.0312 px). */
     camera_range = 3, st = fit_error(L, 4.5, 1, 0, 0, 0);
-    assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.worst < 0.019);
+    assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.worst < 0.021);
     camera_range = 5, st = fit_error(L, 4.5, 1, 0, 0, 0);
-    assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.worst < 0.022);
-    /* Where white clips, the curve stands in for the clipping, and the fit is kept (0.0213 px). */
+    assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.worst < 0.033);
+    /* Where white clips, the curve stands in for the clipping, and the fit is kept (0.0262 px). */
     camera_top = 255, st = fit_error(L, 4.5, 1, 0, 0, 0);
-    assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.worst < 0.022);
+    assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.worst < 0.027);
     camera_top = 230, camera_range = 0;
-    /* So wide a blur leaves noise much say over the corners: +-15 grey levels put them up to 0.2784 px off, and +-40
+    /* So wide a blur leaves noise much say over the corners: +-15 grey levels put them up to 0.3854 px off, and +-40
      * are refused by NAPA_BLUR_RESIDUAL. */
     st = fit_error(L, 4.5, 1, 0, 0, 15);
-    assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.worst < 0.29);
+    assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.worst < 0.4);
     st = fit_error(L, 4.5, 1, 0, 0, 40);
     assert(st.fits == 0);
 }

@@ -3,15 +3,16 @@
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
 /* NAPA_OPTION_FIT_TAG_EDGES where single edges cannot be measured, because the blur spans much of a cell or something
  * stands in the white margin, or the cells are small: the whole picture of the decoded tag fitted to its pixels at
- * once by Gauss-Newton. Unknowns: G (tag_edges.c), the blur's covariance in the image, the light and dark levels, and
- * how far the camera's tone curve bends between them. Blur is a uniform streak, what motion during the exposure
- * leaves, over a round Gaussian: the covariance's long axis gives the streak. With a set lens the pixels are taken to
- * its plane first, where the tag's lines are straight, laid over the image by the tag's corners: one blur then holds
- * across the tag, as it does in the image. Callers leave out tags read as curved. Its light and the normal equations
- * run four floats at a time (lanes.c), the rest is scalar doubles; fixed counts and order; libm as tag_edges.c, and
- * portable_exp for exp. */
+ * once by Gauss-Newton. Unknowns: G (tag_edges.c), the blur's covariance in the image, the light and dark levels, how
+ * far the camera's tone curve bends between them, and how the light slopes over the tag: taken for even, a slope moves
+ * every edge toward its darker side. Blur is a uniform streak, what motion during the exposure leaves, over a round
+ * Gaussian: the covariance's long axis gives the streak. With a set lens the pixels are taken to its plane first, where
+ * the tag's lines are straight, laid over the image by the tag's corners: one blur then holds across the tag, as it
+ * does in the image. Callers leave out tags read as curved. Its light and the normal equations run four floats at a
+ * time (lanes.c), the rest is scalar doubles; fixed counts and order; libm as tag_edges.c, and portable_exp for exp. */
 
 #define NAPA_BLUR_MIN_CELL_PX 1.5  /* smallest cell of a tag tried, px */
+#define NAPA_BLUR_SMALL_CELL_PX 4  /* cells under this are small: too few pixels to sample along every edge */
 #define NAPA_BLUR_MARGIN 0.25      /* small cells: how far past the outer edges pixels are read, cells, ... */
 #define NAPA_BLUR_NEAR_PX 0.7      /* ... and how far from an edge, px. Flat light in between says little of where the
                                     * tag is, and glare there misleads */
@@ -50,7 +51,7 @@
                                     * falls to 0, and the slope no longer tells where a neighbouring pixel lies */
 
 enum {
-    BLUR_PARAMS = EDGE_MAX_PARAMS, /* G 8, covariance xx, xy, yy, dark level, contrast, tone range */
+    BLUR_PARAMS = EDGE_MAX_PARAMS, /* G 8, covariance xx, xy, yy, dark level, contrast, tone range, light's slope */
     BLUR_NODES = 9,
     BLUR_BATCH = 4, /* pixel fours per update of the normal equations */
     BLUR_MAX_FOURS = (4 * 8 * NAPA_BLUR_OUTER + 2 * 7 * 8 * NAPA_BLUR_INNER + 64) / 4, /* small cells need fewer */
@@ -464,7 +465,7 @@ static int blur_pixels(const edge_frame *f, const image_view *im, const edge_seg
     return n;
 }
 
-/* N += J J^T over a batch of fours' rows J (14 derivatives and the residual), upper triangle row by row. */
+/* N += J J^T over a batch of fours' rows J (BLUR_PARAMS derivatives and the residual), upper triangle row by row. */
 static void blur_accumulate(four_floats *NAPA_RESTRICT N, four_floats J[BLUR_BATCH][BLUR_PARAMS + 1]) {
     for (int p = 0; p < BLUR_PARAMS; p++) {
         const four_floats a = J[0][p], b = J[1][p], c = J[2][p], d = J[3][p];
@@ -517,7 +518,7 @@ static void blur_warp(const double Hq[9], const double Hp[9], double warp[9]) {
 }
 
 /* Fitted corners of a tag whose frame f starts at the given corners, V the blur covariance to start from (px^2), small
- * whether its cells are under NAPA_EDGE_MIN_CELL_PX; 0 to keep the given ones: a step that cannot be taken, a picture
+ * whether its cells are under NAPA_BLUR_SMALL_CELL_PX; 0 to keep the given ones: a step that cannot be taken, a picture
  * unlike the tag's, or a corner moved too far. */
 static NAPA_NOINLINE int fit_tag_blur(const edge_frame *init, const image_view *im, const edge_segment *seg, int nseg,
                                       const napa_detection *d, double black, double white, const double start[3],
@@ -526,6 +527,9 @@ static NAPA_NOINLINE int fit_tag_blur(const edge_frame *init, const image_view *
     edge_frame f = *init;
     double V[3] = {start[0], start[1], start[2]}, dark = black, contrast = white - black, range = NAPA_BLUR_START_RANGE,
            rms = 0, scale = contrast; /* scale: the contrast rms was measured at */
+    double variance = 0; /* of a reading about the fit, with the unknowns fitted taken off the count */
+    double slope_x = 0, slope_y = 0; /* the light's change per frame unit, over the light at the frame's centre */
+    double uneven = 0; /* variance of the lines' places about the fit beyond what noise explains, px^2 */
     double kept[BLUR_PARAMS][BLUR_PARAMS + 1]; /* the last round's normal equations, for noise_px */
     vec2 corner[4];
     const int n = small ? blur_small_pixels(&f, im, pixel) : blur_pixels(&f, im, seg, nseg, V, pixel);
@@ -558,20 +562,24 @@ static NAPA_NOINLINE int fit_tag_blur(const edge_frame *init, const image_view *
             four_floats *J = batch[batched], slope, change;
             const four_floats light = blur_pixel_light(&f, &shape, p, J), v = four_load(p->v);
             const four_floats tone = blur_tone(light, &curve, &slope, &change);
-            const four_floats predicted = four_add_scaled(four_all((float)dark), tone, (float)contrast);
+            const four_floats x = four_load(p->x), y = four_load(p->y);
+            const four_floats lit = four_add_scaled(four_add_scaled(four_all(1), x, (float)slope_x), y, (float)slope_y);
+            const four_floats level = four_add_scaled(four_all((float)dark), tone, (float)contrast);
+            const four_floats predicted = four_mul(level, lit);
             /* A clipped pixel says only that its light is past the clip: nothing where the fit has it there already. */
             const four_floats clipped = four_sub(four_least(v, predicted), four_all(NAPA_EDGE_CLIPPED - 0.5f));
             const four_floats counts = four_where(clipped, four_zero(), four_load(p->counts));
-            const four_floats scaled = four_mul(four_scaled(slope, (float)contrast), counts);
+            const four_floats gain = four_mul(lit, counts);
+            const four_floats scaled = four_mul(four_scaled(slope, (float)contrast), gain);
             for (int k = 0; k < 11; k++) J[k] = four_mul(J[k], scaled);
-            J[11] = counts, J[12] = four_mul(tone, counts);
-            J[13] = four_mul(four_scaled(change, (float)contrast), counts);
-            J[14] = four_mul(four_sub(v, predicted), counts);
-            squares = four_add_mul(squares, J[14], J[14]), read = four_add(read, counts);
+            J[11] = gain, J[12] = four_mul(tone, gain), J[13] = four_mul(four_scaled(change, (float)contrast), gain);
+            J[14] = four_mul(four_mul(level, x), counts), J[15] = four_mul(four_mul(level, y), counts);
+            J[BLUR_PARAMS] = four_mul(four_sub(v, predicted), counts);
+            squares = four_add_mul(squares, J[BLUR_PARAMS], J[BLUR_PARAMS]), read = four_add(read, counts);
             if (every == 1) {
                 /* The reading's change per px that each pixel's line's axis moves toward its normal. */
                 float across[2][4], left[4];
-                four_store(across[0], J[2]), four_store(across[1], J[5]), four_store(left, J[14]);
+                four_store(across[0], J[2]), four_store(across[1], J[5]), four_store(left, J[BLUR_PARAMS]);
                 for (int k = 0; k < 4; k++) {
                     const int l = p->line[k];
                     if (l < 0) continue;
@@ -587,15 +595,18 @@ static NAPA_NOINLINE int fit_tag_blur(const edge_frame *init, const image_view *
         const double seen = four_total(read); /* pixels neither clipped nor padding */
         scale = blur_visible(dark, contrast);
         if (!(seen > BLUR_PARAMS) || !(scale >= NAPA_EDGE_MIN_DELTA)) return 0;
-        rms = sqrt(four_total(squares) / seen);
+        rms = sqrt(four_total(squares) / seen), variance = four_total(squares) / (seen - BLUR_PARAMS);
         const double over = rms / (NAPA_BLUR_RESIDUAL * scale);
         if (every == 1 && over > NAPA_BLUR_FULL_OVER) return 0;
-        stray = 0;
+        stray = 0, uneven = 0;
+        int held = 0;
         for (int l = 0; l < EDGE_LINES; l++) {
             if (!(hold[l] > 0)) continue;
-            const double off = fabs(pull[l]) / hold[l] - NAPA_EDGE_MISFIT_SE * rms / sqrt(hold[l]);
-            if (off > stray) stray = off;
+            const double off = fabs(pull[l]) / hold[l], se = rms / sqrt(hold[l]);
+            if (off - NAPA_EDGE_MISFIT_SE * se > stray) stray = off - NAPA_EDGE_MISFIT_SE * se;
+            uneven += off * off - se * se, held++;
         }
+        uneven = uneven > 0 ? uneven / held : 0;
         for (int p = 0, at = 0; p < BLUR_PARAMS; p++) {
             for (int q = p; q <= BLUR_PARAMS; q++, at++) {
                 A[p][q] = four_total(N[at]);
@@ -608,7 +619,8 @@ static NAPA_NOINLINE int fit_tag_blur(const edge_frame *init, const image_view *
         for (int p = 0; p < 8; p++) f.G[p] += step[p];
         blur_spread(V, &step[8]);
         const double tone = step[13] < NAPA_BLUR_RANGE_STEP ? step[13] : NAPA_BLUR_RANGE_STEP;
-        dark += step[11], contrast += step[12], range += tone > -NAPA_BLUR_RANGE_STEP ? tone : -NAPA_BLUR_RANGE_STEP;
+        dark += step[11], contrast += step[12], slope_x += step[14], slope_y += step[15];
+        range += tone > -NAPA_BLUR_RANGE_STEP ? tone : -NAPA_BLUR_RANGE_STEP;
         range = range < NAPA_BLUR_TONE ? range > -NAPA_BLUR_TONE ? range : -NAPA_BLUR_TONE : NAPA_BLUR_TONE;
         const vec2 was[4] = {corner[0], corner[1], corner[2], corner[3]};
         if (!(contrast >= NAPA_EDGE_MIN_DELTA) || !tag_edge_inverse(f.G, f.H) || !tag_edge_corners(f.G, f.H, corner))
@@ -637,7 +649,8 @@ static NAPA_NOINLINE int fit_tag_blur(const edge_frame *init, const image_view *
             return 0;
     }
     const double shared = small ? 1 : NAPA_NOISE_SHARED; /* small cells' pixels are read once */
-    *noise_px = tag_edge_noise(&f, &kept[0][0], BLUR_PARAMS, shared * rms * rms);
+    const double noise = tag_edge_noise(&f, &kept[0][0], BLUR_PARAMS, shared * variance);
+    *noise_px = sqrt(noise * noise + uneven); /* a shadow or glare pulls lines apart that the residuals hardly show */
     return 1;
 }
 
@@ -704,10 +717,10 @@ static NAPA_NOINLINE int fit_tag_edges(const family_layout *L, const image_view 
             if (axis[k] > widest) widest = axis[k];
         }
     } else cov[0] = cov[1] = cov[2] = 0;
-    const int small = cell < NAPA_EDGE_MIN_CELL_PX;
+    const int small = cell < NAPA_BLUR_SMALL_CELL_PX;
     /* The whole picture may do where the edges do not. */
     int whole = small || !probed || widest > NAPA_EDGE_BLUR_CELLS * cell;
-    if (!small && probed && widest <= NAPA_EDGE_LINES_CELLS * cell &&
+    if (cell >= NAPA_EDGE_MIN_CELL_PX && probed && widest <= NAPA_EDGE_LINES_CELLS * cell &&
         fit_tag_lines(&f, norm, im, seg, nseg, d, black, white, axis, min_delta, turned, &whole, fitted, noise_px))
         return 1;
     if (!whole || curved) return 0;

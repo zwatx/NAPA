@@ -47,7 +47,7 @@
 #define NAPA_EDGE_NEAR_PX 0.5       /* stations this near their predicted place feed the blur equations */
 #define NAPA_EDGE_AGREE_SE 3.0      /* NAPA_EDGE_AGREE_PX's allowance, in the interior lines' standard errors */
 #define NAPA_EDGE_SUPPORT_PX 0.08   /* NAPA_EDGE_SUPPORT_SE's allowance, px */
-#define NAPA_EDGE_MIN_CELL_PX 4.0   /* smallest cell whose edges are fitted one by one, px */
+#define NAPA_EDGE_MIN_CELL_PX 3.0   /* smallest cell whose edges are fitted one by one, px */
 #define NAPA_EDGE_CLEAN 0.6         /* level, from dark to light, a pixel of the white margin reads above */
 #define NAPA_EDGE_GAIN_SETTLED 0.05 /* gain step under which the gain has settled */
 #define NAPA_EDGE_BLUR_SETTLED 0.2  /* blur variance step, over the variance, plus ... */
@@ -107,7 +107,7 @@ enum {
     EDGE_STRIP = 384, /* ... of at most this many pixels, less 8 */
     EDGE_TILE_BYTES = 1 << 15, /* largest edge_tile: well within a Cortex-A76's second-level cache */
     EDGE_PARAMS = 10,
-    EDGE_MAX_PARAMS = 14, /* the whole-tag fit's (tag_edge_blur.c) */
+    EDGE_MAX_PARAMS = 16, /* the whole-tag fit's (tag_edge_blur.c) */
     EDGE_PRIORS = 8 /* two outer lines through each given corner */
 };
 
