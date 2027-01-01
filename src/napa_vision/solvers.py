@@ -412,10 +412,10 @@ class CameraPoseSolver:
     def _ransac_fit(
         self, points: bytes, corners: bytes, camera: CameraGeometry, packed: bytes
     ) -> _pose_core.CameraFit | None:
-        cv2 = _import_cv2()
         object_points = np.frombuffer(points).reshape(-1, 3)
         if len(object_points) < 12:
             return None
+        cv2 = _import_cv2()
         try:
             ok, rvec, tvec, inliers = cv2.solvePnPRansac(
                 object_points,
@@ -465,7 +465,7 @@ class CameraPoseSolver:
                     diagnostics.used_ransac = True
                     fit = robust
             if fit is None:
-                diagnostics.rejection_reason = "OpenCV could not produce a physically valid multi-tag pose"
+                diagnostics.rejection_reason = "could not solve a physically valid multi-tag pose"
                 return None
             tag_errors, error = _rms(fit.tag_errors)
             per_tag = dict(zip(active, tag_errors, strict=True))

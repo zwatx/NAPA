@@ -18,6 +18,7 @@ from napa_vision import (
     TagAngleSolver,
     _pose_core,
     geometry,
+    solvers,
 )
 from napa_vision.calibration import undistorted_corner_angles
 from napa_vision.geometry import (
@@ -29,6 +30,20 @@ from napa_vision.geometry import (
 )
 from napa_vision.types import CameraPoseBounds, FiducialImageObservation
 from tests._helpers import example_calibration
+
+
+def test_rejected_two_tag_pose_does_not_require_opencv(monkeypatch: pytest.MonkeyPatch) -> None:
+    profile = example_profile()
+    observations = [FiducialImageObservation(tag_id, np.zeros((4, 2))) for tag_id in (1, 2)]
+    layout = {1: np.eye(4), 2: np.eye(4)}
+
+    def no_opencv():
+        pytest.fail("RANSAC cannot run with two tags")
+
+    monkeypatch.setattr(solvers, "_import_cv2", no_opencv)
+    solver = CameraPoseSolver()
+    assert solver.solve(observations, [], profile.camera, profile.tag_size_m, layout) is None
+    assert solver.last_diagnostics.rejection_reason == "could not solve a physically valid multi-tag pose"
 
 
 @pytest.mark.parametrize("count", [0, 1, 4, 64])
