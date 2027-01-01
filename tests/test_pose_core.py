@@ -7,17 +7,32 @@ import cv2
 import numpy as np
 import pytest
 
-from napa_vision import CameraPoseSolver, FiducialImageObservation, SingleTagPoseSolver, _pose_core, napa_detector
+from napa_vision import (
+    CameraPoseSolver,
+    FiducialImageObservation,
+    SingleTagPoseSolver,
+    TagAngleSolver,
+    _pose_core,
+    napa_detector,
+)
 from napa_vision.covariance import (
     _rotation_matrices,
     camera_pose_covariance,
+    center_angle_covariances,
     likelihood_weights,
     mirror_path_pose,
     pose_difference,
     reprojection_covariances,
     solution_pairs,
 )
-from napa_vision.geometry import WPILIB_TO_OPENCV_ROTATION, tag_object_points
+from napa_vision.geometry import (
+    WPILIB_TO_OPENCV_ROTATION,
+    invert_transform,
+    opencv_pose_to_wpilib_transform,
+    tag_object_points,
+    transform_matrix,
+    wpilib_points_to_opencv,
+)
 from napa_vision.solvers import _tag_corners
 
 SIZE = 0.1651
@@ -29,6 +44,10 @@ LENSES = {
     "prism": np.array([-0.1, 0.02, 0.0, 0.0, 0.0, 0.01, 0.0, 0.0, 1e-3, -1e-3, 2e-3, 1e-3]),
     "tilted": np.array([-0.1, 0.02, 0.0, 0.0, 0.0, 0.01, 0.0, 0.0, 1e-3, -1e-3, 2e-3, 1e-3, 0.03, -0.05]),
 }
+
+
+def _raw(values: np.ndarray) -> bytes:
+    return np.asarray(values, dtype=np.float64).tobytes()
 
 
 def _views(count: int) -> tuple[np.ndarray, np.ndarray]:
@@ -58,9 +77,9 @@ def test_tag_poses_match_opencv(lens: str) -> None:
         ]
     ) + random.normal(scale=0.2, size=(60, 4, 2))
     camera = _pose_core.packed_camera(MATRIX, LENSES[lens])
-    poses, transforms, solutions = _pose_core.square_poses(corners, SIZE, camera, math.inf)
-    assert solutions.count(2) > 50
-    for seen, pose, transform, count in zip(corners, poses, transforms, solutions, strict=True):
+    poses, fits, transforms = _pose_core.square_poses(_raw(corners), 60, SIZE, camera, math.inf)
+    assert np.count_nonzero(fits[:, 2] == 2) > 50
+    for seen, pose, transform, (*errors, count, distance) in zip(corners, poses, transforms, fits, strict=True):
         found = cv2.solvePnPGeneric(points, seen, MATRIX, LENSES[lens], flags=cv2.SOLVEPNP_IPPE_SQUARE)
         ahead = [
             (cv2.Rodrigues(rvec)[0], tvec, error)
@@ -70,10 +89,12 @@ def test_tag_poses_match_opencv(lens: str) -> None:
         assert count == len(ahead)
         for solution, (rotation, tvec, error) in enumerate(ahead):
             np.testing.assert_allclose(transform[solution, :3, :3], rotation, atol=1e-6)
-            np.testing.assert_allclose(_rotation_matrices(pose[solution, :3])[0], rotation, atol=1e-6)
-            np.testing.assert_allclose(pose[solution, 3:6], tvec.ravel(), rtol=1e-9, atol=1e-9)
-            np.testing.assert_allclose(transform[solution, :3, 3], pose[solution, 3:6], rtol=0.0)
-            assert pose[solution, 6] == pytest.approx(math.sqrt(2.0) * error.item(), abs=1e-6)
+            np.testing.assert_allclose(_rotation_matrices(pose[solution, 0].ravel())[0], rotation, atol=1e-6)
+            np.testing.assert_allclose(pose[solution, 1], tvec, rtol=1e-9, atol=1e-9)
+            np.testing.assert_allclose(transform[solution, :3, 3:], pose[solution, 1], rtol=0.0)
+            assert errors[solution] == pytest.approx(math.sqrt(2.0) * error.item(), abs=1e-6)
+        if count:
+            assert distance == pytest.approx(np.linalg.norm(pose[0, 1]), rel=1e-15)
 
 
 @pytest.mark.parametrize("lens", LENSES)
@@ -128,34 +149,34 @@ def test_a_covariance_exists_when_the_corners_constrain_every_direction() -> Non
 
 
 @pytest.mark.parametrize("lens", LENSES)
-def test_the_mirror_of_a_wall_and_its_errors_match_opencv(lens: str) -> None:
+@pytest.mark.parametrize("count", [3, 16, 64])
+def test_the_mirror_of_a_wall_and_its_errors_match_opencv(lens: str, count: int) -> None:
     random = np.random.default_rng(7)
     camera = _pose_core.packed_camera(MATRIX, LENSES[lens])
     for vector, position in zip(*_views(30), strict=True):
         if position[2] < 1.0:
             continue
-        centres = np.column_stack((random.uniform(-0.3, 0.3, (3, 2)), np.zeros(3)))
-        points = (tag_object_points(SIZE) + centres[:, None]).reshape(-1, 3)
-        points -= points.mean(axis=0)
-        seen = cv2.projectPoints(points, vector, position, MATRIX, LENSES[lens])[0].reshape(-1, 2)
+        centres = np.column_stack((random.uniform(-0.3, 0.3, (count, 2)), np.zeros(count)))
+        flat = (tag_object_points(SIZE) + centres[:, None]).reshape(-1, 3)
+        flat -= flat.mean(axis=0)
+        seen = cv2.projectPoints(flat, vector, position, MATRIX, LENSES[lens])[0].reshape(-1, 2)
         seen += random.normal(scale=0.1, size=seen.shape)
+        # The wall can stand anywhere and face any way.
+        axes, offset = cv2.Rodrigues(random.normal(size=3))[0], np.array([1.0, -2.0, 0.5])
+        points = flat @ axes + offset
         pose = np.eye(4)
-        pose[:3, :3], pose[:3, 3] = cv2.Rodrigues(vector)[0], position
-        residuals = cv2.projectPoints(points, vector, position, MATRIX, LENSES[lens])[0].reshape(-1, 2) - seen
-        np.testing.assert_allclose(
-            _pose_core.tag_errors(pose, points, seen, camera),
-            (residuals**2).sum(axis=1).reshape(3, 4).mean(axis=1),
-            rtol=1e-9,
-        )
-        # The plane's own axes, turned within it and moved off its centroid, must not matter.
-        axes = cv2.Rodrigues(np.array([0.0, 0.0, 0.8]))[0]
-        offset = np.array([1.0, -2.0, 0.5])
-        mirror = _pose_core.mirrored_pose(pose, points @ axes + offset, points, axes, offset, seen, camera)
-        _, rvecs, tvecs, _ = cv2.solvePnPGeneric(points, seen, MATRIX, LENSES[lens], flags=cv2.SOLVEPNP_IPPE)
+        pose[:3, :3] = cv2.Rodrigues(vector)[0] @ axes
+        pose[:3, 3] = position - pose[:3, :3] @ offset
+        residuals = cv2.projectPoints(flat, vector, position, MATRIX, LENSES[lens])[0].reshape(-1, 2) - seen
+        fit = _pose_core.camera_pose(_raw(points), _raw(seen), camera, pose)
+        np.testing.assert_allclose(fit.tag_errors, (residuals**2).sum(axis=1).reshape(count, 4).mean(axis=1), rtol=1e-9)
+        np.testing.assert_array_equal(fit.camera_from_points, pose)
+        mirror = _pose_core.mirrored_pose(_raw(pose), _raw(points), _raw(seen), camera)
+        _, rvecs, tvecs, _ = cv2.solvePnPGeneric(flat, seen, MATRIX, LENSES[lens], flags=cv2.SOLVEPNP_IPPE)
         candidates = [
             (rotation @ axes, tvec.ravel() - rotation @ axes @ offset)
             for rotation, tvec in ((cv2.Rodrigues(rvec)[0], tvec) for rvec, tvec in zip(rvecs, tvecs, strict=True))
-            if min((points @ rotation.T + tvec.T)[:, 2]) > 0.0
+            if min((flat @ rotation.T + tvec.T)[:, 2]) > 0.0
         ]
         if not candidates:
             assert mirror is None
@@ -169,8 +190,161 @@ def test_a_corner_behind_the_camera_has_an_infinite_error() -> None:
     points = np.concatenate((tag_object_points(SIZE), tag_object_points(SIZE) - [0.0, 0.0, 3.0]))
     pose = np.eye(4)
     pose[2, 3] = 2.0
-    errors = _pose_core.tag_errors(pose, points, np.zeros((8, 2)), _pose_core.packed_camera(MATRIX, None))
-    assert np.isfinite(errors[0]) and errors[1] == math.inf
+    fit = _pose_core.camera_pose(_raw(points), bytes(128), _pose_core.packed_camera(MATRIX, None), pose)
+    assert np.isfinite(fit.tag_errors[0]) and fit.tag_errors[1] == math.inf
+    assert fit.mean_distance == pytest.approx(1.5)
+
+
+def _field(count: int, *, wall: bool, tilt: float = 0.0) -> np.ndarray:
+    """Tags' corners ``(count, 4, 3)`` in OpenCV's axes, about 4 m ahead: on one wall or each on its own."""
+
+    random, tags = np.random.default_rng(count), []
+    facing = cv2.Rodrigues(np.array([math.pi, 0.0, 0.0]))[0]
+    for _ in range(count):
+        turn = np.zeros(3) if wall else random.uniform(-0.6, 0.6, 3)
+        centre = [*random.uniform(-1.2, 1.2, 2), 0.0 if wall else random.uniform(-0.7, 0.7)]
+        tags.append(tag_object_points(SIZE) @ (cv2.Rodrigues(turn)[0] @ facing).T + centre)
+    return np.array(tags) @ cv2.Rodrigues(np.array([0.0, tilt, 0.0]))[0].T + [0.1, -0.2, 4.0]
+
+
+def _object_space_cost(rotation: np.ndarray, translation: np.ndarray, points: np.ndarray, rays: np.ndarray) -> float:
+    """What SQPnP minimizes."""
+
+    x, y, z = (points @ rotation.T + translation.ravel()).T
+    return float(np.sum((rays[:, 0] * z - x) ** 2 + (rays[:, 1] * z - y) ** 2))
+
+
+@pytest.mark.parametrize("lens", LENSES)
+@pytest.mark.parametrize("wall", [False, True])
+@pytest.mark.parametrize("count", [2, 3, 8, 16, 17, 65])
+def test_the_camera_pose_from_several_tags_is_the_least_cost_one(lens: str, wall: bool, count: int) -> None:
+    random, camera = np.random.default_rng(count), _pose_core.packed_camera(MATRIX, LENSES[lens])
+    for tilt, noise in ((0.0, 0.1), (0.5, 0.1), (-1.1, 0.1), (0.5, 3.0)):
+        points = _field(count, wall=wall, tilt=tilt).reshape(-1, 3)
+        seen = cv2.projectPoints(points, np.zeros(3), np.zeros(3), MATRIX, LENSES[lens])[0].reshape(-1, 2)
+        seen += random.normal(scale=noise, size=seen.shape)
+        rays = cv2.undistortPoints(seen[:, None], MATRIX, LENSES[lens]).reshape(-1, 2)
+        fit = _pose_core.camera_pose(_raw(points), _raw(seen), camera)
+        assert fit is not None
+        rotation, translation = fit.camera_from_points[:3, :3], fit.camera_from_points[:3, 3]
+        np.testing.assert_allclose(rotation @ rotation.T, np.eye(3), atol=1e-12)
+        assert np.linalg.det(rotation) > 0.0
+        _, rvec, tvec = cv2.solvePnP(points, seen, MATRIX, LENSES[lens], flags=cv2.SOLVEPNP_SQPNP)
+        turn = cv2.Rodrigues(rvec)[0]
+        cost, other = (_object_space_cost(*pose, points, rays) for pose in ((rotation, translation), (turn, tvec)))
+        assert cost <= other * (1.0 + 1e-9)
+        if other <= cost * (1.0 + 1e-9):
+            np.testing.assert_allclose(rotation, turn, atol=1e-5)
+            np.testing.assert_allclose(translation, tvec.ravel(), atol=1e-5)
+        depths = np.linalg.norm((points @ rotation.T + translation).reshape(-1, 4, 3).mean(axis=1), axis=1)
+        assert fit.mean_distance == pytest.approx(depths.mean(), rel=1e-12)
+        projected = cv2.projectPoints(points, cv2.Rodrigues(rotation)[0], translation, MATRIX, LENSES[lens])[0]
+        errors = np.sum((projected.reshape(-1, 2) - seen) ** 2, axis=1).reshape(-1, 4).mean(axis=1)
+        np.testing.assert_allclose(fit.tag_errors, errors, rtol=1e-6)
+
+
+def test_a_distant_wall_is_solved_on_its_better_side() -> None:
+    # Two poses fit such a wall nearly as well, and a single tag's own pose often starts on the worse side.
+    random, camera, lens = np.random.default_rng(11), _pose_core.packed_camera(MATRIX, None), np.zeros(4)
+    for _ in range(300):
+        count = int(random.integers(2, 7))
+        centres = np.column_stack((random.uniform(-1.0, 1.0, (count, 2)), np.zeros(count)))
+        points = (tag_object_points(SIZE) + centres[:, None]).reshape(-1, 3)
+        tilt, around = math.radians(random.uniform(2.0, 40.0)), random.uniform(0.0, math.tau)
+        turn = cv2.Rodrigues(np.array([math.pi, 0.0, 0.0]))[0]
+        turn = cv2.Rodrigues(tilt * np.array([math.cos(around), math.sin(around), 0.0]))[0] @ turn
+        seen = cv2.projectPoints(
+            points, cv2.Rodrigues(turn)[0], np.array([0.0, 0.0, random.uniform(8.0, 20.0)]), MATRIX, None
+        )[0].reshape(-1, 2)
+        seen += random.normal(scale=0.5, size=seen.shape)
+        rays = cv2.undistortPoints(seen[:, None], MATRIX, lens).reshape(-1, 2)
+        fit = _pose_core.camera_pose(_raw(points), _raw(seen), camera)
+        _, rvec, tvec = cv2.solvePnP(points, seen, MATRIX, lens, flags=cv2.SOLVEPNP_SQPNP)
+        cost = _object_space_cost(fit.camera_from_points[:3, :3], fit.camera_from_points[:3, 3], points, rays)
+        assert cost <= _object_space_cost(cv2.Rodrigues(rvec)[0], tvec, points, rays) * (1.0 + 1e-9)
+
+
+@pytest.mark.parametrize("skewed", [1e-9, 1e-6, 1e-4, 1e-3])
+def test_map_tags_slightly_off_square_keep_the_least_cost_pose(skewed: float) -> None:
+    # Starts from the tags' own edges, which are then not quite at right angles, must still end as true rotations.
+    random, camera = np.random.default_rng(3), _pose_core.packed_camera(MATRIX, LENSES["none"])
+    for wall in (False, True):
+        points = _field(4, wall=wall, tilt=0.4)
+        points += skewed * random.normal(size=points.shape)
+        points = points.reshape(-1, 3)
+        seen = cv2.projectPoints(points, np.zeros(3), np.zeros(3), MATRIX, LENSES["none"])[0].reshape(-1, 2)
+        fit = _pose_core.camera_pose(_raw(points), _raw(seen), camera)
+        np.testing.assert_allclose(fit.camera_from_points, np.eye(4), atol=1e-9)
+
+
+def test_several_tags_without_a_pose_give_none() -> None:
+    camera, seen = _pose_core.packed_camera(MATRIX, None), np.tile([[600.0, 400.0]], (8, 1))
+    points = _field(2, wall=False).reshape(-1, 3)
+    corners = cv2.projectPoints(points, np.zeros(3), np.zeros(3), MATRIX, None)[0].reshape(-1, 2)
+    nan, infinite, huge = corners.copy(), points.copy(), points * 1e200
+    nan[3, 1], infinite[5, 0] = math.nan, math.inf
+    for given, pixels in ((points, seen), (points, nan), (infinite, corners), (huge, corners), (points * 0.0, corners)):
+        assert _pose_core.camera_pose(_raw(given), _raw(pixels), camera) is None
+    behind = points.copy()
+    behind[:4, 2] -= 8.0  # seen where it would be through the back of the camera
+    corners = cv2.projectPoints(behind, np.zeros(3), np.zeros(3), MATRIX, None)[0]
+    fit = _pose_core.camera_pose(_raw(behind), _raw(corners), camera)
+    assert fit is None or np.all(behind @ fit.camera_from_points[2, :3] + fit.camera_from_points[2, 3] > 0.0)
+
+
+def test_the_camera_seen_from_one_tag_matches_the_geometry_functions() -> None:
+    vectors, positions = _views(20)
+    field_to_tag = transform_matrix([3.0, -1.0, 0.7], [0.1, -0.2, 2.5])
+    for first, second in zip(range(20), range(1, 21), strict=True):
+        second %= 20
+        given = np.concatenate([vectors[first], positions[first], vectors[second], positions[second]])
+        poses, status = _pose_core.camera_from_tag(_raw(given), SIZE, _raw(field_to_tag))
+        assert status == 1
+        for pose, index in zip(poses, (first, second), strict=True):
+            expected = field_to_tag @ invert_transform(
+                opencv_pose_to_wpilib_transform(vectors[index], positions[index])
+            )
+            np.testing.assert_allclose(pose, expected, atol=1e-12)
+    given[5] = -1.0
+    assert _pose_core.camera_from_tag(_raw(given), SIZE, _raw(field_to_tag))[1] == 0
+    given[5] = math.nan
+    assert _pose_core.camera_from_tag(_raw(given), SIZE, _raw(field_to_tag))[1] == 0
+
+
+@pytest.mark.parametrize("lens", LENSES)
+def test_tag_angles_and_their_covariances_match_opencv(lens: str) -> None:
+    vectors, positions = _views(12)
+    corners = np.array(
+        [
+            cv2.projectPoints(tag_object_points(SIZE), vector, position, MATRIX, LENSES[lens])[0].reshape(4, 2)
+            for vector, position in zip(vectors, positions, strict=True)
+        ]
+    )
+    camera = SimpleNamespace(calibration_matrix=MATRIX, distortion_coefficients=LENSES[lens])
+    observations = [FiducialImageObservation(index, own) for index, own in enumerate(corners)]
+    singles = SingleTagPoseSolver().solve_many(observations, camera, SIZE)
+
+    def angles(pixels: np.ndarray) -> np.ndarray:
+        return np.arctan(cv2.undistortPoints(pixels.reshape(-1, 1, 2), MATRIX, LENSES[lens])).reshape(-1, 4, 2)
+
+    results = TagAngleSolver(corner_noise_px=0.5).solve_many(observations, camera, singles)
+    step = 1e-3
+    for own, result, expected in zip(corners, results, angles(corners), strict=True):
+        np.testing.assert_allclose(result.corner_angles, expected, atol=1e-9)
+        np.testing.assert_allclose([result.center_tx, result.center_ty], expected.mean(axis=0), atol=1e-9)
+        moved = own + step * np.eye(8).reshape(8, 4, 2)
+        back = own - step * np.eye(8).reshape(8, 4, 2)
+        jacobian = (angles(moved) - angles(back)).mean(axis=1) / (2.0 * step)
+        np.testing.assert_allclose(result.center_covariance, 0.25 * jacobian.T @ jacobian, rtol=2e-3, atol=1e-11)
+
+
+def test_a_tag_without_an_angle_covariance_does_not_affect_the_others() -> None:
+    angles = np.tile([[-0.1, -0.1], [0.1, -0.1], [0.1, 0.1], [-0.1, 0.1]], (3, 1, 1))
+    angles[1, 2, 0] = math.nan
+    first, second, third = center_angle_covariances(angles, MATRIX, LENSES["brown"], 0.5)
+    assert np.isfinite(first).all() and np.isnan(second).all()
+    np.testing.assert_array_equal(first, third)
+    assert np.isnan(center_angle_covariances(angles[:1], np.diag([0.0, 900.0, 1.0]), np.zeros(4), 0.5)).all()
 
 
 def test_rotation_vectors_stay_exact_near_a_half_turn() -> None:
@@ -178,13 +352,13 @@ def test_rotation_vectors_stay_exact_near_a_half_turn() -> None:
     for short in (0.0, 1e-9, 1e-5, 1e-2):
         vector = (math.pi - short) * np.array([1.0, 0.0, 0.0])
         vector[1] = 0.3 * short
-        corners = cv2.projectPoints(points, vector, np.array([0.2, 0.1, 2.0]), MATRIX, None)[0].reshape(1, 4, 2)
-        poses, transforms, _ = _pose_core.square_poses(corners, SIZE, camera, math.inf)
+        corners = cv2.projectPoints(points, vector, np.array([0.2, 0.1, 2.0]), MATRIX, None)[0]
+        poses, _, transforms = _pose_core.square_poses(_raw(corners), 1, SIZE, camera, math.inf)
         again = np.eye(4)
-        again[:3, :3] = _rotation_matrices(poses[0, 0, :3])[0]
+        again[:3, :3] = _rotation_matrices(poses[0, 0, 0].ravel())[0]
         again[:3, 3] = transforms[0, 0, :3, 3]
         np.testing.assert_allclose(pose_difference(transforms[0, 0], again), np.zeros(6), atol=1e-14)
-        assert np.linalg.norm(poses[0, 0, :3]) <= math.pi + 1e-15
+        assert np.linalg.norm(poses[0, 0, 0]) <= math.pi + 1e-15
 
 
 def test_one_bad_tag_does_not_affect_the_others() -> None:
@@ -227,23 +401,23 @@ def test_a_lens_that_folds_back_on_itself_matches_opencv() -> None:
     # Past the fold OpenCV gives up and returns the distorted point.
     given_up = cv2.undistortPoints(corners[:, None], MATRIX, folding).reshape(4, 2)
     np.testing.assert_allclose(given_up, (corners - MATRIX[:2, 2]) / MATRIX[[0, 1], [0, 1]], rtol=1e-12)
-    poses, _, (count,) = _pose_core.square_poses(
-        corners[None], SIZE, _pose_core.packed_camera(MATRIX, folding), math.inf
+    poses, ((_, _, count, _),), _ = _pose_core.square_poses(
+        _raw(corners), 1, SIZE, _pose_core.packed_camera(MATRIX, folding), math.inf
     )
     _, rvecs, tvecs, _ = cv2.solvePnPGeneric(points, corners, MATRIX, folding, flags=cv2.SOLVEPNP_IPPE_SQUARE)
     assert count == len(tvecs) == 2
     for pose, rvec, tvec in zip(poses[0], rvecs, tvecs, strict=True):
-        np.testing.assert_allclose(pose[:6], np.concatenate((rvec, tvec)).ravel(), atol=1e-6)
+        np.testing.assert_allclose(pose, [rvec, tvec], atol=1e-6)
 
 
 @pytest.mark.parametrize("tempering", [1.0, 2.0, 3.5])
 def test_two_solutions_are_weighted_by_their_tempered_likelihoods(tempering: float) -> None:
     points, camera = tag_object_points(SIZE), _pose_core.packed_camera(MATRIX, None)
     corners = cv2.projectPoints(points, np.array([2.7, 0.2, 0.1]), np.array([0.2, 0.1, 4.0]), MATRIX, None)[0]
-    vectors, transforms, solutions = _pose_core.square_poses(corners.reshape(1, 4, 2), SIZE, camera, math.inf)
-    costs = 4.0 * vectors[0, :, 6] ** 2
+    _, fits, transforms = _pose_core.square_poses(_raw(corners), 1, SIZE, camera, math.inf)
+    costs = 4.0 * fits[0, :2] ** 2
     parts, defined = _pose_core.pair_mixtures(
-        transforms, solutions, points, corners.reshape(1, 4, 2), camera, 0.5, tempering, 0.1
+        _raw(transforms), [2], _raw(points), _raw(corners), camera, 0.5, tempering, 0.1
     )
     assert defined == [2] and 0.05 < parts.weights[0, 1] < 0.45
     np.testing.assert_allclose(parts.weights[0], likelihood_weights(costs, 0.5, tempering), rtol=1e-9)
@@ -253,8 +427,7 @@ def _malformed() -> dict[str, tuple]:
     """Calls with one array of the wrong shape or length, which C would read past the end of."""
 
     camera, points, pixels = _pose_core.packed_camera(MATRIX, None), np.ones((16, 3)), np.ones((16, 2))
-    lens, eye, pair, seen = np.zeros(4), np.eye(4), np.tile(np.eye(4), (1, 2, 1, 1)), np.ones((1, 16, 2))
-    wall = (eye, points, points, np.eye(3), np.zeros(3), pixels, camera)
+    lens, eye = np.zeros(4), np.eye(4)
     calls = {
         "covariance points": (reprojection_covariances, eye, np.zeros((4, 2)), MATRIX, lens, 1.0),
         "covariance flat points": (reprojection_covariances, eye, np.zeros(3), MATRIX, lens, 1.0),
@@ -263,29 +436,28 @@ def _malformed() -> dict[str, tuple]:
         "path mirror": (mirror_path_pose, eye, np.eye(3), points, pixels, MATRIX, lens, 1.0),
         "path pixels": (mirror_path_pose, eye, eye, points, pixels[:1], MATRIX, lens, 1.0),
         "path without pixels": (mirror_path_pose, eye, eye, points, None, MATRIX, lens, 1.0),
-        "pair transforms": (solution_pairs, eye[None], [2], points, seen, camera, 1.0),
-        "pair solutions": (solution_pairs, pair, [], points, seen, camera, 1.0),
-        "pair points": (solution_pairs, pair, [2], points[:, :2], seen, camera, 1.0),
-        "pair pixels": (solution_pairs, pair, [2], points, seen[:, :4], camera, 1.0),
-        "pair camera": (solution_pairs, pair, [2], points, seen, camera[:5], 1.0),
-        "square corners": (_pose_core.square_poses, np.ones((1, 3, 2)), SIZE, camera, 1.0),
-        "square camera": (_pose_core.square_poses, np.ones((1, 4, 2)), SIZE, camera[:5], 1.0),
-        "error pose": (_pose_core.tag_errors, np.eye(3), points, pixels, camera),
-        "error points": (_pose_core.tag_errors, eye, points[:15], pixels[:15], camera),
-        "error pixels": (_pose_core.tag_errors, eye, points, pixels[:1], camera),
-        "error camera": (_pose_core.tag_errors, eye, points, pixels, camera[:5]),
-        "too few mirror points": (
-            _pose_core.mirrored_pose,
-            eye,
-            points[:3],
-            points[:3],
-            *wall[3:5],
-            pixels[:3],
-            camera,
-        ),
+        "pair solutions": (solution_pairs, bytes(256), [], _raw(points), _raw(pixels), camera, 1.0),
+        "angles": (center_angle_covariances, np.ones((3, 2)), MATRIX, lens, 1.0),
+        "no tags": (_pose_core.camera_pose, b"", b"", camera),
+        "part of a tag": (_pose_core.camera_pose, _raw(points[:15]), _raw(pixels[:15]), camera),
+        "too few mirror points": (_pose_core.mirrored_pose, _raw(eye), _raw(points[:3]), _raw(pixels[:3]), camera),
     }
-    for index, values in enumerate(wall):
-        calls[f"mirror input {index}"] = (_pose_core.mirrored_pose, *wall[:index], values[:-1], *wall[index + 1 :])
+    # Each native call with each of its arrays a value short.
+    native = {
+        _pose_core.square_poses: (_raw(pixels), 4, SIZE, camera, 1.0),
+        _pose_core.camera_from_tag: (bytes(96), SIZE, _raw(eye)),
+        _pose_core.camera_pose: (_raw(points), _raw(pixels), camera),
+        _pose_core.pair_mixtures: (bytes(256), [2], _raw(points), _raw(pixels), camera, 1.0, 2.0, 0.1),
+        _pose_core.path_mixture: (_raw(eye), _raw(eye), _raw(points), _raw(pixels), camera, 1.0, 2.0, 0.1),
+        _pose_core.mirrored_pose: (_raw(eye), _raw(points), _raw(pixels), camera),
+        _pose_core.tag_angles: (_raw(pixels), camera),
+        _pose_core.tag_angle_covariances: (_raw(pixels), camera, 1.0),
+    }
+    for function, arguments in native.items():
+        for index, values in enumerate(arguments):
+            if isinstance(values, bytes):
+                short = (*arguments[:index], values[:-8], *arguments[index + 1 :])
+                calls[f"{function.__name__} {index}"] = (function, *short)
     return calls
 
 
@@ -306,11 +478,12 @@ def test_no_points_or_no_targets_give_no_covariances() -> None:
     assert camera_pose_covariance(np.eye(4), none, MATRIX, lens) is None
     assert reprojection_covariances(np.eye(4), none, MATRIX, lens, 1.0) == [None]
     assert mirror_path_pose(np.eye(4), np.eye(4), none, np.empty((0, 2)), MATRIX, lens, 1.0) is None
-    pair = np.tile(np.eye(4), (1, 2, 1, 1))
-    assert solution_pairs(pair, [2], none, np.empty((1, 0, 2)), camera, 1.0) == [(None, None)]
-    assert solution_pairs(pair[:0], [], np.ones((4, 3)), np.empty((0, 4, 2)), camera, 1.0) == []
-    assert _pose_core.square_poses(np.empty((0, 4, 2)), SIZE, camera, math.inf)[2] == []
-    assert len(_pose_core.tag_errors(np.eye(4), none, np.empty((0, 2)), camera)) == 0
+    (pair,) = solution_pairs(_raw([np.eye(4)] * 2), [2], b"", b"", camera, 1.0)
+    assert pair.covariances == (None, None)
+    assert solution_pairs(b"", [], _raw(np.ones((4, 3))), b"", camera, 1.0) == []
+    assert len(_pose_core.square_poses(b"", 0, SIZE, camera, math.inf)[1]) == 0
+    assert len(_pose_core.tag_angles(b"", camera)[0]) == 0
+    assert center_angle_covariances(np.empty((0, 4, 2)), MATRIX, lens, 1.0).shape == (0, 2, 2)
 
 
 @pytest.mark.parametrize("layout", ["read-only", "strided", "Fortran order", "big-endian"])
@@ -322,23 +495,38 @@ def test_arrays_of_any_layout_are_accepted(layout: str) -> None:
         array.setflags(write=layout != "read-only")
         return array
 
-    points, camera = tag_object_points(SIZE), _pose_core.packed_camera(MATRIX, LENSES["brown"])
-    corners = np.array(
-        [
-            cv2.projectPoints(points, vector, position, MATRIX, LENSES["brown"])[0].reshape(4, 2)
-            for vector, position in zip(*_views(3), strict=True)
+    def results(change) -> list[np.ndarray]:
+        camera = SimpleNamespace(calibration_matrix=change(MATRIX), distortion_coefficients=change(LENSES["brown"]))
+        observations = [FiducialImageObservation(index, change(own)) for index, own in enumerate(corners)]
+        tags = {index: change(tag) for index, tag in enumerate(layout)}
+        singles = SingleTagPoseSolver().solve_many(observations, camera, SIZE)
+        solved = [CameraPoseSolver(100.0).solve(observations[:seen], singles, camera, SIZE, tags) for seen in (1, 3)]
+        lens = camera.calibration_matrix, camera.distortion_coefficients
+        path = mirror_path_pose(change(poses[0]), change(poses[1]), change(points), change(corners[0]), *lens, 1.0)
+        (alone,) = reprojection_covariances(change(poses[0]), change(points), *lens, 1.0)
+        angles = TagAngleSolver().solve_many(observations, camera, singles)
+        return [
+            *(array for single in singles for array in (single.pose_0_rvec, single.pose_1_tvec, single.covariance_1)),
+            *(array for pose in solved for array in (pose.field_to_camera_0, pose.covariance_0)),
+            *(array for angle in angles for array in (angle.corner_angles, angle.center_covariance)),
+            path.covariance,
+            alone,
         ]
-    )
-    expected = _pose_core.square_poses(corners, SIZE, camera, math.inf)
-    given = _pose_core.square_poses(laid_out(corners), SIZE, laid_out(camera), math.inf)
-    for array, other in zip(given, expected, strict=True):
-        np.testing.assert_array_equal(array, other)
-    pairs = solution_pairs(*expected[1:], points, corners, camera, 1.0)
-    others = solution_pairs(
-        laid_out(expected[1]), expected[2], laid_out(points), laid_out(corners), laid_out(camera), 1.0
-    )
-    for pair, other in zip(pairs, others, strict=True):
-        np.testing.assert_array_equal(pair[0].covariance, other[0].covariance)
+
+    points, lens = tag_object_points(SIZE), LENSES["brown"]
+    layout = [transform_matrix([3.0, y, 1.0], [0.0, 0.1 * y, math.pi]) for y in (-0.5, 0.0, 0.5)]
+    from_field = invert_transform(transform_matrix([0.4, 0.2, 0.8], [0.0, 0.0, 0.1]))
+    corners = []
+    for tag in layout:
+        seen = wpilib_points_to_opencv(
+            (np.column_stack((np.zeros(4), -points[:, 0], points[:, 1])) @ tag[:3, :3].T + tag[:3, 3])
+            @ from_field[:3, :3].T
+            + from_field[:3, 3]
+        )
+        corners.append(cv2.projectPoints(seen, np.zeros(3), np.zeros(3), MATRIX, lens)[0].reshape(4, 2))
+    poses = _pose_core.square_poses(_raw(corners[0]), 1, SIZE, _pose_core.packed_camera(MATRIX, lens), math.inf)[2][0]
+    for given, expected in zip(results(laid_out), results(np.array), strict=True):
+        np.testing.assert_array_equal(given, expected)
 
 
 @pytest.mark.parametrize("focal", [1e-82, 1.0, 1e85])
@@ -357,7 +545,7 @@ def test_the_mirror_of_a_vanishing_wall_is_a_rotation_or_none() -> None:
     for size in np.geomspace(1e-160, 1.0, 400):
         points = tag_object_points(1.0) * size
         pixels = random.uniform(50.0, 600.0, (4, 2))
-        mirror = _pose_core.mirrored_pose(np.eye(4), points, points, np.eye(3), np.zeros(3), pixels, camera)
+        mirror = _pose_core.mirrored_pose(_raw(np.eye(4)), _raw(points), _raw(pixels), camera)
         found.append(mirror is not None)
         if mirror is not None:
             np.testing.assert_allclose(mirror[:3, :3] @ mirror[:3, :3].T, np.eye(3), atol=1e-6)
@@ -376,7 +564,7 @@ def test_an_older_native_library_is_refused(monkeypatch: pytest.MonkeyPatch) -> 
     _pose_core._library.cache_clear()
     try:
         with pytest.raises(napa_detector.NativeLibraryError, match="rebuild napa-vision"):
-            _pose_core.square_poses(np.zeros((1, 4, 2)), SIZE, np.zeros(18), math.inf)
+            _pose_core.square_poses(bytes(64), 1, SIZE, bytes(144), math.inf)
     finally:
         _pose_core._library.cache_clear()
     assert CameraPoseSolver().solve([], [], SimpleNamespace(), SIZE, {}) is None

@@ -23,14 +23,13 @@ from napa_vision import (
     SingleTagPoseSolver,
     TagAngleSolver,
     VisionProcessor,
+    _pose_core,
     camera_pose_covariance,
     solvers,
 )
-from napa_vision._pose_core import packed_camera
 from napa_vision.covariance import (
     CORRELATION_SLACK,
     _rotation_matrices,
-    center_angle_covariances,
     mirror_path_pose,
     mixture_pose,
     pose_difference,
@@ -41,12 +40,10 @@ from napa_vision.geometry import (
     WPILIB_TO_OPENCV_ROTATION,
     invert_transform,
     opencv_pose_to_wpilib_transform,
-    rvec_tvec_to_transform,
     tag_field_corners,
     tag_object_points,
     transform_matrix,
 )
-from tests._helpers import example_calibration
 
 TAG_SIZE_M = 0.1651
 CAMERA = SimpleNamespace(
@@ -344,34 +341,6 @@ def test_planar_multi_tag_covariance_is_never_overconfident(wall, field_to_camer
     _assert_consistent(_wall_samples(wall, field_to_camera, seed=9, count=300, sigma=sigma, camera=camera))
 
 
-@pytest.mark.parametrize("tag_count", [2, 16, 64])
-def test_planar_covariance_matches_full_svd_for_large_layouts(monkeypatch, tag_count: int) -> None:
-    wall = _wall(*[[8.0, (index % 8 - 3.5) * 0.4, 0.4 + (index // 8) * 0.2] for index in range(tag_count)])
-    rng = np.random.default_rng(17)
-    observations = [
-        FiducialImageObservation(
-            tag_id,
-            project_field_tag(HEAD_ON, tag, TAG_SIZE_M, CAMERA.calibration_matrix, CAMERA.distortion_coefficients)
-            + rng.normal(0.0, 0.1, (4, 2)),
-        )
-        for tag_id, tag in wall.items()
-    ]
-    solver = CameraPoseSolver()
-    current = solver.solve(observations, [], CAMERA, TAG_SIZE_M, wall)
-    assert current is not None and current.tag_ids == list(wall)
-    current_covariance = current.covariance_0
-    assert current_covariance is not None
-
-    # Compare thin SVD against full-matrix SVD, including mirror selection and the deferred mirror path.
-    svd = np.linalg.svd
-    with monkeypatch.context() as patch:
-        patch.setattr(np.linalg, "svd", lambda matrix, **kwargs: svd(matrix, full_matrices=True))
-        solvers._cached_plane.cache_clear()
-        baseline = solver.solve(observations, [], CAMERA, TAG_SIZE_M, wall)
-        assert baseline is not None and baseline.covariance_0 is not None
-        np.testing.assert_allclose(current_covariance, baseline.covariance_0, rtol=1e-10, atol=1e-12)
-
-
 def test_far_oblique_pair_covers_its_mirror_solution() -> None:
     # Two tags 10 m away at 54 degrees: on some frames the solved pose is the mirror, 16 m and 108 degrees off.
     wall = _wall([10.0, -0.4, 0.8], [10.0, 0.4, 0.8])
@@ -552,7 +521,7 @@ def test_covariances_are_computed_only_when_read(monkeypatch: pytest.MonkeyPatch
     import napa_vision.solvers as solvers
 
     calls = {"poses": 0, "angles": 0}
-    angles = solvers.center_angle_covariances
+    angles = _pose_core.tag_angle_covariances
 
     def counted(function):
         def counted_reprojection(*args, **kwargs):
@@ -565,9 +534,9 @@ def test_covariances_are_computed_only_when_read(monkeypatch: pytest.MonkeyPatch
         calls["angles"] += 1
         return angles(*args, **kwargs)
 
-    for name in ("solution_pairs", "mirror_path_pose"):
+    for name in ("solution_pairs", "_mirror_path"):
         monkeypatch.setattr(solvers, name, counted(getattr(solvers, name)))
-    monkeypatch.setattr(solvers, "center_angle_covariances", counted_angles)
+    monkeypatch.setattr(_pose_core, "tag_angle_covariances", counted_angles)
     observations = [FiducialImageObservation(tag_id, _project(FIELD_TO_CAMERA, tag_id)) for tag_id in LAYOUT]
     singles = SingleTagPoseSolver().solve_many(observations, CAMERA, TAG_SIZE_M)
     tag_angles = TagAngleSolver().solve_many(observations, CAMERA, singles)
@@ -662,12 +631,10 @@ def test_writing_to_results_leaves_the_layout_caches_alone(tag_count: int) -> No
     np.testing.assert_array_equal(again.covariance_0, expected[1])
 
 
-def test_layout_caches_are_read_only_and_bounded() -> None:
+def test_layout_cache_is_read_only_and_bounded() -> None:
     wall = _wall([5.0, 0.2, 0.8])
-    for cached in (solvers._field_tag(wall, 1, TAG_SIZE_M), solvers._cached_plane(np.eye(3).tobytes())):
-        assert cached is not None and not any(array.flags.writeable for array in cached)
+    assert all(type(cached) is bytes for cached in solvers._field_tag(wall, 1, TAG_SIZE_M))
     assert solvers._checked_field_tag.cache_info().maxsize == 1024
-    assert solvers._cached_plane.cache_info().maxsize == 64
     # True equals 1.0, but it is no tag size, and the entry for 1.0 must not hide that.
     solvers._field_tag(wall, 1, 1.0)
     with pytest.raises(ValueError, match="tag_size_m"):
@@ -678,8 +645,8 @@ def test_layout_caches_are_read_only_and_bounded() -> None:
 
 @pytest.mark.parametrize("bad", [1e200, math.nan])
 def test_a_rotation_without_a_value_is_not_in_front(bad: float) -> None:
-    rvec, tvec = np.array([[0.0], [bad], [0.0]]), np.array([[0.0], [0.0], [10.0]])
-    assert not solvers._tag_in_front(solvers.tag_object_points(TAG_SIZE_M), rvec, tvec)
+    vectors = np.array([0.0, bad, 0.0, 0.0, 0.0, 10.0] * 2)
+    assert _pose_core.camera_from_tag(vectors.tobytes(), TAG_SIZE_M, np.eye(4).tobytes())[1] == 0
 
 
 @pytest.mark.filterwarnings("error")
@@ -689,31 +656,6 @@ def test_an_overflowed_covariance_is_refused() -> None:
         camera_pose_covariance(
             FIELD_TO_CAMERA, points, CAMERA.calibration_matrix, CAMERA.distortion_coefficients, 1e200
         )
-
-
-def test_mirror_of_a_wall_does_not_depend_on_how_its_points_are_stored() -> None:
-    wall = _wall([5.0, 0.2, 0.8], [5.0, -0.2, 0.8])
-    # Tilted, because OpenCV 4.7 returns wrong rotations for a wall seen from an exactly level camera.
-    aside = transform_matrix([1.5, 1.8, 0.4], [0.0, 0.05, -0.5])
-    camera = CAMERA.calibration_matrix, CAMERA.distortion_coefficients
-    observations = [
-        FiducialImageObservation(tag_id, project_field_tag(aside, tag, TAG_SIZE_M, *camera))
-        for tag_id, tag in wall.items()
-    ]
-    solver = CameraPoseSolver()
-    points, pixels = solver._multi_points(observations, TAG_SIZE_M, wall)
-    candidate = solver._generic_candidate(points, pixels, CAMERA)
-    assert candidate is not None
-    pose = rvec_tvec_to_transform(*candidate)
-    expected = solver._planar_alternative(points, pixels, pose, CAMERA)
-    assert expected is not None
-    cached = solvers._cached_plane.cache_info()
-    for stored in (np.asfortranarray(points), points.astype(">f8"), points.astype(np.float32)):
-        mirror = solver._planar_alternative(stored, pixels, pose, CAMERA)
-        assert mirror is not None
-        np.testing.assert_allclose(mirror, expected, atol=1e-3)
-    # Another order rounds differently, so it neither uses nor fills the cache.
-    assert solvers._cached_plane.cache_info() == cached
 
 
 def test_solutions_a_half_turn_apart_each_cover_the_other() -> None:
@@ -729,19 +671,23 @@ def test_solutions_a_half_turn_apart_each_cover_the_other() -> None:
         sum(cv2.projectPoints(points, cv2.Rodrigues(p[:3, :3])[0], p[:3, 3], *camera)[0] for p in (first, second)) / 2
     )
     (pair,) = solution_pairs(
-        np.array([[first, second]]), [2], points, pixels.reshape(1, 4, 2), packed_camera(*camera), 1.0
+        np.array([first, second]).tobytes(),
+        [2],
+        points.tobytes(),
+        pixels.tobytes(),
+        _pose_core.packed_camera(*camera),
+        1.0,
     )
     own = reprojection_covariances(np.stack((first, second)), points, *camera, 1.0)
     offset = np.array([0.3, -0.1, 0.5, 0.0, 0.0, math.pi])
-    for pose, difference in zip(pair, (offset, offset * [-1, -1, -1, 1, 1, 1]), strict=True):
-        assert pose is not None
+    for pose, difference in zip(map(pair.pose, (0, 1)), (offset, offset * [-1, -1, -1, 1, 1, 1]), strict=True):
         expected = 0.5 * (own[0] + own[1] + np.outer(difference, difference))
         np.fill_diagonal(expected, expected.diagonal() * (1.0 + CORRELATION_SLACK))
         np.testing.assert_allclose(pose.covariance, expected, atol=1e-10)
 
 
 def test_solving_and_reading_covariances_from_several_threads() -> None:
-    # More layouts than the plane cache holds, so entries are also dropped and rebuilt while others are read.
+    # Different layouts, so cache entries are also added while others are read.
     def solve(index: int):
         layout = {
             tag_id: transform_matrix([index * 0.01, 0.0, 0.0], [0.0, 0.0, 0.0]) @ transform
@@ -813,25 +759,3 @@ def test_pose_difference_half_turn_works_without_opencv() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, proc.stderr
-
-
-def test_center_angle_covariances_isolates_singular_tag(monkeypatch: pytest.MonkeyPatch) -> None:
-    cal = example_calibration()
-    valid_angles = np.array(
-        [
-            [[-0.1, -0.1], [0.1, -0.1], [0.1, 0.1], [-0.1, 0.1]],
-            [[-0.1, -0.1], [0.1, -0.1], [0.1, 0.1], [-0.1, 0.1]],
-        ]
-    )
-    real_project = cv2.projectPoints
-
-    def singular_second(points, rvec, tvec, k, d):
-        projected, jac = real_project(points, rvec, tvec, k, d)
-        jac = jac.copy()
-        jac[8:16, 3:5] = 0.0
-        return projected, jac
-
-    monkeypatch.setattr(cv2, "projectPoints", singular_second)
-    covs = center_angle_covariances(valid_angles, cal.camera_matrix, cal.distortion_coefficients, 0.5)
-    assert np.all(np.isfinite(covs[0]))
-    assert np.all(np.isnan(covs[1]))

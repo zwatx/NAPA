@@ -106,32 +106,3 @@ def test_camera_pose_cutoff_checks_the_best_candidate_in_same_units(
     assert solver.solve([observation], [single], profile.camera, profile.tag_size_m, layout) is None
     assert solver.last_diagnostics.rejection_reason is not None
     assert "reprojection limit" in solver.last_diagnostics.rejection_reason
-
-
-def test_generic_candidate_compares_mixed_error_metadata_in_corner_units(monkeypatch: pytest.MonkeyPatch) -> None:
-    profile = example_profile()
-    square = tag_object_points(profile.tag_size_m)
-    points = np.vstack([square, square + [0.3, 0.0, 0.05]])
-    rotation = np.zeros((3, 1))
-    image, _ = cv2.projectPoints(
-        points,
-        rotation,
-        np.array([0.0, 0.0, 2.0]),
-        profile.camera.calibration_matrix,
-        profile.camera.distortion_coefficients,
-    )
-    better = np.array([[0.001], [0.0], [2.0]])
-    worse = np.array([[0.0011], [0.0], [2.0]])
-    projected, _ = cv2.projectPoints(
-        points, rotation, worse, profile.camera.calibration_matrix, profile.camera.distortion_coefficients
-    )
-    # The worse candidate has native coordinate RMS; the better one's metadata is missing.
-    coordinate_rms = np.linalg.norm(projected - image) / np.sqrt(2 * len(points))
-    monkeypatch.setattr(
-        cv2,
-        "solvePnPGeneric",
-        lambda *args, **kwargs: (True, [rotation, rotation], [worse, better], np.array([[coordinate_rms], [np.nan]])),
-    )
-    candidate = CameraPoseSolver()._generic_candidate(points, image.reshape(-1, 2), profile.camera)
-    assert candidate is not None
-    np.testing.assert_array_equal(candidate[1], better)
