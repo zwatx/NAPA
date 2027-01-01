@@ -322,8 +322,9 @@ The camera's pose in the field, from every accepted tag.
 
 With one tag, a pose is reported when the better IPPE solution is within `max_reprojection_error_px` and inside the
 bounds. The mirror solution is kept with its own error, however large, and may lie outside the bounds or have
-`covariance_1` set to `None`. With two or more, NAPA solves all corners jointly (SQPnP), falls back to RANSAC when three
-or more tags disagree, and drops the worst tag and retries until every tag is within the limits.
+`covariance_1` set to `None`. With two or more, NAPA solves all corners jointly for the pose of least cost, as SQPnP
+measures it, falls back to RANSAC when three or more tags disagree, and drops the worst tag and retries until every tag
+is within the limits.
 
 **Error units.** Pose errors and rejection limits use the RMS Euclidean distance per corner,
 `sqrt(mean(dx**2 + dy**2))`. Single-tag errors, multi-tag errors, and diagnostics all use it. OpenCV's returned
@@ -454,8 +455,8 @@ Monte Carlo checks (single tags 1-4 m, walls to 10 m, 0.3-1 px noise): a correct
 NAPA excluded 1% in median geometry, 9-12% in the worst (tiny distant tags). Typical std devs run ~5% wide.
 
 Covariances are lazy: computed on first read, batched per frame, free if never read. Results stay picklable and are
-safe to read from several threads. Rough cost on one Raspberry Pi 5 core: solving 0.2-0.5 ms for 1-8 tags, plus
-0.1-0.3 ms if you read the covariances.
+safe to read from several threads. Rough cost on one Raspberry Pi 5 core: solving 0.06-0.16 ms for 1-8 tags, plus
+0.06-0.16 ms if you read the covariances.
 
 Tune `corner_noise_px` on the processor, not by rescaling output. Scaling it by k scales unwidened covariances by k².
 Measure it from a stationary robot's pose scatter, and remember calibration error repeats every frame, which no
