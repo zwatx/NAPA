@@ -406,9 +406,8 @@ static NAPA_FORCE_INLINE int threshold_index_impl(const label_context *ctx, cons
         }
         uint8_t *const ring_cur = fused ? ring + (size_t)((ty & 1) * TILE) * ring_stride : NULL;
         if (fused) {
-            if (saved) {
-                gather_tile_row(ctx, lw, lh, ty, ring_cur, ring_stride, gather_hint);
-            } else if (ty + 1 < th) {
+            assert(!saved);
+            if (ty + 1 < th) {
                 uint8_t *tmin = ctx->scratch->tile_min + next_slot, *tmax = ctx->scratch->tile_max + next_slot;
                 uint8_t *slot = ring + (size_t)(((ty + 1) & 1) * TILE) * ring_stride;
                 const int rh = (ty + 2) * TILE < lh ? TILE : lh - (ty + 1) * TILE;

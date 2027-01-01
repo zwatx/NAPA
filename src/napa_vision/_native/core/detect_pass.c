@@ -366,6 +366,7 @@ static int sample_threshold_level_yield(napa_detector *det, const pass_config *c
         if (!coarse) coarse = det->level;
         const int noisy_s2 = base == 1 && level->s == 2 && sampling->contrast > NAPA_NOISY_FLOOR;
         const int can_fuse = !noisy_s2 && !sampling->boxed && !config->split && !config->shadow &&
+                             sampling->gray != (const uint8_t *)det->parent && /* the labels would overwrite it */
                              (level->last || (coarse == det->level && sampling->gray != det->level));
         if (can_fuse) {
             det->gather_src = sampling->gray;

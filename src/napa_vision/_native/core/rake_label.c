@@ -16,50 +16,28 @@ static NAPA_FORCE_INLINE void union_roots(int32_t *P, int32_t a, int32_t b) {
     else if (rb < ra) P[ra] = rb;
 }
 
-static NAPA_FORCE_INLINE int filled_corner_contact(const uint8_t *L, size_t pitch, int w, int h, int y, int x,
+static NAPA_FORCE_INLINE int filled_corner_contact(const uint8_t *L, size_t pitch, int step, int w, int h, int y, int x,
                                                    int upper_left_dark, int floor) {
     if (x < 1 || x + 2 >= w || y < 2 || y + 1 >= h) return 0;
-    int a = L[(size_t)(y - 1) * pitch + x], b = L[(size_t)(y - 1) * pitch + x + 1];
-    int c = L[(size_t)y * pitch + x], d = L[(size_t)y * pitch + x + 1];
+    const size_t ps = (size_t)step * pitch;
+    const int xs = step * x;
+    int a = L[(size_t)(y - 1) * ps + xs], b = L[(size_t)(y - 1) * ps + xs + step];
+    int c = L[(size_t)y * ps + xs], d = L[(size_t)y * ps + xs + step];
     int dark1 = upper_left_dark ? a : b, dark2 = upper_left_dark ? d : c;
     int white1 = upper_left_dark ? b : a, white2 = upper_left_dark ? c : d;
     int dark = dark1 > dark2 ? dark1 : dark2;
     int white = white1 < white2 ? white1 : white2;
     if (white - dark < floor) return 0;
     int limit = dark;
-    int ax = upper_left_dark ? x : x + 1;
-    int bx = upper_left_dark ? x + 1 : x;
-    int da = upper_left_dark ? -1 : 1, db = -da;
-    return L[(size_t)(y - 1) * pitch + ax + da] <= limit &&
-           L[(size_t)(y - 2) * pitch + ax] <= limit &&
-           L[(size_t)(y - 2) * pitch + ax + da] <= limit &&
-           L[(size_t)y * pitch + bx + db] <= limit &&
-           L[(size_t)(y + 1) * pitch + bx] <= limit &&
-           L[(size_t)(y + 1) * pitch + bx + db] <= limit;
-}
-
-static NAPA_FORCE_INLINE int filled_corner_contact_step2(const uint8_t *src, size_t pitch, int w, int h, int y, int x,
-                                                         int upper_left_dark, int floor) {
-    if (x < 1 || x + 2 >= w || y < 2 || y + 1 >= h) return 0;
-    const size_t p2 = 2 * pitch;
-    const int x2 = 2 * x;
-    int a = src[(size_t)(y - 1) * p2 + x2], b = src[(size_t)(y - 1) * p2 + x2 + 2];
-    int c = src[(size_t)y * p2 + x2], d = src[(size_t)y * p2 + x2 + 2];
-    int dark1 = upper_left_dark ? a : b, dark2 = upper_left_dark ? d : c;
-    int white1 = upper_left_dark ? b : a, white2 = upper_left_dark ? c : d;
-    int dark = dark1 > dark2 ? dark1 : dark2;
-    int white = white1 < white2 ? white1 : white2;
-    if (white - dark < floor) return 0;
-    int limit = dark;
-    int ax = upper_left_dark ? x2 : x2 + 2;
-    int bx = upper_left_dark ? x2 + 2 : x2;
-    int da = upper_left_dark ? -2 : 2, db = -da;
-    return src[(size_t)(y - 1) * p2 + ax + da] <= limit &&
-           src[(size_t)(y - 2) * p2 + ax] <= limit &&
-           src[(size_t)(y - 2) * p2 + ax + da] <= limit &&
-           src[(size_t)y * p2 + bx + db] <= limit &&
-           src[(size_t)(y + 1) * p2 + bx] <= limit &&
-           src[(size_t)(y + 1) * p2 + bx + db] <= limit;
+    int ax = upper_left_dark ? xs : xs + step;
+    int bx = upper_left_dark ? xs + step : xs;
+    int da = upper_left_dark ? -step : step, db = -da;
+    return L[(size_t)(y - 1) * ps + ax + da] <= limit &&
+           L[(size_t)(y - 2) * ps + ax] <= limit &&
+           L[(size_t)(y - 2) * ps + ax + da] <= limit &&
+           L[(size_t)y * ps + bx + db] <= limit &&
+           L[(size_t)(y + 1) * ps + bx] <= limit &&
+           L[(size_t)(y + 1) * ps + bx + db] <= limit;
 }
 
 static NAPA_FORCE_INLINE size_t level_pitch(const label_context *ctx, int lw) {
@@ -114,8 +92,8 @@ static NAPA_FORCE_INLINE int corner_contact_at(const label_context *ctx, int lw,
     }
     if (ctx->rescue_floor && floor > ctx->rescue_floor) floor = ctx->rescue_floor;
     if (ctx->gather_src)
-        return filled_corner_contact_step2(ctx->gather_src, ctx->gather_pitch, lw, lh, y, x, left, floor);
-    return filled_corner_contact(ctx->level, level_pitch(ctx, lw), lw, lh, y, x, left, floor);
+        return filled_corner_contact(ctx->gather_src, ctx->gather_pitch, 2, lw, lh, y, x, left, floor);
+    return filled_corner_contact(ctx->level, level_pitch(ctx, lw), 1, lw, lh, y, x, left, floor);
 }
 
 static NAPA_NOINLINE int separate_corner_contact(const label_context *ctx, int lw, int lh, int factor, int a, int b) {
