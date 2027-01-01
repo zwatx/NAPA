@@ -106,6 +106,45 @@ static int pitched_cases(napa_detector *detector, int *found) {
     return cases;
 }
 
+static int odd_width_fused_cases(void) {
+    /* Odd widths 32*k - 1 give lw = (w + 1) / 2 > w / 2 on stride-2 fused levels; exact-size guard pages catch
+     * any 1-byte over-read past the end of the last row on both tight and padded strides, at 1 and 4 threads. */
+    const int widths[] = {63, 95, 127, 191, 255, 319, 447, 639, 1023, 1439};
+    const int heights[] = {97, 273};
+    const int mins[] = {8, 15, 22};
+    napa_detector *serial = napa_create(), *threaded = napa_create();
+    assert(serial && threaded && napa_set_threads(threaded, 4) == 0);
+    int cases = 0;
+    for (size_t wi = 0; wi < sizeof widths / sizeof widths[0]; wi++)
+        for (size_t hi = 0; hi < sizeof heights / sizeof heights[0]; hi++)
+            for (int pad = 0; pad <= 1; pad++) {
+                const int w = widths[wi], h = heights[hi], stride = w + pad * 5;
+                const size_t bytes = (size_t)(h - 1) * (size_t)stride + (size_t)w;
+                uint8_t *allocation;
+                size_t span;
+                uint8_t *input = guarded(bytes, &allocation, &span);
+                for (size_t i = 0; i < bytes; i++)
+                    input[i] = (uint8_t)((((i % (size_t)stride) / 12) ^ ((i / (size_t)stride) / 12)) & 1 ? 220 : 20);
+                protect(allocation, span);
+                for (size_t mi = 0; mi < sizeof mins / sizeof mins[0]; mi++) {
+                    napa_params params = {mins[mi], 2, 20, NAPA_DEFAULT_MIN_BORDER_CELLS, 25, 0};
+                    napa_detection a[32], b[32];
+                    const int na = napa_detect(serial, input, w, h, stride, &params, a, 32);
+                    const int nb = napa_detect(threaded, input, w, h, stride, &params, b, 32);
+                    assert(na >= 0 && na == nb);
+                    for (int k = 0; k < na; k++) {
+                        assert(a[k].id == b[k].id && a[k].hamming == b[k].hamming);
+                        assert(memcmp(a[k].corners, b[k].corners, sizeof a[k].corners) == 0);
+                    }
+                    cases++;
+                }
+                release(allocation, span);
+            }
+    napa_destroy(threaded);
+    napa_destroy(serial);
+    return cases;
+}
+
 int main(void) {
     const int widths[] = {16, 17, 21, 31, 33, 63, 64, 65, 191, 192, 193, 30000};
     napa_detector *detector = napa_create_family("tag36h11");
@@ -162,7 +201,8 @@ int main(void) {
     const int pitched = pitched_cases(detector, &found);
     assert(found > 0);
     napa_destroy(detector);
-    printf("{\"status\":\"PASS\",\"cases\":%d,\"guarded_inputs\":%d,\"pitched_cases\":%d,\"pitched_found\":%d}\n",
-           cases, guards, pitched, found);
+    const int odd_fused = odd_width_fused_cases();
+    printf("{\"status\":\"PASS\",\"cases\":%d,\"guarded_inputs\":%d,\"pitched_cases\":%d,\"pitched_found\":%d,\"odd_fused_cases\":%d}\n",
+           cases, guards, pitched, found, odd_fused);
     return 0;
 }
