@@ -6,36 +6,30 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from numbers import Real
-from typing import NamedTuple, Protocol
+from typing import Any, NamedTuple, Protocol
 
 import numpy as np
 
-from . import _import_cv2
+from . import _import_cv2, _pose_core
 from .calibration import undistorted_corner_angles
 from .covariance import (
     DEFAULT_CORNER_NOISE_PX,
-    PoseWithCovariance,
-    _Components,
-    _inverse_jacobians,
-    _inverse_mixture,
-    _invert_transforms,
-    _mirror_path,
-    _mixtures,
-    _pair_mixtures,
-    _propagate,
-    _reprojection_fit,
-    _rotation_matrices,
+    Distributions,
+    _packed_camera,
     center_angle_covariances,
-    reprojection_covariances,
+    mirror_path_pose,
+    solution_pairs,
     validate_corner_noise,
 )
 from .geometry import (
     WPILIB_TO_OPENCV_ROTATION,
     _check_tag_size,
+    _rebased_to_wpilib,
     _rigid_transform,
     invert_transform,
     opencv_pose_to_wpilib_transform,
     opencv_translation_to_wpilib,
+    rvec_tvec_to_transform,
     tag_field_corners,
     tag_object_points,
     wpilib_points_to_opencv,
@@ -59,9 +53,6 @@ class CameraGeometry(Protocol):
 
     @property
     def distortion_coefficients(self) -> np.ndarray: ...
-
-
-Distributions = tuple[PoseWithCovariance | None, PoseWithCovariance | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,65 +131,17 @@ def _cached_plane(object_points: bytes) -> _Plane | None:
 class _SingleTagCovariances:
     """Covariances of every tag from one ``solve_many`` call, computed together the first time any is read."""
 
-    def __init__(
-        self,
-        solutions: list[list[tuple[np.ndarray, np.ndarray]]],
-        corners: list[np.ndarray],
-        object_points: np.ndarray,
-        camera: CameraGeometry,
-        corner_noise_px: float,
-    ) -> None:
-        self._inputs: tuple | None = (solutions, corners, object_points, camera, corner_noise_px)
+    def __init__(self, *inputs: Any) -> None:
+        self._inputs: tuple | None = inputs  # as solution_pairs takes them
         self._results: list[Distributions] = []
 
     def __call__(self, index: int) -> Distributions:
         # Read the inputs once: another thread may consume them meanwhile. Results are published before inputs clear.
         inputs = self._inputs
         if inputs is not None:
-            self._results = self._compute(*inputs)
+            self._results = solution_pairs(*inputs)
             self._inputs = None
         return self._results[index]
-
-    @staticmethod
-    def _compute(
-        solutions: list[list[tuple[np.ndarray, np.ndarray]]],
-        corners: list[np.ndarray],
-        object_points: np.ndarray,
-        camera: CameraGeometry,
-        corner_noise_px: float,
-    ) -> list[Distributions]:
-        counts = [len(pair) for pair in solutions]
-        results: list[Distributions] = [(None, None)] * len(solutions)
-        if not any(counts):
-            return results
-        vectors = np.array([(rvec, tvec) for pair in solutions for rvec, tvec in pair], dtype=np.float64)
-        transforms = np.zeros((len(vectors), 4, 4))
-        transforms[:, :3, :3] = _rotation_matrices(vectors[:, 0])
-        transforms[:, :3, 3] = vectors[:, 1].reshape(-1, 3)
-        transforms[:, 3, 3] = 1.0
-        image_points = np.stack([image for image, count in zip(corners, counts, strict=True) for _ in range(count)])
-        covariances, valid, squared_residuals = _reprojection_fit(
-            transforms,
-            object_points,
-            image_points,
-            camera.calibration_matrix,
-            camera.distortion_coefficients,
-            corner_noise_px,
-        )
-        firsts = np.cumsum([0, *counts[:-1]])
-        paired = [tag for tag, count in enumerate(counts) if count == 2 and valid[firsts[tag] : firsts[tag] + 2].all()]
-        alone = [tag for tag, count in enumerate(counts) if count and valid[firsts[tag]] and tag not in paired]
-        if paired:
-            rows = firsts[paired][:, None] + np.arange(2)
-            pairs = _pair_mixtures(transforms[rows], covariances[rows], squared_residuals[rows], corner_noise_px)
-            for tag, pair in zip(paired, pairs, strict=True):
-                results[tag] = pair
-        if alone:
-            rows = firsts[alone][:, None]
-            singles = _mixtures(transforms[rows], covariances[rows], np.ones((len(alone), 1)))
-            for tag, single in zip(alone, singles, strict=True):
-                results[tag] = (single, None)
-        return results
 
 
 class _CenterAngleCovariances:
@@ -223,84 +166,55 @@ class _CenterAngleCovariances:
 
 
 def _single_tag_camera_distributions(
-    field_to_cameras: tuple[np.ndarray, np.ndarray],
+    field_to_cameras: np.ndarray,
     field_points: np.ndarray,
     corners: np.ndarray,
     camera: CameraGeometry,
     corner_noise_px: float,
 ) -> Distributions:
-    """The camera's two poses in the field, each covering the other; solutions are inverted exactly before mixing.
+    """The camera's two poses in the field, each covering the other; solutions are inverted exactly before mixing."""
 
-    When only the first solution's covariance is defined, it stands alone, as for a tag's own pose.
-    """
-
-    field_to_camera = np.stack(field_to_cameras)
-    camera_to_field = _invert_transforms(field_to_camera)
-    covariances, valid, squared_residuals = _reprojection_fit(
-        camera_to_field,
+    (pair,) = solution_pairs(
+        field_to_cameras,
+        [2],
         field_points,
-        corners,
-        camera.calibration_matrix,
-        camera.distortion_coefficients,
+        corners[None],
+        _packed_camera(camera.calibration_matrix, camera.distortion_coefficients),
         corner_noise_px,
-        WPILIB_TO_OPENCV_ROTATION,
+        inverse=True,
+        opencv_from_camera=WPILIB_TO_OPENCV_ROTATION,
     )
-    if not valid[0]:
-        return None, None
-    if not valid[1]:
-        covariance = _propagate(_inverse_jacobians(camera_to_field[:1]), covariances[:1])
-        return _mixtures(field_to_camera[None, :1], covariance[None], np.ones((1, 1)))[0], None
-    covariances = _propagate(_inverse_jacobians(camera_to_field), covariances)
-    ((first, second),) = _pair_mixtures(
-        field_to_camera[None], covariances[None], squared_residuals[None], corner_noise_px
-    )
-    return first, second
+    return pair
 
 
 def _multi_tag_distributions(
     object_points: np.ndarray,
     image_points: np.ndarray,
-    rvec: np.ndarray,
-    tvec: np.ndarray,
+    camera_from_points: np.ndarray,
     camera: CameraGeometry,
     corner_noise_px: float,
 ) -> Distributions:
     """The camera's pose in the field, following the error surface toward a planar target's mirror solution."""
 
-    camera_to_field = opencv_pose_to_wpilib_transform(rvec, tvec)
-    field_points = object_points @ WPILIB_TO_OPENCV_ROTATION
-    intrinsics = (camera.calibration_matrix, camera.distortion_coefficients)
-    mirror = CameraPoseSolver._planar_alternative(object_points, image_points, rvec, tvec, camera)
-    if mirror is None:
-        (covariance,) = reprojection_covariances(
-            camera_to_field, field_points, *intrinsics, corner_noise_px, opencv_from_camera=WPILIB_TO_OPENCV_ROTATION
-        )
-        if covariance is None:
-            return None, None
-        return _inverse_mixture(_Components(camera_to_field[None], covariance[None], np.ones(1))), None
-    components = _mirror_path(
-        camera_to_field,
-        opencv_pose_to_wpilib_transform(*mirror),
-        field_points,
+    mirror = CameraPoseSolver._planar_alternative(object_points, image_points, camera_from_points, camera)
+    pose = mirror_path_pose(
+        _rebased_to_wpilib(camera_from_points),
+        None if mirror is None else _rebased_to_wpilib(mirror),
+        object_points @ WPILIB_TO_OPENCV_ROTATION,
         image_points,
-        *intrinsics,
+        camera.calibration_matrix,
+        camera.distortion_coefficients,
         corner_noise_px,
         opencv_from_camera=WPILIB_TO_OPENCV_ROTATION,
+        inverse=True,
     )
-    return (None if components is None else _inverse_mixture(components)), None
+    return pose, None
 
 
 def _all_finite(array: np.ndarray) -> bool:
     """``np.isfinite(array).all()``, several times faster for the few numbers of one tag or vector."""
 
     return all(map(math.isfinite, np.asarray(array).ravel().tolist()))
-
-
-def _norm(vector: np.ndarray) -> float:
-    """``np.linalg.norm`` of a vector, without its overhead."""
-
-    vector = vector.ravel()
-    return math.sqrt(vector.dot(vector))
 
 
 def _solution_error(
@@ -336,8 +250,7 @@ def _valid_solution(rvec: np.ndarray, tvec: np.ndarray, error: float, max_error:
 def _points_in_front(object_points: np.ndarray, rvec: np.ndarray, tvec: np.ndarray) -> bool:
     cv2 = _import_cv2()
     rotation, _ = cv2.Rodrigues(rvec)
-    camera_points = (rotation @ object_points.T).T + np.asarray(tvec).reshape(1, 3)
-    return bool(np.all(camera_points[:, 2] > 0.0))
+    return bool((object_points @ rotation[2] + np.asarray(tvec).item(2) > 0.0).all())
 
 
 def _tag_in_front(object_points: np.ndarray, rvec: np.ndarray, tvec: np.ndarray) -> bool:
@@ -351,6 +264,23 @@ def _tag_in_front(object_points: np.ndarray, rvec: np.ndarray, tvec: np.ndarray)
     if tvec.item(2) > 1.5 * half_side and all(abs(value) < 1e100 for value in rvec.ravel().tolist()):
         return True
     return _points_in_front(object_points, rvec, tvec)
+
+
+def _tag_corners(observations: Sequence[FiducialImageObservation]) -> np.ndarray:
+    """A copy of the tags' corners, ``(N, 4, 2)``, with NaN for a tag whose corners are not 4x2."""
+
+    try:
+        block = np.array([observation.corners for observation in observations], dtype=np.float64)
+        if block.shape == (len(observations), 4, 2):
+            return block
+    except (TypeError, ValueError):
+        pass  # shapes that differ, or an error for the tag at fault below
+    block = np.full((len(observations), 4, 2), np.nan)
+    for own, observation in zip(block, observations, strict=True):
+        corners = np.asarray(observation.corners, dtype=np.float64)
+        if corners.shape == (4, 2):
+            own[...] = corners
+    return block
 
 
 class SingleTagPoseSolver:
@@ -396,73 +326,44 @@ class SingleTagPoseSolver:
         object_points = tag_object_points(tag_size_m)
         if not observations:
             return []
-        solved = [self._ippe_solutions(observation, camera, object_points) for observation in observations]
-        covariances = _SingleTagCovariances(
-            [[(np.array(rvec), np.array(tvec)) for rvec, tvec, _ in solutions] for solutions in solved],
-            [np.array(observation.corners, dtype=np.float64) for observation in observations],
-            object_points,
-            _Intrinsics.of(camera),
-            self.corner_noise_px,
+        corners = _tag_corners(observations)
+        packed = _pose_core.packed_camera(camera.calibration_matrix, camera.distortion_coefficients)
+        if packed is None:
+            return [None] * len(observations)
+        vectors, transforms, solutions = _pose_core.square_poses(
+            corners, tag_size_m, packed, self.max_reprojection_error_px
         )
+        covariances = _SingleTagCovariances(transforms, solutions, object_points, corners, packed, self.corner_noise_px)
+        rvecs, tvecs, values = vectors[:, :, :3, None], vectors[:, :, 3:6, None], vectors.tobytes()
+
+        def solved(index: int, solution: int) -> tuple[bytes, bytes]:
+            """``fingerprint`` of a solution's vectors."""
+
+            start = (2 * index + solution) * vectors.strides[1]
+            return values[start : start + 24], values[start + 24 : start + 48]
+
         results: list[SingleTagPoseObservation | None] = []
-        for index, (observation, solutions) in enumerate(zip(observations, solved, strict=True)):
-            if not solutions:
+        for index, (observation, count, (pose_0, pose_1)) in enumerate(
+            zip(observations, solutions, vectors[:, :, 3:].tolist(), strict=True)
+        ):
+            if count == 0:
                 results.append(None)
                 continue
-            (pose_0_rvec, pose_0_tvec, error_0), *alternative = solutions
-            pose_1_rvec, pose_1_tvec, error_1 = alternative[0] if alternative else (None, None, None)
+            first = rvecs[index, 0], tvecs[index, 0]
+            second = (rvecs[index, 1], tvecs[index, 1]) if count == 2 else (None, None)
             single = SingleTagPoseObservation(
                 tag_id=observation.tag_id,
-                pose_0_rvec=pose_0_rvec,
-                pose_0_tvec=pose_0_tvec,
-                error_0=error_0,
-                pose_1_rvec=pose_1_rvec,
-                pose_1_tvec=pose_1_tvec,
-                error_1=error_1,
-                distance=_norm(pose_0_tvec),
+                pose_0_rvec=first[0],
+                pose_0_tvec=first[1],
+                error_0=pose_0[3],
+                pose_1_rvec=second[0],
+                pose_1_tvec=second[1],
+                error_1=pose_1[3] if count == 2 else None,
+                distance=math.hypot(*pose_0[:3]),
             )
-            single._defer(
-                partial(covariances, index),
-                (fingerprint(pose_0_rvec, pose_0_tvec), fingerprint(pose_1_rvec, pose_1_tvec)),
-            )
+            single._defer(partial(covariances, index), (solved(index, 0), solved(index, 1) if count == 2 else None))
             results.append(single)
         return results
-
-    def _ippe_solutions(
-        self, observation: FiducialImageObservation, camera: CameraGeometry, object_points: np.ndarray
-    ) -> list[tuple[np.ndarray, np.ndarray, float]]:
-        """Up to two valid IPPE solutions, best first; empty when the tag can't be solved."""
-
-        cv2 = _import_cv2()
-        corners = np.asarray(observation.corners, dtype=np.float64)
-        if corners.shape != (4, 2) or not _all_finite(corners):
-            return []
-        try:
-            ok, rvecs, tvecs, errors = cv2.solvePnPGeneric(
-                object_points,
-                corners,
-                camera.calibration_matrix,
-                camera.distortion_coefficients,
-                flags=cv2.SOLVEPNP_IPPE_SQUARE,
-            )
-        except cv2.error:
-            return []
-        if not ok or len(rvecs) == 0:
-            return []
-
-        solutions: list[tuple[np.ndarray, np.ndarray, float]] = []
-        for index, (rvec, tvec) in enumerate(zip(rvecs, tvecs, strict=False)):
-            error = _solution_error(errors, index, object_points, corners, rvec, tvec, camera)
-            if (
-                _valid_solution(rvec, tvec, error, float("inf"))
-                and float(tvec[2][0]) > 0.0
-                and _tag_in_front(object_points, rvec, tvec)
-            ):
-                solutions.append((rvec, tvec, error))
-        solutions.sort(key=lambda item: item[2])
-        if not solutions or solutions[0][2] > self.max_reprojection_error_px:
-            return []
-        return solutions[:2]
 
 
 class CameraPoseSolver:
@@ -622,7 +523,8 @@ class CameraPoseSolver:
         camera_to_tag_1 = opencv_pose_to_wpilib_transform(rvec_1, tvec_1)
         field_to_camera_0 = field_to_tag @ invert_transform(camera_to_tag_0)
         field_to_camera_1 = field_to_tag @ invert_transform(camera_to_tag_1)
-        if not (np.all(np.isfinite(field_to_camera_0)) and np.all(np.isfinite(field_to_camera_1))):
+        field_to_cameras = np.array([[field_to_camera_0, field_to_camera_1]])
+        if not np.isfinite(field_to_cameras).all():
             diagnostics.rejection_reason = "single-tag pose produced non-finite camera transform"
             return None
         if self.bounds is not None:
@@ -646,7 +548,7 @@ class CameraPoseSolver:
         result._defer(
             partial(
                 _single_tag_camera_distributions,
-                (field_to_camera_0.copy(), field_to_camera_1.copy()),
+                field_to_cameras,
                 field_corners,
                 np.array(observation.corners, dtype=np.float64),
                 _Intrinsics.of(camera),
@@ -660,11 +562,10 @@ class CameraPoseSolver:
     def _planar_alternative(
         object_points: np.ndarray,
         image_points: np.ndarray,
-        rvec: np.ndarray,
-        tvec: np.ndarray,
+        camera_from_points: np.ndarray,
         camera: CameraGeometry,
-    ) -> tuple[np.ndarray, np.ndarray] | None:
-        """The mirror solution of a (nearly) planar target's pose, as an OpenCV ``rvec``/``tvec``.
+    ) -> np.ndarray | None:
+        """The mirror solution of a (nearly) planar target's pose, both as OpenCV transforms.
 
         Tags on one wall form one plane, which has the same two-fold ambiguity as a single tag. IPPE on the
         flattened points gives both candidates, and the one farther from the solved pose is returned. It is only a
@@ -672,34 +573,15 @@ class CameraPoseSolver:
         points.
         """
 
-        cv2 = _import_cv2()
         # Points in another order or type sum with different rounding, so only one kind is cached.
         cacheable = object_points.dtype == np.float64 and object_points.flags.c_contiguous
         plane = _cached_plane(object_points.tobytes()) if cacheable else _fitted_plane(object_points)
-        if plane is None:
+        packed = _pose_core.packed_camera(camera.calibration_matrix, camera.distortion_coefficients)
+        if plane is None or packed is None:
             return None
-        intrinsics = (camera.calibration_matrix, camera.distortion_coefficients)
-        try:
-            ok, rvecs, tvecs, _ = cv2.solvePnPGeneric(plane.points, image_points, *intrinsics, flags=cv2.SOLVEPNP_IPPE)
-        except cv2.error:
-            return None
-        if not ok:
-            return None
-        rotation, _ = cv2.Rodrigues(rvec)
-        best: tuple[float, np.ndarray, np.ndarray] | None = None
-        for plane_rvec, plane_tvec in zip(rvecs, tvecs, strict=False):
-            candidate_rotation = cv2.Rodrigues(plane_rvec)[0] @ plane.axes
-            candidate_rvec = cv2.Rodrigues(candidate_rotation)[0]
-            candidate_tvec = (plane_tvec.reshape(3) - candidate_rotation @ plane.centroid).reshape(3, 1)
-            if not _valid_solution(candidate_rvec, candidate_tvec, 0.0, 0.0):
-                continue
-            if not _points_in_front(object_points, candidate_rvec, candidate_tvec):
-                continue
-            relative = candidate_rotation @ rotation.T
-            angle = float(np.arccos(np.clip((np.trace(relative) - 1.0) / 2.0, -1.0, 1.0)))
-            if best is None or angle > best[0]:
-                best = (angle, candidate_rvec, candidate_tvec)
-        return None if best is None else (best[1], best[2])
+        return _pose_core.mirrored_pose(
+            camera_from_points, object_points, plane.points, plane.axes, plane.centroid, image_points, packed
+        )
 
     def _multi_points(
         self,
@@ -720,26 +602,15 @@ class CameraPoseSolver:
         observations: Sequence[FiducialImageObservation],
         object_points: np.ndarray,
         image_points: np.ndarray,
-        rvec: np.ndarray,
-        tvec: np.ndarray,
+        camera_from_points: np.ndarray,
         camera: CameraGeometry,
     ) -> tuple[dict[int, float], float]:
-        cv2 = _import_cv2()
-        projected, _ = cv2.projectPoints(
-            object_points,
-            rvec,
-            tvec,
-            camera.calibration_matrix,
-            camera.distortion_coefficients,
-        )
-        squared = ((projected.reshape(-1, 2) - image_points) ** 2).sum(axis=1).reshape(-1, 4)
-        rotation, _ = cv2.Rodrigues(rvec)
-        behind = (object_points @ rotation[2]) + np.asarray(tvec).item(2) <= 0.0
-        if behind.any():
-            squared[behind.reshape(-1, 4).any(axis=1)] = math.inf
-        tag_errors = np.sqrt(squared.sum(axis=1) / 4.0).tolist()
-        per_tag = {observation.tag_id: error for observation, error in zip(observations, tag_errors, strict=True)}
-        return per_tag, math.sqrt(squared.sum() / squared.size)
+        packed = _packed_camera(camera.calibration_matrix, camera.distortion_coefficients)
+        squared = _pose_core.tag_errors(camera_from_points, object_points, image_points, packed).tolist()
+        per_tag = {
+            observation.tag_id: math.sqrt(error) for observation, error in zip(observations, squared, strict=True)
+        }
+        return per_tag, math.sqrt(sum(squared) / len(squared))
 
     def _generic_candidate(
         self,
@@ -838,8 +709,8 @@ class CameraPoseSolver:
                     return None
                 diagnostics.used_ransac = True
                 used_ransac_candidate = True
-            rvec, tvec = candidate
-            per_tag, error = self._residuals(active, object_points, image_points, rvec, tvec, camera)
+            camera_from_points = rvec_tvec_to_transform(*candidate)
+            per_tag, error = self._residuals(active, object_points, image_points, camera_from_points, camera)
 
             if not used_ransac_candidate and (
                 max(per_tag.values()) > self.max_tag_reprojection_error_px or error > self.max_reprojection_error_px
@@ -847,8 +718,8 @@ class CameraPoseSolver:
                 robust = self._ransac_candidate(active, object_points, image_points, camera)
                 if robust is not None:
                     diagnostics.used_ransac = True
-                    rvec, tvec = robust
-                    per_tag, error = self._residuals(active, object_points, image_points, rvec, tvec, camera)
+                    camera_from_points = rvec_tvec_to_transform(*robust)
+                    per_tag, error = self._residuals(active, object_points, image_points, camera_from_points, camera)
 
             diagnostics.per_tag_rms_reprojection_error_px.update(per_tag)
             diagnostics.overall_rms_reprojection_error_px = error
@@ -856,16 +727,16 @@ class CameraPoseSolver:
             tag_errors_ok = worst_error <= self.max_tag_reprojection_error_px
             overall_error_ok = error <= self.max_reprojection_error_px
             if tag_errors_ok and overall_error_ok:
-                camera_to_field = opencv_pose_to_wpilib_transform(rvec, tvec)
-                field_to_camera = invert_transform(camera_to_field)
+                field_to_camera = invert_transform(_rebased_to_wpilib(camera_from_points))
                 camera_position = field_to_camera[:3, 3]
                 if self.bounds is not None:
                     rejection_reason = self.bounds.rejection_reason(camera_position)
                     if rejection_reason is not None:
                         diagnostics.rejection_reason = rejection_reason
                         return None
-                distances = [_norm(tag_layout[obs.tag_id][:3, 3] - camera_position) for obs in active]
-                average_distance = float(np.mean(distances))
+                position = camera_position.tolist()
+                distances = [math.dist(tag_layout[obs.tag_id][:3, 3].tolist(), position) for obs in active]
+                average_distance = sum(distances) / len(distances)
                 confidence = 1.0 / (1.0 + error + 0.1 * average_distance)
                 diagnostics.accepted_tag_ids = [obs.tag_id for obs in active]
                 result = CameraPoseObservation(
@@ -883,8 +754,7 @@ class CameraPoseSolver:
                         _multi_tag_distributions,
                         object_points,
                         image_points,
-                        rvec,
-                        tvec,
+                        camera_from_points,
                         _Intrinsics.of(camera),
                         self.corner_noise_px,
                     ),

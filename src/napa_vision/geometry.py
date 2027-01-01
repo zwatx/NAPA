@@ -18,6 +18,9 @@ OPENCV_TO_WPILIB_ROTATION.setflags(write=False)
 OPENCV_TO_WPILIB_BASIS = np.eye(4, dtype=np.float64)
 OPENCV_TO_WPILIB_BASIS[:3, :3] = OPENCV_TO_WPILIB_ROTATION
 OPENCV_TO_WPILIB_BASIS.setflags(write=False)
+# OPENCV_TO_WPILIB_BASIS @ T @ OPENCV_TO_WPILIB_BASIS.T moves T's entries and changes some signs.
+_REBASED_ENTRIES = np.add.outer(4 * np.array([2, 0, 1, 3]), np.array([2, 0, 1, 3]))
+_REBASED_SIGNS = np.outer([1.0, -1.0, -1.0, 1.0], [1.0, -1.0, -1.0, 1.0])
 
 
 def _canonical_pinhole(matrix: np.ndarray) -> bool:
@@ -45,11 +48,12 @@ def transform_matrix(translation: list[float] | np.ndarray, rotation_rpy: list[f
 
 
 def invert_transform(transform: np.ndarray) -> np.ndarray:
-    out = np.eye(4, dtype=np.float64)
+    out = np.zeros((4, 4))
     r = transform[:3, :3]
     t = transform[:3, 3]
     out[:3, :3] = r.T
     out[:3, 3] = -r.T @ t
+    out[3, 3] = 1.0
     return out
 
 
@@ -71,17 +75,21 @@ def _rigid_transform(value: np.ndarray, name: str) -> np.ndarray:
 def rvec_tvec_to_transform(rvec: np.ndarray, tvec: np.ndarray) -> np.ndarray:
     cv2 = _import_cv2()
     r, _ = cv2.Rodrigues(np.asarray(rvec, dtype=np.float64).reshape(3, 1))
-    out = np.eye(4, dtype=np.float64)
+    out = np.zeros((4, 4))
     out[:3, :3] = r
     out[:3, 3] = np.asarray(tvec, dtype=np.float64).reshape(3)
+    out[3, 3] = 1.0
     return out
 
 
 def opencv_pose_to_wpilib_transform(rvec: np.ndarray, tvec: np.ndarray) -> np.ndarray:
     """Convert an OpenCV pose transform into the equivalent WPILib basis."""
 
-    opencv_transform = rvec_tvec_to_transform(rvec, tvec)
-    return OPENCV_TO_WPILIB_BASIS @ opencv_transform @ OPENCV_TO_WPILIB_BASIS.T
+    return _rebased_to_wpilib(rvec_tvec_to_transform(rvec, tvec))
+
+
+def _rebased_to_wpilib(opencv_transform: np.ndarray) -> np.ndarray:
+    return opencv_transform.take(_REBASED_ENTRIES) * _REBASED_SIGNS + 0.0  # no negative zeros
 
 
 def opencv_translation_to_wpilib(translation: np.ndarray) -> np.ndarray:

@@ -26,21 +26,22 @@ from napa_vision import (
     camera_pose_covariance,
     solvers,
 )
+from napa_vision._pose_core import packed_camera
 from napa_vision.covariance import (
     CORRELATION_SLACK,
-    _Components,
-    _inverse_mixture,
-    _pair_mixtures,
     _rotation_matrices,
     center_angle_covariances,
     mirror_path_pose,
     mixture_pose,
     pose_difference,
+    reprojection_covariances,
+    solution_pairs,
 )
 from napa_vision.geometry import (
     WPILIB_TO_OPENCV_ROTATION,
     invert_transform,
     opencv_pose_to_wpilib_transform,
+    rvec_tvec_to_transform,
     tag_field_corners,
     tag_object_points,
     transform_matrix,
@@ -564,7 +565,7 @@ def test_covariances_are_computed_only_when_read(monkeypatch: pytest.MonkeyPatch
         calls["angles"] += 1
         return angles(*args, **kwargs)
 
-    for name in ("reprojection_covariances", "_reprojection_fit", "_mirror_path"):
+    for name in ("solution_pairs", "mirror_path_pose"):
         monkeypatch.setattr(solvers, name, counted(getattr(solvers, name)))
     monkeypatch.setattr(solvers, "center_angle_covariances", counted_angles)
     observations = [FiducialImageObservation(tag_id, _project(FIELD_TO_CAMERA, tag_id)) for tag_id in LAYOUT]
@@ -681,12 +682,13 @@ def test_a_rotation_without_a_value_is_not_in_front(bad: float) -> None:
     assert not solvers._tag_in_front(solvers.tag_object_points(TAG_SIZE_M), rvec, tvec)
 
 
-def test_an_overflowed_covariance_is_refused_before_it_is_inverted(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Multiplying infinities adds a RuntimeWarning on some platforms, so check that it is never reached.
-    monkeypatch.setattr("napa_vision.covariance._propagate", lambda *_: pytest.fail("propagated infinities"))
-    overflowed = _Components(np.eye(4)[None], np.full((1, 6, 6), np.inf), np.ones(1))
+@pytest.mark.filterwarnings("error")
+def test_an_overflowed_covariance_is_refused() -> None:
+    points = np.concatenate([tag_field_corners(LAYOUT[tag_id], TAG_SIZE_M) for tag_id in (1, 2)])
     with pytest.raises(ValueError, match="finite 6x6"):
-        _inverse_mixture(overflowed)
+        camera_pose_covariance(
+            FIELD_TO_CAMERA, points, CAMERA.calibration_matrix, CAMERA.distortion_coefficients, 1e200
+        )
 
 
 def test_mirror_of_a_wall_does_not_depend_on_how_its_points_are_stored() -> None:
@@ -702,11 +704,12 @@ def test_mirror_of_a_wall_does_not_depend_on_how_its_points_are_stored() -> None
     points, pixels = solver._multi_points(observations, TAG_SIZE_M, wall)
     candidate = solver._generic_candidate(points, pixels, CAMERA)
     assert candidate is not None
-    expected = solver._planar_alternative(points, pixels, *candidate, CAMERA)
+    pose = rvec_tvec_to_transform(*candidate)
+    expected = solver._planar_alternative(points, pixels, pose, CAMERA)
     assert expected is not None
     cached = solvers._cached_plane.cache_info()
     for stored in (np.asfortranarray(points), points.astype(">f8"), points.astype(np.float32)):
-        mirror = solver._planar_alternative(stored, pixels, *candidate, CAMERA)
+        mirror = solver._planar_alternative(stored, pixels, pose, CAMERA)
         assert mirror is not None
         np.testing.assert_allclose(mirror, expected, atol=1e-3)
     # Another order rounds differently, so it neither uses nor fills the cache.
@@ -715,14 +718,26 @@ def test_mirror_of_a_wall_does_not_depend_on_how_its_points_are_stored() -> None
 
 def test_solutions_a_half_turn_apart_each_cover_the_other() -> None:
     # A half turn has the same rotation vector in both directions, so the two offsets are not opposite.
+    points = tag_object_points(TAG_SIZE_M)
     first, second = np.eye(4), np.diag([-1.0, -1.0, 1.0, 1.0])
-    second[:3, 3] = [1.0, 2.0, 3.0]
-    own = 1e-4 * np.eye(6)
-    (pair,) = _pair_mixtures(np.array([[first, second]]), np.array([[own, own]]), np.zeros((1, 2)), 1.0)
-    for pose, offset in zip(pair, ([1, 2, 3, 0, 0, math.pi], [-1, -2, -3, 0, 0, math.pi]), strict=True):
-        expected = own + 0.5 * np.outer(offset, offset)
+    first[:3, 3], second[:3, 3] = [0.1, 0.2, 2.0], [0.4, 0.1, 2.5]
+    first[:3, :3] = cv2.Rodrigues(np.array([0.5, 0.0, 0.0]))[0]
+    second[:3, :3] = second[:3, :3] @ first[:3, :3]
+    camera = CAMERA.calibration_matrix, CAMERA.distortion_coefficients
+    # Halfway between the two projections, both fit equally well.
+    pixels = (
+        sum(cv2.projectPoints(points, cv2.Rodrigues(p[:3, :3])[0], p[:3, 3], *camera)[0] for p in (first, second)) / 2
+    )
+    (pair,) = solution_pairs(
+        np.array([[first, second]]), [2], points, pixels.reshape(1, 4, 2), packed_camera(*camera), 1.0
+    )
+    own = reprojection_covariances(np.stack((first, second)), points, *camera, 1.0)
+    offset = np.array([0.3, -0.1, 0.5, 0.0, 0.0, math.pi])
+    for pose, difference in zip(pair, (offset, offset * [-1, -1, -1, 1, 1, 1]), strict=True):
+        assert pose is not None
+        expected = 0.5 * (own[0] + own[1] + np.outer(difference, difference))
         np.fill_diagonal(expected, expected.diagonal() * (1.0 + CORRELATION_SLACK))
-        np.testing.assert_allclose(pose.covariance, expected, atol=1e-12)
+        np.testing.assert_allclose(pose.covariance, expected, atol=1e-10)
 
 
 def test_solving_and_reading_covariances_from_several_threads() -> None:
