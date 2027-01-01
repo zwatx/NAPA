@@ -800,7 +800,7 @@ static int fit_tag_edges_one(napa_detector *det, const image_view *base_view, co
     const decode_policy policy = {&spec->decode_params, &spec->decode_params, 0, 0, -1};
     vec2 fitted[4];
     if (fit_tag_edges(&det->fam, &trial.view, &e, spec->black, spec->white, spec->min_contrast, spec->side_width,
-                      spec->curved, fitted)) {
+                      spec->curved, &det->edge_tile, fitted)) {
         int near = 1;
         if (spec->curved) {
             for (int k = 0; k < 4; k++)

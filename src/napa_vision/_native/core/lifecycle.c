@@ -66,6 +66,7 @@ static void free_worker_array(napa_detector *workers, int n) {
         free(workers[w].lens_wholes.entries);
         free(workers[w].edge_specs);
         free(workers[w].linear_frame);
+        free(workers[w].edge_tile.p);
     }
     free(workers);
 }
@@ -120,6 +121,7 @@ void napa_destroy(napa_detector *det) {
     free(det->blocked_candidates);
     free(det->blocked_codes);
     free(det->linear_frame);
+    free(det->edge_tile.p);
     free(det->shrunk);
     free(det->soft);
     free(det->soft_candidates);

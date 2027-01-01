@@ -369,10 +369,10 @@ stations along every outer and interior cell edge the decoded code predicts (up 
 an interior edge), estimates blur per axis and the clipped white level between passes, and fits one homography plus one
 shift per tag axis toward the dark side to absorb what the blur model misses. Where the probes fail, the edges are wider
 than 0.3 cell or the white margin is cluttered, and the edge fit is not run or does not hold, a whole-tag fit runs
-instead if no lens bends the tag: it fits the decoded tag's whole picture to its pixels by Gauss-Newton for the
-homography, blur covariance (including a motion streak), dark and light levels and a camera tone curve. With `camera`,
-the edge fit runs in the lens' undistorted plane while stations are still measured in pixels; the whole-tag fit is not
-used through a lens that bends the tag. Without `camera`, the edge fit refuses bowed sides from an uncalibrated lens.
+instead: it fits the decoded tag's whole picture to its pixels by Gauss-Newton for the homography, blur covariance
+(including a motion streak), dark and light levels and a camera tone curve. With `camera`, both fits run in the lens'
+undistorted plane while the picture is still read in pixels. Without `camera`, the edge fit refuses bowed sides from an
+uncalibrated lens.
 The whole-tag fit assumes a flat tag with straight sides and has no such check: it skips tags read as curved, but a
 blurred tag the edge fit does not take, or refuses for a reason other than bowed sides, can still reach it and take some
 of the lens' bend into its corners. The fitted corners replace the ordinary ones only when `detect` returns, so which

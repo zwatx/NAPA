@@ -101,13 +101,15 @@ tag axis toward the dark side, which takes up what the blur model misses. Up to 
 (about 12 rows per side, or 24 when the light clips), followed by one pass on every row, or every second or further row
 on outer sides over 1,024 rows and interior edges over 64 rows per cell (32 rows per station). With `camera`, the
 homography lives in the lens' undistorted plane while stations are still measured in pixels across each edge's image.
+A cubic fitted to the lens over the tag stands for it in both fits wherever its error stays under about 0.004 px.
 
 If the probes fail, edges are wider than 0.5 cell, or the edge fit is refused on a tag with edges wider than 0.3 cell or
-clutter in the white margin, a whole-tag fit runs instead, provided no lens bends the tag, the tag was not read as
-curved and the outer sides did not fail the straightness check. The whole-tag fit assumes a flat tag with straight sides
-and has no straightness check of its own. It fits the decoded tag's whole picture to its pixels by Gauss-Newton for the
-homography, the blur covariance (including a motion streak), the dark and light levels and a camera tone curve (power
-1/2.2 encoding with a fitted range).
+clutter in the white margin, a whole-tag fit runs instead, provided the tag was not read as curved and the outer sides
+did not fail the straightness check. The whole-tag fit assumes a flat tag with straight sides and has no straightness
+check of its own. It fits the decoded tag's whole picture to its pixels by Gauss-Newton for the homography, the blur
+covariance (including a motion streak), the dark and light levels and a camera tone curve (power 1/2.2 encoding with a
+fitted range). With `camera`, each pixel is taken to the lens' undistorted plane first; pixels where the lens nearly
+folds are left out.
 
 The ordinary corners stay when the tag is not eligible, or when each fit that runs is refused. A tag the edge fit
 refuses can still go to the whole-tag fit, as described above. The checks:
@@ -116,21 +118,24 @@ refuses can still go to the whole-tag fit, as described above. The checks:
   under 3 px, or ordinary side edges wider than 3 cells. Tags read as curved get the edge fit only, which refuses
   bowed sides below.
 - **Cluttered white margin**: more than a quarter of the rows of any outer segment meet clutter in the white margin
-  (which hands an unbent tag to the whole-tag fit).
+  (which hands a tag not read as curved to the whole-tag fit).
 - **Bowed outer sides**: the outer sides bow past 0.035 px and 2.3 standard errors, added in quadrature, checked early
   on the coarse rows at 1.2 times that limit and again on the full pass's rows. This turns away an uncalibrated lens
   without trying the whole-tag fit. A tag the edge fit does not take (failed probes, edges over 0.5 cell), or refuses
   for another reason with edges over 0.3 cell or a cluttered margin, reaches the whole-tag fit with no bow check.
 - **Large correction**: in the edge fit, any corner moves more than 1 px, or, unless the light clips or a lens bends the
   tag, more than 0.4 of the widest edge's width; or an axis shifts by more than half an edge width across that axis.
+  A move over 1.2 times its limit already refuses the tag after a coarse pass: after any of them when no whole-tag fit
+  can follow, else after the last one, whose straightness check comes first.
 - **Too few stations**: fewer than half of the planned stations are kept on any outer side, or on the interior lines
   across either axis.
 - **No solution**: the edge fit has fewer than 10 stations, or the whole-tag fit fewer than 150 pixels; or a solve step
   cannot be taken, or puts a corner behind the camera.
 - **Residual misfit**: over half the stations of a quarter of an outer side lie more than 0.08 px off to one side, or
   over half an interior line's stations of one polarity more than 0.1 px, beyond 2.7 standard errors of their median
-  (a piece of one station is not judged). Also checked early, at 1.5 times those limits. A dirty or misprinted cell
-  moves too few of them to count.
+  (a piece of one station is not judged). Also checked early, at 1.5 times those limits: after the last coarse pass,
+  and under clipped light from the second one on when no whole-tag fit can follow. A dirty or misprinted cell moves too
+  few of them to count.
 - **Border and cells disagree**: a corner lies further from an outer side's own line than 0.08 px plus four of their
   standard errors.
 - **Interior lines cannot tell or disagree**: the interior lines alone cannot locate each corner to a standard error of
@@ -140,7 +145,9 @@ refuses can still go to the whole-tag fit, as described above. The checks:
   8.5% of the tag's contrast, any line strays more than 0.08 px (or 2% of the blur's rms radius, if that is more)
   beyond three of its standard errors, or any corner moves more than 1.5 px. The residual and stray are measured at the
   start of the last full round, before its final step (under 0.2 px at every corner): measuring them again after it
-  would cost blurred tags about 40% more fitting time.
+  would cost blurred tags about 40% more fitting time. Most fits that would end this way are given up sooner: after the
+  last coarse round, if it moved a corner more than 1 px, or moved none more than 0.3 px with the residual over 1.1
+  times its limit; and in any full round with the residual over 1.3 times its limit.
 - **Decode worsens**: the fitted corners no longer decode to the same ID with the same or lower `hamming` distance.
 
 ## 5. Look up the ID
