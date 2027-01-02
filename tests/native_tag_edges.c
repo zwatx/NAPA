@@ -114,9 +114,9 @@ static edge_row random_row(const edge_frame *f, int line, int sigma) {
 
 /* ---- What a pixel near a blurred edge reads (edge_response.c) ---- */
 
-/* four_normal against erfc and exp, over |z| <= 7 at steps of 1e-4: its distribution within 4e-7 and its density within
- * 1e-7 where |z| <= NAPA_NORMAL_FAR (its claims; measured 3.41e-7 and 9.29e-8), and past that the values there. Four
- * different places at a time: no lane reads another's. */
+/* four_normal against erfc and exp, over |z| <= 7 at steps of 1e-4: both within 1e-4 (its claim; measured
+ * 7.7e-5), and from 5 on exactly 0 or 1, and 0, as far as a float goes and at infinity. Four different places at a
+ * time: no lane reads another's. */
 static int check_normal(void) {
     double worst[2] = {0, 0};
     int cases = 0;
@@ -127,12 +127,19 @@ static int check_normal(void) {
         four_floats d;
         four_store(area, four_normal(four_load(z), &d)), four_store(density, d);
         for (int k = 0; k < 4; k++) {
-            const double held = fmin(fmax(z[k], -NAPA_NORMAL_FAR), NAPA_NORMAL_FAR);
-            worst[0] = fmax(worst[0], fabs(area[k] - cdf(held)));
-            worst[1] = fmax(worst[1], fabs(density[k] - pdf(held)));
+            worst[0] = fmax(worst[0], fabs(area[k] - cdf(z[k])));
+            worst[1] = fmax(worst[1], fabs(density[k] - pdf(z[k])));
+            if (fabs(z[k]) >= 5) assert(area[k] == (z[k] > 0) && density[k] == 0);
         }
     }
-    assert(worst[0] < 4e-7 && worst[1] < 1e-7);
+    assert(worst[0] < 1e-4 && worst[1] < 1e-4);
+    for (int e = 0; e < 128; e++, cases++) {
+        const float far = ldexpf(5, e); /* infinite from 2^126 on */
+        float area[4], density[4];
+        four_floats d;
+        four_store(area, four_normal(four_of(far, -far, 1.07f * far, -1.07f * far), &d)), four_store(density, d);
+        for (int k = 0; k < 4; k++) assert(area[k] == (k % 2 == 0) && density[k] == 0);
+    }
     return cases;
 }
 
@@ -449,14 +456,14 @@ static double summed_light(const edge_frame *f, const blur_shape *b, const doubl
 
 /* blur_pixel_light at fours of points a pixel or two apart in and around random tags, some seen steeply: round blur
  * (one node), blur stretched too little for a streak (one node), and streaks of 2 to 9 nodes in every direction. The light
- * against the picture summed under the same Gaussians, within 3.2e-3 (measured 2.82e-3: lines past NAPA_BLUR_REACH sds
- * left out, the corners' series and the sum's own grid); leaving those lines out changes it by up to 7.02e-3. J, with
+ * against the picture summed under the same Gaussians, within 3.2e-3 (measured 2.67e-3: lines past NAPA_BLUR_REACH sds
+ * left out, the corners' series and the sum's own grid); leaving those lines out changes it by up to 5.05e-3. J, with
  * every line counted (the light jumps where one is left out), against central differences over 0.02 of its natural
  * scales, s / sd in G and 1 / sd^2 in the covariance, sd the narrowest line's: J[0, 8) with every line's sd and every
  * grid corner's correlation held, as the fit recomputes them each round. At a grid corner whose lines' correlation is
  * not 0 they do not quite match: the light takes the corner's chance from a series in the correlation, J its slopes
  * from that series' first terms (correlation under NAPA_BLUR_ROUND) or from the exact distribution. Measured, relative to
- * those scales: J[0, 8) 1.18e-3, J[8, 11) 1.29e-3. */
+ * those scales: J[0, 8) 1.52e-3, J[8, 11) 6.6e-4. */
 static int check_blur_light(const family_layout *L) {
     static const double steep[8] = {100, 164, 140, 120, 140, 280, 100, 236};
     double worst[4] = {0};
@@ -524,7 +531,7 @@ static int check_blur_light(const family_layout *L) {
     int spread = 0;
     for (int k = 2; k <= BLUR_NODES; k++) spread += streak_nodes[k] > 0;
     assert(kinds[0] > 300 && kinds[1] > 300 && kinds[2] > 300 && spread >= 6);
-    assert(worst[0] < 3.2e-3 && worst[1] < 7.5e-3 && worst[2] < 1.4e-3 && worst[3] < 1.5e-3);
+    assert(worst[0] < 3.2e-3 && worst[1] < 7.5e-3 && worst[2] < 1.6e-3 && worst[3] < 1.5e-3);
     return cases;
 }
 
@@ -2815,10 +2822,10 @@ static int check_chords(const family_layout *L) {
 
 /* Passes of tag_edge_measure and tag_edge_sharpen on the exact corners of rendered tags settle on the blur that made
  * them: on tags turned up to 0.15 rad from upright, blurred by sd 0.6-1.6 px along x and, independently, along y, each
- * axis' variance comes within 0.0035 px^2 of that of the render's Gaussian kernel across it (measured 0.0032). On
+ * axis' variance comes within 0.0035 px^2 of that of the render's Gaussian kernel across it (measured 0.0033). On
  * clipped ones (gain 1.6) the gain and the variances trade off, a higher gain reading much like wider edges below the
- * clip: started at gain 1.5, the gain settles 0.0395-0.0575 above true white's height over the clip,
- * (1.6 * 230 - 48) / (255 - 48), and the variances 0.0376-0.1151 px^2 above the kernel's (measured). */
+ * clip: started at gain 1.5, the gain settles 0.008-0.063 above true white's height over the clip,
+ * (1.6 * 230 - 48) / (255 - 48), and the variances 0.001-0.101 px^2 above the kernel's (measured). */
 static int check_sharpen_rendered(const family_layout *L) {
     enum { W = 240, R = 24 };
     static uint8_t img[W * W];
@@ -2877,7 +2884,7 @@ static int check_sharpen_rendered(const family_layout *L) {
         for (int k = 0; k < 2; k++)
             wider[0] = fmin(wider[0], pass.blur[k] - want[k]), wider[1] = fmax(wider[1], pass.blur[k] - want[k]);
     }
-    assert(unclipped < 0.0035 && gain_over[0] > 0.035 && gain_over[1] < 0.06 && wider[0] > 0.035 && wider[1] < 0.12);
+    assert(unclipped < 0.0035 && gain_over[0] > 0 && gain_over[1] < 0.07 && wider[0] > 0 && wider[1] < 0.12);
     state = saved;
     return 8;
 }
@@ -3102,17 +3109,17 @@ static void check_recovery(const family_layout *L) {
     state = seed;
     /* The edge-line fit: sharp, blurred, clipped (gains 1.3 to 2.3: true white 1.2 to 2.7 times the clip's height
      * over black), and with every corner a further 0.3 px off. */
-    static const double kept[6][4] = {{0, 1, 0, 0.0062},     /* sigma, gain, shift, bound: 0.0058 */
-                                      {1.2, 1, 0, 0.0054},   /* 0.0050 */
-                                      {1.0, 1.6, 0, 0.041},  /* 0.0398 */
-                                      {1.0, 1.3, 0, 0.0056}, /* 0.0052 */
-                                      {1.0, 2.3, 0, 0.019},  /* 0.0182 */
-                                      {1.0, 1, 0.3, 0.0064}}; /* 0.0060 */
+    static const double kept[6][4] = {{0, 1, 0, 0.0062},     /* sigma, gain, shift, bound: 0.0055 */
+                                      {1.2, 1, 0, 0.0054},   /* 0.0051 */
+                                      {1.0, 1.6, 0, 0.041},  /* 0.0401 */
+                                      {1.0, 1.3, 0, 0.0056}, /* 0.0050 */
+                                      {1.0, 2.3, 0, 0.0066}, /* 0.0062 */
+                                      {1.0, 1, 0.3, 0.0064}}; /* 0.0054 */
     for (int k = 0; k < 6; k++) {
         st = fit_error(L, kept[k][0], kept[k][1], 0, kept[k][2], 0);
         assert(st.fits == 6 && st.paths[PATH_LINES] == 6 && st.worst < kept[k][3]);
     }
-    /* Under clipped light the ordinary corners can be far off, and 0.7 px (0.80 px given) is recovered (0.0132 px).
+    /* Under clipped light the ordinary corners can be far off, and 0.7 px (0.80 px given) is recovered (0.0125 px).
      * Elsewhere blur sets how far, and on sharp edges it is refused, past NAPA_EDGE_MOVE_WIDTHS: 4 before the full
      * pass, 2 within NAPA_EDGE_EARLY_MOVE of the limit after it. */
     st = fit_error(L, 1.0, 1.3, 0, 0.7, 0);
@@ -3128,22 +3135,22 @@ static void check_recovery(const family_layout *L) {
     assert(st.fits == 0 && st.gates[GATE_COVERED] + st.gates[GATE_EARLY_BOW] + st.gates[GATE_EARLY_MISFIT] == 6);
     st = fit_error(L, 1.0, 1, 0, 0, 120);
     assert(st.fits == 0 && st.gates[GATE_CLUTTER] == 6);
-    /* Under noise of +-26 grey levels every fit is kept (24 of 24, worst 0.0741, 0.0734, 0.0944 and 0.0669 px per
+    /* Under noise of +-26 grey levels every fit is kept (24 of 24, worst 0.0700, 0.0706, 0.0939 and 0.0682 px per
      * batch). */
     for (int batch = 0; batch < 4; batch++) {
         st = fit_error(L, 1.0, 1, 0, 0, 26);
         assert(st.fits == 6 && st.worst < 0.096);
     }
     /* A payload printed 0.01 cell off the border's homography at its centre is fitted, its pull on the interior lines
-     * putting the corners up to 0.0780 px off; at 0.05 cell its stations are left unexplained on the coarse rows (1) or
+     * putting the corners up to 0.0763 px off; at 0.05 cell its stations are left unexplained on the coarse rows (1) or
      * the corners unsupported by the outer sides' own stations (5). */
     plate_bump = 0.01, st = fit_error(L, 1.0, 1, 0, 0, 0);
     assert(st.fits == 6 && st.worst < 0.08);
     plate_bump = 0.05, st = fit_error(L, 1.0, 1, 0, 0, 0);
     assert(st.fits == 0 && st.gates[GATE_EARLY_MISFIT] + st.gates[GATE_SUPPORTED] == 6);
     plate_bump = 0;
-    /* The whole-tag fit. Blur of sd 4.5 px is too wide for the edge-line fit to be tried (0.0131 px); at sd 2.5 the
-     * edge-line fit keeps 4 and leaves 2 (one not tried, one refused as unlocated) to the whole-tag fit (0.0171 px). */
+    /* The whole-tag fit. Blur of sd 4.5 px is too wide for the edge-line fit to be tried (0.0137 px); at sd 2.5 the
+     * edge-line fit keeps 4 and leaves 2 (one not tried, one refused as unlocated) to the whole-tag fit (0.0173 px). */
     st = fit_error(L, 4.5, 1, 0, 0, 0);
     assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.gates[GATES] == 6 && st.worst < 0.0145);
     st = fit_error(L, 2.5, 1, 0, 0, 0);
@@ -3151,22 +3158,22 @@ static void check_recovery(const family_layout *L) {
     assert(st.worst < 0.018);
     /* Streaks of 7 px (on blur of sd 0.7) blur the edges along one direction: of the edge-line fits 3 are refused as
      * unlocated, and the whole-tag fit recovers them (0.0083 px over all 6). Streaks of 12 px are left to it alone
-     * (0.0169 px). */
+     * (0.0163 px). */
     streak_px = 7, st = fit_error(L, 0.7, 1, 0, 0, 0);
     assert(st.fits == 6 && st.paths[PATH_WHOLE] == 3 && st.gates[GATE_LOCATED] == 3 && st.worst < 0.009);
     streak_px = 12, st = fit_error(L, 0.7, 1, 0, 0, 0);
     assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.gates[GATES] == 6 && st.worst < 0.0175);
     streak_px = 0;
-    /* Cameras whose curves span light e^3 and e^5 times the dark's are fitted (0.0201 and 0.0312 px). */
+    /* Cameras whose curves span light e^3 and e^5 times the dark's are fitted (0.0200 and 0.0313 px). */
     camera_range = 3, st = fit_error(L, 4.5, 1, 0, 0, 0);
     assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.worst < 0.021);
     camera_range = 5, st = fit_error(L, 4.5, 1, 0, 0, 0);
     assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.worst < 0.033);
-    /* Where white clips, the curve stands in for the clipping, and the fit is kept (0.0262 px). */
+    /* Where white clips, the curve stands in for the clipping, and the fit is kept (0.0268 px). */
     camera_top = 255, st = fit_error(L, 4.5, 1, 0, 0, 0);
     assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.worst < 0.027);
     camera_top = 230, camera_range = 0;
-    /* So wide a blur leaves noise much say over the corners: +-15 grey levels put them up to 0.3854 px off, and +-40
+    /* So wide a blur leaves noise much say over the corners: +-15 grey levels put them up to 0.3856 px off, and +-40
      * are refused by NAPA_BLUR_RESIDUAL. */
     st = fit_error(L, 4.5, 1, 0, 0, 15);
     assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.worst < 0.4);

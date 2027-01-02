@@ -193,8 +193,6 @@ static NAPA_FORCE_INLINE void blur_light(const edge_frame *f, const blur_shape *
         for (int l = 9 * axis + from[axis]; l < 9 * axis + to[axis]; l++) {
             if (!(b->steps[l] & beside)) continue;
             z[l] = blur_distance(b, l, x, y), area[l] = four_normal(z[l], &density[l]);
-            /* A window's line may lie far from three of its pixels, where powers of z outgrow any density but 0. */
-            density[l] = four_where(four_sub(four_all(NAPA_NORMAL_FAR), four_size(z[l])), density[l], four_zero());
             lines[axis][count[axis]++] = l;
         }
     }
