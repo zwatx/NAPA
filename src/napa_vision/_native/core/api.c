@@ -272,6 +272,7 @@ int napa_set_lens(napa_detector *det, int model, const double *intrinsics, const
     for (int i = 0; i < count && i < 12; i++) L.k[i] = coefficients[i];
     L.rational = L.k[5] != 0 || L.k[6] != 0 || L.k[7] != 0;
     L.prism = L.k[8] != 0 || L.k[9] != 0 || L.k[10] != 0 || L.k[11] != 0;
+    if (model == NAPA_LENS_FISHEYE) L.widest = fisheye_widest(L.k);
     memset(&det->lens_cache, 0, sizeof det->lens_cache);
     L.memo = &det->lens_cache;
     det->lens = L;

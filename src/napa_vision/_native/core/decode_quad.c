@@ -556,11 +556,51 @@ static int decode_sampled_quad(napa_detector *det, const image_view *im, vec2 q[
     return 1;
 }
 
+static NAPA_FORCE_INLINE int through_fisheye(const image_view *im) {
+    return im->lens != NULL && im->lens->model == NAPA_LENS_FISHEYE;
+}
+
+/* A fisheye can bow a near tag's sides by more than half a cell. Straight lines between its corners then miss cells that
+ * its first, straight fit read. This reads them by the straight-sided quad that leaves the bow as much on one side as on the
+ * other, and keeps q as the corners. */
+static NAPA_NOINLINE int decode_bowed_quad(napa_detector *det, const image_view *im, vec2 q[4], const napa_params *params,
+                                           int slack, napa_detection *out, double side_level[4], edge_levels *levels,
+                                           uint64_t *code_out, const uint64_t *prior, const edge_levels *early_samples,
+                                           sample_support support, sampled_allowance allowance, int weigh) {
+    const double inset = 0.19, past = inset / (1 - 2 * inset); /* where the outer cells' chord lies midway in the bow */
+    quad_map m;
+    wind_positive(q);
+    quad_map_init(im, q, &m);
+    if (!m.lens) return 0;
+    vec2 inner[4], reading[4];
+    double H[9];
+    for (int k = 0; k < 4; k++) inner[k] = quad_point(&m, k == 1 || k == 2 ? 1 - inset : inset, k >= 2 ? 1 - inset : inset);
+    square_to_quad(inner, H);
+    for (int k = 0; k < 4; k++) {
+        reading[k] = project(H, k == 1 || k == 2 ? 1 + past : -past, k >= 2 ? 1 + past : -past);
+        if (!(isfinite(reading[k].x) && isfinite(reading[k].y))) return 0;
+    }
+    if (!(signed_area(reading) > 0)) return 0; /* turned inside out, its corners would not be q's in order */
+    napa_detection read;
+    if (!decode_sampled_quad(det, im, reading, params, slack, &read, side_level, levels, code_out, prior, early_samples,
+                             support, allowance, weigh, NULL))
+        return 0;
+    int first = -1;
+    for (int k = 0; k < 4; k++)
+        if (reading[k].x == read.corners[0] && reading[k].y == read.corners[1]) first = k;
+    if (first < 0) return 0;
+    for (int k = 0; k < 4; k++) read.corners[2 * k] = q[(first + k) & 3].x, read.corners[2 * k + 1] = q[(first + k) & 3].y;
+    *out = read;
+    return 1;
+}
+
 static int decode_quad(napa_detector *det, const image_view *im, vec2 q[4],
                        const napa_params *params, int slack, napa_detection *out, double side_level[4],
                        edge_levels *levels, const compact_cells *compact) {
     return decode_sampled_quad(det, im, q, params, slack, out, side_level, levels, NULL, NULL, NULL, SAMPLE_NORMAL,
-                               SAMPLE_CALLER_LIMIT, 0, compact);
+                               SAMPLE_CALLER_LIMIT, 0, compact) ||
+           (through_fisheye(im) && decode_bowed_quad(det, im, q, params, slack, out, side_level, levels, NULL, NULL, NULL,
+                                                     SAMPLE_NORMAL, SAMPLE_CALLER_LIMIT, 0));
 }
 
 static int inner_edge(const family_layout *L, const image_view *im, const double H[9], int side, uint64_t code,
