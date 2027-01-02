@@ -1164,11 +1164,33 @@ static NAPA_FORCE_INLINE void tag_edge_add_fast(const edge_walk *t, edge_resp_fa
     }
 }
 
+/* A response table that serves segment s and as many of the `after` ones past it on its axis as it can: made for the
+ * middle of their directions, no edge's further from it than NAPA_RESPONSE_SAME and NAPA_RESPONSE_SAME_PACE allow.
+ * (nx, ny): s' own normal. */
+static void tag_edge_table(const edge_grid *grid, const edge_segment *s, int after, double nx, double ny, double blur,
+                           double gain, int sums, edge_resp_fast *q) {
+    double least[2] = {fmin(fabs(nx), fabs(ny)), fmax(fabs(nx), fabs(ny))}, most[2] = {least[0], least[1]};
+    for (int g = 1; g <= after; g++) {
+        const vec2 a = *tag_edge_node(grid, s[g].line, s[g].a0), b = *tag_edge_node(grid, s[g].line, s[g].a1);
+        const double dx = fabs(b.x - a.x), dy = fabs(b.y - a.y), inv = 1 / vec_length(dx, dy);
+        const double skew = fmin(dx, dy) * inv, pace = fmax(dx, dy) * inv;
+        const double low[2] = {fmin(least[0], skew), fmin(least[1], pace)};
+        const double high[2] = {fmax(most[0], skew), fmax(most[1], pace)};
+        /* A hair less than twice: rounding leaves the ends within reach of the middle. */
+        if (!(high[0] - low[0] <= 1.999 * NAPA_RESPONSE_SAME && high[1] - low[1] <= 1.999 * NAPA_RESPONSE_SAME_PACE))
+            break;
+        memcpy(least, low, sizeof least), memcpy(most, high, sizeof most);
+    }
+    edge_resp_fast_make(q, 0.5 * (least[1] + most[1]), 0.5 * (least[0] + most[0]), blur, gain, sums);
+}
+
 /* The stations of segment s into out: each joins consecutive rows (or columns, the nearer across the edge), and its
  * point is the edge's predicted place moved by one matched-filter step. Levels are pooled over the neighbours
- * within NAPA_EDGE_LEVEL_ROWS. blur, when not NULL, receives the run's equations. Returns the stations measured. */
+ * within NAPA_EDGE_LEVEL_ROWS. after: of the segments after s, those on its axis, which q may serve too. blur, when not
+ * NULL, receives the run's equations. Returns the stations measured. */
 static int tag_edge_stations(const edge_frame *f, const edge_grid *grid, const image_view *im, const edge_segment *s,
-                             const edge_pass *pass, edge_resp_fast *q, edge_blur *blur, edge_run *run, edge_row *out) {
+                             int after, const edge_pass *pass, edge_resp_fast *q, edge_blur *blur, edge_run *run,
+                             edge_row *out) {
     edge_sums sums[EDGE_LINE_STATIONS];
     const int axis = s->line >= 9, outer = tag_edge_outer(s->line);
     edge_chord c;
@@ -1178,8 +1200,6 @@ static int tag_edge_stations(const edge_frame *f, const edge_grid *grid, const i
     const double skew = fabs(c.n.x) < fabs(c.n.y) ? fabs(c.n.x) : fabs(c.n.y);
     const double pace = fabs(c.n.x) < fabs(c.n.y) ? fabs(c.n.y) : fabs(c.n.x);
     const int sums_of = blur == NULL ? 0 : pass->gain > 1 ? 2 : 1;
-    if (!(fabs(q->skew - skew) <= NAPA_RESPONSE_SAME && fabs(q->pace - pace) <= NAPA_RESPONSE_SAME_PACE))
-        edge_resp_fast_make(q, c.n.x, c.n.y, pass->blur[axis], pass->gain, sums_of);
     const int by_row = fabs(c.n.x) >= fabs(c.n.y);
     const double dn = by_row ? c.n.x : c.n.y, rn = by_row ? c.n.y : c.n.x;
     const double da = by_row ? c.t.x : c.t.y, ra = by_row ? c.t.y : c.t.x;
@@ -1196,6 +1216,8 @@ static int tag_edge_stations(const edge_frame *f, const edge_grid *grid, const i
     const double shift = pass->shift[axis], bow = c.bow;
     run->seen = taken;
     if (!outer && !tag_edge_levelled(&c, shift)) return 0;
+    if (!(fabs(q->skew - skew) <= NAPA_RESPONSE_SAME && fabs(q->pace - pace) <= NAPA_RESPONSE_SAME_PACE))
+        tag_edge_table(grid, s, after, c.n.x, c.n.y, pass->blur[axis], pass->gain, sums_of, q);
     edge_walk walk;
     walk.back = dn < 0, walk.last = size - 1, walk.outer = outer;
     tag_edge_walk_at(&c, NULL, q->pace, q->range, pass, shift, pace, walk.back ? -da : da, &walk);
@@ -2041,10 +2063,13 @@ static NAPA_NOINLINE int tag_edge_measure_grid(const edge_frame *f, const edge_g
     edge_resp_fast response; /* one table at a time: segments come axis by axis, and each axis has its own blur */
     int n = 0;
     if (blur != NULL) memset(blur, 0, 2 * sizeof *blur);
-    for (int g = 0; g < nseg; g++) {
-        const int axis = seg[g].line >= 9;
-        if (g == 0 || axis != (seg[g - 1].line >= 9)) response.skew = response.pace = -1;
-        n += tag_edge_stations(f, grid, im, &seg[g], pass, &response, blur ? &blur[axis] : NULL, &run[g], &rows[n]);
+    for (int g = 0, axis = 0, end = 0; g < nseg; g++) {
+        if (g == end) { /* the next axis' segments, up to end */
+            axis = seg[g].line >= 9, response.skew = response.pace = -1;
+            while (end < nseg && (seg[end].line >= 9) == axis) end++;
+        }
+        n += tag_edge_stations(f, grid, im, &seg[g], end - g - 1, pass, &response, blur ? &blur[axis] : NULL, &run[g],
+                               &rows[n]);
     }
     return n;
 }

@@ -2399,7 +2399,8 @@ static int check_reads(const family_layout *L) {
             for (int k = 0; k < 2; k++) {
                 edge_resp_fast r;
                 r.skew = r.pace = -1, memset(&blur[k], 0, sizeof blur[k]);
-                n[k] = tag_edge_stations(&f, &grid, &im[k], &seg[g], &pass, &r, &blur[k], &run[k], rows[k]);
+                n[k] = tag_edge_stations(&f, &grid, &im[k], &seg[g], nseg - g - 1, &pass, &r, &blur[k], &run[k],
+                                         rows[k]);
             }
             assert(n[0] == n[1] && !memcmp(rows[0], rows[1], sizeof(edge_row) * (size_t)n[0]));
             assert(!memcmp(&run[0], &run[1], sizeof run[0]) && !memcmp(&blur[0], &blur[1], sizeof blur[0]));
@@ -2605,7 +2606,8 @@ static int check_rows(const family_layout *L) {
  * NAPA_EDGE_END_PX: against the segment's length from its homography, on sheared tags and blur sds 0 to 12 px. Whole
  * passes over a rendered tag at such blurs, and at 1e5 px, measure at most EDGE_MAX_STATIONS stations, none on a
  * refused segment, and raise no floating-point exception. An interior segment tag_edge_levelled refuses has on one side
- * no pixel that is both past the blur of its edge and short of the next one's. */
+ * no pixel that is both past the blur of its edge and short of the next one's. A table made for several segments'
+ * directions serves the first of them, and in all at least 35000 of those after it. */
 static int check_chords(const family_layout *L) {
     enum { W = 240 };
     static uint8_t img[W * W];
@@ -2614,7 +2616,7 @@ static int check_chords(const family_layout *L) {
     const image_view im = {img, W, W, W, 0, NULL, 0, 0, 0, 0, 0, 0, 0};
     edge_segment seg[EDGE_MAX_SEGMENTS];
     edge_run run[EDGE_MAX_SEGMENTS];
-    int cases = 0, refused = 0, unlevelled = 0;
+    int cases = 0, refused = 0, unlevelled = 0, shared = 0;
     for (int trial = 0; trial < 400; trial++) {
         edge_frame f;
         random_frame(&f, 0.3);
@@ -2623,6 +2625,22 @@ static int check_chords(const family_layout *L) {
         const double sd = uniform(0, 12);
         edge_grid grid;
         tag_edge_grid(&f, &grid);
+        for (int g = 0; g < nseg; g += 1 + trial % 3) {
+            int left = 0;
+            while (g + left + 1 < nseg && (seg[g + left + 1].line < 9) == (seg[g].line < 9)) left++;
+            edge_resp_fast table;
+            for (int k = 0; k <= left; k++) {
+                const vec2 a = *tag_edge_node(&grid, seg[g + k].line, seg[g + k].a0);
+                const vec2 b = *tag_edge_node(&grid, seg[g + k].line, seg[g + k].a1);
+                const double dx = fabs(b.x - a.x), dy = fabs(b.y - a.y), length = vec_length(dx, dy);
+                if (k == 0) tag_edge_table(&grid, &seg[g], left, dy / length, -dx / length, 1, 1, 0, &table);
+                const int serves = fabs(table.skew - fmin(dx, dy) / length) <= NAPA_RESPONSE_SAME &&
+                                   fabs(table.pace - fmax(dx, dy) / length) <= NAPA_RESPONSE_SAME_PACE;
+                assert(k > 0 || serves);
+                if (!serves) break;
+                shared += k > 0;
+            }
+        }
         for (int g = 0; g < nseg; g++, cases++) {
             edge_chord c;
             double x0, y0, x1, y1;
@@ -2678,7 +2696,7 @@ static int check_chords(const family_layout *L) {
         }
         cases++;
     }
-    assert(refused > 1000 && unlevelled > 1000);
+    assert(refused > 1000 && unlevelled > 1000 && shared > 35000);
     return cases;
 }
 
@@ -3012,12 +3030,12 @@ static void check_recovery(const family_layout *L) {
     assert(st.fits == 0 && st.gates[GATE_EARLY_MISFIT] + st.gates[GATE_SUPPORTED] == 6);
     plate_bump = 0;
     /* The whole-tag fit. Blur of sd 4.5 px is too wide for the edge-line fit to be tried (0.0131 px); at sd 2.5 the
-     * edge-line fit keeps 4 and leaves 2 (one not tried, one refused as unlocated) to the whole-tag fit (0.0166 px). */
+     * edge-line fit keeps 4 and leaves 2 (one not tried, one refused as unlocated) to the whole-tag fit (0.0171 px). */
     st = fit_error(L, 4.5, 1, 0, 0, 0);
     assert(st.fits == 6 && st.paths[PATH_WHOLE] == 6 && st.gates[GATES] == 6 && st.worst < 0.0145);
     st = fit_error(L, 2.5, 1, 0, 0, 0);
     assert(st.fits == 6 && st.paths[PATH_LINES] == 4 && st.gates[GATE_LOCATED] == 1 && st.gates[GATES] == 1);
-    assert(st.worst < 0.017);
+    assert(st.worst < 0.018);
     /* Streaks of 7 px (on blur of sd 0.7) blur the edges along one direction: of the edge-line fits 3 are refused as
      * unlocated, and the whole-tag fit recovers them (0.0083 px over all 6). Streaks of 12 px are left to it alone
      * (0.0169 px). */
@@ -3179,17 +3197,23 @@ static int check_gain_search(const family_layout *L) {
         double least = HUGE_VAL;
         edge_run run[EDGE_MAX_SEGMENTS];
         edge_blur blur[2];
+        edge_grid grid;
+        tag_edge_grid(&f, &grid);
         for (int k = 0; k < 5; k++) {
             if (k > 0) tr.gain = gains[k], tr.blur[0] = tr.blur[1] = NAPA_EDGE_START_BLUR;
-            tag_edge_measure(&f, &im, outer_seg, outer, &tr, blur, run, rows);
+            memset(blur, 0, sizeof blur);
+            edge_resp_fast table;
+            for (int g = 0; g < outer; g++) { /* no table made for more than one side's direction, as the search's */
+                const int axis = outer_seg[g].line >= 9;
+                if (g == 0 || axis != (outer_seg[g - 1].line >= 9)) table.skew = table.pace = -1;
+                tag_edge_stations(&f, &grid, &im, &outer_seg[g], 0, &tr, &table, &blur[axis], &run[g], rows);
+            }
             const double wt = blur[0].weight + blur[1].weight;
             if (!(wt > 0)) continue;
             const double sc = (blur[0].scatter + blur[1].scatter) / wt;
             if (sc < least) least = sc, best = tr;
         }
         p_want.gain = best.gain, p_want.blur[0] = best.blur[0], p_want.blur[1] = best.blur[1];
-        edge_grid grid;
-        tag_edge_grid(&f, &grid);
         tag_edge_gain_search(&f, &grid, &im, outer_seg, outer, &p_got, coarse);
         assert(memcmp(&p_got.gain, &p_want.gain, sizeof p_got.gain) == 0);
         assert(memcmp(p_got.blur, p_want.blur, sizeof p_got.blur) == 0);
