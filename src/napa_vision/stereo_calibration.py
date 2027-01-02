@@ -22,6 +22,11 @@ from .geometry import OPENCV_TO_WPILIB_BASIS, _rigid_transform, invert_transform
 from .provenance import ArtifactProvenance, ProvenanceError, ProvenanceKind
 
 
+def _require_standard_lenses(*cameras: CameraCalibration) -> None:
+    if any(camera.lens_model != "brown_conrady" for camera in cameras):
+        raise CalibrationError("stereo rigs do not support a fisheye lens_model")
+
+
 @dataclass(frozen=True, slots=True)
 class StereoCalibration:
     """Two calibrated cameras, with each camera's WPILib pose expressed in the rig.
@@ -43,6 +48,7 @@ class StereoCalibration:
     def __post_init__(self) -> None:
         if not isinstance(self.left, CameraCalibration) or not isinstance(self.right, CameraCalibration):
             raise CalibrationError("left and right must be CameraCalibration instances")
+        _require_standard_lenses(self.left, self.right)
         if self.left.image_size is None or self.right.image_size is None:
             raise CalibrationError("stereo calibration cameras must record their image resolutions")
         if not isinstance(self.provenance, ArtifactProvenance):
@@ -247,6 +253,7 @@ def calibrate_stereo_points(
 
     if not isinstance(left, CameraCalibration) or not isinstance(right, CameraCalibration):
         raise CalibrationError("left and right must be CameraCalibration instances")
+    _require_standard_lenses(left, right)
     if left.image_size is None or right.image_size is None:
         raise CalibrationError("stereo calibration cameras must record their image resolutions")
     if left.image_size != right.image_size:

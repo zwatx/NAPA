@@ -41,13 +41,24 @@ _NO_CORNERS = np.full(8, np.nan).tobytes()
 
 
 class CameraGeometry(Protocol):
-    """The image geometry solvers need, independent of capture configuration."""
+    """The image geometry solvers need, independent of capture configuration.
+
+    A camera may also have a ``lens_model``, as ``CameraCalibration`` does; without one it is ``"brown_conrady"``.
+    """
 
     @property
     def calibration_matrix(self) -> np.ndarray: ...
 
     @property
     def distortion_coefficients(self) -> np.ndarray: ...
+
+
+def _lens_model(camera: object) -> str:
+    return getattr(camera, "lens_model", "brown_conrady")
+
+
+def _packed(camera: CameraGeometry) -> bytes | None:
+    return _pose_core.packed_camera(camera.calibration_matrix, camera.distortion_coefficients, _lens_model(camera))
 
 
 class _FieldTag(NamedTuple):
@@ -207,7 +218,7 @@ class SingleTagPoseSolver:
         if not observations:
             return []
         corners = _tag_corners(observations)
-        packed = _pose_core.packed_camera(camera.calibration_matrix, camera.distortion_coefficients)
+        packed = _packed(camera)
         if packed is None:
             return [None] * len(observations)
         poses, fits, transforms = _pose_core.square_poses(
@@ -320,6 +331,16 @@ class CameraPoseSolver:
                 diagnostics.rejected_tag_reasons[tag_id] = "corners must be a finite 4x2 array"
                 continue
             known[tag_id] = corners.tobytes()
+        if known and _lens_model(camera) == "fisheye":  # one pixel without a direction would leave no pose for any tag
+            corners = b"".join(known.values())
+            _, fits, _ = _pose_core.square_poses(corners, len(known), tag_size_m, _packed(camera), math.inf)
+            for tag_id, count in zip(list(known), fits[:, 2], strict=True):
+                if count == 0:
+                    diagnostics.rejected_tag_reasons[tag_id] = "corners have no pose through the fisheye lens"
+                    del known[tag_id]
+            if not known:
+                diagnostics.rejection_reason = "no observed tag has a pose through the fisheye lens"
+                return None
         if not known:
             diagnostics.rejection_reason = (
                 "ambiguous duplicate tag ID in observations"
@@ -363,7 +384,10 @@ class CameraPoseSolver:
             diagnostics.rejection_reason = "single-tag pose contains invalid vectors or metrics"
             return None
         field_tag = _field_tag(tag_layout, tag_id, tag_size_m)
-        field_to_cameras, status = _pose_core.camera_from_tag(b"".join(vectors), tag_size_m, field_tag.field_to_tag)
+        packed = _packed(camera)
+        field_to_cameras, status = _pose_core.camera_from_tag(
+            b"".join(vectors), tag_size_m, field_tag.field_to_tag, packed
+        )
         if status == 0 or not (0.0 <= error_0 < math.inf and 0.0 <= error_1 < math.inf and 0.0 <= distance < math.inf):
             diagnostics.rejection_reason = "single-tag pose contains non-finite or invalid metrics"
             return None
@@ -385,7 +409,6 @@ class CameraPoseSolver:
                 return None
         diagnostics.accepted_tag_ids = [tag_id]
         diagnostics.iterations = 1
-        packed = _pose_core.packed_camera(camera.calibration_matrix, camera.distortion_coefficients)
         if packed is None:  # the pose stands, and reading its covariance raises OpenCV's error
             lens = camera.distortion_coefficients
             source = partial(
@@ -408,6 +431,34 @@ class CameraPoseSolver:
             _source=source,
             _solved=(solved[:128], solved[128:]),
         )
+
+    @staticmethod
+    def _fisheye_fit(points: bytes, corners: bytes, packed: bytes) -> _pose_core.CameraFit | None:
+        """The pose most tags agree on, in place of OpenCV's search, which cannot look past 90 degrees.
+
+        Each tag's own pose is judged by the error of the median tag, which a badly wrong tag cannot spoil. The half
+        that fits the best one is then solved together.
+        """
+
+        count = len(corners) // 64
+        half = count // 2 + 1
+        if count < 3:
+            return None
+
+        def joint_fit(chosen: Sequence[int]) -> _pose_core.CameraFit | None:
+            own = _pose_core.camera_pose(
+                b"".join([points[96 * index : 96 * index + 96] for index in chosen]),
+                b"".join([corners[64 * index : 64 * index + 64] for index in chosen]),
+                packed,
+            )
+            return None if own is None else _pose_core.camera_pose(points, corners, packed, own.camera_from_points)
+
+        fits = [fit for index in range(count) if (fit := joint_fit([index])) is not None]
+        if not fits:
+            return None
+        best = min(fits, key=lambda fit: sorted(fit.tag_errors)[half - 1])
+        nearest = sorted(range(count), key=best.tag_errors.__getitem__)[:half]
+        return joint_fit(sorted(nearest)) or best
 
     def _ransac_fit(
         self, points: bytes, corners: bytes, camera: CameraGeometry, packed: bytes
@@ -439,6 +490,17 @@ class CameraPoseSolver:
             return None
         return _pose_core.camera_pose(points, corners, packed, camera_from_points)
 
+    def _most_tags_disagree(self, joint: _pose_core.CameraFit, majority: _pose_core.CameraFit) -> bool:
+        """Whether a pose within the limits only spreads a wrong tag's error over the others.
+
+        Then most tags fit their own pose at least twice as well, and a tag left out of it is over the limit.
+        """
+
+        nearest = sorted(majority.tag_errors)
+        most = nearest[: len(nearest) // 2 + 1]
+        over = math.sqrt(nearest[-1]) > self.max_tag_reprojection_error_px
+        return over and 2.0 * _rms(most)[1] < _rms(joint.tag_errors)[1]
+
     def _within_limits(self, tag_errors: Sequence[float], error: float) -> bool:
         return max(tag_errors) <= self.max_tag_reprojection_error_px and error <= self.max_reprojection_error_px
 
@@ -451,7 +513,8 @@ class CameraPoseSolver:
         diagnostics: PoseSolveDiagnostics,
     ) -> CameraPoseObservation | None:
         active = known.copy()
-        packed = _pose_core.packed_camera(camera.calibration_matrix, camera.distortion_coefficients)
+        packed = _packed(camera)
+        fisheye = _lens_model(camera) == "fisheye"
         outlier_iterations = 0
         while len(active) >= 2:
             diagnostics.iterations += 1
@@ -460,12 +523,23 @@ class CameraPoseSolver:
 
             fit = None if packed is None else _pose_core.camera_pose(points, corners, packed)
             if packed is not None and (fit is None or not self._within_limits(*_rms(fit.tag_errors))):
-                robust = self._ransac_fit(points, corners, camera, packed)
+                if fisheye:
+                    robust = self._fisheye_fit(points, corners, packed)
+                else:
+                    robust = self._ransac_fit(points, corners, camera, packed)
                 if robust is not None:
-                    diagnostics.used_ransac = True
+                    diagnostics.used_ransac = not fisheye
                     fit = robust
+            elif fisheye and len(active) >= 3 and _rms(fit.tag_errors)[1] > self.corner_noise_px:
+                majority = self._fisheye_fit(points, corners, packed)
+                if majority is not None and self._most_tags_disagree(fit, majority):
+                    fit = majority
             if fit is None:
-                diagnostics.rejection_reason = "OpenCV could not produce a physically valid multi-tag pose"
+                diagnostics.rejection_reason = (
+                    "no pose puts every tag where the fisheye lens sees it"
+                    if fisheye
+                    else "OpenCV could not produce a physically valid multi-tag pose"
+                )
                 return None
             tag_errors, error = _rms(fit.tag_errors)
             per_tag = dict(zip(active, tag_errors, strict=True))
@@ -554,7 +628,7 @@ class TagAngleSolver:
         if not observations:
             return []
         corners = [np.asarray(observation.corners, dtype=np.float64).reshape(4, 2) for observation in observations]
-        packed = _packed_camera(camera.calibration_matrix, camera.distortion_coefficients)
+        packed = _packed_camera(camera.calibration_matrix, camera.distortion_coefficients, _lens_model(camera))
         corner_angles, centers = _pose_core.tag_angles(b"".join([own.tobytes() for own in corners]), packed)
         positions = [np.asarray(pose.pose_0_tvec, dtype=np.float64).reshape(3).tolist() for pose in single_tag_poses]
         # As opencv_translation_to_wpilib, for all at once; taking from 0.0 leaves no negative zeros.

@@ -51,7 +51,8 @@ def _lens_arguments(camera: Any) -> tuple[int, Any, Any, int]:
     """napa_set_lens arguments for ``camera``: a calibration, or (camera_matrix, distortion[, "fisheye"])."""
 
     if hasattr(camera, "camera_matrix") and hasattr(camera, "distortion_coefficients"):
-        matrix, distortion, model = camera.camera_matrix, camera.distortion_coefficients, "brown_conrady"
+        matrix, distortion = camera.camera_matrix, camera.distortion_coefficients
+        model = getattr(camera, "lens_model", "brown_conrady")
     elif isinstance(camera, tuple) and len(camera) in (2, 3):
         matrix, distortion = camera[:2]
         model = camera[2] if len(camera) == 3 else "brown_conrady"
@@ -74,6 +75,8 @@ def _lens_arguments(camera: Any) -> tuple[int, Any, Any, int]:
         or matrix[1, 1] <= 0.0
     ):
         raise ValueError("camera matrix must be a finite 3x3 pinhole matrix with positive focal lengths")
+    if model == "fisheye" and matrix[0, 1] != 0.0:
+        raise ValueError("camera matrix must have no skew with the fisheye model")
     counts = (4,) if model == "fisheye" else (4, 5, 8, 12, 14)
     if len(distortion) not in counts or not np.all(np.isfinite(distortion)):
         raise ValueError(f"camera {model} distortion must be {' or '.join(map(str, counts))} finite values")
@@ -359,11 +362,12 @@ class NapaDetector:
     random patterns match too easily, or on a frame ``fast_lens_guide`` crops, and it skips frames too cluttered to
     look at again cheaply; see the detection guide.
 
-    ``camera`` (unset by default) is the camera's lens: a ``CameraCalibration``, or ``(camera_matrix,
-    distortion_coefficients)`` in OpenCV's standard model, or ``(camera_matrix, distortion_coefficients, "fisheye")``
-    for ``cv2.fisheye``'s. Each tag's sides are then fitted as straight lines through the lens instead of in pixels,
-    which removes most of the corner error a distorting lens causes; the image is never remapped and corners stay in
-    the frame's own pixels. Use the calibration made at this resolution; see the detection guide.
+    ``camera`` (unset by default) is the camera's lens: a ``CameraCalibration`` of either lens model, or
+    ``(camera_matrix, distortion_coefficients)`` in OpenCV's standard model, or ``(camera_matrix,
+    distortion_coefficients, "fisheye")`` for ``cv2.fisheye``'s. Each tag's sides are then fitted as straight lines
+    through the lens instead of in pixels, which removes most of the corner error a distorting lens causes; the image
+    is never remapped and corners stay in the frame's own pixels. Use the calibration made at this resolution; see the
+    detection guide.
 
     ``recover_small_tags=True`` (experimental, tag36h11 only, off by default) retries undersized candidates that
     reached a first fit and appends reads with up to two corrected bits. It has no effect below ``max_hamming=2`` and
