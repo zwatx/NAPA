@@ -36,12 +36,8 @@ static inline float four_highest(four_floats a) {
     const float32x4_t b = four_most(a, vextq_f32(a, a, 2));
     return vgetq_lane_f32(four_most(b, vdupq_laneq_f32(b, 1)), 0);
 }
-/* The whole part k of a in [0, 100], and 2^-k. */
-static inline four_floats four_whole(four_floats a, four_floats *power) {
-    const int32x4_t k = vcvtq_s32_f32(a);
-    *power = vreinterpretq_f32_s32(vshlq_n_s32(vsubq_s32(vdupq_n_s32(127), k), 23));
-    return vcvtq_f32_s32(k);
-}
+/* a cut to a whole number, for a an int holds. */
+static inline four_floats four_whole(four_floats a) { return vcvtq_f32_s32(vcvtq_s32_f32(a)); }
 static inline void four_ints(int32_t *p, four_floats a) { vst1q_s32(p, vcvtq_s32_f32(a)); }
 /* m in [1, 2) with a = m 2^e, for normal a > 0. */
 static inline four_floats four_split(four_floats a, int32_t e[4]) {
@@ -51,6 +47,7 @@ static inline four_floats four_split(four_floats a, int32_t e[4]) {
 }
 typedef float64x2_t two_doubles;
 static inline two_doubles two_load(const double *p) { return vld1q_f64(p); }
+static inline two_doubles two_of(double a, double b) { return vsetq_lane_f64(b, vdupq_n_f64(a), 1); }
 static inline void two_store(double *p, two_doubles x) { vst1q_f64(p, x); }
 static inline two_doubles two_add(two_doubles a, two_doubles b) { return vaddq_f64(a, b); }
 static inline two_doubles two_scaled(two_doubles a, double k) { return vmulq_n_f64(a, k); }
@@ -81,11 +78,7 @@ static inline float four_highest(four_floats a) {
     const __m128 b = _mm_max_ps(a, _mm_movehl_ps(a, a));
     return _mm_cvtss_f32(_mm_max_ss(b, _mm_shuffle_ps(b, b, 1)));
 }
-static inline four_floats four_whole(four_floats a, four_floats *power) {
-    const __m128i k = _mm_cvttps_epi32(a);
-    *power = _mm_castsi128_ps(_mm_slli_epi32(_mm_sub_epi32(_mm_set1_epi32(127), k), 23));
-    return _mm_cvtepi32_ps(k);
-}
+static inline four_floats four_whole(four_floats a) { return _mm_cvtepi32_ps(_mm_cvttps_epi32(a)); }
 static inline void four_ints(int32_t *p, four_floats a) { _mm_storeu_si128((__m128i *)p, _mm_cvttps_epi32(a)); }
 static inline four_floats four_split(four_floats a, int32_t e[4]) {
     const __m128i bits = _mm_castps_si128(a);
@@ -94,6 +87,7 @@ static inline four_floats four_split(four_floats a, int32_t e[4]) {
 }
 typedef __m128d two_doubles;
 static inline two_doubles two_load(const double *p) { return _mm_loadu_pd(p); }
+static inline two_doubles two_of(double a, double b) { return _mm_set_pd(b, a); }
 static inline void two_store(double *p, two_doubles x) { _mm_storeu_pd(p, x); }
 static inline two_doubles two_add(two_doubles a, two_doubles b) { return _mm_add_pd(a, b); }
 static inline two_doubles two_scaled(two_doubles a, double k) { return _mm_mul_pd(a, _mm_set1_pd(k)); }
@@ -130,13 +124,8 @@ static inline float four_highest(four_floats a) {
     const float b = a.v[0] > a.v[2] ? a.v[0] : a.v[2], c = a.v[1] > a.v[3] ? a.v[1] : a.v[3];
     return b > c ? b : c;
 }
-static inline four_floats four_whole(four_floats a, four_floats *power) {
-    for (int k = 0; k < 4; k++) {
-        const int whole = (int)a.v[k];
-        const int32_t bits = (int32_t)((uint32_t)(127 - whole) << 23);
-        memcpy(&power->v[k], &bits, sizeof bits);
-        a.v[k] = (float)whole;
-    }
+static inline four_floats four_whole(four_floats a) {
+    for (int k = 0; k < 4; k++) a.v[k] = (float)(int)a.v[k];
     return a;
 }
 static inline void four_ints(int32_t *p, four_floats a) {
@@ -156,6 +145,7 @@ typedef struct {
     double v[2];
 } two_doubles;
 static inline two_doubles two_load(const double *p) { return (two_doubles){{p[0], p[1]}}; }
+static inline two_doubles two_of(double a, double b) { return (two_doubles){{a, b}}; }
 static inline void two_store(double *p, two_doubles x) { memcpy(p, x.v, sizeof x.v); }
 static inline two_doubles two_add(two_doubles a, two_doubles b) {
     return (two_doubles){{a.v[0] + b.v[0], a.v[1] + b.v[1]}};
@@ -179,29 +169,21 @@ static inline float four_total(four_floats x) {
     return (v[0] + v[1]) + (v[2] + v[3]);
 }
 
-/* Standard normal distribution at z, and its density: exp by powers of two and a fifth-degree polynomial, the tail by
- * Abramowitz and Stegun 26.2.17. Errors under 4e-7 and 1e-7; |z| past NAPA_NORMAL_FAR counts as that. */
-#define NAPA_NORMAL_FAR 5.5f
+/* Standard normal distribution at z, and its density, 0 from 5 on: within 1e-4. */
 static NAPA_FORCE_INLINE four_floats four_normal(four_floats z, four_floats *density) {
-    const four_floats one = four_all(1), t = four_least(four_size(z), four_all(NAPA_NORMAL_FAR));
-    const four_floats half = four_scaled(t, 0.5f);
-    const four_floats w = four_mul(half, t);
-    four_floats power;
-    const four_floats k = four_whole(four_add(four_scaled(w, 1.44269504f), four_all(0.5f)), &power);
-    const four_floats r = four_sub(w, four_scaled(k, 0.693147181f));
-    four_floats e = four_add_scaled(four_all(0.0419175297f), r, -0.00837512889f);
-    e = four_add_mul(four_all(-0.166664155f), e, r);
-    e = four_add_mul(four_all(0.499988691f), e, r);
-    e = four_add_mul(four_all(-1.0f), e, r);
-    e = four_add_mul(four_all(1.0000001f), e, r);
-    *density = four_mul(four_mul(e, power), four_all(0.39894228f));
-    const four_floats s = four_div(one, four_add_scaled(one, t, 0.2316419f));
-    four_floats q = four_add_scaled(four_all(-1.821255978f), s, 1.330274429f);
-    q = four_add_mul(four_all(1.781477937f), q, s);
-    q = four_add_mul(four_all(-0.356563782f), q, s);
-    q = four_add_mul(four_all(0.31938153f), q, s);
-    const four_floats tail = four_mul(four_mul(q, s), *density);
-    return four_where(z, four_sub(one, tail), tail);
+    const four_floats far = four_all(25), t = four_least(four_size(z), four_all(5)), w = four_mul(t, t);
+    four_floats d = four_add_scaled(four_all(3.43169741e-05f), w, 7.07223535e-07f);
+    d = four_add_mul(four_all(-0.000798406545f), d, w);
+    d = four_add_mul(four_all(0.0356587991f), d, w);
+    d = four_mul(four_sub(far, w), d), d = four_mul(d, d), d = four_mul(d, d), d = four_mul(d, d);
+    four_floats s = four_add_scaled(four_all(0.0638608634f), t, -0.00695096795f);
+    s = four_add_mul(four_all(-0.251150042f), s, t);
+    s = four_add_mul(four_all(0.592250526f), s, t);
+    s = four_add_mul(four_all(-0.995606899f), s, t);
+    s = four_add_mul(four_all(1.25347662f), s, t);
+    const four_floats tail = four_mul(s, d);
+    *density = d;
+    return four_where(z, four_sub(four_all(1), tail), tail);
 }
 
 /* Eight pixels at once in a word, the first in its low byte. */

@@ -371,7 +371,7 @@ Real-camera accuracy is unmeasured. On 637 real tags it moved 8 by up to 0.5 px,
 ### Tag edge fit
 
 Experimental and off by default. Try `fit_tag_edges=True` when corner precision matters more than time, especially on
-overexposed, blurred or motion-streaked tags. Leave it off with an uncalibrated lens, or when about 0.2 ms per decoded
+overexposed, blurred or motion-streaked tags. Leave it off with an uncalibrated lens, or when about 0.12 ms per decoded
 tag on a Raspberry Pi 5 is too much. Gains on real footage are not established, because there is no ground truth.
 
 `fit_tag_edges=True` re-fits each eligible decoded tag's corners after ordinary refinement. Width probes across the
@@ -449,12 +449,12 @@ of 0.18 to 0.11 px (90th percentile 0.48 to 0.36 px). On that set's phone-like c
 3% were fitted.
 
 Every eligible decoded tag pays the fitting cost whether kept or refused. On one core of a Raspberry Pi 5 that added
-0.17 to 0.19 ms per decoded tag on rendered 1280x800 field views, sharp, noisy, blurred or unevenly lit: frame time rose
-from 1.18 to 1.37 ms with one near tag and from 1.89 to 3.23 ms with eight. On real 752x480 frames with one small tag it
-added about 0.2 ms (0.57 to 0.79 ms). The worst case seen, before small cells were fitted, was busy benchmark frames
-full of tags whose white clips: frame time about 5.8 times as long on one core (3.7 times with four threads), with
-nearly every one of those tags refused. A plate warped too little for the checks to notice still biases the corners.
-Test on your footage before relying on it.
+0.11 to 0.13 ms per decoded tag on rendered 1280x800 field views without `camera`: mean frame time rose from 0.26 to
+0.39 ms with one tag and from 0.89 to 1.75 ms with eight. On 72 recorded 752x480 frames with 45 tags it rose from 0.35
+to 0.43 ms. With `camera`, the fit alone took 0.12 to 0.14 ms per tag. The worst case seen, before small cells were
+fitted, was busy benchmark frames full of tags whose white clips: frame time about 5.8 times as long on one core (3.7
+times with four threads), with nearly every one of those tags refused. A plate warped too little for the checks to
+notice still biases the corners. Test on your footage before relying on it.
 
 ### Corner noise
 
