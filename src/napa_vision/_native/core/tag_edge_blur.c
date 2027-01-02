@@ -8,8 +8,9 @@
  * every edge toward its darker side. Blur is a uniform streak, what motion during the exposure leaves, over a round
  * Gaussian: the covariance's long axis gives the streak. With a set lens the pixels are taken to its plane first, where
  * the tag's lines are straight, laid over the image by the tag's corners: one blur then holds across the tag, as it
- * does in the image. Callers leave out tags read as curved. Its light and the normal equations run four floats at a
- * time (lanes.c), the rest is scalar doubles; fixed counts and order; libm as tag_edges.c, and portable_exp for exp. */
+ * does in the image. Callers leave out tags read as curved. The pixels' places, their light and the normal equations
+ * run four floats at a time (lanes.c), the rest is scalar doubles; fixed counts and order; libm as tag_edges.c, and
+ * portable_exp for exp. */
 
 #define NAPA_BLUR_MIN_CELL_PX 1.5  /* smallest cell of a tag tried, px */
 #define NAPA_BLUR_SMALL_CELL_PX 4  /* cells under this are small: too few pixels to sample along every edge */
@@ -405,29 +406,6 @@ static NAPA_FORCE_INLINE four_floats blur_tone(four_floats t, const blur_curve *
     return out;
 }
 
-/* The pixel nearest frame point (x, y) moved (dx, dy) px, and that pixel's own frame point, by the lens' slope there:
- * a rounding is too short for its curve to matter, short of a fold. 0 when the lens cannot map it or nearly folds
- * there. */
-static int blur_pixel_at(const edge_frame *f, double x, double y, double dx, double dy, double *px, double *py,
-                         float *fx, float *fy) {
-    if (f->lens == NULL) {
-        *px = floor(f->c0x + f->s * x + dx + 0.5), *py = floor(f->c0y + f->s * y + dy + 0.5);
-        *fx = (float)((*px - f->c0x) * f->inv_s), *fy = (float)((*py - f->c0y) * f->inv_s);
-        return 1;
-    }
-    double J[4];
-    vec2 p;
-    x += dx * f->inv_s, y += dy * f->inv_s;
-    if (!tag_edge_pixel(f, x, y, &p, J)) return 0;
-    /* Stretches a >= b: det = a b and squares = a^2 + b^2, so b / a >= r where det (1 + r^2) >= r squares. */
-    const double det = J[0] * J[3] - J[1] * J[2], squares = J[0] * J[0] + J[1] * J[1] + J[2] * J[2] + J[3] * J[3];
-    if (!(det > 0 && det * (1 + NAPA_BLUR_FOLD * NAPA_BLUR_FOLD) >= NAPA_BLUR_FOLD * squares)) return 0;
-    *px = floor(p.x + 0.5), *py = floor(p.y + 0.5);
-    const double ex = *px - p.x, ey = *py - p.y;
-    *fx = (float)(x + (J[3] * ex - J[1] * ey) / det), *fy = (float)(y + (J[0] * ey - J[2] * ex) / det);
-    return 1;
-}
-
 static void blur_put(blur_four *out, int n, double x, double y, double v, int line) {
     blur_four *to = &out[n / 4];
     to->x[n % 4] = (float)x, to->y[n % 4] = (float)y, to->v[n % 4] = (float)v;
@@ -442,76 +420,242 @@ static void blur_fill(blur_four *out, int n) {
     }
 }
 
-/* The pixels of a tag with small cells near its edges and at its cells' centres, each once: places along the edges, as
- * below, would share pixels, and the fit would think it knew more than it does. 0 when they do not fit. */
-static int blur_small_pixels(const edge_frame *f, const blur_picture *picture, const image_view *im, blur_four *out) {
-    const double least = -NAPA_BLUR_MARGIN, most = 8 + NAPA_BLUR_MARGIN, cell = 0.25 * f->s;
-    double left = HUGE_VAL, top = HUGE_VAL, right = -HUGE_VAL, bottom = -HUGE_VAL;
-    int n = 0;
-    for (int k = 0; k < 4; k++) {
-        double x, y;
-        tag_edge_point(f->H, k & 1 ? most : least, k & 2 ? most : least, &x, &y);
-        x = f->c0x + f->s * x, y = f->c0y + f->s * y;
-        left = fmin(left, x), right = fmax(right, x), top = fmin(top, y), bottom = fmax(bottom, y);
+/* f's lens about its tag (f->cubic): how far its pixels lie from where the frame alone has them, px. */
+typedef struct {
+    float c[10][2], s;
+} blur_lens;
+
+static void blur_lens_make(const edge_frame *f, blur_lens *l) {
+    l->s = (float)f->s;
+    if (f->lens == NULL) return;
+    for (int k = 0; k < 10; k++)
+        for (int d = 0; d < 2; d++)
+            l->c[k][d] = (float)(f->cubic[k][d] - (k == 0 ? d ? f->c0y : f->c0x : k == (d ? 4 : 1) ? f->s : 0));
+}
+
+/* The parts of those cubics, and of their slopes in y, that go by y alone, for the pixels' two coordinates: the terms
+ * in 1, x and x^2, and in 1 and x. */
+typedef struct {
+    four_floats off[2][3], slope[2][2];
+} blur_lens_row;
+
+static NAPA_FORCE_INLINE void blur_lens_along(const blur_lens *l, four_floats y, blur_lens_row *row) {
+    for (int d = 0; d < 2; d++) {
+        float c[10];
+        for (int k = 0; k < 10; k++) c[k] = l->c[k][d];
+        const four_floats yy = four_add_scaled(four_all(c[7]), y, c[9]), xy = four_add_scaled(four_all(c[5]), y, c[8]);
+        const four_floats y1 = four_add_mul(four_all(c[4]), yy, y);
+        row->off[d][0] = four_add_mul(four_all(c[0]), y1, y), row->off[d][1] = four_add_mul(four_all(c[1]), xy, y);
+        row->off[d][2] = four_add_scaled(four_all(c[2]), y, c[6]);
+        row->slope[d][0] = four_add_mul(y1, four_add_scaled(yy, y, c[9]), y);
+        row->slope[d][1] = four_add_scaled(xy, y, c[8]);
     }
-    /* One pixel more: a lens moves them a little from where the frame has them. */
-    left = fmax(floor(left) - 1, 0), right = fmin(ceil(right) + 1, im->w - 1);
-    top = fmax(floor(top) - 1, 0), bottom = fmin(ceil(bottom) + 1, im->h - 1);
-    for (double y = top; y <= bottom; y++)
-        for (double x = left; x <= right; x++) {
-            double px, py, at[2];
-            float fx, fy;
-            if (!blur_pixel_at(f, (x - f->c0x) * f->inv_s, (y - f->c0y) * f->inv_s, 0, 0, &px, &py, &fx, &fy) ||
-                px != x || py != y) continue;
-            const double w = 4 / (f->G[6] * fx + f->G[7] * fy + f->G[8]);
-            at[0] = 4 + w * (f->G[0] * fx + f->G[1] * fy + f->G[2]);
-            at[1] = 4 + w * (f->G[3] * fx + f->G[4] * fy + f->G[5]);
-            if (!(at[0] > least && at[0] < most && at[1] > least && at[1] < most)) continue;
-            double nearest = NAPA_BLUR_NEAR_PX;
-            int line = -1, centre = 1;
-            for (int axis = 0; axis < 2; axis++) {
-                const double to = floor(at[axis] + 0.5), off = cell * fabs(at[axis] - to);
-                const int l = 9 * axis + (int)to;
-                if (off <= nearest && picture->steps[l] >> ((int)floor(at[!axis]) + 1) & 1) nearest = off, line = l;
-                centre &= 0.5 * cell - off <= 0.5;
-            }
-            if (line < 0 && !centre) continue;
-            if (n == 4 * BLUR_MAX_FOURS) return 0;
-            blur_put(out, n++, fx, fy, im->p[(size_t)y * im->stride + (size_t)x], line);
+}
+
+/* How far the pixels of frame points (x, y), y as in `row`, lie off, and J, tag_edge_pixel's slopes there. Returns over
+ * 0 where the lens maps them without nearly folding (NAPA_BLUR_FOLD). */
+static NAPA_FORCE_INLINE four_floats blur_lens_at(const edge_frame *f, const blur_lens *l, const blur_lens_row *row,
+                                                  four_floats x, four_floats y, four_floats off[2], four_floats J[4]) {
+    if (four_highest(four_most(four_size(x), four_size(y))) <= (float)f->reach) {
+        for (int d = 0; d < 2; d++) {
+            const four_floats *a = row->off[d], *b = row->slope[d];
+            const float c3 = l->c[3][d], c6 = l->c[6][d];
+            const four_floats bend = four_add_scaled(a[2], x, c3), rise = four_add_mul(a[1], bend, x);
+            off[d] = four_add_mul(a[0], rise, x);
+            J[2 * d] = four_add_mul(rise, four_add_scaled(bend, x, c3), x);
+            J[2 * d + 1] = four_add_mul(b[0], four_add_scaled(b[1], x, c6), x);
         }
+        J[0] = four_add(J[0], four_all(l->s)), J[3] = four_add(J[3], four_all(l->s));
+    } else {
+        float at[2][4], to[2][4], by[4][4];
+        four_store(at[0], x), four_store(at[1], y);
+        for (int k = 0; k < 4; k++) {
+            double slope[4] = {0};
+            vec2 p = {0, 0};
+            if (!tag_edge_pixel(f, at[0][k], at[1][k], &p, slope)) memset(slope, 0, sizeof slope);
+            to[0][k] = (float)(p.x - f->c0x - f->s * at[0][k]), to[1][k] = (float)(p.y - f->c0y - f->s * at[1][k]);
+            for (int c = 0; c < 4; c++) by[c][k] = (float)slope[c];
+        }
+        for (int d = 0; d < 2; d++) off[d] = four_load(to[d]);
+        for (int c = 0; c < 4; c++) J[c] = four_load(by[c]);
+    }
+    /* Stretches a >= b: det = a b and squares = a^2 + b^2, so b / a >= r where det (1 + r^2) >= r squares. */
+    const four_floats det = four_sub(four_mul(J[0], J[3]), four_mul(J[1], J[2]));
+    const four_floats squares = four_add_mul(four_add_mul(four_mul(J[0], J[0]), J[1], J[1]), J[2], J[2]);
+    return four_least(det, four_sub(four_scaled(det, 1 / (float)NAPA_BLUR_FOLD + (float)NAPA_BLUR_FOLD),
+                                    four_add_mul(squares, J[3], J[3])));
+}
+
+/* Moves frame points (x, y) by (ex, ey) px, by the lens' slopes J there where fits is over 0. */
+static NAPA_FORCE_INLINE void blur_lens_move(const four_floats J[4], four_floats fits, four_floats ex, four_floats ey,
+                                             four_floats *x, four_floats *y) {
+    const four_floats one = four_all(1), det = four_sub(four_mul(J[0], J[3]), four_mul(J[1], J[2]));
+    const four_floats per = four_div(one, four_where(fits, det, one));
+    *x = four_add(*x, four_mul(four_sub(four_mul(J[3], ex), four_mul(J[1], ey)), per));
+    *y = four_add(*y, four_mul(four_sub(four_mul(J[0], ey), four_mul(J[2], ex)), per));
+}
+
+/* The pixels of a tag with small cells near its edges and at its cells' centres, each once: places along the edges, as
+ * below, would share pixels, and the fit would think it knew more than it does. Two by two, so that the four blur_light
+ * takes together lie close and share few lines. Each pixel's frame point is the one the frame alone gives it, moved by
+ * the lens' slope there; past half a px or by a fold (NAPA_BLUR_FOLD) it is left out. 0 when they do not fit. */
+static int blur_small_pixels(const edge_frame *f, const blur_picture *picture, const image_view *im, blur_four *out) {
+    const double most = 1 + 0.25 * NAPA_BLUR_MARGIN;
+    const float cell = (float)(0.25 * f->s), near_px = (float)NAPA_BLUR_NEAR_PX, off_centre = 0.5f * cell - 0.5f;
+    const four_floats one = four_all(1), half = four_all(0.5f), edge = four_all(4 + (float)NAPA_BLUR_MARGIN);
+    double side[4][3]; /* of the tag and its margin: a x + b y + c > 0 in it */
+    double top = HUGE_VAL, bottom = -HUGE_VAL;
+    blur_lens lens;
+    float g[9];
+    int n = 0;
+    for (int k = 0; k < 9; k++) g[k] = (float)f->G[k];
+    blur_lens_make(f, &lens);
+    for (int k = 0; k < 4; k++) {
+        const double low = -NAPA_BLUR_MARGIN, high = 8 + NAPA_BLUR_MARGIN;
+        double x, y;
+        tag_edge_point(f->H, k & 1 ? high : low, k & 2 ? high : low, &x, &y);
+        y = f->c0y + f->s * y, top = fmin(top, y), bottom = fmax(bottom, y);
+        for (int c = 0; c < 3; c++) side[k][c] = most * f->G[6 + c] + (k & 1 ? -1 : 1) * f->G[3 * (k / 2) + c];
+        /* One pixel more: a lens moves them a little from where the frame has them. */
+        side[k][2] += f->inv_s * vec_length(side[k][0], side[k][1]);
+    }
+    top = fmax(floor(top) - 1, 0), bottom = fmin(ceil(bottom) + 1, im->h - 1);
+    for (int row = (int)top; row <= (int)bottom; row += 2) {
+        const double y = (row - f->c0y) * f->inv_s, below = y + f->inv_s;
+        double left = HUGE_VAL, right = -HUGE_VAL;
+        for (int r = 0; r < 2; r++) {
+            double from = -f->c0x * f->inv_s, to = (im->w - 1 - f->c0x) * f->inv_s;
+            for (int k = 0; k < 4; k++) {
+                const double a = side[k][0], rest = side[k][1] * (r ? below : y) + side[k][2];
+                if (a > 0) from = fmax(from, -rest / a);
+                else if (a < 0) to = fmin(to, -rest / a);
+                else if (!(rest > 0)) to = -HUGE_VAL;
+            }
+            if (from <= to) left = fmin(left, from), right = fmax(right, to);
+        }
+        if (!(left <= right)) continue;
+        const int first = (int)ceil(f->c0x + f->s * left - 1e-6), last = (int)floor(f->c0x + f->s * right + 1e-6);
+        const uint8_t *from = im->p + (size_t)row * im->stride;
+        const int rows = row < (int)bottom ? 2 : 1;
+        const four_floats fy = four_of((float)y, (float)y, (float)below, (float)below);
+        blur_lens_row along;
+        memset(&along, 0, sizeof along);
+        if (f->lens != NULL) blur_lens_along(&lens, fy, &along);
+        for (int x0 = first; x0 <= last; x0 += 2) {
+            const double fx0 = (x0 - f->c0x) * f->inv_s, fx1 = fx0 + f->inv_s;
+            const four_floats fx = four_of((float)fx0, (float)fx1, (float)fx0, (float)fx1);
+            four_floats x = fx, y4 = fy, in = one;
+            if (f->lens != NULL) {
+                four_floats e[2], J[4];
+                in = blur_lens_at(f, &lens, &along, fx, fy, e, J);
+                blur_lens_move(J, in, four_sub(four_zero(), e[0]), four_sub(four_zero(), e[1]), &x, &y4);
+                in = four_least(in, four_sub(half, four_most(four_size(e[0]), four_size(e[1]))));
+            }
+            const four_floats tilt = four_add_scaled(four_add_scaled(four_all(g[8]), x, g[6]), y4, g[7]);
+            const four_floats w = four_div(four_all(4), tilt);
+            float fits[4], aside[2][4], at_x[4], at_y[4];
+            int32_t cells[2][4], lines[2][4];
+            for (int axis = 0; axis < 2; axis++) {
+                const float *m = g + 3 * axis;
+                const four_floats u = four_mul(four_add_scaled(four_add_scaled(four_all(m[2]), x, m[0]), y4, m[1]), w);
+                const four_floats room = four_sub(edge, four_size(u));
+                const four_floats at = four_add(four_where(room, u, four_zero()), four_all(5));
+                const four_floats line = four_whole(four_add(at, half));
+                in = four_least(in, room); /* room last: on the horizon it may be no number, which must win */
+                four_ints(cells[axis], at), four_ints(lines[axis], line);
+                four_store(aside[axis], four_scaled(four_size(four_sub(at, line)), cell));
+            }
+            four_store(fits, in), four_store(at_x, x), four_store(at_y, y4);
+            for (int k = 0; k < 2 * rows; k++) {
+                if (!(fits[k] > 0) || x0 + (k & 1) > last) continue;
+                const float a = aside[0][k], c = aside[1][k];
+                const int i = lines[0][k] - 1, l = lines[1][k] + 8;
+                const int by_i = (a <= near_px) & picture->steps[i] >> cells[1][k] & 1;
+                const int by_l = (c <= near_px) & picture->steps[l] >> cells[0][k] & 1;
+                const int centre = (a >= off_centre) & (c >= off_centre);
+                blur_four *to = &out[n / 4];
+                to->x[n % 4] = at_x[k], to->y[n % 4] = at_y[k], to->counts[n % 4] = 1;
+                to->v[n % 4] = from[(ptrdiff_t)(k >> 1) * im->stride + x0 + (k & 1)];
+                to->line[n % 4] = by_l & (!by_i | (c <= a)) ? l : by_i ? i : -1;
+                n += by_i | by_l | centre;
+            }
+            if (n > 4 * BLUR_MAX_FOURS) return 0;
+        }
+    }
     blur_fill(out, n);
     return n;
+}
+
+/* The whole number nearest a, no farther from 0 than NAPA_EDGE_FAR. */
+static NAPA_FORCE_INLINE four_floats blur_nearest(four_floats a) {
+    const float far = (float)NAPA_EDGE_FAR;
+    const four_floats up = four_add(four_most(four_least(a, four_all(far)), four_all(-far)), four_all(0.5f));
+    const four_floats k = four_whole(up);
+    return four_where(four_sub(k, up), four_sub(k, four_all(1)), k);
 }
 
 /* Pixels along every edge, on it and NAPA_BLUR_ASIDE_SD blur sds either side in turn (outer edges: on and inside), and
  * at the cells' centres. */
 static int blur_pixels(const edge_frame *f, const image_view *im, const edge_segment *seg, int nseg, const double V[3],
                        blur_four *out) {
+    const float s = (float)f->s, inv_s = (float)f->inv_s;
+    const double base_x = floor(f->c0x), base_y = floor(f->c0y);
+    const four_floats part_x = four_all((float)(f->c0x - base_x)), part_y = four_all((float)(f->c0y - base_y));
+    const four_floats one = four_all(1);
+    blur_lens lens;
     int n = 0;
-    for (int g = 0; g < nseg + 64; g++) {
-        const int centre = g >= nseg, cell = g - nseg, outer = !centre && tag_edge_outer(seg[g].line);
-        const int cells = centre ? 1 : seg[g].a1 - seg[g].a0;
-        const int count = centre ? 1 : cells * (outer ? NAPA_BLUR_OUTER : NAPA_BLUR_INNER);
-        double nx = 0, ny = 0, aside = 0;
+    blur_lens_make(f, &lens);
+    for (int g = 0; g < nseg + 8; g++) { /* the segments, then the rows of cells */
+        const int centre = g >= nseg, line = centre ? -1 : seg[g].line, outer = !centre && tag_edge_outer(line);
+        const int start = centre ? 0 : seg[g].a0, cells = centre ? 8 : seg[g].a1 - start;
+        const int count = centre ? 8 : cells * (outer ? NAPA_BLUR_OUTER : NAPA_BLUR_INNER);
+        float nx = 0, ny = 0;
         if (!centre) {
             double l[3];
-            tag_edge_line(f->G, seg[g].line, l);
-            const double inv = seg[g].sigma / vec_length(l[0], l[1]);
-            nx = l[0] * inv, ny = l[1] * inv;
-            const double var = V[0] * nx * nx + 2 * V[1] * nx * ny + V[2] * ny * ny;
-            aside = NAPA_BLUR_ASIDE_SD * sqrt(var > 0.1 ? var : 0.1);
+            tag_edge_line(f->G, line, l);
+            const double inv = seg[g].sigma / vec_length(l[0], l[1]), mx = l[0] * inv, my = l[1] * inv;
+            const double var = V[0] * mx * mx + 2 * V[1] * mx * my + V[2] * my * my;
+            const double aside = NAPA_BLUR_ASIDE_SD * sqrt(var > 0.1 ? var : 0.1) * f->inv_s;
+            nx = (float)(aside * mx), ny = (float)(aside * my);
         }
-        for (int k = 0; k < count; k++) {
-            double x, y;
-            if (centre) tag_edge_point(f->H, cell % 8 + 0.5, cell / 8 + 0.5, &x, &y);
-            else tag_edge_on_line(f->H, seg[g].line, seg[g].a0 + cells * (k + 0.5) / count, &x, &y);
-            /* The white margin may be narrow: outer edges are read on and inside them. */
-            const double off = centre ? 0 : aside * (outer ? k % 3 == 1 : k % 3 - 1);
-            double px, py;
-            float fx, fy;
-            if (!blur_pixel_at(f, x, y, off * nx, off * ny, &px, &py, &fx, &fy)) continue;
-            if (!(px >= 0 && py >= 0 && px < im->w && py < im->h)) continue;
-            blur_put(out, n++, fx, fy, im->p[(size_t)py * im->stride + (size_t)px], centre ? -1 : seg[g].line);
+        /* The white margin may be narrow: outer edges are read on and inside them. */
+        const float ways[6] = {outer ? 0 : -1, outer, !outer, outer ? 0 : -1, outer, !outer};
+        /* The points' tag coordinates run along u, or v on a line u = c; x, y and w of their frame points with them. */
+        const int run = !centre && line < 9;
+        const double still = 0.25 * (centre ? g - nseg + 0.5 : line % 9) - 1, step = 0.25 * cells / count;
+        float from[3], by[3];
+        for (int c = 0; c < 3; c++) {
+            const double *h = f->H + 3 * c;
+            from[c] = (float)(h[!run] * still + h[2] + h[run] * (0.25 * start - 1 + 0.5 * step));
+            by[c] = (float)(h[run] * step);
+        }
+        for (int k = 0; k < count; k += 4) {
+            const four_floats at = four_of((float)k, (float)(k + 1), (float)(k + 2), (float)(k + 3));
+            const four_floats per = four_div(one, four_add_scaled(four_all(from[2]), at, by[2]));
+            const four_floats way = four_load(ways + k % 3);
+            four_floats x = four_mul(four_add_scaled(four_all(from[0]), at, by[0]), per);
+            four_floats y = four_mul(four_add_scaled(four_all(from[1]), at, by[1]), per);
+            four_floats e[2] = {four_zero(), four_zero()}, J[4] = {one, four_zero(), four_zero(), one}, fits = one;
+            x = four_add_scaled(x, way, nx), y = four_add_scaled(y, way, ny);
+            if (f->lens != NULL) {
+                blur_lens_row along;
+                blur_lens_along(&lens, y, &along);
+                fits = blur_lens_at(f, &lens, &along, x, y, e, J);
+            }
+            /* Pixels from (base_x, base_y), and those nearest. */
+            const four_floats px = four_add(four_add_scaled(part_x, x, s), e[0]);
+            const four_floats py = four_add(four_add_scaled(part_y, y, s), e[1]);
+            const four_floats to_x = blur_nearest(px), to_y = blur_nearest(py);
+            const four_floats ex = four_sub(to_x, px), ey = four_sub(to_y, py);
+            if (f->lens != NULL) blur_lens_move(J, fits, ex, ey, &x, &y);
+            else x = four_add_scaled(x, ex, inv_s), y = four_add_scaled(y, ey, inv_s);
+            float fit[4], fx[4], fy[4], col[4], row[4];
+            four_store(fit, fits), four_store(fx, x), four_store(fy, y), four_store(col, to_x), four_store(row, to_y);
+            for (int i = 0; i < 4 && i < count - k; i++) {
+                const double c = base_x + col[i], r = base_y + row[i];
+                if (!(fit[i] > 0 && c >= 0 && r >= 0 && c < im->w && r < im->h)) continue;
+                blur_put(out, n++, fx[i], fy[i], im->p[(size_t)r * im->stride + (size_t)c], line);
+            }
         }
     }
     blur_fill(out, n);
@@ -602,7 +746,7 @@ static void blur_warp(const double Hq[9], const double Hp[9], double warp[9]) {
 static NAPA_NOINLINE int fit_tag_blur(const edge_frame *init, const image_view *im, const edge_segment *seg, int nseg,
                                       const napa_detection *d, double black, double white, const double start[3],
                                       int small, vec2 fitted[4], double *noise_px) {
-    blur_four pixel[BLUR_MAX_FOURS];
+    blur_four pixel[BLUR_MAX_FOURS + 1];
     blur_picture picture;
     blur_picture_make(init, &picture);
     edge_frame f = *init;

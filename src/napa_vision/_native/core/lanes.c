@@ -36,6 +36,8 @@ static inline float four_highest(four_floats a) {
     const float32x4_t b = four_most(a, vextq_f32(a, a, 2));
     return vgetq_lane_f32(four_most(b, vdupq_laneq_f32(b, 1)), 0);
 }
+/* a cut to a whole number, for a an int holds. */
+static inline four_floats four_whole(four_floats a) { return vcvtq_f32_s32(vcvtq_s32_f32(a)); }
 static inline void four_ints(int32_t *p, four_floats a) { vst1q_s32(p, vcvtq_s32_f32(a)); }
 /* m in [1, 2) with a = m 2^e, for normal a > 0. */
 static inline four_floats four_split(four_floats a, int32_t e[4]) {
@@ -76,6 +78,7 @@ static inline float four_highest(four_floats a) {
     const __m128 b = _mm_max_ps(a, _mm_movehl_ps(a, a));
     return _mm_cvtss_f32(_mm_max_ss(b, _mm_shuffle_ps(b, b, 1)));
 }
+static inline four_floats four_whole(four_floats a) { return _mm_cvtepi32_ps(_mm_cvttps_epi32(a)); }
 static inline void four_ints(int32_t *p, four_floats a) { _mm_storeu_si128((__m128i *)p, _mm_cvttps_epi32(a)); }
 static inline four_floats four_split(four_floats a, int32_t e[4]) {
     const __m128i bits = _mm_castps_si128(a);
@@ -120,6 +123,10 @@ static inline float four_lowest(four_floats a) {
 static inline float four_highest(four_floats a) {
     const float b = a.v[0] > a.v[2] ? a.v[0] : a.v[2], c = a.v[1] > a.v[3] ? a.v[1] : a.v[3];
     return b > c ? b : c;
+}
+static inline four_floats four_whole(four_floats a) {
+    for (int k = 0; k < 4; k++) a.v[k] = (float)(int)a.v[k];
+    return a;
 }
 static inline void four_ints(int32_t *p, four_floats a) {
     for (int k = 0; k < 4; k++) p[k] = (int32_t)a.v[k];

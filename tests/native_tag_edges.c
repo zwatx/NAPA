@@ -6,8 +6,8 @@
  * against a box pixel under Gaussian blur integrated by brute force; for the whole-tag fit, blur_power against pow,
  * blur_tone against the exact tone curve and its central differences, the near-linear branch included, blur_pixel_light
  * against the tag's picture summed under its blur and its derivatives against central differences, for round blur and
- * turned and stretched streaks, and blur_accumulate against a plain sum, bit for bit; for the edge-line fit,
- * tag_edge_sharpen against the joint Gauss-Newton step of the blur and the gain, the Jacobian against
+ * turned and stretched streaks, blur_pixels and blur_small_pixels against one place and one pixel at a time,
+ * and blur_accumulate against a plain sum, bit for bit; for the edge-line fit, tag_edge_sharpen against the joint Gauss-Newton step of the blur and the gain, the Jacobian against
  * central differences, the per-line moment form of the normal equations against the explicit sum of J^T J, the misfit
  * test against its piece bounds, the pixel-row sums against their definition pixel by pixel, the support test against
  * the outer sides' corner standard errors, the interior lines' corners against a known homography and their standard
@@ -1671,40 +1671,155 @@ static int check_cubic_ends(void) {
     return cases;
 }
 
-/* The whole-tag fit's places through a lens, over random tags of 25-120 px under barrel, pincushion and fisheye lenses:
- * the tag's corners stay on their pixels within NAPA_EDGE_CUBIC_PX, the cubic's error (measured 0.0012), tag_edge_pixel's
- * slopes match central differences, and the frame point blur_pixel_at gives a pixel lies on it within 0.02 px (measured
- * 0.0065). Then a tag against the edge of what a barrel
- * lens can map, where the slope alone puts pixels over 100 px off: those are left out and the others lie within 0.1 px
- * (measured 0.089). */
-static int check_blur_places(void) {
+/* The pixel nearest the image of frame point (x, y) moved (off_x, off_y) px, and the frame point that lies on it; 0
+ * where the lens cannot map the point or nearly folds. */
+static int nearest_pixel(const edge_frame *f, double x, double y, double off_x, double off_y, double to[2],
+                         float at[2]) {
+    double J[4] = {f->s, 0, 0, f->s};
+    vec2 p = {0, 0};
+    x += off_x * f->inv_s, y += off_y * f->inv_s;
+    if (!tag_edge_pixel(f, x, y, &p, f->lens == NULL ? NULL : J)) return 0;
+    const double det = J[0] * J[3] - J[1] * J[2], squares = J[0] * J[0] + J[1] * J[1] + J[2] * J[2] + J[3] * J[3];
+    if (!(det > 0 && det * (1 / NAPA_BLUR_FOLD + NAPA_BLUR_FOLD) > squares)) return 0;
+    to[0] = floor(p.x + 0.5), to[1] = floor(p.y + 0.5);
+    const double ex = to[0] - p.x, ey = to[1] - p.y;
+    at[0] = (float)(x + (J[3] * ex - J[1] * ey) / det), at[1] = (float)(y + (J[0] * ey - J[2] * ex) / det);
+    return 1;
+}
+
+/* blur_pixels one place at a time. */
+static int slow_pixels(const edge_frame *f, const image_view *im, const edge_segment *seg, int nseg, const double V[3],
+                       blur_four *out) {
+    int n = 0;
+    for (int g = 0; g < nseg + 64; g++) {
+        const int centre = g >= nseg, cell = g - nseg, outer = !centre && tag_edge_outer(seg[g].line);
+        const int cells = centre ? 1 : seg[g].a1 - seg[g].a0;
+        const int count = centre ? 1 : cells * (outer ? NAPA_BLUR_OUTER : NAPA_BLUR_INNER);
+        double nx = 0, ny = 0;
+        if (!centre) {
+            double l[3];
+            tag_edge_line(f->G, seg[g].line, l);
+            const double inv = seg[g].sigma / vec_length(l[0], l[1]), mx = l[0] * inv, my = l[1] * inv;
+            const double var = V[0] * mx * mx + 2 * V[1] * mx * my + V[2] * my * my;
+            nx = mx * NAPA_BLUR_ASIDE_SD * sqrt(fmax(var, 0.1)), ny = my * NAPA_BLUR_ASIDE_SD * sqrt(fmax(var, 0.1));
+        }
+        for (int k = 0; k < count; k++) {
+            const int way = centre ? 0 : outer ? k % 3 == 1 : k % 3 - 1;
+            double x, y, to[2];
+            float at[2];
+            if (centre) tag_edge_point(f->H, cell % 8 + 0.5, cell / 8 + 0.5, &x, &y);
+            else tag_edge_on_line(f->H, seg[g].line, seg[g].a0 + cells * (k + 0.5) / count, &x, &y);
+            if (!nearest_pixel(f, x, y, way * nx, way * ny, to, at)) continue;
+            if (!(to[0] >= 0 && to[1] >= 0 && to[0] < im->w && to[1] < im->h)) continue;
+            blur_put(out, n++, at[0], at[1], im->p[(int)to[1] * im->stride + (int)to[0]], centre ? -1 : seg[g].line);
+        }
+    }
+    return n;
+}
+
+/* blur_small_pixels one pixel of the image at a time. */
+static int slow_small_pixels(const edge_frame *f, const image_view *im, blur_four *out) {
+    const double cell = 0.25 * f->s;
+    int n = 0;
+    for (int y = 0; y < im->h; y++)
+        for (int x = 0; x < im->w; x++) {
+            double to[2], at[2], nearest = NAPA_BLUR_NEAR_PX;
+            float p[2];
+            int line = -1, centre = 1, in = 1;
+            if (!nearest_pixel(f, (x - f->c0x) * f->inv_s, (y - f->c0y) * f->inv_s, 0, 0, to, p) || to[0] != x ||
+                to[1] != y) continue;
+            const double w = f->G[6] * p[0] + f->G[7] * p[1] + f->G[8];
+            for (int axis = 0; axis < 2; axis++) {
+                const double *g = f->G + 3 * axis;
+                at[axis] = 4 + 4 * (g[0] * p[0] + g[1] * p[1] + g[2]) / w;
+                in &= w > 0 && at[axis] > -NAPA_BLUR_MARGIN && at[axis] < 8 + NAPA_BLUR_MARGIN;
+            }
+            for (int axis = 0; axis < 2 && in; axis++) {
+                const int by = (int)floor(at[axis] + 0.5), a = (int)floor(at[!axis]) + 1;
+                const double off = cell * fabs(at[axis] - by);
+                const int past = axis ? f->colour[by + 1][a] : f->colour[a][by + 1];
+                const int steps = past != (axis ? f->colour[by][a] : f->colour[a][by]);
+                if (off <= nearest && steps) nearest = off, line = 9 * axis + by;
+                centre &= 0.5 * cell - off <= 0.5;
+            }
+            if (in && (line >= 0 || centre)) {
+                if (n == 4 * BLUR_MAX_FOURS) return 0;
+                blur_put(out, n++, p[0], p[1], im->p[y * im->stride + x], line);
+            }
+        }
+    return n;
+}
+
+/* How many of n pixels are not among the m others, or lie over 0.01 px from where those have them. */
+static int pixels_missed(const edge_frame *f, const blur_four *a, int n, const blur_four *b, int m) {
+    int missed = 0;
+    for (int i = 0, from = 0; i < n; i++) {
+        int k = 0;
+        for (; k < m; k++) {
+            const int j = (from + k) % m;
+            const double dx = a[i / 4].x[i % 4] - b[j / 4].x[j % 4], dy = a[i / 4].y[i % 4] - b[j / 4].y[j % 4];
+            if (a[i / 4].line[i % 4] == b[j / 4].line[j % 4] && a[i / 4].v[i % 4] == b[j / 4].v[j % 4] &&
+                f->s * vec_length(dx, dy) < 0.01) break;
+        }
+        if (k < m) from += k + 1;
+        else missed++;
+    }
+    return missed;
+}
+
+/* The whole-tag fit's places, without a lens (every fifth trial) and through barrel, pincushion and fisheye ones, over
+ * random tags of 25-120 px: the tag's corners stay on their pixels within NAPA_EDGE_CUBIC_PX, the cubic's error
+ * (measured 0.0012), and tag_edge_pixel's slopes match central differences. The pixels read, and on small tags (16-31
+ * px) those of blur_small_pixels, are those one place at a time gives, but for the few that single precision puts on
+ * another side of a limit, none of 126783; through a lens their frame points lie on them within 0.01 px (0.0062).
+ * In every other trial the image ends across the tag, at one side or at two, and its rows are always further apart than
+ * they are long. Then a tag against the edge of what a barrel lens can map, where the slope alone puts pixels over 100
+ * px off: those are left out and the others lie within 0.1 px (measured 0.086). Last, a small tag whose horizon runs
+ * through its rows of pixels, one of which has no place in the tag at all: 0 / 0 on both axes. It is left out too. */
+static int check_blur_places(const family_layout *L) {
     static const struct { int model; double k1; } lenses[4] = {
         {NAPA_LENS_BROWN_CONRADY, -0.3}, {NAPA_LENS_BROWN_CONRADY, 0.2}, {NAPA_LENS_BROWN_CONRADY, -0.04},
         {NAPA_LENS_FISHEYE, -0.05}};
-    int cases = 0, left_out = 0;
+    enum { W = 640, H = 480, STRIDE = W + 37 };
+    uint8_t *img = malloc(STRIDE * H);
+    int cases = 0, left_out = 0, all = 0, missed = 0, cut = 0;
     double corner = 0, slope = 0, place[2] = {0, 0};
     const uint64_t before = state;
     state = seed;
+    assert(img != NULL);
+    for (int k = 0; k < STRIDE * H; k++) img[k] = (uint8_t)uniform(0, 256);
     for (int trial = 0; trial < 400; trial++) {
-        const int folding = trial >= 360;
-        napa_lens L = {lenses[trial % 4].model, 300, 290, 320, 240, 0, {lenses[trial % 4].k1}, 0, 0, NULL, NULL};
+        image_view im = {.p = img, .w = W, .h = H, .stride = STRIDE};
+        const int folding = trial >= 360, plain = trial % 5 == 4 && !folding, small = trial % 3 == 0 && !folding;
+        napa_lens lens = {lenses[trial % 4].model, 300, 290, 320, 240, 0, {lenses[trial % 4].k1}, 0, 0, NULL, NULL};
         vec2 in[4] = {{352, 180}, {382.709, 180}, {377, 213}, {349, 213}};
-        if (folding) L = (napa_lens){NAPA_LENS_BROWN_CONRADY, 260, 260, 200, 180, 0, {-0.3}, 0, 0, NULL, NULL};
+        if (folding) lens = (napa_lens){NAPA_LENS_BROWN_CONRADY, 260, 260, 200, 180, 0, {-0.3}, 0, 0, NULL, NULL};
         else {
-            const double cx = uniform(180, 460), cy = uniform(130, 350), half = uniform(12, 60), turn = uniform(-3.2, 3.2);
+            const double cx = uniform(180, 460), cy = uniform(130, 350), turn = uniform(-3.2, 3.2);
+            const double half = small ? uniform(8, 15.5) : uniform(12, 60);
             static const double ux[4] = {-1, 1, 1, -1}, uy[4] = {-1, -1, 1, 1};
             for (int k = 0; k < 4; k++) {
                 const double x = half * (ux[k] + uniform(-0.2, 0.2)), y = half * (uy[k] + uniform(-0.2, 0.2));
                 in[k] = (vec2){cx + cos(turn) * x - sin(turn) * y, cy + sin(turn) * x + cos(turn) * y};
             }
+            if (trial % 2) { /* only the part of the image to one side of a column and, half the time, of a row */
+                const uint64_t drawn = state;
+                const int x = (int)(cx + uniform(-1, 1) * half), y = (int)(cy + uniform(-1, 1) * half);
+                const int side = (int)uniform(0, 4), x0 = side & 1 ? x : 0, y0 = trial % 4 == 3 && side & 2 ? y : 0;
+                im.w = side & 1 ? W - x : x, im.h = trial % 4 == 1 ? H : side & 2 ? H - y : y;
+                im.p = img + y0 * STRIDE + x0, lens.cx -= x0, lens.cy -= y0;
+                for (int k = 0; k < 4; k++) in[k].x -= x0, in[k].y -= y0;
+                state = drawn;
+            }
         }
         lens_frame lf;
         edge_frame f;
         double warp[9];
-        if (!laid_frame(&L, in, &lf, warp, &f)) {
+        if (!laid_frame(&lens, in, &lf, warp, &f)) {
             assert(!folding);
             continue;
         }
+        if (plain) f.lens = NULL;
         cases++;
         for (int k = 0; k < 4; k++) {
             vec2 p;
@@ -1712,30 +1827,57 @@ static int check_blur_places(void) {
             assert(tag_edge_pixel(&f, x, y, &p, NULL));
             corner = fmax(corner, vec_length(p.x - in[k].x, p.y - in[k].y));
         }
-        for (int at = 0; at < 50; at++) {
-            const int line = at % 2 ? 8 : at % 9;
+        for (int at = 0; at < 50 && !plain; at++) {
             const double h = 1e-5;
-            double x, y, px, py, J[4];
-            float fx, fy;
+            double x, y, J[4];
             vec2 p, a, b, c, d;
-            tag_edge_on_line(f.H, line, uniform(0, 8), &x, &y);
-            if (!blur_pixel_at(&f, x, y, 0, 0, &px, &py, &fx, &fy)) {
-                left_out += folding;
+            tag_edge_on_line(f.H, at % 2 ? 8 : at % 9, uniform(0, 8), &x, &y);
+            if (!tag_edge_pixel(&f, x, y, &p, J) || !tag_edge_pixel(&f, x + h, y, &a, NULL) ||
+                !tag_edge_pixel(&f, x - h, y, &b, NULL) || !tag_edge_pixel(&f, x, y + h, &c, NULL) ||
+                !tag_edge_pixel(&f, x, y - h, &d, NULL)) {
                 assert(folding);
                 continue;
             }
-            assert(tag_edge_pixel(&f, fx, fy, &p, NULL));
-            place[folding] = fmax(place[folding], vec_length(p.x - px, p.y - py));
-            assert(tag_edge_pixel(&f, x, y, &p, J) && tag_edge_pixel(&f, x + h, y, &a, NULL) &&
-                   tag_edge_pixel(&f, x - h, y, &b, NULL) && tag_edge_pixel(&f, x, y + h, &c, NULL) &&
-                   tag_edge_pixel(&f, x, y - h, &d, NULL));
             const double by = 0.5 / (h * f.s);
             const double off[4] = {(a.x - b.x) * by - J[0] / f.s, (c.x - d.x) * by - J[1] / f.s,
                                    (a.y - b.y) * by - J[2] / f.s, (c.y - d.y) * by - J[3] / f.s};
             for (int k = 0; k < 4; k++) slope = fmax(slope, fabs(off[k]));
         }
+        static blur_four got[BLUR_MAX_FOURS + 1], want[BLUR_MAX_FOURS + 1];
+        edge_segment seg[EDGE_MAX_SEGMENTS];
+        blur_picture picture;
+        tag_edge_template(L, trial % 587, f.colour);
+        blur_picture_make(&f, &picture);
+        const int nseg = tag_edge_segments(f.colour, seg);
+        const double wide = uniform(0, 4), V[3] = {wide + uniform(0, 4), uniform(-1, 1) * wide, wide};
+        const int n = small ? blur_small_pixels(&f, &picture, &im, got) : blur_pixels(&f, &im, seg, nseg, V, got);
+        const int m = small ? slow_small_pixels(&f, &im, want) : slow_pixels(&f, &im, seg, nseg, V, want);
+        assert(im.w < W || (n > 0 && m > 0));
+        for (int k = 0; k < 4; k++) cut += in[k].x < 0 || in[k].y < 0 || in[k].x >= im.w || in[k].y >= im.h;
+        all += m, missed += pixels_missed(&f, got, n, want, m) + pixels_missed(&f, want, m, got, n);
+        for (int k = 0; k < n; k++) {
+            vec2 p;
+            assert(tag_edge_pixel(&f, got[k / 4].x[k % 4], got[k / 4].y[k % 4], &p, NULL));
+            const double off = vec_length(p.x - floor(p.x + 0.5), p.y - floor(p.y + 0.5));
+            place[folding] = fmax(place[folding], off);
+            assert(got[k / 4].v[k % 4] == im.p[(int)floor(p.y + 0.5) * STRIDE + (int)floor(p.x + 0.5)]);
+        }
+        if (!folding) continue;
+        left_out += 64 - n;
+        for (int g = 0; g < nseg; g++)
+            left_out += (seg[g].a1 - seg[g].a0) * (tag_edge_outer(seg[g].line) ? NAPA_BLUR_OUTER : NAPA_BLUR_INNER);
     }
-    assert(corner < NAPA_EDGE_CUBIC_PX && slope < 1e-5 && place[0] < 0.02 && place[1] < 0.1 && left_out > 0);
+    assert(corner < NAPA_EDGE_CUBIC_PX && slope < 1e-5 && place[0] < 0.01 && place[1] < 0.1 && left_out > 700);
+    assert(missed < 10 && all > 110000 && cut > 400);
+    static blur_four got[BLUR_MAX_FOURS + 1];
+    const image_view im = {.p = img, .w = 128, .h = 128, .stride = STRIDE};
+    edge_frame f = {.G = {1, 0, 0, 0.25, 2, 1, 0.5, 2, 1}, .c0x = 64, .c0y = 64, .s = 16, .inv_s = 1.0 / 16};
+    blur_picture picture; /* 1 + x / 2 + 2 y, x and 1 + x / 4 + 2 y are all 0 at pixel (64, 56) */
+    tag_edge_inverse(f.G, f.H), tag_edge_template(L, 3, f.colour), blur_picture_make(&f, &picture);
+    const int n = blur_small_pixels(&f, &picture, &im, got);
+    assert(n > 0);
+    for (int k = 0; k < n; k++) assert(got[k / 4].x[k % 4] != 0 || got[k / 4].y[k % 4] != -0.5f);
+    free(img);
     state = before; /* later checks count what their own tags give */
     return cases;
 }
@@ -3357,7 +3499,7 @@ int main(void) {
     const int agreement = check_disagreement(), located = check_located(), rays = check_lens_rays();
     const int guards = check_weigh() + check_step() + check_prior() + check_occluded_side() + check_mirrors() +
                        check_crossing_direction() + check_width_floor() + check_solve_behind() + check_lens_fold() +
-                       check_lens_cubic() + check_chord_curve() + check_cubic_ends() + check_anchor_kept() + check_blur_places() +
+                       check_lens_cubic() + check_chord_curve() + check_cubic_ends() + check_anchor_kept() + check_blur_places(L) +
                        check_sample_bounds() + check_covered() + check_blur_start() + check_blur_spread();
     const int eligibility = check_eligibility(), reads = check_reads(L), chords = check_chords(L);
     const int crossed = check_rows(L), tiles = check_tile(), settle = check_sharpen_rendered(L);
