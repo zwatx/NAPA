@@ -458,18 +458,26 @@ static double summed_light(const edge_frame *f, double r, double st, double ex, 
 }
 
 /* blur_pixel_light at fours of points a pixel or two apart in and around random tags, some seen steeply: round blur,
- * blur stretched too little for a streak, and streaks of 2 to 9 nodes in every direction. The light against the picture
- * summed under the same Gaussian and uniform streak, within 0.015 (measured 0.0137: lines past NAPA_BLUR_REACH sds left
- * out, the corners' series, the nodes and the sum's own grid); leaving those lines out changes it by up to 0.0059. J,
- * with every line counted (the light jumps where one is left out), against central differences over 0.02 of its natural
- * scales, s / sd in G and 1 / sd^2 in the covariance, sd the narrowest line's: J[0, 8) with every line's sd and every
- * grid corner's correlation held, as the fit recomputes them each round. At a grid corner whose lines' correlation is
- * not 0 they do not quite match: J's slopes stop one term of the corner's series sooner than the light. Measured,
- * relative to those scales: J[0, 8) 0.0030, J[8, 11) 0.0026. */
+ * blur stretched too little for a streak, and streaks of 1 to 9 nodes in every direction. The light against the picture
+ * summed under the same Gaussian and uniform streak, within 0.0042 (measured 0.0037: lines past NAPA_BLUR_REACH sds
+ * left out, the corners' series, the nodes and the sum's own grid); leaving those lines out changes it by up to 0.0061.
+ * J, with every line counted (the light jumps where one is left out), against central differences over 0.02 of its
+ * natural scales, s / sd in G and 1 / sd^2 in the covariance, sd the narrowest line's: J[0, 8) with every line's sd and
+ * every grid corner's correlation held, as the fit recomputes them each round. Relative to those scales:
+ * - Without a streak J[0, 8) is within 0.0036 (measured 0.0033) and J[8, 11) within 0.0015 (0.0014). What is left is
+ *   the corners' series, cut after 2 to 5 terms in the correlation of a corner's two lines: cut, J's slopes are not
+ *   quite the light's, by about its first term left out.
+ * - With one they are within 0.018 (0.0166) and 0.039 (0.0369). The streak's nodes stand for what it bends the light by
+ *   to fourth order, and J leaves out how that bend at a grid corner goes with the lines' places, and how it turns with
+ *   the streak: both small next to the slopes themselves, and a Gauss-Newton step needs no better.
+ * Where two lines' distances correlate past 0.9, as a long streak's over a tag seen steeply (16 of the 1200), five terms
+ * are too few, and the light is up to 0.057 off. Differences that cross into another number of nodes or terms, or
+ * between a streak and none, where the light jumps within those limits, say nothing of the slopes and are left out. */
 static int check_blur_light(const family_layout *L) {
     static const double steep[8] = {100, 164, 140, 120, 140, 280, 100, 236};
-    double worst[4] = {0};
-    int cases = 0, kinds[3] = {0, 0, 0}, streak_nodes[BLUR_NODES + 1] = {0};
+    double worst[2][2] = {{0}}; /* of the light, by whether two lines' distances correlate past 0.9 */
+    double slopes[2][2] = {{0}}; /* of J[0, 8) and J[8, 11), by whether there is a streak */
+    int cases = 0, alike = 0, kinds[3] = {0, 0, 0}, streak_nodes[BLUR_NODES + 1] = {0};
     state = seed;
     for (int trial = 0; trial < 1200; trial++) {
         edge_frame f;
@@ -482,7 +490,7 @@ static int check_blur_light(const family_layout *L) {
         }
         tag_edge_template(L, (int)uniform(0, L->ncodes), f.colour);
         const double r0 = uniform(0.1, 2), turn = uniform(-3.2, 3.2), ex = cos(turn), ey = sin(turn);
-        const double own = r0 + NAPA_BLUR_PIXEL, length = uniform(3.5, 9 * NAPA_BLUR_NODE_SD); /* in sds */
+        const double own = r0 + NAPA_BLUR_PIXEL, length = uniform(1.6, 9 * NAPA_BLUR_NODE_SD); /* in sds */
         const double st = own * (kind == 0 ? 0 : kind == 1 ? uniform(0, NAPA_BLUR_STREAK) : length * length / 12);
         const double V[3] = {r0 + st * ex * ex, st * ex * ey, r0 + st * ey * ey};
         /* Points near the tag's corners half the time, where both axes' lines are in reach. */
@@ -496,15 +504,22 @@ static int check_blur_light(const family_layout *L) {
         float light[4], open[4], J[11][4], J_open[11][4], value[2][4], unused[11][4];
         blur_shape held;
         if (!light_at(&f, f.G, V, NULL, 0, &p, light, J, &held)) continue;
-        assert(light_at(&f, f.G, V, NULL, 1, &p, open, J_open, NULL) && (held.nodes > 1) == (kind == 2));
+        assert(light_at(&f, f.G, V, NULL, 1, &p, open, J_open, NULL) && held.bends == (kind == 2));
         if (kind == 2) streak_nodes[held.nodes]++;
         kinds[kind]++;
         double wide = 0;
         for (int l = 0; l < EDGE_LINES; l++) wide = fmax(wide, held.per_sd[l]);
+        int tied = 0;
+        for (int i = 0; i < 9; i++)
+            for (int j = 0; j < 9; j++)
+                tied |= (held.picture->turns[i] >> j & 1) &&
+                        fabsf(held.corner[i][j].series[0]) > 0.9f * fabsf(held.corner[i][j].turn);
+        double *to = worst[tied];
+        alike += tied;
         for (int k = 0; k < 4; k++) {
-            worst[1] = fmax(worst[1], fabs(light[k] - open[k]));
-            if (trial < 300)
-                worst[0] = fmax(worst[0], fabs(light[k] - summed_light(&f, own, st, ex, ey, p.x[k], p.y[k])));
+            to[1] = fmax(to[1], fabs(light[k] - open[k]));
+            if (trial < 300 || tied)
+                to[0] = fmax(to[0], fabs(light[k] - summed_light(&f, own, st, ex, ey, p.x[k], p.y[k])));
         }
         const double gscale = f.s * wide, vscale = wide * wide;
         for (int q = 0; q < 11; q++, cases++) {
@@ -517,20 +532,22 @@ static int check_blur_light(const family_layout *L) {
                 blur_shape made;
                 made.nodes = held.nodes;
                 if (!light_at(&f, G, U, q < 8 ? &held : NULL, 1, &p, value[side], unused, &made) ||
-                    made.nodes != held.nodes)
-                    goto next; /* refused, or another number of nodes, this near */
+                    made.nodes != held.nodes || made.bends != held.bends || made.terms != held.terms)
+                    goto next;
             }
             for (int k = 0; k < 4; k++) {
                 const double numeric = ((double)value[1][k] - value[0][k]) / (2 * h);
-                worst[q < 8 ? 2 : 3] = fmax(worst[q < 8 ? 2 : 3], fabs(J_open[q][k] - numeric) / scale);
+                double *const by = &slopes[kind == 2][q >= 8];
+                *by = fmax(*by, fabs(J_open[q][k] - numeric) / scale);
             }
         next:;
         }
     }
     int spread = 0;
-    for (int k = 2; k <= BLUR_NODES; k++) spread += streak_nodes[k] > 0;
-    assert(kinds[0] > 300 && kinds[1] > 300 && kinds[2] > 300 && spread == BLUR_NODES - 1);
-    assert(worst[0] < 0.015 && worst[1] < 0.0065 && worst[2] < 0.0032 && worst[3] < 0.0028);
+    for (int k = 1; k <= BLUR_NODES; k++) spread += streak_nodes[k] > 0;
+    assert(kinds[0] > 300 && kinds[1] > 300 && kinds[2] > 300 && spread == BLUR_NODES && alike > 0 && alike < 30);
+    assert(worst[0][0] < 0.0042 && worst[0][1] < 0.0065 && worst[1][0] < 0.06 && worst[1][1] < 0.06);
+    assert(slopes[0][0] < 0.0036 && slopes[0][1] < 0.0015 && slopes[1][0] < 0.018 && slopes[1][1] < 0.039);
     return cases;
 }
 
