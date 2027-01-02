@@ -45,7 +45,7 @@ Experimental options have separate entry points:
 | `napa_border_bias_cells` | Measure a tag's mean border-width bias in cells, used by `estimate_camera_gamma`. |
 
 `napa_params_size()` reports the library's parameter-struct size so callers can check header/library ABI compatibility
-before detection.
+before detection. `napa_pose_camera_size()` does the same for the camera that the pose functions take, in bytes.
 
 Calling one of the newer symbols needs a newer library. From Python, asking for a feature an old library lacks
 raises `NativeLibraryError` and tells you to rebuild. The header documents each function's return values. In short,

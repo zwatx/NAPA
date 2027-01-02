@@ -19,6 +19,44 @@ Measure the printed board. Do not trust the file you printed it from.
 The output file records the camera matrix, distortion coefficients, image size, reprojection error, number of views
 used, and which images were rejected. `VisionProcessor` refuses frames at any other resolution.
 
+## Wide fisheye lenses
+
+A lens that sees close to 90 degrees from its centre or past it, such as either half of a 360 camera, needs the fisheye
+model: `cv2.fisheye`'s, also called Kannala-Brandt or KB4. `napa-calibrate` does not measure it, so bring the numbers
+from another calibration tool and save them once:
+
+```python
+from napa_vision import ArtifactProvenance, CameraCalibration, ProvenanceKind, save_calibration_data
+
+calibration = CameraCalibration(
+    camera_matrix=[[fx, 0, cx], [0, fy, cy], [0, 0, 1]],
+    distortion_coefficients=[k1, k2, k3, k4],
+    image_size=(1440, 1440),
+    lens_model="fisheye",
+    provenance=ArtifactProvenance(ProvenanceKind.IMPORTED, "my calibration tool"),
+)
+save_calibration_data("front-lens.json", calibration)
+```
+
+A file that holds `k1` to `k4` without `"lens_model": "fisheye"` loads as OpenCV's standard model, whose first four
+numbers mean something else, and gives wrong poses. Loading one warns when its picture is much wider than that model
+usually covers. If the numbers really are the standard model's, `"lens_model": "brown_conrady"` silences the warning.
+
+Each lens is a camera of its own. For a picture with two circles side by side, cut out each lens's square, give each its
+own calibration, whose `cx` and `cy` are counted from that square's corner, and its own `VisionProcessor`.
+
+Poses hold across the whole lens, for tags at and past 90 degrees too. What differs from an ordinary lens:
+
+- A tag with a corner past the angle where the polynomial first turns back gets no pose. The others keep theirs.
+- A polynomial whose slope touches zero there without turning back is cut off at that angle too.
+- The uncertainty stated for a pose is less reliable when a corner is within about a degree of that angle.
+- `TagAngleObservation` angles are NaN for a corner at 90 degrees or more, and for the centre of a tag with one. Use the
+  tag's `camera_to_tag_translation` instead.
+- OpenCV's RANSAC search is not used for a camera pose. When the tags disagree, the solve starts from the pose most of
+  them agree on, and the others are removed one by one. It takes three tags or more to tell which one is wrong.
+- Stereo rigs and `estimate_rolling_shutter` refuse a fisheye calibration.
+- A very near tag toward the rim can bend too much to be read at all.
+
 ## Provenance
 
 Every calibration file records where it came from:
