@@ -27,6 +27,9 @@
 #define NAPA_BLUR_THIN_NODES 4     /* ... with at most this many streak nodes */
 #define NAPA_BLUR_THIN_CLOSE_PX 0.1 /* a thin round that moves no corner further is the last if the fit holds: while it
                                     * does not, blur and light may have far to go though the corners hardly move */
+#define NAPA_BLUR_CARRY_PX 0.1     /* under this move the last thin round's pixels serve the next round too, to first
+                                    * order, ... */
+#define NAPA_BLUR_CARRY_SPREAD 0.1 /* ... if the blur's covariance changes no more than this share of its trace */
 #define NAPA_BLUR_THIN_OVER 1.1    /* rms over its limit that refuses the fit after the last thin round, ... */
 #define NAPA_BLUR_THIN_NEAR_PX 0.3 /* ... if that moved no corner further: a fit still on its way reads worse */
 #define NAPA_BLUR_THIN_FAR_PX 1.0  /* a move in the last thin round that refuses it too: two more will not settle it */
@@ -60,6 +63,7 @@ enum {
     BLUR_BATCH = 4, /* pixel fours per update of the normal equations */
     BLUR_SUMS = BLUR_PARAMS * (BLUR_PARAMS + 3) / 2, /* of those: the upper triangle and the residuals' column */
     BLUR_MAX_FOURS = (4 * 8 * NAPA_BLUR_OUTER + 2 * 7 * 8 * NAPA_BLUR_INNER + 64) / 4, /* small cells need fewer */
+    BLUR_KEPT = (BLUR_MAX_FOURS + NAPA_BLUR_THIN_SMALL - 1) / NAPA_BLUR_THIN_SMALL, /* fours a thin round reads */
     BLUR_MIN_PIXELS = 150
 };
 
@@ -726,6 +730,22 @@ static void blur_accumulate(four_floats *NAPA_RESTRICT N, four_floats J[][BLUR_P
     }
 }
 
+/* The sums N of a round's fours' rows J once its unknowns have moved by `by`, to first order: their residuals, and so
+ * N's last column. Returns the residuals' squares. */
+static four_floats blur_carry(four_floats *N, four_floats J[][BLUR_PARAMS + 1], int count,
+                              const double by[BLUR_PARAMS]) {
+    four_floats squares = four_zero(), pull[BLUR_PARAMS];
+    for (int p = 0; p < BLUR_PARAMS; p++) pull[p] = squares;
+    for (int i = 0; i < count; i++) {
+        four_floats left = J[i][BLUR_PARAMS];
+        for (int p = 0; p < BLUR_PARAMS; p++) left = four_add_scaled(left, J[i][p], (float)-by[p]);
+        for (int p = 0; p < BLUR_PARAMS; p++) pull[p] = four_add_mul(pull[p], J[i][p], left);
+        J[i][BLUR_PARAMS] = left, squares = four_add_mul(squares, left, left);
+    }
+    for (int p = 0, at = -1; p < BLUR_PARAMS; p++) at += BLUR_PARAMS + 1 - p, N[at] = pull[p];
+    return squares;
+}
+
 /* Adds a four's part, its row J, to every line's pull and hold: the residuals times, and the sum of squares of, the
  * readings' change per px that the line's axis moves toward its normal. */
 static NAPA_FORCE_INLINE void blur_lean(const edge_lines *ls, double s, const blur_four *p, const four_floats *J,
@@ -810,6 +830,10 @@ static NAPA_NOINLINE int fit_tag_blur(const edge_frame *init, const image_view *
                        * beyond its standard errors */
     if (!tag_edge_corners(f.G, f.H, corner)) return 0;
     int thin = 1, settled = 0; /* thin: still in the rounds on few pixels */
+    four_floats N[BLUR_SUMS], read = four_zero(), kept[BLUR_KEPT][BLUR_PARAMS + 1];
+    int carried = 0, nodes = 0; /* unless 0, one four in `carried` has its row in kept, by `nodes` nodes, and its part
+                                 * in N and read */
+    double taken[BLUR_PARAMS]; /* the last step as taken: blur and tone range may have stopped short */
     for (int round = 0; round < NAPA_BLUR_ROUNDS && !settled; round++) {
         double A[BLUR_PARAMS][BLUR_PARAMS + 1], step[BLUR_PARAMS], pull[EDGE_LINES] = {0}, hold[EDGE_LINES] = {0};
         thin = thin && round < NAPA_BLUR_EARLY;
@@ -819,17 +843,25 @@ static NAPA_NOINLINE int fit_tag_blur(const edge_frame *init, const image_view *
         tag_edge_lines(f.G, &ls);
         const blur_curve curve = blur_curve_make(range);
         if (!blur_shape_make(V, &f, &ls, &picture, every > 1 ? NAPA_BLUR_THIN_NODES : BLUR_NODES, &shape)) return 0;
-        four_floats N[BLUR_SUMS], batch[BLUR_BATCH][BLUR_PARAMS + 1], squares = four_zero(), read = squares;
-        for (int k = 0; k < BLUR_SUMS; k++) N[k] = squares;
-        int batched = 0;
+        four_floats batch[BLUR_BATCH][BLUR_PARAMS + 1], squares = four_zero();
+        int batched = 0, done = 0;
+        if (carried && shape.nodes == nodes) {
+            squares = blur_carry(N, kept, (fours + carried - 1) / carried, taken);
+            for (int i = 0; i < fours; i += carried) blur_lean(&ls, f.s, &pixel[i], kept[i / carried], pull, hold);
+        } else {
+            carried = 0, read = four_zero();
+            for (int k = 0; k < BLUR_SUMS; k++) N[k] = four_zero();
+        }
+        const int keep = every > 1 && (fours + every - 1) / every <= BLUR_KEPT;
         /* A full round refuses the fit by its residuals, the last one whatever its step, and their squares' sum only
          * grows: past this no pixel left can save it. The hair more covers the rounding of the float division below. */
         const double most = (round < NAPA_BLUR_ROUNDS - 1 ? NAPA_BLUR_FULL_OVER : 1) * NAPA_BLUR_RESIDUAL *
                             blur_visible(dark, contrast);
         const double enough = most * most * n * (1 + 1e-6);
         for (int i = 0; i < fours; i += every) {
+            if (carried && i % carried == 0) continue;
             const blur_four *p = &pixel[i];
-            four_floats *J = batch[batched], slope, change;
+            four_floats(*rows)[BLUR_PARAMS + 1] = keep ? kept + done : batch, *J = rows[batched], slope, change;
             const four_floats light = blur_pixel_light(&f, &shape, p, J);
             const four_floats v = four_load(p->v);
             const four_floats tone = blur_tone(light, &curve, &slope, &change);
@@ -850,10 +882,10 @@ static NAPA_NOINLINE int fit_tag_blur(const edge_frame *init, const image_view *
             if (every == 1) blur_lean(&ls, f.s, p, J, pull, hold);
             if (++batched < BLUR_BATCH) continue;
             if (every == 1 && four_total(squares) > enough) return 0;
-            blur_accumulate(N, batch, batched), batched = 0;
+            blur_accumulate(N, rows, batched), done += batched, batched = 0;
         }
         if (every == 1 && four_total(squares) > enough) return 0;
-        blur_accumulate(N, batch, batched);
+        blur_accumulate(N, keep ? kept + done : batch, batched);
         const double seen = four_total(read); /* pixels neither clipped nor padding */
         scale = blur_visible(dark, contrast);
         if (!(seen > BLUR_PARAMS) || !(scale >= NAPA_EDGE_MIN_DELTA)) return 0;
@@ -875,13 +907,17 @@ static NAPA_NOINLINE int fit_tag_blur(const edge_frame *init, const image_view *
         }
         if (!tag_edge_cholesky(&A[0][0], BLUR_PARAMS, L)) return 0;
         tag_edge_forward(L, BLUR_PARAMS, step), tag_edge_back(L, BLUR_PARAMS, step);
+        memcpy(taken, step, sizeof taken);
+        for (int k = 0; k < 3; k++) taken[8 + k] = -V[k];
+        taken[13] = -range;
         for (int p = 0; p < 8; p++) f.G[p] += step[p];
         blur_spread(V, &step[8]);
         const double tone = step[13] < NAPA_BLUR_RANGE_STEP ? step[13] : NAPA_BLUR_RANGE_STEP;
         dark += step[11], contrast += step[12], slope_x += step[14], slope_y += step[15];
-        const double before = range;
         range += tone > -NAPA_BLUR_RANGE_STEP ? tone : -NAPA_BLUR_RANGE_STEP;
         range = range < NAPA_BLUR_TONE ? range > -NAPA_BLUR_TONE ? range : -NAPA_BLUR_TONE : NAPA_BLUR_TONE;
+        for (int k = 0; k < 3; k++) taken[8 + k] += V[k];
+        taken[13] += range;
         const vec2 was[4] = {corner[0], corner[1], corner[2], corner[3]};
         if (!(contrast >= NAPA_EDGE_MIN_DELTA) || !tag_edge_inverse(f.G, f.H) || !tag_edge_corners(f.G, f.H, corner))
             return 0;
@@ -890,10 +926,16 @@ static NAPA_NOINLINE int fit_tag_blur(const edge_frame *init, const image_view *
             const double by = blur_moved(&f, was[k], corner[k]);
             if (by > by_most) by_most = by;
         }
-        const int toned = fabs(range - before) <= NAPA_BLUR_RANGE_SETTLED;
+        const int toned = fabs(taken[13]) <= NAPA_BLUR_RANGE_SETTLED;
         /* Lines may seem astray only because the tone curve is still on its way. */
         if (every == 1) settled = by_most <= NAPA_BLUR_SETTLED_PX && (toned || stray <= blur_astray(V));
         else if (by_most <= NAPA_BLUR_THIN_CLOSE_PX && over <= 1) thin = 0; /* on to every pixel */
+        /* A step may move pixels into or out of the clip, which no first-order change tells: not where the tag's light
+         * level clips. Elsewhere a few may still, under glare or a slope of the light. */
+        const double spread = fmax(fabs(taken[8]), fmax(fabs(taken[9]), fabs(taken[10])));
+        carried = keep && !thin && by_most <= NAPA_BLUR_CARRY_PX && toned && white < NAPA_EDGE_CLIPPED &&
+                          spread <= NAPA_BLUR_CARRY_SPREAD * (V[0] + V[2] + 2 * NAPA_BLUR_PIXEL) ? every : 0;
+        nodes = shape.nodes;
         /* Few pixels already tell most fits the checks below refuse, before the full rounds, which cost the most. */
         if (every > 1 && (!thin || round == NAPA_BLUR_EARLY - 1) &&
             (by_most > NAPA_BLUR_THIN_FAR_PX || (by_most <= NAPA_BLUR_THIN_NEAR_PX && over > NAPA_BLUR_THIN_OVER)))

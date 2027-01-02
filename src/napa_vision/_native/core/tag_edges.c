@@ -14,9 +14,9 @@
  * u = c) and b_v (lines v = c), px. Residual of an edge point p on tag line L: k * (l.p) / |(l0, l1)| - sigma * b with
  * l = G^T L, k the pixels per frame unit across the line at p (s without a lens) and sigma +1 when the dark cell lies
  * at the larger tag coordinate. The pixel sums run four floats at a time, the lens' cubic, the rows' moments and the
- * Cholesky factor two doubles (lanes.c), the rest is scalar doubles; fixed counts and order; about 70 KB of stack on
- * the deepest path (a pass inside fit_tag_lines) and one edge_tile a thread keeps; libm: sqrt, fabs, floor and ceil,
- * all exact or correctly rounded. */
+ * Cholesky factor two doubles (lanes.c), the rest is scalar doubles; fixed counts and order; about 77 KB of stack on
+ * the deepest path (fit_tag_lines searching for the gain of a clipped light level; 64 KB without) and one edge_tile a
+ * thread keeps; libm: sqrt, fabs, floor and ceil, all exact or correctly rounded. */
 
 #define NAPA_EDGE_PROBE_BLUR 0.35   /* px^2 of a probed width's variance that is the pixel's and probe's, not blur */
 #define NAPA_EDGE_START_BLUR 0.02   /* least blur variance to start from, px^2 */

@@ -7,7 +7,8 @@
  * blur_tone against the exact tone curve and its central differences, the near-linear branch included, blur_pixel_light
  * against the tag's picture summed under its blur and its derivatives against central differences, for round blur and
  * turned and stretched streaks, blur_pixels and blur_small_pixels against one place and one pixel at a time,
- * and blur_accumulate against a plain sum, bit for bit; for the edge-line fit, tag_edge_sharpen against the joint Gauss-Newton step of the blur and the gain, the Jacobian against
+ * blur_accumulate against a plain sum, bit for bit, and blur_carry against the rows it moves; for the edge-line fit,
+ * tag_edge_sharpen against the joint Gauss-Newton step of the blur and the gain, the Jacobian against
  * central differences, the per-line moment form of the normal equations against the explicit sum of J^T J, the misfit
  * test against its piece bounds, the pixel-row sums against their definition pixel by pixel, the support test against
  * the outer sides' corner standard errors, the interior lines' corners against a known homography and their standard
@@ -552,7 +553,8 @@ static int check_blur_light(const family_layout *L) {
 }
 
 /* blur_accumulate against a plain sum, lane by lane and row after row, of J J^T's upper triangle, for every number of
- * rows a batch may hold: bit-identical. */
+ * rows a batch may hold: bit-identical. Then blur_carry, once the unknowns have moved: the rows' residuals less J times
+ * the move, and the sums' last column and the squares those give, within rounding. */
 static int check_blur_accumulate(void) {
     int cases = 0;
     for (int trial = 0; trial < 500; trial++, cases++) {
@@ -579,6 +581,24 @@ static int check_blur_accumulate(void) {
                 four_store(got, N[at]);
                 assert(!memcmp(got, want[at], sizeof got));
             }
+        double by[BLUR_PARAMS], pull[BLUR_PARAMS][4] = {{0}}, squares[4] = {0};
+        for (int p = 0; p < BLUR_PARAMS; p++) by[p] = uniform(-0.1, 0.1);
+        float sum[4];
+        four_store(sum, blur_carry(N, rows, count, by));
+        for (int i = 0; i < count; i++)
+            for (int k = 0; k < 4; k++) {
+                double left = J[i][BLUR_PARAMS][k];
+                for (int p = 0; p < BLUR_PARAMS; p++) left -= J[i][p][k] * by[p];
+                for (int p = 0; p < BLUR_PARAMS; p++) pull[p][k] += J[i][p][k] * left;
+                squares[k] += left * left;
+            }
+        for (int p = 0, at = 0; p < BLUR_PARAMS; p++)
+            for (int q = p; q <= BLUR_PARAMS; q++, at++) {
+                four_store(got, N[at]);
+                for (int k = 0; k < 4; k++)
+                    assert(q < BLUR_PARAMS ? got[k] == want[at][k] : fabs(got[k] - pull[p][k]) < 0.01);
+            }
+        for (int k = 0; k < 4; k++) assert(fabs(sum[k] - squares[k]) < 0.01);
     }
     return cases;
 }
