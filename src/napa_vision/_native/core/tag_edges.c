@@ -1730,6 +1730,15 @@ static void tag_edge_forward(const double *L, int n, double *g) {
     }
 }
 
+/* g to L^-T g. */
+static void tag_edge_back(const double *L, int n, double *g) {
+    for (int p = n - 1; p >= 0; p--) {
+        const double *col = L + p * n;
+        for (int r = p + 1; r < n; r++) g[p] -= col[r] * g[r];
+        g[p] *= col[p];
+    }
+}
+
 /* |L^-1 g|^2, the variance at unit noise of what g holds the derivatives of. Overwrites g. */
 static double tag_edge_variance(const double *L, int n, double *g) {
     double var = 0;

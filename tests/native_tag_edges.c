@@ -415,17 +415,19 @@ static int check_jacobian(void) {
  * sds and correlations kept. open: every line counts, however far. 0 when blur_shape_make refuses V. */
 static int light_at(const edge_frame *f, const double G[9], const double V[3], const blur_shape *held, int open,
                     const blur_four *p, float light[4], float J[11][4], blur_shape *shape) {
+    static blur_picture picture; /* what the shape given back points to */
     edge_frame g = *f;
     edge_lines ls;
     blur_shape b;
     four_floats lanes[11];
     memcpy(g.G, G, sizeof g.G);
     tag_edge_lines(G, &ls);
+    blur_picture_make(f, &picture);
     if (held != NULL) {
         b = *held;
         for (int l = 0; l < EDGE_LINES; l++)
             for (int k = 0; k < 3; k++) b.z[l][k] = (float)(ls.n[l][k] * f->s * b.per_sd[l]);
-    } else if (!blur_shape_make(V, &g, &ls, BLUR_NODES, &b))
+    } else if (!blur_shape_make(V, &g, &ls, &picture, BLUR_NODES, &b))
         return 0;
     if (open) b.reach[0] = b.reach[1] = 1e6f;
     four_store(light, blur_pixel_light(&g, &b, p, lanes));
@@ -434,36 +436,36 @@ static int light_at(const edge_frame *f, const double G[9], const double V[3], c
     return 1;
 }
 
-/* The light at frame point (x, y): the tag's picture summed under the blur b stands for, each node's Gaussian (its
- * covariance W, px^2) on a grid of 241 x 241 points out to 4.5 sds. */
-static double summed_light(const edge_frame *f, const blur_shape *b, const double W[3], double x, double y) {
-    enum { R = 120 };
-    const double a = sqrt(W[0]), c = W[1] / a, d = sqrt(W[2] - c * c); /* (a, 0; c, d): W's Cholesky factor */
+/* The light at frame point (x, y): the tag's picture summed under a Gaussian of variance r, px^2, drawn out into a
+ * uniform streak of variance st along (ex, ey), on a grid 0.04 of the Gaussian's sds fine, out to 4.5 of them. */
+static double summed_light(const edge_frame *f, double r, double st, double ex, double ey, double x, double y) {
+    const double sd = sqrt(r), half = 0.5 * sqrt(12 * st) / sd, step = 0.04;
+    const int across = (int)(4.5 / step), along = (int)((4.5 + half) / step);
     double sum = 0, total = 0;
-    for (int k = 0; k < b->nodes; k++)
-        for (int i = -R; i <= R; i++)
-            for (int j = -R; j <= R; j++) {
-                const double u = 4.5 * i / R, v = 4.5 * j / R, w = exp(-0.5 * (u * u + v * v));
-                const double px = x + b->dx[k] + a * u * f->inv_s, py = y + b->dy[k] + (c * u + d * v) * f->inv_s;
-                const double t = f->G[6] * px + f->G[7] * py + f->G[8];
-                const double cu = floor(4 + 4 * (f->G[0] * px + f->G[1] * py + f->G[2]) / t);
-                const double cv = floor(4 + 4 * (f->G[3] * px + f->G[4] * py + f->G[5]) / t);
-                const int out = !(t > 0) || cu < 0 || cu > 7 || cv < 0 || cv > 7;
-                total += w, sum += w * (out ? 1 : f->colour[(int)cv + 1][(int)cu + 1]);
-            }
+    for (int i = -along; i <= along; i++) {
+        const double t = i * step, w = half > 1e-6 ? (cdf(t + half) - cdf(t - half)) / (2 * half) : pdf(t);
+        for (int j = -across; j <= across; j++) {
+            const double c = j * step, u = t * sd * f->inv_s, v = c * sd * f->inv_s, weight = w * exp(-0.5 * c * c);
+            const double px = x + u * ex - v * ey, py = y + u * ey + v * ex;
+            const double k = f->G[6] * px + f->G[7] * py + f->G[8];
+            const double cu = floor(4 + 4 * (f->G[0] * px + f->G[1] * py + f->G[2]) / k);
+            const double cv = floor(4 + 4 * (f->G[3] * px + f->G[4] * py + f->G[5]) / k);
+            const int out = !(k > 0) || cu < 0 || cu > 7 || cv < 0 || cv > 7;
+            total += weight, sum += weight * (out ? 1 : f->colour[(int)cv + 1][(int)cu + 1]);
+        }
+    }
     return sum / total;
 }
 
-/* blur_pixel_light at fours of points a pixel or two apart in and around random tags, some seen steeply: round blur
- * (one node), blur stretched too little for a streak (one node), and streaks of 2 to 9 nodes in every direction. The light
- * against the picture summed under the same Gaussians, within 3.2e-3 (measured 2.67e-3: lines past NAPA_BLUR_REACH sds
- * left out, the corners' series and the sum's own grid); leaving those lines out changes it by up to 5.05e-3. J, with
- * every line counted (the light jumps where one is left out), against central differences over 0.02 of its natural
+/* blur_pixel_light at fours of points a pixel or two apart in and around random tags, some seen steeply: round blur,
+ * blur stretched too little for a streak, and streaks of 2 to 9 nodes in every direction. The light against the picture
+ * summed under the same Gaussian and uniform streak, within 0.015 (measured 0.0137: lines past NAPA_BLUR_REACH sds left
+ * out, the corners' series, the nodes and the sum's own grid); leaving those lines out changes it by up to 0.0059. J,
+ * with every line counted (the light jumps where one is left out), against central differences over 0.02 of its natural
  * scales, s / sd in G and 1 / sd^2 in the covariance, sd the narrowest line's: J[0, 8) with every line's sd and every
  * grid corner's correlation held, as the fit recomputes them each round. At a grid corner whose lines' correlation is
- * not 0 they do not quite match: the light takes the corner's chance from a series in the correlation, J its slopes
- * from that series' first terms (correlation under NAPA_BLUR_ROUND) or from the exact distribution. Measured, relative to
- * those scales: J[0, 8) 1.52e-3, J[8, 11) 6.6e-4. */
+ * not 0 they do not quite match: J's slopes stop one term of the corner's series sooner than the light. Measured,
+ * relative to those scales: J[0, 8) 0.0030, J[8, 11) 0.0026. */
 static int check_blur_light(const family_layout *L) {
     static const double steep[8] = {100, 164, 140, 120, 140, 280, 100, 236};
     double worst[4] = {0};
@@ -480,8 +482,8 @@ static int check_blur_light(const family_layout *L) {
         }
         tag_edge_template(L, (int)uniform(0, L->ncodes), f.colour);
         const double r0 = uniform(0.1, 2), turn = uniform(-3.2, 3.2), ex = cos(turn), ey = sin(turn);
-        const double st = kind == 0 ? 0 : kind == 1 ? uniform(0, 0.9) * (r0 + NAPA_BLUR_PIXEL)
-                                                    : uniform(2, 40) * (r0 + NAPA_BLUR_PIXEL);
+        const double own = r0 + NAPA_BLUR_PIXEL, length = uniform(3.5, 9 * NAPA_BLUR_NODE_SD); /* in sds */
+        const double st = own * (kind == 0 ? 0 : kind == 1 ? uniform(0, NAPA_BLUR_STREAK) : length * length / 12);
         const double V[3] = {r0 + st * ex * ex, st * ex * ey, r0 + st * ey * ey};
         /* Points near the tag's corners half the time, where both axes' lines are in reach. */
         const int near = trial & 8, at = (int)uniform(0, 4);
@@ -494,18 +496,15 @@ static int check_blur_light(const family_layout *L) {
         float light[4], open[4], J[11][4], J_open[11][4], value[2][4], unused[11][4];
         blur_shape held;
         if (!light_at(&f, f.G, V, NULL, 0, &p, light, J, &held)) continue;
-        assert(light_at(&f, f.G, V, NULL, 1, &p, open, J_open, NULL) && (held.nodes == 1) == (kind < 2));
+        assert(light_at(&f, f.G, V, NULL, 1, &p, open, J_open, NULL) && (held.nodes > 1) == (kind == 2));
         if (kind == 2) streak_nodes[held.nodes]++;
         kinds[kind]++;
-        double wide = 0, W[3] = {V[0] + NAPA_BLUR_PIXEL, V[1], V[2] + NAPA_BLUR_PIXEL};
+        double wide = 0;
         for (int l = 0; l < EDGE_LINES; l++) wide = fmax(wide, held.per_sd[l]);
-        if (kind == 2) {
-            const double own = r0 + NAPA_BLUR_PIXEL, share = st / (held.nodes * held.nodes);
-            W[0] = own + share * ex * ex, W[1] = share * ex * ey, W[2] = own + share * ey * ey;
-        }
         for (int k = 0; k < 4; k++) {
             worst[1] = fmax(worst[1], fabs(light[k] - open[k]));
-            if (trial < 100) worst[0] = fmax(worst[0], fabs(light[k] - summed_light(&f, &held, W, p.x[k], p.y[k])));
+            if (trial < 300)
+                worst[0] = fmax(worst[0], fabs(light[k] - summed_light(&f, own, st, ex, ey, p.x[k], p.y[k])));
         }
         const double gscale = f.s * wide, vscale = wide * wide;
         for (int q = 0; q < 11; q++, cases++) {
@@ -530,31 +529,32 @@ static int check_blur_light(const family_layout *L) {
     }
     int spread = 0;
     for (int k = 2; k <= BLUR_NODES; k++) spread += streak_nodes[k] > 0;
-    assert(kinds[0] > 300 && kinds[1] > 300 && kinds[2] > 300 && spread >= 6);
-    assert(worst[0] < 3.2e-3 && worst[1] < 7.5e-3 && worst[2] < 1.6e-3 && worst[3] < 1.5e-3);
+    assert(kinds[0] > 300 && kinds[1] > 300 && kinds[2] > 300 && spread == BLUR_NODES - 1);
+    assert(worst[0] < 0.015 && worst[1] < 0.0065 && worst[2] < 0.0032 && worst[3] < 0.0028);
     return cases;
 }
 
-/* blur_accumulate against a plain sum, lane by lane and row after row, of J J^T's upper triangle: bit-identical. */
+/* blur_accumulate against a plain sum, lane by lane and row after row, of J J^T's upper triangle, for every number of
+ * rows a batch may hold: bit-identical. */
 static int check_blur_accumulate(void) {
-    enum { UPPER = (BLUR_PARAMS * (BLUR_PARAMS + 3)) / 2 };
     int cases = 0;
     for (int trial = 0; trial < 500; trial++, cases++) {
-        float want[UPPER][4], J[BLUR_BATCH][BLUR_PARAMS + 1][4], got[4];
-        four_floats N[UPPER], rows[BLUR_BATCH][BLUR_PARAMS + 1];
-        for (int at = 0; at < UPPER; at++) {
+        float want[BLUR_SUMS][4], J[BLUR_BATCH][BLUR_PARAMS + 1][4], got[4];
+        four_floats N[BLUR_SUMS], rows[BLUR_BATCH][BLUR_PARAMS + 1];
+        for (int at = 0; at < BLUR_SUMS; at++) {
             for (int k = 0; k < 4; k++) want[at][k] = (float)uniform(-1e3, 1e3);
             N[at] = four_load(want[at]);
         }
+        const int count = trial % (BLUR_BATCH + 1);
         for (int i = 0; i < BLUR_BATCH; i++)
             for (int q = 0; q <= BLUR_PARAMS; q++) {
                 for (int k = 0; k < 4; k++) J[i][q][k] = (float)uniform(-30, 30);
                 rows[i][q] = four_load(J[i][q]);
             }
-        blur_accumulate(N, rows);
+        blur_accumulate(N, rows, count);
         for (int p = 0, at = 0; p < BLUR_PARAMS; p++)
             for (int q = p; q <= BLUR_PARAMS; q++, at++) {
-                for (int i = 0; i < BLUR_BATCH; i++)
+                for (int i = 0; i < count; i++)
                     for (int k = 0; k < 4; k++) {
                         const float product = J[i][p][k] * J[i][q][k];
                         want[at][k] += product;
