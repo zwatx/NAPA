@@ -1403,14 +1403,15 @@ static int count_stations(const edge_frame *f) {
 /* The cubic that stands for the lens over a tag, over random tags of 16-140 px under barrel, pincushion and fisheye
  * lenses: where it is taken (174 of 400), pixels lie within 0.0025 px of the lens' own (measured 0.0021) and slopes
  * within 0.0002 px per px (0.0001); where it is not, they are the lens' own. Either way tag_edge_unproject takes a
- * pixel back to within 0.0025 px (0.0021) from an anchor at the tag's middle. Both coordinates at once give what one
- * at a time does, bit for bit. */
+ * pixel back to within 0.0025 px (0.0021) from an anchor at the tag's middle, and a chord's own cubic (tag_edge_curve)
+ * a point on or beside an edge to within 0.0035 px (0.0027) at a scale across it within 4% (3.3%). Both coordinates at
+ * once give what one at a time does, bit for bit. */
 static int check_lens_cubic(void) {
     static const struct { int model; double k1; } lenses[4] = {
         {NAPA_LENS_BROWN_CONRADY, -0.3}, {NAPA_LENS_BROWN_CONRADY, 0.2}, {NAPA_LENS_BROWN_CONRADY, -0.04},
         {NAPA_LENS_FISHEYE, -0.05}};
-    int taken = 0, cases = 0, past = 0;
-    double off = 0, slope = 0, back = 0;
+    int taken = 0, cases = 0, past = 0, on_chord = 0;
+    double off = 0, slope = 0, back = 0, chord = 0, across = 0;
     const uint64_t before = state;
     state = seed;
     for (int trial = 0; trial < 400; trial++) {
@@ -1453,10 +1454,122 @@ static int check_lens_cubic(void) {
             back = fmax(back, vec_length(p.x - want.x, p.y - want.y));
         }
         const uint64_t drawn = state;
+        edge_grid grid;
+        tag_edge_grid(&f, &grid);
+        for (int g = 0; g < 24; g++) {
+            const int line = (int)uniform(0, EDGE_LINES), a0 = (int)uniform(0, 7), whole = tag_edge_outer(line);
+            const edge_segment s = {line, whole ? 0 : a0, whole ? 8 : a0 + 1, line % 9 ? -1 : 1};
+            edge_chord c;
+            if (!tag_edge_chord(&f, &grid, &s, 0.2, &c)) continue;
+            for (int k = 0; k < 10; k++) {
+                const double e = uniform(0, 1) * c.length, aside = uniform(-1, 1) * NAPA_EDGE_ANCHOR_PX;
+                const vec2 at_px = {c.p.x + e * c.t.x + aside * c.n.x, c.p.y + e * c.t.y + aside * c.n.y};
+                const double lies = fabs((at_px.x - c.middle.p.x) * c.n.x + (at_px.y - c.middle.p.y) * c.n.y);
+                edge_row row;
+                edge_anchor own;
+                vec2 p;
+                if (!(lies <= c.aside)) continue;
+                assert(tag_edge_place(&f, at_px.x, at_px.y, &s, 0, &c, &row));
+                assert(tag_edge_pixel(&f, row.x, row.y, &p, NULL) && tag_edge_anchor(&f, row.x, row.y, &own));
+                chord = fmax(chord, vec_length(p.x - at_px.x, p.y - at_px.y));
+                across = fmax(across, fabs(row.k / tag_edge_across(&c, own.back) - 1)), on_chord++;
+            }
+        }
+        state = drawn;
         past += count_stations(&f);
         state = drawn;
     }
+    assert(on_chord > 75000 && chord < 0.0035 && across < 0.04);
     assert(taken == 174 && off < 0.0025 && slope < 0.0002 && back < 0.0025 && past > 1000);
+    state = before;
+    return cases;
+}
+
+/* A chord's own cubic (tag_edge_curve) where the lens bows edges most: four wide lenses, over random tags of 24-154 px
+ * anywhere in the image, its corners included, at points within a pixel of the bowed edge itself, as stations lie.
+ * Every point a look through the lens places is placed. Where the cubic serves, 73-82% of each lens' chords, the point
+ * lies on its pixel within 0.0095 px and, across the edge, 0.0065 (by lens below; measured 0.0084 and 0.0056), at a
+ * scale across it within 7% (6.2%). Then chords whose parallel line is moved so that a divisor in the cubic is 0 or no
+ * number: the cubic is refused or finite, and points are placed all the same. */
+static int check_chord_curve(void) {
+    static const struct { int model; double f, k1, across, total; } lenses[4] = {
+        {NAPA_LENS_FISHEYE, 300, 0, 0.0065, 0.0095}, {NAPA_LENS_FISHEYE, 220, -0.08, 0.005, 0.0075},
+        {NAPA_LENS_BROWN_CONRADY, 520, -0.3, 0.0053, 0.0075}, {NAPA_LENS_FISHEYE, 500, -0.05, 0.0025, 0.0025}};
+    enum { W = 1280, H = 960 };
+    int cases = 0;
+    const uint64_t before = state;
+    state = seed;
+    for (int l = 0; l < 4; l++) {
+        const napa_lens L = {lenses[l].model, lenses[l].f, lenses[l].f, 640, 480, 0, {lenses[l].k1}, 0, 0, NULL, NULL};
+        double total = 0, across = 0, scale = 0;
+        int chords = 0, own = 0;
+        for (int trial = 0; trial < 500; trial++) {
+            static const double ux[4] = {-1, 1, 1, -1}, uy[4] = {-1, -1, 1, 1};
+            const double half = uniform(12, 77), turn = uniform(-3.2, 3.2);
+            const double cx = uniform(half, W - half), cy = uniform(half, H - half);
+            vec2 in[4], plane[4], norm[4];
+            double q[8];
+            for (int k = 0; k < 4; k++) {
+                const double x = half * (ux[k] + uniform(-0.2, 0.2)), y = half * (uy[k] + uniform(-0.2, 0.2));
+                in[k] = (vec2){cx + cos(turn) * x - sin(turn) * y, cy + sin(turn) * x + cos(turn) * y};
+            }
+            lens_frame lf;
+            edge_frame f;
+            edge_grid grid;
+            if (!lens_frame_build(&L, in, &lf, plane)) continue;
+            for (int k = 0; k < 4; k++) q[2 * k] = plane[k].x, q[2 * k + 1] = plane[k].y;
+            if (!tag_edge_frame(q, &f, norm)) continue;
+            tag_edge_through(&f, &lf, NULL), tag_edge_grid(&f, &grid);
+            for (int g = 0; g < 40; g++, cases++) {
+                const int line = (int)uniform(0, EDGE_LINES), a0 = (int)uniform(0, 7), whole = tag_edge_outer(line);
+                const edge_segment s = {line, whole ? 0 : a0, whole ? 8 : a0 + 1, line % 9 ? -1 : 1};
+                edge_chord c;
+                if (!tag_edge_chord(&f, &grid, &s, 0.2, &c)) continue;
+                const double own_reach = c.aside;
+                chords++, own += own_reach > 0;
+                for (int k = 0; k < 10; k++) {
+                    const double e = uniform(0, 1) * c.length, y = c.bow * e * (c.length - e) + uniform(-1, 1);
+                    const vec2 at = {c.p.x + e * c.t.x + y * c.n.x, c.p.y + e * c.t.y + y * c.n.y};
+                    const double aside = (at.x - c.middle.p.x) * c.n.x + (at.y - c.middle.p.y) * c.n.y;
+                    edge_row row, looked;
+                    edge_anchor there;
+                    vec2 p;
+                    c.aside = -1;
+                    const int found = tag_edge_place(&f, at.x, at.y, &s, 0, &c, &looked);
+                    c.aside = own_reach;
+                    assert(tag_edge_place(&f, at.x, at.y, &s, 0, &c, &row) == found);
+                    if (!found || !(fabs(aside) <= own_reach)) continue;
+                    assert(tag_edge_project(&f, row.x, row.y, &p, NULL) && tag_edge_anchor(&f, row.x, row.y, &there));
+                    const double dx = p.x - at.x, dy = p.y - at.y;
+                    total = fmax(total, vec_length(dx, dy)), across = fmax(across, fabs(dx * c.n.x + dy * c.n.y));
+                    scale = fmax(scale, fabs(row.k / tag_edge_across(&c, there.back) - 1));
+                }
+                if (whole || g >= 6) continue;
+                /* The parallel line's nodes: one, then the other, level with the chord's middle; both on the chord's own
+                 * ends; one level with the middle along the chord too; and one the lens does not map. */
+                edge_grid bent = grid;
+                edge_chord b = c;
+                vec2 *const near0 = (vec2 *)tag_edge_node(bent.at, line % 9 ? line - 1 : line + 1, s.a0);
+                vec2 *const near1 = (vec2 *)tag_edge_node(bent.at, line % 9 ? line - 1 : line + 1, s.a1);
+                const vec2 m = c.middle.p, end0 = c.p, end1 = *tag_edge_node(grid.at, line, s.a1);
+                const double way = 0.4 * c.length;
+                if (g == 0) *near0 = (vec2){m.x - way * c.t.x, m.y - way * c.t.y};
+                if (g == 1) *near1 = (vec2){m.x + way * c.t.x, m.y + way * c.t.y};
+                if (g == 2) *near0 = end0, *near1 = end1;
+                if (g == 3) *near0 = m;
+                if (g == 4) *near1 = *near0;
+                if (g == 5) *near0 = (vec2){NAN, NAN};
+                tag_edge_curve(&f, &bent, &s, &b);
+                for (int d = 0; d < 2 && b.aside >= 0; d++)
+                    for (int k = 0; k < 3; k++) assert(isfinite(b.curve[d][k]));
+                if (g == 2 || g == 5) assert(b.aside < 0);
+                edge_row row;
+                assert(tag_edge_place(&f, m.x + c.n.x, m.y + c.n.y, &s, 0, &b, &row));
+            }
+        }
+        assert(chords > 2000 && own > 0.7 * chords && scale < 0.07);
+        assert(total < lenses[l].total && across < lenses[l].across);
+    }
     state = before;
     return cases;
 }
@@ -2630,8 +2743,8 @@ static int check_chords(const family_layout *L) {
             while (g + left + 1 < nseg && (seg[g + left + 1].line < 9) == (seg[g].line < 9)) left++;
             edge_resp_fast table;
             for (int k = 0; k <= left; k++) {
-                const vec2 a = *tag_edge_node(&grid, seg[g + k].line, seg[g + k].a0);
-                const vec2 b = *tag_edge_node(&grid, seg[g + k].line, seg[g + k].a1);
+                const vec2 a = *tag_edge_node(grid.at, seg[g + k].line, seg[g + k].a0);
+                const vec2 b = *tag_edge_node(grid.at, seg[g + k].line, seg[g + k].a1);
                 const double dx = fabs(b.x - a.x), dy = fabs(b.y - a.y), length = vec_length(dx, dy);
                 if (k == 0) tag_edge_table(&grid, &seg[g], left, dy / length, -dx / length, 1, 1, 0, &table);
                 const int serves = fabs(table.skew - fmin(dx, dy) / length) <= NAPA_RESPONSE_SAME &&
@@ -3237,7 +3350,7 @@ int main(void) {
     const int agreement = check_disagreement(), located = check_located(), rays = check_lens_rays();
     const int guards = check_weigh() + check_step() + check_prior() + check_occluded_side() + check_mirrors() +
                        check_crossing_direction() + check_width_floor() + check_solve_behind() + check_lens_fold() +
-                       check_lens_cubic() + check_cubic_ends() + check_anchor_kept() + check_blur_places() +
+                       check_lens_cubic() + check_chord_curve() + check_cubic_ends() + check_anchor_kept() + check_blur_places() +
                        check_sample_bounds() + check_covered() + check_blur_start() + check_blur_spread();
     const int eligibility = check_eligibility(), reads = check_reads(L), chords = check_chords(L);
     const int crossed = check_rows(L), tiles = check_tile(), settle = check_sharpen_rendered(L);

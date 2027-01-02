@@ -65,6 +65,9 @@
                                      * that far off under 0.002 px from its place */
 #define NAPA_EDGE_ANCHOR_STRETCH 1.5 /* ... unless it takes a px to more than this many of the tag's own, as by a fold,
                                       * where a px can cross it: four calibrated cameras stay under 1.25 */
+#define NAPA_EDGE_ASIDE_PX 0.001    /* px a chord's cubic may put a pixel off for how far aside of it that lies */
+#define NAPA_EDGE_THIRD_PX 0.1      /* most of a chord's cubic term over its whole length, px: past it the terms it
+                                     * leaves out tell in between, as over a whole side through a wide lens */
 #define NAPA_EDGE_PROBE_CELLS 0.9   /* width probe half-length, up to NAPA_EDGE_PROBE_PX */
 #define NAPA_EDGE_PROBE_PX 16.0     /* holds edges blurred over 20 px; longer probes only cost */
 #define NAPA_EDGE_PROBE_SPAN 2.0    /* ... and up to this many ordinary edge widths, ... */
@@ -584,9 +587,10 @@ static double tag_edge_width(const double cov[3], double nx, double ny) {
     return w2 > NAPA_EDGE_MIN_WIDTH * NAPA_EDGE_MIN_WIDTH ? sqrt(w2) : NAPA_EDGE_MIN_WIDTH;
 }
 
-/* The pixels of the tag's grid corners, [v][u]; NaN, which no chord accepts, where the lens cannot map one. */
+/* The pixels of the tag's grid corners, [v][u], NaN, which no chord accepts, where the lens cannot map one, and their
+ * frame points. */
 typedef struct {
-    vec2 at[9][9];
+    vec2 at[9][9], frame[9][9];
 } edge_grid;
 
 static void tag_edge_grid(const edge_frame *f, edge_grid *grid) {
@@ -594,13 +598,14 @@ static void tag_edge_grid(const edge_frame *f, edge_grid *grid) {
         for (int u = 0; u < 9; u++) {
             double x, y;
             tag_edge_point(f->H, u, v, &x, &y);
+            grid->frame[v][u] = (vec2){x, y};
             if (!tag_edge_pixel(f, x, y, &grid->at[v][u], NULL)) grid->at[v][u] = (vec2){NAN, NAN};
         }
 }
 
-/* The corner `along` cells along a line. */
-static const vec2 *tag_edge_node(const edge_grid *grid, int line, int along) {
-    return line < 9 ? &grid->at[along][line] : &grid->at[line - 9][along];
+/* The corner `along` cells along a line, of a grid's pixels or frame points. */
+static const vec2 *tag_edge_node(const vec2 at[9][9], int line, int along) {
+    return line < 9 ? &at[along][line] : &at[line - 9][along];
 }
 
 /* A segment in the image: its start p, unit tangent t toward cell a1 and unit normal n of its chord, toward the dark
@@ -611,37 +616,100 @@ static const vec2 *tag_edge_node(const edge_grid *grid, int line, int along) {
 typedef struct {
     vec2 p, t, n;
     double length, settled, bow, keep[2][3][3];
-    edge_anchor near; /* with a lens, the edge's middle, then a point placed since; and the edge's line, |(l0, l1)| */
-    double line[3], line_length;
+    edge_anchor middle, near; /* with a lens, the edge's middle, and the same, then a point placed since; ... */
+    double curve[2][3], aside, k; /* ... its tag_edge_curve, px aside of the chord at which it still holds, and the
+                                   * pixels per frame unit across it; ... */
+    double line[3], line_length; /* ... and the edge's line, |(l0, l1)| */
     double from, to; /* a pixel row that crosses the edge outside [from, to] keeps none */
     double depth; /* of the shallower side's cells, px, at most */
 } edge_chord;
 
+/* Pixels per frame unit across the line of chord c by the lens' slope back at a point of it; 0 when there are none. */
+static double tag_edge_across(const edge_chord *c, const double b[4]) {
+    const double *l = c->line, k = c->line_length / vec_length(b[0] * l[0] + b[2] * l[1], b[1] * l[0] + b[3] * l[1]);
+    return k < HUGE_VAL ? k : 0;
+}
+
 /* The row of a measured edge point at pixel (x, y) on chord c of segment s: its frame point, the pixels per frame unit
- * across the line there and, when outer, its tag coordinate along the line; 0 when the lens, looked through from c->near
- * on, cannot map it. */
+ * across the line there and, when outer, its tag coordinate along the line; 0 when the lens cannot map it. Near the
+ * edge its frame point is the chord's own cubic's, which costs no look through the lens; else one from c->near on. */
 static NAPA_FORCE_INLINE int tag_edge_place(const edge_frame *f, double x, double y, const edge_segment *s,
                                             int outer, edge_chord *c, edge_row *out) {
-    double X = (x - f->c0x) * f->inv_s, Y = (y - f->c0y) * f->inv_s;
-    edge_anchor moved;
-    const edge_anchor *at = NULL;
-    if (f->lens != NULL && !(at = tag_edge_unproject(f, (vec2){x, y}, &c->near, &moved, &X, &Y))) return 0;
+    double X = (x - f->c0x) * f->inv_s, Y = (y - f->c0y) * f->inv_s, k = f->s;
+    if (f->lens != NULL) {
+        const edge_anchor *at = &c->middle;
+        const double ex = x - at->p.x, ey = y - at->p.y, *b = at->back;
+        const double e = ex * c->t.x + ey * c->t.y, n = ex * c->n.x + ey * c->n.y;
+        if (fabs(n) <= c->aside) {
+            const double *u = c->curve[0], *v = c->curve[1];
+            X = at->x + b[0] * ex + b[1] * ey + ((u[0] + u[1] * e) * e + u[2] * n) * e;
+            Y = at->y + b[2] * ex + b[3] * ey + ((v[0] + v[1] * e) * e + v[2] * n) * e;
+            k = c->k;
+        } else {
+            edge_anchor moved;
+            if (!(at = tag_edge_unproject(f, (vec2){x, y}, &c->near, &moved, &X, &Y))) return 0;
+            k = tag_edge_across(c, at->back);
+        }
+        if (!(k > 0)) return 0;
+    }
     const double *g = f->G + (s->line < 9 ? 3 : 0), w = f->G[6] * X + f->G[7] * Y + f->G[8];
     if (!(w > 0)) return 0; /* on or behind the tag's horizon */
     /* The checks of a side's parts alone ask how far along it a point lies, and the division costs. */
     const double along = outer ? (g[0] * X + g[1] * Y + g[2]) / w : 0;
-    *out = (edge_row){X, Y, 0, f->s, along, s->line, s->sigma};
-    if (at == NULL) return 1;
-    const double *b = at->back, *l = c->line;
-    const double across = vec_length(b[0] * l[0] + b[2] * l[1], b[1] * l[0] + b[3] * l[1]) / c->line_length;
-    if (!(across > 0 && across < HUGE_VAL)) return 0;
-    out->k = 1 / across;
+    *out = (edge_row){X, Y, 0, k, along, s->line, s->sigma};
     return 1;
+}
+
+/* With c's middle at hand, how far a frame point lies from where the lens' slope there puts it: e px along the chord
+ * from the middle and n px aside of it, ((curve[0] + curve[1] e) e + curve[2] n) e + rest n^2, each coordinate's four
+ * from the ends of the segment and of the same stretch of a parallel line of the grid, where it is right. The middle
+ * lies on the edge and not the chord, so the segment's own ends lie aside of it too, by the lens' bow. Points are
+ * placed without the last term, which sets how far aside the rest holds. */
+static void tag_edge_curve(const edge_frame *f, const edge_grid *grid, const edge_segment *s, edge_chord *c) {
+    const edge_anchor *m = &c->middle;
+    const int beside = s->line % 9 ? s->line - 1 : s->line + 1;
+    double off[2][2][2], e[2][2], n[2][2];
+    for (int line = 0; line < 2; line++)
+        for (int end = 0; end < 2; end++) {
+            const int along = end ? s->a1 : s->a0, l = line ? beside : s->line;
+            const vec2 q = *tag_edge_node(grid->at, l, along), p = *tag_edge_node(grid->frame, l, along);
+            const double ex = q.x - m->p.x, ey = q.y - m->p.y;
+            e[line][end] = ex * c->t.x + ey * c->t.y, n[line][end] = ex * c->n.x + ey * c->n.y;
+            off[line][end][0] = p.x - m->x - m->back[0] * ex - m->back[1] * ey;
+            off[line][end][1] = p.y - m->y - m->back[2] * ex - m->back[3] * ey;
+        }
+    /* The first two terms meet any value at the segment's two ends, so they take back what those in n e (lean) and n^2
+     * (bulge) are there; the other line's ends then give these two. */
+    const double per0 = 1 / e[0][0], per1 = 1 / e[0][1], per = 1 / c->length, own = n[0][0];
+    const double lean1 = own * (per1 - per0) * per, lean0 = own * per0 - lean1 * e[0][0];
+    const double bulge1 = lean1 * own * (per1 + per0), bulge0 = own * own * per0 * per0 - bulge1 * e[0][0];
+    double by[2][2]; /* the two terms at the other line's ends, less that */
+    for (int end = 0; end < 2; end++) {
+        const double a = e[1][end], y = n[1][end];
+        by[end][0] = (y - (lean0 + lean1 * a) * a) * a, by[end][1] = y * y - (bulge0 + bulge1 * a) * a * a;
+    }
+    const double inv = 1 / (by[0][0] * by[1][1] - by[1][0] * by[0][1]);
+    double third = 0, across = 0, all = 0;
+    for (int d = 0; d < 2; d++) {
+        double *to = c->curve[d], left[2];
+        const double end0 = off[0][0][d] * per0 * per0, to1 = (off[0][1][d] * per1 * per1 - end0) * per;
+        const double to0 = end0 - to1 * e[0][0];
+        for (int end = 0; end < 2; end++)
+            left[end] = off[1][end][d] - (to0 + to1 * e[1][end]) * e[1][end] * e[1][end];
+        const double rest = (by[0][0] * left[1] - by[1][0] * left[0]) * inv;
+        to[2] = (left[0] * by[1][1] - left[1] * by[0][1]) * inv;
+        to[0] = to0 - to[2] * lean0 - rest * bulge0, to[1] = to1 - to[2] * lean1 - rest * bulge1;
+        third = fmax(third, fabs(to[1])), across = fmax(across, fabs(rest));
+        all += fabs(to[0]) + fabs(to[1]) + fabs(to[2]) + fabs(rest); /* fmax would drop a NaN */
+    }
+    const double most = NAPA_EDGE_ASIDE_PX / (across * f->s);
+    c->aside = most < NAPA_EDGE_ANCHOR_PX * NAPA_EDGE_ANCHOR_PX ? sqrt(most) : NAPA_EDGE_ANCHOR_PX;
+    if (!(all < HUGE_VAL && third * f->s * c->length * c->length * c->length <= NAPA_EDGE_THIRD_PX)) c->aside = -1;
 }
 
 static int tag_edge_chord(const edge_frame *f, const edge_grid *grid, const edge_segment *s, double sd, edge_chord *c) {
     const int at = s->line % 9;
-    const vec2 q0 = *tag_edge_node(grid, s->line, s->a0), q1 = *tag_edge_node(grid, s->line, s->a1);
+    const vec2 q0 = *tag_edge_node(grid->at, s->line, s->a0), q1 = *tag_edge_node(grid->at, s->line, s->a1);
     const double len = vec_length(q1.x - q0.x, q1.y - q0.y);
     if (!(len > 2)) return 0;
     const double inv_length = 1 / len;
@@ -654,7 +722,7 @@ static int tag_edge_chord(const edge_frame *f, const edge_grid *grid, const edge
         const int step = side ? -s->sigma : s->sigma, outside = at + step < 0 || at + step > 8;
         const double sign = side ? -1 : 1;
         const int nline = s->line + (outside ? -step : step);
-        const vec2 g0 = *tag_edge_node(grid, nline, s->a0), g1 = *tag_edge_node(grid, nline, s->a1);
+        const vec2 g0 = *tag_edge_node(grid->at, nline, s->a0), g1 = *tag_edge_node(grid->at, nline, s->a1);
         const double dx0 = outside ? q0.x - g0.x : g0.x - q0.x, dy0 = outside ? q0.y - g0.y : g0.y - q0.y;
         const double dx1 = outside ? q1.x - g1.x : g1.x - q1.x, dy1 = outside ? q1.y - g1.y : g1.y - q1.y;
         if (!side) {
@@ -689,6 +757,8 @@ static int tag_edge_chord(const edge_frame *f, const edge_grid *grid, const edge
     const double dx = c->near.p.x - q0.x, dy = c->near.p.y - q0.y, half = dx * tx + dy * ty;
     if (!(half > 0 && half < len)) return 0;
     c->bow = (dx * nx + dy * ny) / (half * (len - half));
+    c->middle = c->near, c->k = tag_edge_across(c, c->near.back);
+    tag_edge_curve(f, grid, s, c);
     return 1;
 }
 
@@ -1171,7 +1241,7 @@ static void tag_edge_table(const edge_grid *grid, const edge_segment *s, int aft
                            double gain, int sums, edge_resp_fast *q) {
     double least[2] = {fmin(fabs(nx), fabs(ny)), fmax(fabs(nx), fabs(ny))}, most[2] = {least[0], least[1]};
     for (int g = 1; g <= after; g++) {
-        const vec2 a = *tag_edge_node(grid, s[g].line, s[g].a0), b = *tag_edge_node(grid, s[g].line, s[g].a1);
+        const vec2 a = *tag_edge_node(grid->at, s[g].line, s[g].a0), b = *tag_edge_node(grid->at, s[g].line, s[g].a1);
         const double dx = fabs(b.x - a.x), dy = fabs(b.y - a.y), inv = 1 / vec_length(dx, dy);
         const double skew = fmin(dx, dy) * inv, pace = fmax(dx, dy) * inv;
         const double low[2] = {fmin(least[0], skew), fmin(least[1], pace)};
