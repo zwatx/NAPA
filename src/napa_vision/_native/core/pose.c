@@ -3,17 +3,22 @@
  * Copies and works based on this file must keep this notice and credit Zachary Wilson. */
 
 /* The arithmetic of solvers.py and covariance.py. Transforms are row-major 4x4, covariances row-major 6x6 in the order
- * and convention covariance.py describes, and a camera is fx, fy, cx, cy and OpenCV's 14 distortion coefficients. */
+ * and convention covariance.py describes, and a camera is fx, fy, cx, cy, OpenCV's 14 distortion coefficients and whether
+ * the first four are cv::fisheye's instead. A fisheye sees past 90 degrees, where points have no place on the plane z = 1.
+ * Each target is solved on the plane of a view turned toward it, and turned back. */
 
 #define POSE_MIN_DEPTH 1e-3      /* a point nearer than this ends a step along the mirror path */
 #define POSE_MIN_EIGENVALUE 1e-12 /* of the information, over the largest: less leaves a direction unconstrained */
 #define POSE_MAX_STEPS 16
+#define POSE_POLISH_ROUNDS 12
 #define POSE_FLAT 0.25 /* points whose depth over their width is less lie near enough one plane to have a mirrored pose */
 
 typedef struct {
-    napa_lens brown;
+    napa_lens lens;
     double tilt[9], untilt[9];
-    int tilted;
+    int tilted, fisheye;
+    double reach;   /* fisheye: the cosine of the widest angle it sees, where its polynomial first turns back */
+    double turn[9]; /* fisheye: the axes of the view turned toward the target, as rows */
 } pose_camera;
 
 static double dot3(const double *a, const double *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
@@ -43,10 +48,19 @@ static void angle_sincos(double x, double *sine, double *cosine) {
 static void pose_camera_init(pose_camera *c, const double *camera) {
     const double *k = camera + 4;
     memset(c, 0, sizeof *c);
-    c->brown.fx = camera[0], c->brown.fy = camera[1], c->brown.cx = camera[2], c->brown.cy = camera[3];
-    memcpy(c->brown.k, k, sizeof c->brown.k);
-    c->brown.rational = k[5] != 0 || k[6] != 0 || k[7] != 0;
-    c->brown.prism = k[8] != 0 || k[9] != 0 || k[10] != 0 || k[11] != 0;
+    c->lens.fx = camera[0], c->lens.fy = camera[1], c->lens.cx = camera[2], c->lens.cy = camera[3];
+    c->fisheye = camera[18] != 0;
+    if (c->fisheye) {
+        c->lens.model = NAPA_LENS_FISHEYE;
+        memcpy(c->lens.k, k, 4 * sizeof *k);
+        double sine;
+        c->lens.widest = fisheye_widest(c->lens.k);
+        portable_sincos(c->lens.widest, &sine, &c->reach);
+        return;
+    }
+    memcpy(c->lens.k, k, sizeof c->lens.k);
+    c->lens.rational = k[5] != 0 || k[6] != 0 || k[7] != 0;
+    c->lens.prism = k[8] != 0 || k[9] != 0 || k[10] != 0 || k[11] != 0;
     c->tilted = k[12] != 0 || k[13] != 0;
     if (!c->tilted) return;
     /* OpenCV's tilted sensor: R turns the sensor, and its plane is projected back along the optical axis. */
@@ -59,11 +73,24 @@ static void pose_camera_init(pose_camera *c, const double *camera) {
     product3(P, R, c->tilt), product3(Rt, Q, c->untilt);
 }
 
-/* cv::projectPoints for a point in the camera's frame, and its derivative D by the point. */
+/* Whether a point in the camera's frame is where the camera can see it. */
+static int pose_ahead(const pose_camera *c, const double p[3]) {
+    return c->fisheye ? p[2] > c->reach * sqrt(dot3(p, p)) : p[2] > 0;
+}
+
+/* cv::projectPoints for a point in the camera's frame, and its derivative D by the point. Through a fisheye NaN for a
+ * point it cannot see. */
 static void pose_project(const pose_camera *c, const double p[3], double at[2], double D[2][3]) {
-    const double iz = p[2] != 0 ? 1 / p[2] : 1, a = p[0] * iz, b = p[1] * iz, f[2] = {c->brown.fx, c->brown.fy};
+    if (c->fisheye) {
+        vec2 pixel = {NAN, NAN};
+        const int seen = pose_ahead(c, p) && lens_project_d(&c->lens, p, &pixel, D);
+        at[0] = seen ? pixel.x : NAN, at[1] = seen ? pixel.y : NAN;
+        for (int k = 0; k < 6 && D != NULL && !seen; k++) D[k / 3][k % 3] = NAN;
+        return;
+    }
+    const double iz = p[2] != 0 ? 1 / p[2] : 1, a = p[0] * iz, b = p[1] * iz, f[2] = {c->lens.fx, c->lens.fy};
     double d[2], J[2][2];
-    (void)bc_distort(&c->brown, a, b, &d[0], &d[1], D != NULL ? J : NULL);
+    (void)bc_distort(&c->lens, a, b, &d[0], &d[1], D != NULL ? J : NULL);
     if (c->tilted) {
         const double v[3] = {d[0], d[1], 1}, z = dot3(c->tilt + 6, v), by = z != 0 ? 1 / z : 1;
         for (int i = 0; i < 2; i++) d[i] = by * dot3(c->tilt + 3 * i, v);
@@ -72,17 +99,60 @@ static void pose_project(const pose_camera *c, const double p[3], double at[2], 
             for (int i = 0; i < 2; i++) J[i][j] = by * (c->tilt[3 * i] * u + c->tilt[3 * i + 1] * w - d[i] * dz);
         }
     }
-    at[0] = f[0] * d[0] + c->brown.cx, at[1] = f[1] * d[1] + c->brown.cy;
+    at[0] = f[0] * d[0] + c->lens.cx, at[1] = f[1] * d[1] + c->lens.cy;
     for (int i = 0; i < 2 && D != NULL; i++) {
         D[i][0] = f[i] * J[i][0] * iz, D[i][1] = f[i] * J[i][1] * iz;
         D[i][2] = -f[i] * (J[i][0] * a + J[i][1] * b) * iz;
     }
 }
 
+/* A fisheye pixel's direction, of length 1, or NaN where the lens has none. */
+static void pose_ray(const pose_camera *c, const double pixel[2], double ray[3]) {
+    if (!lens_ray(&c->lens, (vec2){pixel[0], pixel[1]}, ray)) ray[0] = ray[1] = ray[2] = NAN;
+}
+
+/* Turns a fisheye's view toward the mean direction of count pixels. */
+static void pose_aim(pose_camera *c, const double *pixels, size_t count) {
+    double *x = c->turn, *y = c->turn + 3, *z = c->turn + 6, ray[3], sum[3] = {0, 0, 0};
+    if (!c->fisheye) return;
+    for (size_t i = 0; i < count; i++) {
+        pose_ray(c, pixels + 2 * i, ray);
+        for (int r = 0; r < 3; r++) sum[r] += ray[r];
+    }
+    const double length = sqrt(dot3(sum, sum));
+    for (int r = 0; r < 3; r++) z[r] = sum[r] / length;
+    const int least = fabs(z[0]) < 0.6 ? 0 : 1; /* an axis well off z */
+    for (int r = 0; r < 3; r++) x[r] = (r == least) - z[least] * z[r];
+    const double across = sqrt(dot3(x, x));
+    for (int r = 0; r < 3; r++) x[r] /= across;
+    cross3(z, x, y);
+}
+
+/* A direction or point from the turned view's axes to a fisheye camera's. */
+static void pose_unturn(const pose_camera *c, double v[3]) {
+    const double x = v[0], y = v[1], z = v[2];
+    for (int r = 0; r < 3; r++) v[r] = c->turn[r] * x + c->turn[3 + r] * y + c->turn[6 + r] * z;
+}
+
+static void pose_unturn_rotation(const pose_camera *c, double R[9]) {
+    double turned[9];
+    for (int r = 0; r < 3; r++)
+        for (int k = 0; k < 3; k++) turned[3 * r + k] = c->turn[r] * R[k] + c->turn[3 + r] * R[3 + k] + c->turn[6 + r] * R[6 + k];
+    memcpy(R, turned, sizeof turned);
+}
+
 /* cv::undistortPoints with its default five rounds. More would be more exact through a strong lens, but would give other
- * poses than OpenCV's solvers, which the several-tag pose still comes from. */
+ * poses than OpenCV's solvers, which the several-tag pose still comes from. Through a fisheye, the place on the turned
+ * view's plane, or NaN within 3 degrees of that plane's horizon. */
 static void pose_undistort(const pose_camera *c, const double pixel[2], double out[2]) {
-    const double *k = c->brown.k, u = (pixel[0] - c->brown.cx) / c->brown.fx, v = (pixel[1] - c->brown.cy) / c->brown.fy;
+    if (c->fisheye) {
+        double ray[3];
+        pose_ray(c, pixel, ray);
+        const double z = dot3(c->turn + 6, ray);
+        for (int j = 0; j < 2; j++) out[j] = z > 0.05 ? dot3(c->turn + 3 * j, ray) / z : NAN;
+        return;
+    }
+    const double *k = c->lens.k, u = (pixel[0] - c->lens.cx) / c->lens.fx, v = (pixel[1] - c->lens.cy) / c->lens.fy;
     double x0 = u, y0 = v;
     if (c->tilted) {
         const double p[3] = {u, v, 1}, z = dot3(c->untilt + 6, p), by = z != 0 ? 1 / z : 1;
@@ -185,7 +255,7 @@ static double pose_normal(const pose_camera *c, const double *axes, const double
         for (int r = 0; r < 3; r++) turned[r] = dot3(pose + 4 * r, points + 3 * i), p[r] = turned[r] + pose[4 * r + 3];
         memcpy(q, p, sizeof q);
         for (int r = 0; r < 3 && axes != NULL; r++) q[r] = dot3(axes + 3 * r, p);
-        if (depth > -HUGE_VAL && !(q[2] > depth && all_finite(q, 3))) return HUGE_VAL;
+        if (depth > -HUGE_VAL && !((c->fisheye ? sqrt(dot3(q, q)) : q[2]) > depth && all_finite(q, 3))) return HUGE_VAL;
         pose_project(c, q, at, D);
         for (int s = 0; s < 2; s++) {
             double J[6];
@@ -399,6 +469,64 @@ static int square_poses(const double q[4][2], double half, double R[2][9], doubl
     return 1;
 }
 
+/* Takes a fisheye's pose to the nearest least error in pixels, whose square sum it returns. The poses above have the least
+ * error between directions, and toward the rim the same noise in pixels is ever more of that outward than around. The
+ * covariances are of this one's. */
+static double pose_polish(const pose_camera *c, const double *points, const double *pixels, int count, double *pose) {
+    double N[36], g[6], M[36], h[6], damping = 0;
+    double at = pose_normal(c, NULL, pose, points, pixels, count, POSE_MIN_DEPTH, N, g);
+    for (int round = 0; round < POSE_POLISH_ROUNDS && at < HUGE_VAL; round++) {
+        double system[6 * 7], step[6], next[16], gain = 0;
+        for (int r = 0; r < 6; r++) {
+            memcpy(system + 7 * r, N + 6 * r, 6 * sizeof *N), system[7 * r + 6] = g[r];
+            system[8 * r] *= 1 + damping;
+        }
+        if (!solve_linear(system, 6, step)) break;
+        for (int r = 0; r < 6; r++) gain += g[r] * step[r];
+        if (!(gain > 1e-9)) break; /* px^2 */
+        pose_moved(pose, step, next);
+        const double lower = pose_normal(c, NULL, next, points, pixels, count, POSE_MIN_DEPTH, M, h);
+        if (lower < at) {
+            at = lower, damping = damping < 1e-3 ? 0 : damping / 10;
+            memcpy(pose, next, sizeof next), memcpy(N, M, sizeof N), memcpy(g, h, sizeof g);
+        } else {
+            damping = damping < 1e-3 ? 1e-2 : 10 * damping;
+        }
+    }
+    return at;
+}
+
+/* The angle between two poses' rotations. */
+static double pose_turn(const double *a, const double *b) {
+    double d[6];
+    pose_offset(a, b, d);
+    return sqrt(dot3(d + 3, d + 3));
+}
+
+/* Polishes both poses of a tag. Where the second has no least error of its own and runs into the first, as it can for a
+ * tag nearly facing the camera, it stays where it was. */
+static void polish_square(const pose_camera *c, const double *seen, double half, const int ahead[2], double R[2][9],
+                          double t[2][3], double errors[2]) {
+    double points[12], from[2][16], to[2][16];
+    for (int k = 0; k < 4; k++) points[3 * k] = half * TAG_CORNER[k][0], points[3 * k + 1] = half * TAG_CORNER[k][1], points[3 * k + 2] = 0;
+    int keep[2] = {!ahead[0], !ahead[1]};
+    double squares[2] = {HUGE_VAL, HUGE_VAL};
+    for (int s = 0; s < 2; s++) {
+        if (keep[s]) continue;
+        for (int r = 0; r < 3; r++) memcpy(from[s] + 4 * r, R[s] + 3 * r, 3 * sizeof *R[s]), from[s][4 * r + 3] = t[s][r];
+        memcpy(to[s], from[s], sizeof to[s]);
+        squares[s] = pose_polish(c, points, seen, 4, to[s]);
+    }
+    if (ahead[0] && ahead[1] && pose_turn(to[0], to[1]) < 0.1 * pose_turn(from[0], from[1])) keep[errors[1] >= errors[0]] = 1;
+    for (int s = 0; s < 2; s++) {
+        if (keep[s] || !(squares[s] < HUGE_VAL)) continue;
+        const double centre[3] = {to[s][3], to[s][7], to[s][11]};
+        if (!pose_ahead(c, centre)) continue;
+        for (int r = 0; r < 3; r++) memcpy(R[s] + 3 * r, to[s] + 4 * r, 3 * sizeof *R[s]), t[s][r] = to[s][4 * r + 3];
+        errors[s] = sqrt(squares[s] / 4);
+    }
+}
+
 int napa_pose_squares(const double *pixels, int count, double size, const double *camera, double max_error, double *out) {
     if (count < 0 || camera == NULL || (count > 0 && (pixels == NULL || out == NULL))) return -1;
     pose_camera lens;
@@ -407,26 +535,35 @@ int napa_pose_squares(const double *pixels, int count, double size, const double
     for (size_t i = 0; i < (size_t)count; i++, out += NAPA_POSE_SQUARE) {
         const double *seen = pixels + 8 * i;
         double q[4][2], R[2][9], t[2][3], vectors[2][6], errors[2];
-        int kept = 0, from[2] = {0, 1};
+        int kept = 0, from[2] = {0, 1}, ahead[2];
         memset(out, 0, NAPA_POSE_SQUARE * sizeof *out);
         if (!all_finite(seen, 8)) continue;
+        pose_aim(&lens, seen, 4);
         for (int k = 0; k < 4; k++) pose_undistort(&lens, seen + 2 * k, q[k]);
         if (!square_poses((const double (*)[2])q, half, R, t)) continue;
         for (int s = 0; s < 2; s++) {
             double sum = 0;
-            int ahead = t[s][2] > 0;
+            ahead[s] = t[s][2] > 0;
             for (int k = 0; k < 4; k++) {
                 const double X = half * TAG_CORNER[k][0], Y = half * TAG_CORNER[k][1];
                 double p[3], at[2];
                 for (int r = 0; r < 3; r++) p[r] = R[s][3 * r] * X + R[s][3 * r + 1] * Y + t[s][r];
-                ahead = ahead && p[2] > 0;
+                ahead[s] = ahead[s] && p[2] > 0;
+                if (lens.fisheye) pose_unturn(&lens, p);
                 pose_project(&lens, p, at, NULL);
                 sum += (at[0] - seen[2 * k]) * (at[0] - seen[2 * k]) + (at[1] - seen[2 * k + 1]) * (at[1] - seen[2 * k + 1]);
             }
+            errors[s] = sqrt(sum / 4);
+            if (!lens.fisheye) continue;
+            pose_unturn_rotation(&lens, R[s]), pose_unturn(&lens, t[s]);
+            /* Its corners can be in sight all around its centre behind the camera. */
+            ahead[s] = ahead[s] && isfinite(errors[s]) && pose_ahead(&lens, t[s]);
+        }
+        if (lens.fisheye) polish_square(&lens, seen, half, ahead, R, t, errors);
+        for (int s = 0; s < 2; s++) {
             rotation_to_vector(R[s], vectors[s]);
             memcpy(vectors[s] + 3, t[s], sizeof t[s]);
-            errors[s] = sqrt(sum / 4);
-            if (ahead && all_finite(vectors[s], 6) && isfinite(errors[s])) from[kept++] = s;
+            if (ahead[s] && all_finite(vectors[s], 6) && isfinite(errors[s])) from[kept++] = s;
         }
         if (kept == 2 && errors[1] < errors[0]) from[0] = 1, from[1] = 0;
         if (kept == 0 || errors[from[0]] > max_error) continue;
@@ -441,15 +578,22 @@ int napa_pose_squares(const double *pixels, int count, double size, const double
     return 0;
 }
 
-int napa_pose_from_tag(const double *vectors, double size, const double *field_from_tag, double *field_from_camera) {
+int napa_camera_from_tag(const double *vectors, double size, const double *camera, const double *field_from_tag,
+                         double *field_from_camera) {
     if (vectors == NULL || field_from_tag == NULL || field_from_camera == NULL) return -1;
     if (!all_finite(vectors, 12)) return 0;
+    pose_camera lens = {0}; /* unless it is a fisheye, all that is asked of it is that z > 0 */
+    if (camera != NULL && camera[18] != 0) pose_camera_init(&lens, camera);
     for (int s = 0; s < 2; s++) {
         const double *t = vectors + 6 * s + 3;
         double R[9], W[16] = {0}, back[16], *out = field_from_camera + 16 * s;
         rotation_from_vector(vectors + 6 * s, R);
-        int ahead = t[2] > 0;
-        for (int k = 0; k < 4; k++) ahead = ahead && size / 2 * (R[6] * TAG_CORNER[k][0] + R[7] * TAG_CORNER[k][1]) + t[2] > 0;
+        int ahead = pose_ahead(&lens, t);
+        for (int k = 0; k < 4; k++) {
+            double p[3];
+            for (int r = 0; r < 3; r++) p[r] = size / 2 * (R[3 * r] * TAG_CORNER[k][0] + R[3 * r + 1] * TAG_CORNER[k][1]) + t[r];
+            ahead = ahead && pose_ahead(&lens, p);
+        }
         if (!ahead) return 0;
         for (int r = 0; r < 3; r++) memcpy(W + 4 * r, R + 3 * r, 3 * sizeof *W), W[4 * r + 3] = t[r];
         rebase_to_wpilib(W, back);
@@ -589,6 +733,11 @@ int napa_pose_mirror(const double *pose, const double *points, const double *pix
     if (pose == NULL || points == NULL || pixels == NULL || camera == NULL || mirror == NULL || count < 4) return -1;
     pose_camera lens;
     pose_camera_init(&lens, camera);
+    pose_aim(&lens, pixels, (size_t)count);
+    double from[12]; /* pose's rotation, in the turned view */
+    memcpy(from, pose, sizeof from);
+    for (int r = 0; r < 3 && lens.fisheye; r++)
+        for (int c = 0; c < 3; c++) from[4 * r + c] = lens.turn[3 * r] * pose[c] + lens.turn[3 * r + 1] * pose[4 + c] + lens.turn[3 * r + 2] * pose[8 + c];
     /* The plane: its axes, the normal last, are the eigenvectors of the points' scatter about their centroid. */
     double centroid[3] = {0, 0, 0}, scatter[9] = {0}, turned[9], plane_axes[9];
     for (size_t i = 0; i < (size_t)count; i++)
@@ -675,7 +824,7 @@ int napa_pose_mirror(const double *pose, const double *points, const double *pix
         for (int r = 0; r < 3; r++) {
             for (int c = 0; c < 3; c++) {
                 found[4 * r + c] = R[s][3 * r] * plane_axes[c] + R[s][3 * r + 1] * plane_axes[3 + c] + R[s][3 * r + 2] * plane_axes[6 + c];
-                own += found[4 * r + c] * pose[4 * r + c];
+                own += found[4 * r + c] * from[4 * r + c];
             }
             found[4 * r + 3] = t[r] - dot3(found + 4 * r, centroid);
         }
@@ -684,6 +833,11 @@ int napa_pose_mirror(const double *pose, const double *points, const double *pix
         for (size_t i = 0; i < (size_t)count; i++) ahead = ahead && dot3(found + 8, points + 3 * i) + found[11] > 0;
         /* own is the trace of the turn from pose: the less, the farther. */
         if (ahead && own < far) far = own, memcpy(mirror, found, sizeof found);
+    }
+    for (int c = 0; c < 4 && lens.fisheye && far < HUGE_VAL; c++) {
+        double column[3] = {mirror[c], mirror[4 + c], mirror[8 + c]};
+        pose_unturn(&lens, column);
+        for (int r = 0; r < 3; r++) mirror[4 * r + c] = column[r];
     }
     return far < HUGE_VAL;
 }

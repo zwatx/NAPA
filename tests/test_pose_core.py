@@ -713,7 +713,38 @@ def test_an_older_native_library_is_refused(monkeypatch: pytest.MonkeyPatch) -> 
     _pose_core._library.cache_clear()
     try:
         with pytest.raises(napa_detector.NativeLibraryError, match="rebuild napa-vision"):
-            _pose_core.square_poses(bytes(64), 1, SIZE, bytes(144), math.inf)
+            _pose_core.square_poses(bytes(64), 1, SIZE, bytes(152), math.inf)
     finally:
         _pose_core._library.cache_clear()
     assert CameraPoseSolver().solve([], [], SimpleNamespace(), SIZE, {}) is None
+
+
+def test_older_python_refuses_this_library() -> None:
+    """It checks only that each function it calls is there, and would call this one without the camera."""
+
+    assert not hasattr(napa_detector._library(), "napa_pose_from_tag")
+
+
+@pytest.mark.parametrize("camera_bytes", [None, 144, 160])
+def test_a_library_with_another_camera_layout_is_refused(
+    monkeypatch: pytest.MonkeyPatch, camera_bytes: int | None
+) -> None:
+    """It has every function, but would read the camera and the arguments after it wrongly."""
+
+    current = napa_detector._library()
+
+    class OtherLayout:
+        def __getattr__(self, name: str) -> object:
+            if name == "napa_pose_camera_size":
+                if camera_bytes is None:
+                    raise AttributeError(name)
+                return lambda: camera_bytes
+            return getattr(current, name)
+
+    monkeypatch.setattr(napa_detector, "_library", lambda: OtherLayout())
+    _pose_core._library.cache_clear()
+    try:
+        with pytest.raises(napa_detector.NativeLibraryError, match="rebuild napa-vision"):
+            _pose_core.square_poses(bytes(64), 1, SIZE, bytes(152), math.inf)
+    finally:
+        _pose_core._library.cache_clear()
