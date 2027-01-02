@@ -6,8 +6,8 @@
  * against a box pixel under Gaussian blur integrated by brute force; for the whole-tag fit, blur_power against pow,
  * blur_tone against the exact tone curve and its central differences, the near-linear branch included, blur_pixel_light
  * against the tag's picture summed under its blur and its derivatives against central differences, for round blur and
- * turned and stretched streaks, and blur_accumulate against a plain sum, bit for bit; for the
- * edge-line fit, tag_edge_sharpen against the joint Gauss-Newton step of the blur and the gain, the Jacobian against
+ * turned and stretched streaks, and blur_accumulate against a plain sum, bit for bit; for the edge-line fit,
+ * tag_edge_sharpen against the joint Gauss-Newton step of the blur and the gain, the Jacobian against
  * central differences, the per-line moment form of the normal equations against the explicit sum of J^T J, the misfit
  * test against its piece bounds, the pixel-row sums against their definition pixel by pixel, the support test against
  * the outer sides' corner standard errors, the interior lines' corners against a known homography and their standard
@@ -266,6 +266,22 @@ static int check_edge_response(void) {
     return cases;
 }
 
+/* The response's filter reads only slopes the table has set: made over a table of NaN, every entry it makes is a
+ * number, the last round's spare ones too, for edges in 40 directions under 50 blurs. 225 of those tables' rounds end
+ * where their smoothing reaches furthest. */
+static int check_response_set(void) {
+    int cases = 0;
+    for (int a = 0; a < 40; a++)
+        for (int i = 0; i < 50; i++, cases++) {
+            static edge_response_base b;
+            const double turn = a * (1.5707963 / 40);
+            memset(&b, 0xff, sizeof b);
+            edge_response_core(&b, NULL, cos(turn), sin(turn), 0.0025 + 0.1 * i);
+            for (int k = 0; k < (b.n & ~3) + 4; k++) assert(isfinite(b.filter[k]));
+        }
+    return cases;
+}
+
 /* ---- The whole-tag fit's kernels (tag_edge_blur.c) ---- */
 
 /* blur_power against pow(base, 1 / 2.2) over [2^-10, 2^11), at random and either side of its powers of two: within 5e-7
@@ -345,6 +361,14 @@ static double tag_edge_residual(const edge_lines *ls, const double inset[2], con
     tag_edge_pattern(r->line, coeff, at);
     for (int k = 0; k < 6; k++) J[k] = coeff[k] * u[edge_pick[k]];
     return res;
+}
+
+/* The normal equations of rows [0, nall), the outer lines' left out unless outer. */
+static void normal_equations(const edge_lines *ls, const double inset[2], const edge_row *rows, int n, int nall,
+                             double sigma, int tukey, int outer, double *w, double A[EDGE_PARAMS][EDGE_PARAMS + 1]) {
+    double M[EDGE_LINES][14];
+    const unsigned lines = tag_edge_moments(ls, inset, rows, n, nall, sigma, tukey, w, M);
+    tag_edge_equations(M, outer ? lines : lines & ~EDGE_OUTER_LINES, A);
 }
 
 static int check_jacobian(void) {
@@ -606,7 +630,7 @@ static int check_equations(void) {
         edge_lines ls;
         double A[EDGE_PARAMS][EDGE_PARAMS + 1], B[EDGE_PARAMS][EDGE_PARAMS + 1] = {{0}}, w[60];
         tag_edge_lines(f.G, &ls);
-        tag_edge_normal(&ls, inset, rows, n, 60, sigma, tukey, outer, w, A);
+        normal_equations(&ls, inset, rows, n, 60, sigma, tukey, outer, w, A);
         for (int i = 0; i < 60; i++) {
             if (!outer && rows[i].line % 9 % 8 == 0) continue;
             double J[6], Jd[EDGE_PARAMS] = {0};
@@ -927,7 +951,7 @@ static int check_disagreement(void) {
                 rows[n++] = (edge_row){x, y, 1, f.s, (a - 4) * 0.25, line, j & 1 ? 1 : -1};
             }
         tag_edge_lines(f.G, &ls);
-        tag_edge_normal(&ls, inset, rows, n, n, 1e3, 0, 0, w, Ai);
+        normal_equations(&ls, inset, rows, n, n, 1e3, 0, 0, w, Ai);
         const double d = tag_edge_disagreement(&f, Ai, fitted);
         assert(fabs(d - expected) <= 0.03 * expected + 1e-9);
         cases++;
@@ -989,7 +1013,7 @@ static int check_located(void) {
                 rows[n++] = (edge_row){x, y, uniform(0.5, 1.7), f.s, (a - 4) * 0.25, line, sigma};
             }
         tag_edge_lines(f.G, &ls);
-        tag_edge_normal(&ls, inset, rows, n, n, 1e3, 0, 0, w, A);
+        normal_equations(&ls, inset, rows, n, n, 1e3, 0, 0, w, A);
         if (single) {
             const double free_error = tag_edge_located(&f, &ls, A, corner, NAPA_EDGE_SIGMA_FLOOR);
             assert(free_error > 1e5);
@@ -1888,7 +1912,7 @@ static int lines_verdict(const edge_frame *init, const vec2 norm[4], const image
     if (!tag_edge_straight(rows, n, z, own, 1)) return *whole = 0, GATE_STRAIGHT;
     if (!tag_edge_explained(rows, n, z, sigma_r, 1)) return GATE_EXPLAINED;
     if (!tag_edge_supported(rows, n, z, sigma_r, corner)) return GATE_SUPPORTED;
-    tag_edge_normal(&ls, inset, rows, n, n, sigma_r, 1, 0, w, A);
+    normal_equations(&ls, inset, rows, n, n, sigma_r, 1, 0, w, A);
     const double error = tag_edge_located(&f, &ls, A, corner, sigma_r);
     if (!(error <= NAPA_EDGE_LOCATE_PX)) return GATE_LOCATED;
     const double agree = NAPA_EDGE_AGREE_SE * error;
@@ -2580,7 +2604,8 @@ static int check_rows(const family_layout *L) {
  * (NAPA_EDGE_SETTLED_SD blur sds, half the square pixel's extent across it and NAPA_EDGE_SETTLED_PX) plus
  * NAPA_EDGE_END_PX: against the segment's length from its homography, on sheared tags and blur sds 0 to 12 px. Whole
  * passes over a rendered tag at such blurs, and at 1e5 px, measure at most EDGE_MAX_STATIONS stations, none on a
- * refused segment, and raise no floating-point exception. */
+ * refused segment, and raise no floating-point exception. An interior segment tag_edge_levelled refuses has on one side
+ * no pixel that is both past the blur of its edge and short of the next one's. */
 static int check_chords(const family_layout *L) {
     enum { W = 240 };
     static uint8_t img[W * W];
@@ -2589,7 +2614,7 @@ static int check_chords(const family_layout *L) {
     const image_view im = {img, W, W, W, 0, NULL, 0, 0, 0, 0, 0, 0, 0};
     edge_segment seg[EDGE_MAX_SEGMENTS];
     edge_run run[EDGE_MAX_SEGMENTS];
-    int cases = 0, refused = 0;
+    int cases = 0, refused = 0, unlevelled = 0;
     for (int trial = 0; trial < 400; trial++) {
         edge_frame f;
         random_frame(&f, 0.3);
@@ -2611,6 +2636,15 @@ static int check_chords(const family_layout *L) {
             const int made = tag_edge_chord(&f, &grid, &seg[g], sd, &c);
             assert(made == (room > 0));
             refused += !made;
+            if (!made || tag_edge_outer(seg[g].line)) continue;
+            const double shift = uniform(-1, 1);
+            if (tag_edge_levelled(&c, shift)) continue;
+            double reached = HUGE_VAL; /* how far inside the next edge's limit the first settled pixel lies, at best */
+            for (int side = 0; side < 2; side++) {
+                const double *to = c.keep[side][2], at = shift + (side ? -c.settled : c.settled);
+                reached = fmin(reached, fmax(to[0] * c.from, to[0] * c.to) + to[1] * at + to[2]);
+            }
+            assert(reached < 1e-6), unlevelled++;
         }
     }
     for (int trial = 0; trial < 60; trial++) {
@@ -2644,7 +2678,7 @@ static int check_chords(const family_layout *L) {
         }
         cases++;
     }
-    assert(refused > 1000);
+    assert(refused > 1000 && unlevelled > 1000);
     return cases;
 }
 
@@ -3172,7 +3206,7 @@ int main(void) {
     assert(det != NULL);
     const family_layout *L = &det->fam;
     const int templates = check_templates(L), area = check_normal(), eight = check_eight() + check_pairs();
-    const int response = check_edge_response();
+    const int response = check_edge_response() + check_response_set();
     const int power = check_blur_power(), tone = check_blur_tone(), light = check_blur_light(L);
     const int accumulate = check_blur_accumulate(), sharpen = check_sharpen(), jacobian = check_jacobian();
     const int normal = check_equations(), misfit = check_explained() + check_guards(), support = check_support();

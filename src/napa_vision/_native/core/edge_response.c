@@ -61,7 +61,8 @@ static NAPA_FORCE_INLINE void edge_response_core(edge_response_base *b, float *s
     double range = 0.5 * (p + q) + NAPA_RESPONSE_TAILS * sd;
     const double most = (RESPONSE_CENTRE - smooth - 8) * step;
     if (range > most) range = most;
-    const int n = (int)(range / step) + 1, all = n + smooth + 1; /* entries 0 .. n either side of the edge are read */
+    /* Entries 0 .. n either side of the edge are read; the filter, made four at a time, takes slopes up to `all`. */
+    const int n = (int)(range / step) + 1, all = (n & ~3) + 3 + smooth;
     /* The trapezoid's corners lie half a pixel of the row, HALF entries, and q / 2 to either side of its middle, so two
      * runs of places serve all four. */
     enum { HALF = NAPA_RESPONSE_STEPS / 2 };
@@ -87,17 +88,22 @@ static NAPA_FORCE_INLINE void edge_response_core(edge_response_base *b, float *s
             const four_floats rise = four_sub(four_load(over[c] + i + 2 * HALF), four_load(under[c] + i + 2 * HALF));
             four_store(to[c] + i, four_sub(rise, four_sub(four_load(over[c] + i), four_load(under[c] + i))));
         }
-    double info = 0;
-    for (int i = 0; i <= n; i++) {
-        float ends = 0;
-        for (int side = -1; side < 2; side += 2) {
-            const int far = i + side * smooth, near = far - side;
-            const float at_far = b->slope[far < 0 ? -1 - far : far], at_near = b->slope[near < 0 ? -1 - near : near];
-            ends += at_far + back * (at_near - at_far);
+    enum { PAST = NAPA_RESPONSE_STEPS + 4 }; /* `smooth` at most, a row's pixel being 0.7 px or more */
+    float both[PAST + RESPONSE_CENTRE + 4], *const slope = both + PAST; /* the slope on both sides of the edge */
+    memcpy(slope, b->slope, sizeof(float) * (size_t)(all + 1));
+    for (int i = 0; i < PAST; i++) slope[-1 - i] = b->slope[i];
+    for (int i = 0; i <= n; i += 4) {
+        four_floats ends[2];
+        for (int side = 0; side < 2; side++) {
+            const int far = side ? i + smooth : i - smooth;
+            const four_floats at_far = four_load(slope + far), at_near = four_load(slope + (side ? far - 1 : far + 1));
+            ends[side] = four_add_scaled(at_far, four_sub(at_near, at_far), back);
         }
-        b->filter[i] = 0.25f * (ends + 2 * b->slope[i]);
-        info += 2 * (double)b->filter[i] * b->slope[i];
+        const four_floats sum = four_add_scaled(four_add(ends[0], ends[1]), four_load(slope + i), 2);
+        four_store(b->filter + i, four_scaled(sum, 0.25f));
     }
+    double info = 0;
+    for (int i = 0; i <= n; i++) info += 2 * (double)b->filter[i] * b->slope[i];
     b->n = n, b->range = n * step, b->info_base = info * step;
 }
 

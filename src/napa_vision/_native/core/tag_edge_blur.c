@@ -649,7 +649,9 @@ static NAPA_NOINLINE int fit_tag_blur(const edge_frame *init, const image_view *
             return 0;
     }
     const double shared = small ? 1 : NAPA_NOISE_SHARED; /* small cells' pixels are read once */
-    const double noise = tag_edge_noise(&f, &kept[0][0], BLUR_PARAMS, shared * variance);
+    double L[BLUR_PARAMS * BLUR_PARAMS];
+    const double noise = tag_edge_cholesky(&kept[0][0], BLUR_PARAMS, L)
+                             ? tag_edge_noise(&f, L, BLUR_PARAMS, shared * variance) : HUGE_VAL;
     *noise_px = sqrt(noise * noise + uneven); /* a shadow or glare pulls lines apart that the residuals hardly show */
     return 1;
 }

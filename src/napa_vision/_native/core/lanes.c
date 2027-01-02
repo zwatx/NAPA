@@ -51,6 +51,7 @@ static inline four_floats four_split(four_floats a, int32_t e[4]) {
 }
 typedef float64x2_t two_doubles;
 static inline two_doubles two_load(const double *p) { return vld1q_f64(p); }
+static inline two_doubles two_of(double a, double b) { return vsetq_lane_f64(b, vdupq_n_f64(a), 1); }
 static inline void two_store(double *p, two_doubles x) { vst1q_f64(p, x); }
 static inline two_doubles two_add(two_doubles a, two_doubles b) { return vaddq_f64(a, b); }
 static inline two_doubles two_scaled(two_doubles a, double k) { return vmulq_n_f64(a, k); }
@@ -94,6 +95,7 @@ static inline four_floats four_split(four_floats a, int32_t e[4]) {
 }
 typedef __m128d two_doubles;
 static inline two_doubles two_load(const double *p) { return _mm_loadu_pd(p); }
+static inline two_doubles two_of(double a, double b) { return _mm_set_pd(b, a); }
 static inline void two_store(double *p, two_doubles x) { _mm_storeu_pd(p, x); }
 static inline two_doubles two_add(two_doubles a, two_doubles b) { return _mm_add_pd(a, b); }
 static inline two_doubles two_scaled(two_doubles a, double k) { return _mm_mul_pd(a, _mm_set1_pd(k)); }
@@ -156,6 +158,7 @@ typedef struct {
     double v[2];
 } two_doubles;
 static inline two_doubles two_load(const double *p) { return (two_doubles){{p[0], p[1]}}; }
+static inline two_doubles two_of(double a, double b) { return (two_doubles){{a, b}}; }
 static inline void two_store(double *p, two_doubles x) { memcpy(p, x.v, sizeof x.v); }
 static inline two_doubles two_add(two_doubles a, two_doubles b) {
     return (two_doubles){{a.v[0] + b.v[0], a.v[1] + b.v[1]}};

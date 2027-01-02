@@ -13,9 +13,10 @@
  * corners' centre c0 and half mean side s, tag t = (u - 4) / 4 for cells u, v in 0..8, and the shifts b_u (lines
  * u = c) and b_v (lines v = c), px. Residual of an edge point p on tag line L: k * (l.p) / |(l0, l1)| - sigma * b with
  * l = G^T L, k the pixels per frame unit across the line at p (s without a lens) and sigma +1 when the dark cell lies
- * at the larger tag coordinate. The pixel sums run four floats at a time and the lens' cubic two doubles (lanes.c), the
- * rest is scalar doubles; fixed counts and order; about 65 KB of stack on the deepest path (a pass inside
- * fit_tag_lines) and one edge_tile a thread keeps; libm: sqrt, fabs, floor and ceil, all exact or correctly rounded. */
+ * at the larger tag coordinate. The pixel sums run four floats at a time, the lens' cubic, the rows' moments and the
+ * Cholesky factor two doubles (lanes.c), the rest is scalar doubles; fixed counts and order; about 70 KB of stack on
+ * the deepest path (a pass inside fit_tag_lines) and one edge_tile a thread keeps; libm: sqrt, fabs, floor and ceil,
+ * all exact or correctly rounded. */
 
 #define NAPA_EDGE_PROBE_BLUR 0.35   /* px^2 of a probed width's variance that is the pixel's and probe's, not blur */
 #define NAPA_EDGE_START_BLUR 0.02   /* least blur variance to start from, px^2 */
@@ -175,6 +176,7 @@ static void adjugate3(const double m[9], double a[9]) {
 
 /* Whether a line carries an outer side of the tag. */
 static int tag_edge_outer(int line) { return line % 9 == 0 || line % 9 == 8; }
+#define EDGE_OUTER_LINES (1u | 1u << 8 | 1u << 9 | 1u << 17) /* ... a bit each */
 
 /* The outer sides' segments and the interior ones at least `cells` long, into out; returns how many. A pass on few rows
  * spends more on a segment of one cell than its row or two tell. */
@@ -612,6 +614,7 @@ typedef struct {
     edge_anchor near; /* with a lens, the edge's middle, then a point placed since; and the edge's line, |(l0, l1)| */
     double line[3], line_length;
     double from, to; /* a pixel row that crosses the edge outside [from, to] keeps none */
+    double depth; /* of the shallower side's cells, px, at most */
 } edge_chord;
 
 /* The row of a measured edge point at pixel (x, y) on chord c of segment s: its frame point, the pixels per frame unit
@@ -646,7 +649,7 @@ static int tag_edge_chord(const edge_frame *f, const edge_grid *grid, const edge
     const double settled = NAPA_EDGE_SETTLED_SD * sd + 0.5 * (fabs(tx) + fabs(ty)) + NAPA_EDGE_SETTLED_PX;
     const double end = settled + NAPA_EDGE_END_PX;
     if (!(len > 2 * end)) return 0;
-    double nx = 0, ny = 0, from = len, to = 0;
+    double nx = 0, ny = 0, from = len, to = 0, depth = HUGE_VAL;
     for (int side = 0; side < 2; side++) {
         const int step = side ? -s->sigma : s->sigma, outside = at + step < 0 || at + step > 8;
         const double sign = side ? -1 : 1;
@@ -661,6 +664,7 @@ static int tag_edge_chord(const edge_frame *f, const edge_grid *grid, const edge
         const double along0 = dx0 * tx + dy0 * ty, across0 = dx0 * nx + dy0 * ny;
         const double along1 = dx1 * tx + dy1 * ty, across1 = dx1 * nx + dy1 * ny;
         if (!(sign * across0 > 0) || !(sign * across1 > 0)) return 0;
+        depth = fmin(depth, fmax(fabs(across0), fabs(across1)));
         const double inv = 1 / (across0 * across1);
         const double lean0 = along0 * across1 * inv, lean1 = along1 * across0 * inv;
         const double end0 = end * sqrt(1 + lean0 * lean0), end1 = end * sqrt(1 + lean1 * lean1);
@@ -676,7 +680,7 @@ static int tag_edge_chord(const edge_frame *f, const edge_grid *grid, const edge
         if (to1 > to) to = to1;
     }
     c->p = q0, c->t = (vec2){tx, ty}, c->n = (vec2){nx, ny};
-    c->length = len, c->settled = settled, c->from = from, c->to = to, c->bow = 0;
+    c->length = len, c->settled = settled, c->from = from, c->to = to, c->bow = 0, c->depth = depth;
     if (f->lens == NULL) return 1;
     double x, y;
     tag_edge_on_line(f->H, s->line, 0.5 * (s->a0 + s->a1), &x, &y);
@@ -686,6 +690,13 @@ static int tag_edge_chord(const edge_frame *f, const edge_grid *grid, const edge
     if (!(half > 0 && half < len)) return 0;
     c->bow = (dx * nx + dy * ny) / (half * (len - half));
     return 1;
+}
+
+/* Whether an interior segment's rows, its edge `shift` px past the chord, can read a level on both sides: a pixel past
+ * the blur of the edge, c->settled, and as far from the next one. No station comes of a segment that cannot. */
+static int tag_edge_levelled(const edge_chord *c, double shift) {
+    const double most = fabs(shift) + 0.25 * fabs(c->bow) * c->length * c->length;
+    return c->depth + most > (2 - 1e-6) * c->settled;
 }
 
 /* Sums over the pixels of one station's rows. place, tilt, blur and gain: of the response's entries of those names;
@@ -1184,6 +1195,7 @@ static int tag_edge_stations(const edge_frame *f, const edge_grid *grid, const i
     const int join = (taken + cap - 1) / cap, count = (taken + join - 1) / join;
     const double shift = pass->shift[axis], bow = c.bow;
     run->seen = taken;
+    if (!outer && !tag_edge_levelled(&c, shift)) return 0;
     edge_walk walk;
     walk.back = dn < 0, walk.last = size - 1, walk.outer = outer;
     tag_edge_walk_at(&c, NULL, q->pace, q->range, pass, shift, pace, walk.back ? -da : da, &walk);
@@ -1381,25 +1393,20 @@ static void tag_edge_scaled_residuals(const edge_lines *ls, const double inset[2
     }
 }
 
-/* Normal equations of rows [0, nall), the stations [0, n) robustly weighted at scale sigma (w receives their final
- * weights) and the prior rows after them at root^2 alone; without the outer lines' rows unless outer. Each line's rows
- * share their derivative pattern, so they are summed as moments of u first: 14 products a row instead of 27. Upper
- * triangle mirrored. */
-static void tag_edge_normal(const edge_lines *ls, const double inset[2], const edge_row *rows, int n, int nall,
-                            double sigma, int tukey, int outer, double *w, double A[EDGE_PARAMS][EDGE_PARAMS + 1]) {
-    double M[EDGE_LINES][14]; /* sum w u u^T (upper), then sum w u r */
+/* The moments, sum w u u^T (upper) and then sum w u r, of every line's rows among rows [0, nall), the stations [0, n)
+ * robustly weighted at scale sigma (w receives their final weights) and the prior rows after them at root^2 alone. A
+ * line's rows share their derivative pattern, so its moments make up the normal equations at 14 products a row instead
+ * of 27. Returns the lines that have rows, a bit each. */
+static unsigned tag_edge_moments(const edge_lines *ls, const double inset[2], const edge_row *rows, int n, int nall,
+                                 double sigma, int tukey, double *w, double M[EDGE_LINES][14]) {
     unsigned active = 0;
     const edge_cuts cuts = tag_edge_cuts(sigma);
     for (int i = 0, next; i < n; i = next) {
         const int line = rows[i].line;
-        if (!outer && tag_edge_outer(line)) {
-            for (next = i; next < n && rows[next].line == line; next++) {}
-            continue;
-        }
         const double l0 = ls->n[line][0], l1 = ls->n[line][1], l2 = ls->n[line][2];
         const double linv = ls->inv[line], ins = inset[line >= 9];
-        double s00 = 0, s01 = 0, s02 = 0, s03 = 0, s11 = 0, s12 = 0, s13 = 0, s22 = 0, s23 = 0, s33 = 0;
-        double r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+        two_doubles sums[7];
+        for (int k = 0; k < 7; k++) sums[k] = two_of(0, 0);
         for (next = i; next < n && rows[next].line == line; next++) {
             const edge_row *row = &rows[next];
             const double d = l0 * row->x + l1 * row->y + l2, u3 = row->sigma;
@@ -1419,11 +1426,17 @@ static void tag_edge_normal(const edge_lines *ls, const double inset[2], const e
             const double inv = linv * row->k;
             const double u0 = (row->x - d * l0) * inv, u1 = (row->y - d * l1) * inv;
             const double w0 = wi * u0, w1 = wi * u1, w2 = wi * inv, w3 = wi * u3;
-            s00 += w0 * u0, s01 += w0 * u1, s02 += w0 * inv, s03 += w0 * u3, r0 += w0 * r;
-            s11 += w1 * u1, s12 += w1 * inv, s13 += w1 * u3, r1 += w1 * r;
-            s22 += w2 * inv, s23 += w2 * u3, r2 += w2 * r, s33 += w3 * u3, r3 += w3 * r;
+            const two_doubles uu = two_of(u0, u1), vu = two_of(inv, u3);
+            sums[0] = two_add_scaled(sums[0], uu, w0), sums[1] = two_add_scaled(sums[1], vu, w0);
+            sums[2] = two_add_scaled(sums[2], two_of(u1, inv), w1);
+            sums[3] = two_add_scaled(sums[3], two_of(u3, r), w1);
+            sums[4] = two_add_scaled(sums[4], vu, w2), sums[5] = two_add_scaled(sums[5], two_of(u3, r), w3);
+            sums[6] = two_add_scaled(sums[6], two_of(w0, w2), r);
         }
-        const double sum[14] = {s00, s01, s02, s03, s11, s12, s13, s22, s23, s33, r0, r1, r2, r3};
+        double to[7][2];
+        for (int k = 0; k < 7; k++) two_store(to[k], sums[k]);
+        const double sum[14] = {to[0][0], to[0][1], to[1][0], to[1][1], to[2][0], to[2][1], to[3][0],
+                                to[4][0], to[4][1], to[5][0], to[6][0], to[3][1], to[6][1], to[5][1]};
         double *m = M[line];
         if (active & (1u << line)) {
             for (int k = 0; k < 14; k++) m[k] += sum[k];
@@ -1434,7 +1447,6 @@ static void tag_edge_normal(const edge_lines *ls, const double inset[2], const e
     }
     for (int i = n; i < nall; i++) {
         const int line = rows[i].line;
-        if (!outer && tag_edge_outer(line)) continue;
         double u[4];
         const double r = tag_edge_terms(ls, inset, &rows[i], u), wi = rows[i].root * rows[i].root;
         const double w0 = wi * u[0], w1 = wi * u[1], w2 = wi * u[2], w3 = wi * u[3];
@@ -1448,9 +1460,14 @@ static void tag_edge_normal(const edge_lines *ls, const double inset[2], const e
             for (int k = 0; k < 14; k++) m[k] = sum[k];
         }
     }
+    return active;
+}
+
+/* The normal equations of the lines whose bits are set, from their moments; upper triangle mirrored. */
+static void tag_edge_equations(double M[EDGE_LINES][14], unsigned lines, double A[EDGE_PARAMS][EDGE_PARAMS + 1]) {
     memset(A, 0, sizeof(double) * EDGE_PARAMS * (EDGE_PARAMS + 1));
     for (int line = 0; line < EDGE_LINES; line++) {
-        if (!(active & (1u << line))) continue;
+        if (!(lines & (1u << line))) continue;
         const double *m = M[line];
         const double tau = (line % 9 - 4) * 0.25, nt = -tau, tau2 = nt * nt;
         const int axis = line >= 9, g = axis ? 3 : 0, sh = 8 + axis;
@@ -1577,14 +1594,14 @@ static int tag_edge_step(double A[EDGE_PARAMS][EDGE_PARAMS + 1], double step[EDG
  * camera. */
 static int tag_edge_solve(edge_frame *f, const edge_row *rows, int n, int last, double inset[2], vec2 corner[4],
                           double *z, double *w) {
-    double A[EDGE_PARAMS][EDGE_PARAMS + 1], step[EDGE_PARAMS];
+    double M[EDGE_LINES][14], A[EDGE_PARAMS][EDGE_PARAMS + 1], step[EDGE_PARAMS];
     edge_lines ls;
     for (int step_no = 0; step_no < 1 + last; step_no++) {
         const int tukey = last && step_no;
         tag_edge_lines(f->G, &ls);
         tag_edge_scaled_residuals(&ls, inset, rows, n, z);
         const double sigma_r = tag_edge_scale(z, n, NAPA_EDGE_SIGMA_FLOOR, w);
-        tag_edge_normal(&ls, inset, rows, n, n + EDGE_PRIORS, sigma_r, tukey, 1, w, A);
+        tag_edge_equations(M, tag_edge_moments(&ls, inset, rows, n, n + EDGE_PRIORS, sigma_r, tukey, w, M), A);
         if (!tag_edge_step(A, step)) return 0;
         for (int p = 0; p < 8; p++) f->G[p] += step[p];
         inset[0] += step[8], inset[1] += step[9];
@@ -1593,27 +1610,39 @@ static int tag_edge_solve(edge_frame *f, const edge_row *rows, int n, int last, 
     return 1;
 }
 
-/* L of A = L L^T, by rows, its diagonal inverted, for n normal equations A of n + 1 columns. 0 unless A is positive
- * definite. */
+/* L of A = L L^T, for n normal equations A of n + 1 columns: its columns side by side, each from its diagonal on, which
+ * is inverted. 0 unless A is positive definite. */
 static int tag_edge_cholesky(const double *A, int n, double *L) {
-    for (int p = 0; p < n; p++)
-        for (int q = 0; q <= p; q++) {
-            double v = A[p * (n + 1) + q];
-            for (int k = 0; k < q; k++) v -= L[p * n + k] * L[q * n + k];
-            if (q < p) L[p * n + q] = v * L[q * n + q];
-            else if (v > 0) L[p * n + p] = 1 / sqrt(v);
-            else return 0;
+    for (int p = 0; p < n; p++) {
+        double *col = L + p * n;
+        for (int r = p; r < n; r++) col[r] = A[p * (n + 1) + r];
+        for (int k = 0; k < p; k++) {
+            const double *before = L + k * n, by = -before[p];
+            int r = p;
+            for (; r + 1 < n; r += 2) two_store(col + r, two_add_scaled(two_load(col + r), two_load(before + r), by));
+            if (r < n) col[r] += by * before[r];
         }
+        if (!(col[p] > 0)) return 0;
+        col[p] = 1 / sqrt(col[p]);
+        for (int r = p + 1; r < n; r++) col[r] *= col[p];
+    }
     return 1;
+}
+
+/* g to L^-1 g. */
+static void tag_edge_forward(const double *L, int n, double *g) {
+    for (int p = 0; p < n; p++) {
+        const double *col = L + p * n;
+        g[p] *= col[p];
+        for (int r = p + 1; r < n; r++) g[r] -= col[r] * g[p];
+    }
 }
 
 /* |L^-1 g|^2, the variance at unit noise of what g holds the derivatives of. Overwrites g. */
 static double tag_edge_variance(const double *L, int n, double *g) {
     double var = 0;
-    for (int p = 0; p < n; p++) {
-        for (int q = 0; q < p; q++) g[p] -= L[p * n + q] * g[q];
-        g[p] *= L[p * n + p], var += g[p] * g[p];
-    }
+    tag_edge_forward(L, n, g);
+    for (int p = 0; p < n; p++) var += g[p] * g[p];
     return var;
 }
 
@@ -2113,14 +2142,14 @@ static void tag_edge_turn(const image_view *im, const double q[8], double sd, by
 #define NAPA_NOISE_LEAST_PX 0.005   /* least noise of a station taken from its residuals, px: a render's can be 0 */
 #define NAPA_NOISE_ORDINARY_PX 0.2  /* typical error of a corner coordinate no fit replaced, px */
 
-/* Standard deviation of a fitted corner coordinate, px, as the root mean square over all eight, from the n normal
- * equations A a tag fit solved, G's first 8 entries (tag_edges.c) first, and its residuals' variance. The shifts, blur,
- * light and tone solved for alongside count as unknown. HUGE_VAL when A or the lens cannot tell. */
-static double tag_edge_noise(const edge_frame *f, const double *A, int n, double variance) {
+/* Standard deviation of a fitted corner coordinate, px, as the root mean square over all eight, from the Cholesky
+ * factor L of the n normal equations a tag fit solved, G's first 8 entries (tag_edges.c) first, and its residuals'
+ * variance. The shifts, blur, light and tone solved for alongside count as unknown. HUGE_VAL when the lens cannot
+ * tell. */
+static double tag_edge_noise(const edge_frame *f, const double *L, int n, double variance) {
     static const double tu[4] = {-1, 1, 1, -1}, tv[4] = {-1, -1, 1, 1};
-    double L[EDGE_MAX_PARAMS * EDGE_MAX_PARAMS], sum = 0;
+    double sum = 0;
     const double *G = f->G, unit = G[0] * f->H[0] + G[1] * f->H[3] + G[2] * f->H[6]; /* G H = unit I */
-    if (!tag_edge_cholesky(A, n, L)) return HUGE_VAL;
     for (int k = 0; k < 4; k++) {
         double x, y, D[4];
         vec2 p;
@@ -2151,7 +2180,7 @@ static NAPA_NOINLINE int fit_tag_lines(const edge_frame *init, const vec2 norm[4
     edge_run run[EDGE_MAX_SEGMENTS];
     edge_row rows[EDGE_MAX_STATIONS + EDGE_PRIORS];
     double z[EDGE_MAX_STATIONS], w[EDGE_MAX_STATIONS];
-    double A[EDGE_PARAMS][EDGE_PARAMS + 1], inset[2] = {0, 0};
+    double M[EDGE_LINES][14], A[EDGE_PARAMS][EDGE_PARAMS + 1], inset[2] = {0, 0};
     vec2 corner[4];
     edge_pass pass = {.gain = 1, .min_delta = min_delta, .mid = 0.5 * (black + white),
                       .clean = black + NAPA_EDGE_CLEAN * (white - black), .every = 1};
@@ -2221,20 +2250,22 @@ static NAPA_NOINLINE int fit_tag_lines(const edge_frame *init, const vec2 norm[4
     edge_lines ls;
     tag_edge_lines(f.G, &ls);
     tag_edge_scaled_residuals(&ls, inset, rows, n, z);
-    const double own = tag_edge_scale(z, n, NAPA_EDGE_BOW_FLOOR, w);
+    const double scatter = tag_edge_scale(z, n, NAPA_NOISE_LEAST_PX, w), own = fmax(scatter, NAPA_EDGE_BOW_FLOOR);
     const double sigma_r = own > NAPA_EDGE_SIGMA_FLOOR ? own : NAPA_EDGE_SIGMA_FLOOR;
     if (!tag_edge_covered(run, nseg, rows, n, z, sigma_r)) return 0;
     if (!tag_edge_straight(rows, n, z, own, 1)) return *whole = 0, 0;
     if (!tag_edge_explained(rows, n, z, sigma_r, 1)) return 0;
     if (!tag_edge_supported(rows, n, z, sigma_r, corner)) return 0;
-    tag_edge_normal(&ls, inset, rows, n, n, sigma_r, 1, 0, w, A);
+    const unsigned lines = tag_edge_moments(&ls, inset, rows, n, n, sigma_r, 1, w, M);
+    tag_edge_equations(M, lines & ~EDGE_OUTER_LINES, A);
     const double error = tag_edge_located(&f, &ls, A, corner, sigma_r);
     if (!(error <= NAPA_EDGE_LOCATE_PX)) return 0;
     const double agree = NAPA_EDGE_AGREE_SE * error;
     if (!(tag_edge_disagreement(&f, A, fitted) <= sqrt(NAPA_EDGE_AGREE_PX * NAPA_EDGE_AGREE_PX + agree * agree)))
         return 0;
-    const double noise = tag_edge_scale(z, n, NAPA_NOISE_LEAST_PX, w);
-    tag_edge_normal(&ls, inset, rows, n, n, sigma_r, 1, 1, w, A);
-    *noise_px = tag_edge_noise(&f, &A[0][0], EDGE_PARAMS, NAPA_NOISE_SHARED * noise * noise);
+    tag_edge_equations(M, lines, A);
+    double L[EDGE_PARAMS * EDGE_PARAMS];
+    *noise_px = tag_edge_cholesky(&A[0][0], EDGE_PARAMS, L)
+                    ? tag_edge_noise(&f, L, EDGE_PARAMS, NAPA_NOISE_SHARED * scatter * scatter) : HUGE_VAL;
     return 1;
 }
