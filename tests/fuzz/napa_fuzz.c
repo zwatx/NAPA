@@ -195,8 +195,19 @@ static double *pose_doubles(const uint8_t *data, size_t size, size_t *at, int co
     return v;
 }
 
+/* Whether a fisheye can see a point: no farther off its axis than where its polynomial first turns back, give or take a step. */
+static int fisheye_sees(const double *k, const double *p) {
+    const double step = 1e-3, off = atan2(sqrt(p[0] * p[0] + p[1] * p[1]), p[2]);
+    double t = 0, slope = 1;
+    for (; t < off - 2 * step && slope > 0; t += step) {
+        const double u = t * t;
+        slope = 1 + u * (3 * k[0] + u * (5 * k[1] + u * (7 * k[2] + u * 9 * k[3])));
+    }
+    return slope > 0;
+}
+
 static void fuzz_poses(const uint8_t *data, size_t size) {
-    static const double camera_about[18] = {900, 900, 640, 400}, unit[32] = {1, 0, 0, 0, 0, -1, 0, 0, 0, 0, -1, 2, 0, 0, 0, 1,
+    static const double camera_about[NAPA_POSE_CAMERA] = {900, 900, 640, 400}, unit[32] = {1, 0, 0, 0, 0, -1, 0, 0, 0, 0, -1, 2, 0, 0, 0, 1,
                                                                             1, 0, 0, 0, 0, -1, 0, 0, 0, 0, -1, 2, 0, 0, 0, 1};
     static const double axes_about[9] = {0, -1, 0, 0, 0, -1, 1, 0, 0}, steps[7] = {0, -.25, .25, .5, .75, 1, 1.25};
     const int count = byte_at(data, size, 3) % 4, points = byte_at(data, size, 5) % 9, inverse = byte_at(data, size, 7) & 1;
@@ -204,7 +215,9 @@ static void fuzz_poses(const uint8_t *data, size_t size) {
     size_t at = 11;
     double poses_about[3 * 32];
     for (int i = 0; i < 3 * 32; i++) poses_about[i] = unit[i % 32];
-    double *camera = pose_doubles(data, size, &at, 18, camera_about, byte_at(data, size, 1) % 3 * .05);
+    const int fisheye = byte_at(data, size, 1) / 3 % 2;
+    double *camera = pose_doubles(data, size, &at, NAPA_POSE_CAMERA, camera_about, byte_at(data, size, 1) % 3 * .05);
+    camera[NAPA_POSE_CAMERA - 1] = fisheye;
     double *corners = pose_doubles(data, size, &at, 8 * count, NULL, 600);
     double *poses = pose_doubles(data, size, &at, 32 * count, poses_about, .3);
     double *start = pose_doubles(data, size, &at, 16, unit, .3), *mirror = pose_doubles(data, size, &at, 16, unit, .6);
@@ -222,10 +235,10 @@ static void fuzz_poses(const uint8_t *data, size_t size) {
         const double *tag = found + NAPA_POSE_SQUARE * i, solutions = tag[14];
         check(solutions == 0 || solutions == 1 || solutions == 2, "pose solutions");
         for (int k = 0; k < NAPA_POSE_SQUARE; k++) check(isfinite(tag[k]), "pose finite");
-        for (int k = 0; k < solutions; k++) check(tag[6 * k + 5] > 0, "pose in front");
+        for (int k = 0; k < solutions; k++) check(fisheye ? fisheye_sees(camera + 4, tag + 6 * k + 3) : tag[6 * k + 5] > 0, "pose in front");
         if (solutions == 2) check(tag[12] <= tag[13], "pose order");
         defined[i] = byte_at(data, size, 13 + (size_t)i) % 3;
-        const int seen = napa_pose_from_tag(tag, .1651, start, path);
+        const int seen = napa_camera_from_tag(tag, .1651, camera, start, path);
         check(seen == 1 || seen == 0 || seen == -2, "pose from tag");
         for (int k = 0; k < 32 && seen == 1; k++) check(isfinite(path[k]), "pose from tag finite");
         hash_bytes(&seen, sizeof seen);

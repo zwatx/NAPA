@@ -348,7 +348,7 @@ Why the camera pose came out as it did. Also reported when no pose was accepted.
 | `per_tag_rms_reprojection_error_px` | Each tag's RMS reprojection error under the last solve |
 | `overall_rms_reprojection_error_px` | All corners' RMS error under the last solve |
 | `iterations` | Solve attempts, including outlier rounds |
-| `used_ransac` | Whether RANSAC produced the pose |
+| `used_ransac` | Whether OpenCV's RANSAC produced the pose. Always false for a fisheye lens. |
 | `rejection_reason` | Why no pose was accepted, or `None` |
 
 ### `TagAngleObservation`
@@ -422,11 +422,12 @@ with x and y along the parent's axes.
 
 ```text
 camera_pose_covariance(field_to_camera, field_points, camera_matrix, distortion_coefficients,
-                       corner_noise_px=1.0) -> PoseWithCovariance | None
+                       corner_noise_px=1.0, *, lens_model="brown_conrady") -> PoseWithCovariance | None
 ```
 
 Covariance for a pose you solved yourself, from the `(K, 3)` field points it was solved from
-(`geometry.tag_field_corners` gives a tag's four). `None` if under-constrained. Linearized only, with the correlation cap
+(`geometry.tag_field_corners` gives a tag's four). Pass a fisheye calibration's `lens_model` along. `None` if
+under-constrained. Linearized only, with the correlation cap
 but no [ambiguity widening](#how-covariances-are-computed). For single tags or walls seen head-on, prefer solver covariances.
 
 ### `pose_difference`
@@ -592,7 +593,8 @@ A frozen dataclass. Arrays are copied and made read-only. Invalid values raise `
 | Field | Meaning |
 | --- | --- |
 | `camera_matrix` | 3x3 pinhole matrix with positive focal lengths |
-| `distortion_coefficients` | OpenCV distortion: 4, 5, 8, 12, or 14 values |
+| `distortion_coefficients` | OpenCV distortion: 4, 5, 8, 12, or 14 values, or `cv2.fisheye`'s 4 |
+| `lens_model` | `"brown_conrady"` (the default, OpenCV's standard model) or `"fisheye"`, which allows no skew. See [Wide fisheye lenses](calibration.md#wide-fisheye-lenses). |
 | `image_size` | `(width, height)` it was measured at, or `None`. `VisionProcessor` requires it. |
 | `provenance` | An `ArtifactProvenance` |
 | `rms_reprojection_error_px`, `mean_reprojection_error_px`, `views_used` | Calibration quality, or `None` |
@@ -614,7 +616,9 @@ A frozen dataclass. Arrays are copied and made read-only. Invalid values raise `
 
 The file format is JSON with `schema_version` (1), `camera_matrix`, `distortion_coefficients`, and
 `image_size: {width, height}`. Optional fields are `rms_reprojection_error_px`, `mean_reprojection_error_px`, `views_used`,
-`checkerboard: {columns, rows, square_size_m}`, `rejected_images`, and `provenance: {kind, source, notes}`.
+`checkerboard: {columns, rows, square_size_m}`, `rejected_images`, `provenance: {kind, source, notes}`, and `lens_model`,
+which is written only for a fisheye. Releases that do not know the field refuse such a file. A file without it, with 4
+coefficients and a very wide picture, loads with a warning (see [Wide fisheye lenses](calibration.md#wide-fisheye-lenses)).
 
 ## Provenance
 

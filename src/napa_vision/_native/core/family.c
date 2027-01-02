@@ -276,6 +276,7 @@ int napa_family_code(const char *family, int id, uint64_t *code) {
 }
 
 int napa_params_size(void) { return (int)sizeof(napa_params); }
+int napa_pose_camera_size(void) { return (int)(NAPA_POSE_CAMERA * sizeof(double)); }
 
 int napa_family_count(void) { return NAPA_FAMILY_COUNT; }
 

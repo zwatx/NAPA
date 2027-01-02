@@ -162,6 +162,7 @@ typedef struct {
     int rational, prism;
     lens_memo *memo;
     lens_query *replay;
+    double widest; /* fisheye: fisheye_widest(k), or 0 when nobody has worked it out yet */
 } napa_lens;
 
 typedef struct {

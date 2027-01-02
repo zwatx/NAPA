@@ -1,18 +1,24 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import secrets
 import stat
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
 from . import _import_cv2
 from .geometry import _canonical_pinhole
 from .provenance import ArtifactProvenance, ProvenanceError, ProvenanceKind
+
+LENS_MODELS = ("brown_conrady", "fisheye")
+_WIDEST_STANDARD_CORNER = 2.0  # focal lengths from the optical axis, 127 degrees from corner to corner
 
 
 class CalibrationError(ValueError):
@@ -48,7 +54,12 @@ class CheckerboardSpec:
 
 @dataclass(frozen=True, slots=True)
 class CameraCalibration:
-    """Validated camera intrinsics together with measurement provenance."""
+    """Validated camera intrinsics together with measurement provenance.
+
+    ``lens_model`` says what ``distortion_coefficients`` mean: ``"brown_conrady"``, OpenCV's standard model, or
+    ``"fisheye"``, the ``k1`` to ``k4`` of ``cv2.fisheye`` (Kannala-Brandt), which also holds 90 degrees and more from
+    the lens' centre.
+    """
 
     camera_matrix: np.ndarray
     distortion_coefficients: np.ndarray
@@ -59,6 +70,7 @@ class CameraCalibration:
     views_used: int | None = None
     checkerboard: CheckerboardSpec | None = None
     rejected_images: tuple[str, ...] = ()
+    lens_model: str = "brown_conrady"
 
     def __post_init__(self) -> None:
         if not isinstance(self.provenance, ArtifactProvenance):
@@ -80,7 +92,14 @@ class CameraCalibration:
             raise CalibrationError("camera_matrix must have positive focal lengths and be invertible")
         if not _canonical_pinhole(matrix):
             raise CalibrationError("camera_matrix must use the canonical pinhole form")
-        if len(distortion) not in {4, 5, 8, 12, 14} or not np.all(np.isfinite(distortion)):
+        if self.lens_model not in LENS_MODELS:
+            raise CalibrationError('lens_model must be "brown_conrady" or "fisheye"')
+        if self.lens_model == "fisheye":
+            if len(distortion) != 4 or not np.all(np.isfinite(distortion)):
+                raise CalibrationError("a fisheye lens_model needs 4 finite distortion_coefficients, k1 to k4")
+            if matrix[0, 1] != 0.0:
+                raise CalibrationError("camera_matrix must have no skew with a fisheye lens_model")
+        elif len(distortion) not in {4, 5, 8, 12, 14} or not np.all(np.isfinite(distortion)):
             raise CalibrationError("distortion_coefficients must contain 4, 5, 8, 12, or 14 finite values")
         if self.image_size is not None:
             if not isinstance(self.image_size, (tuple, list)) or len(self.image_size) != 2:
@@ -161,6 +180,23 @@ def _positive_integer(value: object, name: str) -> int:
     return value
 
 
+def _warn_if_likely_fisheye(data: dict[str, Any], calibration: CameraCalibration) -> None:
+    """Warn of ``k1`` to ``k4`` saved without their ``lens_model``, which load as numbers that mean something else."""
+
+    if "lens_model" in data or len(calibration.distortion_coefficients) != 4 or calibration.image_size is None:
+        return
+    (fx, _, cx), (_, fy, cy), _ = calibration.camera_matrix
+    width, height = calibration.image_size
+    if math.hypot(max(cx, width - cx) / fx, max(cy, height - cy) / fy) > _WIDEST_STANDARD_CORNER:
+        warnings.warn(
+            "this calibration has 4 distortion coefficients, no lens_model, and a wider image than OpenCV's standard "
+            'model usually covers. If they are cv2.fisheye\'s, add "lens_model": "fisheye" to the file, as poses are '
+            'wrong without it. Otherwise add "lens_model": "brown_conrady" to silence this warning',
+            UserWarning,
+            stacklevel=4,
+        )
+
+
 def _camera_calibration_from_dict(
     data: object,
     *,
@@ -183,6 +219,7 @@ def _camera_calibration_from_dict(
         "checkerboard",
         "provenance",
         "rejected_images",
+        "lens_model",
     }
     unknown = set(data) - allowed
     if unknown:
@@ -190,7 +227,7 @@ def _camera_calibration_from_dict(
     if require_schema_version and "schema_version" not in data:
         raise CalibrationError("calibration is missing schema_version")
     if require_complete:
-        missing = (allowed - {"checkerboard"}) - set(data)
+        missing = (allowed - {"checkerboard", "lens_model"}) - set(data)
         if missing:
             raise CalibrationError(f"calibration is missing field(s): {', '.join(sorted(missing))}")
     schema_version = data.get("schema_version", 1)
@@ -231,7 +268,7 @@ def _camera_calibration_from_dict(
         raise CalibrationError("rejected_images must be an array of strings")
     try:
         provenance = ArtifactProvenance.from_dict(data.get("provenance"), default_source=default_source)
-        return CameraCalibration(
+        calibration = CameraCalibration(
             camera_matrix=np.asarray(data["camera_matrix"], dtype=np.float64),
             distortion_coefficients=np.asarray(
                 data.get("distortion_coefficients", [0.0, 0.0, 0.0, 0.0, 0.0]), dtype=np.float64
@@ -253,6 +290,7 @@ def _camera_calibration_from_dict(
             ),
             checkerboard=checkerboard,
             rejected_images=tuple(rejected),
+            lens_model=data.get("lens_model", "brown_conrady"),
         )
     except ProvenanceError as exc:
         raise CalibrationError(str(exc)) from exc
@@ -260,6 +298,8 @@ def _camera_calibration_from_dict(
         if isinstance(exc, CalibrationError):
             raise
         raise CalibrationError("calibration arrays must contain finite numbers") from exc
+    _warn_if_likely_fisheye(data, calibration)
+    return calibration
 
 
 def _camera_calibration_to_dict(calibration: CameraCalibration) -> dict[str, object]:
@@ -280,6 +320,8 @@ def _camera_calibration_to_dict(calibration: CameraCalibration) -> dict[str, obj
         "provenance": calibration.provenance.to_dict(),
         "rejected_images": list(calibration.rejected_images),
     }
+    if calibration.lens_model != "brown_conrady":
+        payload["lens_model"] = calibration.lens_model
     if calibration.checkerboard is not None:
         payload["checkerboard"] = {
             "columns": calibration.checkerboard.columns,
@@ -494,7 +536,7 @@ def calibrate_checkerboard_images(
 def undistorted_corner_angles(
     corners: np.ndarray, camera_matrix: np.ndarray, distortion_coefficients: np.ndarray
 ) -> np.ndarray:
-    """Convert image corners to horizontal/vertical optical angles.
+    """Convert image corners to horizontal/vertical optical angles, through OpenCV's standard lens model.
 
     Omitting ``P`` makes OpenCV return normalized ideal-image coordinates, so
     this avoids rebuilding and inverting the same camera matrix for every tag.

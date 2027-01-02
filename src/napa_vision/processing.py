@@ -16,7 +16,7 @@ from .calibration import CameraCalibration
 from .covariance import DEFAULT_CORNER_NOISE_PX
 from .geometry import _rigid_transform, tag_field_corners, tag_object_points, wpilib_points_to_opencv
 from .napa_detector import NapaDetector
-from .solvers import CameraPoseSolver, SingleTagPoseSolver, TagAngleSolver
+from .solvers import CameraPoseSolver, SingleTagPoseSolver, TagAngleSolver, _lens_model
 from .types import CameraPoseBounds, FiducialDetector, FiducialImageObservation, FrameResult, RollingShutter
 
 
@@ -24,6 +24,7 @@ from .types import CameraPoseBounds, FiducialDetector, FiducialImageObservation,
 class _CameraGeometry:
     calibration_matrix: np.ndarray
     distortion_coefficients: np.ndarray
+    lens_model: str
 
 
 def _unsheared(corners: np.ndarray, velocity: np.ndarray, axis: int, lines: int, signed_readout: float) -> np.ndarray:
@@ -200,6 +201,8 @@ def estimate_rolling_shutter(
         raise ValueError("min_sightings must be a positive integer")
     if calibration.image_size is None:
         raise ValueError("calibration must record its image resolution")
+    if _lens_model(calibration) != "brown_conrady":
+        raise ValueError("estimate_rolling_shutter does not support a fisheye lens_model")
     layout: dict[int, np.ndarray] | None = None
     if tag_layout is not None:
         layout = {}
@@ -399,7 +402,9 @@ class VisionProcessor:
         self._camera = (
             None
             if calibration is None
-            else _CameraGeometry(calibration.camera_matrix, calibration.distortion_coefficients)
+            else _CameraGeometry(
+                calibration.camera_matrix, calibration.distortion_coefficients, _lens_model(calibration)
+            )
         )
         self._single_solver = SingleTagPoseSolver(max_reprojection_error_px, corner_noise_px=corner_noise_px)
         self._camera_solver = CameraPoseSolver(

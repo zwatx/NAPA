@@ -224,10 +224,14 @@ NAPA_API int napa_tag36h11_code(int id, uint64_t *code);
 
 /* The pose arithmetic of the Python package, which these serve: they may change between releases. None of them keeps
  * state or allocates. Poses are row-major 4x4 rigid transforms; covariances are row-major 6x6, translation first, then a
- * small rotation applied on the left, both in the pose's outer frame. camera is fx, fy, cx, cy and OpenCV's 14 distortion
- * coefficients, pixels are x, y pairs and points x, y, z triples. All return -1 on invalid input.
- *
- * Both poses of each of count square tags seen at four corners each, in OpenCV's SOLVEPNP_IPPE_SQUARE order, the one with
+ * small rotation applied on the left, both in the pose's outer frame. camera is NAPA_POSE_CAMERA numbers: fx, fy, cx, cy,
+ * OpenCV's 14 distortion coefficients, and 0, or 1 when the first four of them are cv::fisheye's k1-k4. Pixels are x, y
+ * pairs and points x, y, z triples. All return -1 on invalid input. A fisheye sees past 90 degrees, so a point is in front
+ * of it up to the angle where its polynomial first turns back, and a tag with a corner past that has no pose. */
+#define NAPA_POSE_CAMERA 19
+/* The size of camera in bytes. Check it before any of the others is called, as it was smaller in older libraries. */
+NAPA_API int napa_pose_camera_size(void);
+/* Both poses of each of count square tags seen at four corners each, in OpenCV's SOLVEPNP_IPPE_SQUARE order, the one with
  * the lower error first. out receives NAPA_POSE_SQUARE numbers a tag: each pose's rotation vector and translation (12), their
  * RMS corner errors in pixels (2), how many of the two are in front of the camera (1), the first one's distance (1) and both as
  * transforms (32). That count is 0 when the tag has no pose or the better one's error is over max_error, and what a missing
@@ -237,8 +241,10 @@ NAPA_API int napa_pose_squares(const double *pixels, int count, double size, con
                                double *out);
 /* The camera's two poses in the field from a tag's own two, each a rotation vector and a translation as above, and the tag's
  * pose there. Both transforms are in WPILib's axes. Returns 1, 0 when a pose is not finite or has a corner behind the
- * camera, or -2 when the result is not finite. */
-NAPA_API int napa_pose_from_tag(const double *vectors, double size, const double *field_from_tag, double *field_from_camera);
+ * camera, or -2 when the result is not finite. camera tells what is behind it: NULL will do unless it is a fisheye. It was
+ * napa_pose_from_tag when it took no camera, and the new name keeps older callers from calling it. */
+NAPA_API int napa_camera_from_tag(const double *vectors, double size, const double *camera, const double *field_from_tag,
+                                  double *field_from_camera);
 /* The camera's pose from several tags, whose corners are points in the order above, in the field with its axes turned to
  * OpenCV's. Solved for when solve is set, and otherwise given in out. out receives 33 + tags numbers: the points' pose in the
  * camera (16), the camera's in the field in WPILib's axes (16), the tags' mean distance from it (1) and each tag's mean squared
@@ -268,7 +274,8 @@ NAPA_API int napa_pose_path(const double *start, const double *mirror, int inver
 NAPA_API int napa_pose_mirror(const double *pose, const double *points, const double *pixels, int count,
                               const double *camera, double *mirror);
 /* The viewing angles of count tags' corners from the optical axis, right and down, in radians: 10 numbers a tag, x and y of
- * each corner and then of their mean. And from those corner angles the 2x2 covariance of the mean ones, NaN without one. */
+ * each corner and then of their mean, NaN for a corner at 90 degrees or more and for a mean with one. And from those corner
+ * angles the 2x2 covariance of the mean ones, NaN without one. */
 NAPA_API int napa_tag_angles(const double *pixels, int count, const double *camera, double *out);
 NAPA_API int napa_tag_angle_covariances(const double *angles, int count, const double *camera, double noise, double *out);
 

@@ -787,6 +787,10 @@ static int read_refined_quad(napa_detector *det, const image_view *rview, const 
                                       att->q.side_level, &att->q.final_lv, &att->code, prior, &fit_in->lv, support,
                                       repair ? SAMPLE_PROVISIONAL_REPAIR : SAMPLE_CALLER_LIMIT, weigh,
                                       &fit_in->lv.compact);
+    if (!decoded && through_fisheye(rview))
+        decoded = decode_bowed_quad(det, rview, att->q.finer, policy->decode_params, 0, &att->q.d, att->q.side_level,
+                                    &att->q.final_lv, &att->code, prior, &fit_in->lv, support,
+                                    repair ? SAMPLE_PROVISIONAL_REPAIR : SAMPLE_CALLER_LIMIT, weigh);
     if (decoded && ((!weigh && !within_bit_limit(policy, att->q.d.hamming)) ||
                     breaks_one_bit_rule(policy, &att->q.d, &att->fit.early)))
         decoded = 0;

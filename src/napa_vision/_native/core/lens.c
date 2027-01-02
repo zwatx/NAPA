@@ -76,26 +76,70 @@ static NAPA_FORCE_INLINE int lens_project_d(const napa_lens *L, const double r[3
     return 1;
 }
 
+static double fisheye_bend(const double *k, double t) {
+    const double t2 = t * t;
+    return t * (1 + t2 * (k[0] + t2 * (k[1] + t2 * (k[2] + t2 * k[3]))));
+}
+
+static double fisheye_slope(const double *k, double t) {
+    const double t2 = t * t;
+    return 1 + t2 * (3 * k[0] + t2 * (5 * k[1] + t2 * (7 * k[2] + t2 * 9 * k[3])));
+}
+
+/* The angle where the polynomial first turns back, or pi. Past it one pixel has two directions, and no calibration has
+ * measured it there. The slope is a quartic of u = t^2. Between the places where its derivatives are 0, each found from the
+ * next one's, it only rises or only falls, so that halving finds its first root however narrow the dip. */
+static double fisheye_widest(const double *k) {
+    const double pi = 3.141592653589793, slope[5] = {1, 3 * k[0], 5 * k[1], 7 * k[2], 9 * k[3]};
+    double at[6] = {0, pi * pi};
+    int cuts = 2;
+    for (int degree = 1; degree <= 4; degree++) {
+        double c[5] = {0}, next[6] = {0};
+        int found = 1;
+        for (int i = 0; i <= degree; i++) {
+            c[i] = slope[i + 4 - degree];
+            for (int j = 1; j <= 4 - degree; j++) c[i] *= i + j;
+        }
+        for (int i = 0; i + 1 < cuts; i++) {
+            double u = at[i], low = u, high = at[i + 1];
+            const int over = c[0] + u * (c[1] + u * (c[2] + u * (c[3] + u * c[4]))) > 0;
+            u = high;
+            if ((c[0] + u * (c[1] + u * (c[2] + u * (c[3] + u * c[4]))) > 0) == over) continue;
+            for (int half = 0; half < 56; half++) {
+                u = (low + high) / 2;
+                if ((c[0] + u * (c[1] + u * (c[2] + u * (c[3] + u * c[4]))) > 0) == over) low = u;
+                else high = u;
+            }
+            if (degree == 4) return sqrt(low);
+            next[found++] = low;
+        }
+        next[found++] = pi * pi, cuts = found;
+        memcpy(at, next, sizeof at);
+    }
+    return pi;
+}
+
 static int lens_ray(const napa_lens *L, vec2 p, double r[3]) {
     const double *k = L->k, yd = (p.y - L->cy) / L->fy, xd = (p.x - L->cx - L->skew * yd) / L->fx;
     if (L->model == NAPA_LENS_FISHEYE) {
         const double td = vec_length(xd, yd);
-        double t = td < 3.0 ? td : 3.0, f = 0;
         if (!(td > 1e-12)) {
             r[0] = 0, r[1] = 0, r[2] = 1;
             return td >= 0;
         }
-        for (int i = 0; i < 30; i++) {
-            const double t2 = t * t;
-            f = t * (1 + t2 * (k[0] + t2 * (k[1] + t2 * (k[2] + t2 * k[3])))) - td;
-            const double g = 1 + t2 * (3 * k[0] + t2 * (5 * k[1] + t2 * (7 * k[2] + t2 * 9 * k[3])));
-            if (!(g > 0)) return 0;
-            const double step = f / g;
-            t -= step;
-            if (!(t > 0 && t < 3.14159265358979)) return 0;
-            if (fabs(step) < 1e-14) break;
+        double low = 0, high = L->widest > 0 ? L->widest : fisheye_widest(k), t = td < 3.0 ? td : 3.0;
+        if (!(td <= fisheye_bend(k, high))) return 0;
+        if (!(t < high)) t = high / 2;
+        for (int i = 0; i < 100; i++) { /* Newton's steps, or halving where they leave the rising part */
+            const double f = fisheye_bend(k, t) - td, g = fisheye_slope(k, t), step = f / g;
+            double next = t - step;
+            if (f > 0) high = t;
+            else low = t;
+            if (!(g > 0 && ((next > low && next < high) || fabs(step) < 1e-14))) next = (low + high) / 2;
+            const double moved = fabs(next - t);
+            t = next;
+            if (moved < 1e-14) break;
         }
-        if (!(fabs(f) < 1e-9)) return 0;
         double s, c;
         portable_sincos(t, &s, &c);
         s /= td;

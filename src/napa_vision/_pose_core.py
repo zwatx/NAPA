@@ -13,6 +13,8 @@ from typing import NamedTuple
 
 import numpy as np
 
+from .geometry import _canonical_pinhole
+
 _COEFFICIENT_COUNTS = (0, 4, 5, 8, 12, 14)
 # C reads these bytes as doubles: CPython aligns a bytes object to 8 or more, and its data starts a multiple of 8 in.
 _IN = ctypes.c_char_p
@@ -20,7 +22,7 @@ _OUT = ctypes.POINTER(ctypes.c_double)
 _INT, _DOUBLE = ctypes.c_int, ctypes.c_double
 _SIGNATURES = {
     "napa_pose_squares": [_IN, _INT, _DOUBLE, _IN, _DOUBLE, _OUT],
-    "napa_pose_from_tag": [_IN, _DOUBLE, _IN, _OUT],
+    "napa_camera_from_tag": [_IN, _DOUBLE, _IN, _IN, _OUT],
     "napa_pose_camera": [_IN, _IN, _INT, _IN, _INT, _OUT],
     "napa_pose_pairs": [_IN, ctypes.POINTER(_INT), _INT, _INT, _IN, _IN, _IN, _INT, _IN, *[_DOUBLE] * 3, *[_OUT] * 3],
     "napa_pose_path": [_IN, _IN, _INT, _IN, _IN, _IN, _INT, _IN, *[_DOUBLE] * 5, _IN, _INT, _INT, *[_OUT] * 4],
@@ -29,8 +31,10 @@ _SIGNATURES = {
     "napa_tag_angle_covariances": [_IN, _INT, _IN, _DOUBLE, _OUT],
 }
 _SQUARE = 48  # NAPA_POSE_SQUARE
-# Bytes of a camera, a pixel, a tag's four, a point, a 3x3 matrix and a 4x4 one.
-_CAMERA, _PIXEL, _CORNERS, _POINT, _AXES, _POSE = 144, 16, 64, 24, 72, 128
+# Bytes of a camera (NAPA_POSE_CAMERA), a pixel, a tag's four, a point, a 3x3 matrix and a 4x4 one.
+_CAMERA, _PIXEL, _CORNERS, _POINT, _AXES, _POSE = 152, 16, 64, 24, 72, 128
+
+_FISHEYE = np.float64(1.0).tobytes()  # a packed camera's last number, 0 for the standard model
 
 
 @cache
@@ -38,9 +42,11 @@ def _library() -> ctypes.CDLL:
     from . import napa_detector  # imports this package's types, which import this module
 
     library = napa_detector._library()
+    # An older library has the other names too, but takes a smaller camera and fewer arguments.
+    size = getattr(library, "napa_pose_camera_size", None)
+    if size is None or size() != _CAMERA or not all(hasattr(library, name) for name in _SIGNATURES):
+        raise napa_detector.NativeLibraryError("poses require an updated native library; rebuild napa-vision")
     for name, argument_types in _SIGNATURES.items():
-        if not hasattr(library, name):
-            raise napa_detector.NativeLibraryError("poses require an updated native library; rebuild napa-vision")
         function = getattr(library, name)
         function.argtypes, function.restype = argument_types, _INT
     return library
@@ -66,14 +72,21 @@ def _require(sizes_match: bool) -> None:
         raise ValueError("pose inputs have the wrong number of values")
 
 
-def packed_camera(camera_matrix: np.ndarray, distortion_coefficients: np.ndarray | None) -> bytes | None:
+def packed_camera(
+    camera_matrix: np.ndarray, distortion_coefficients: np.ndarray | None, lens_model: str = "brown_conrady"
+) -> bytes | None:
     """A camera as the native functions take it, or ``None`` for shapes OpenCV refuses.
 
-    As in OpenCV's pose functions, the matrix's skew is not used.
+    As in OpenCV's pose functions, the matrix's skew is not used. A fisheye camera, which OpenCV's do not take, raises
+    ``ValueError`` unless it is as ``CameraCalibration`` wants it.
     """
 
     matrix = np.asarray(camera_matrix, dtype=np.float64)
     distortion = np.asarray(() if distortion_coefficients is None else distortion_coefficients, dtype=np.float64)
+    if lens_model == "fisheye":
+        return _packed_fisheye(matrix.tobytes(), matrix.shape, distortion.tobytes(), distortion.shape)
+    if lens_model != "brown_conrady":
+        raise ValueError('lens_model must be "brown_conrady" or "fisheye"')
     return _packed(matrix.tobytes(), matrix.shape, distortion.tobytes(), distortion.shape)
 
 
@@ -85,7 +98,19 @@ def _packed(matrix: bytes, matrix_shape: tuple[int, ...], distortion: bytes, sha
     if size and (len(shape) > 3 or size != max(shape[:2])):  # OpenCV takes a third dimension as channels
         return None
     given = np.frombuffer(matrix)
-    return given[[0, 4, 2, 5]].tobytes() + distortion + bytes(8 * (14 - size))
+    return given[[0, 4, 2, 5]].tobytes() + distortion + bytes(8 * (15 - size))
+
+
+@lru_cache(maxsize=64)
+def _packed_fisheye(matrix: bytes, matrix_shape: tuple[int, ...], distortion: bytes, shape: tuple[int, ...]) -> bytes:
+    if matrix_shape != (3, 3) or shape not in {(4,), (4, 1), (1, 4)}:
+        raise ValueError("a fisheye camera needs a 3x3 matrix and 4 distortion coefficients")
+    given, bends = np.frombuffer(matrix).reshape(3, 3), np.frombuffer(distortion)
+    if not (np.isfinite(given).all() and np.isfinite(bends).all()):
+        raise ValueError("a fisheye camera's matrix and distortion coefficients must be finite")
+    if not (_canonical_pinhole(given) and given[0, 0] > 0.0 and given[1, 1] > 0.0 and given[0, 1] == 0.0):
+        raise ValueError("a fisheye camera needs a pinhole matrix with positive focal lengths and no skew")
+    return given.ravel()[[0, 4, 2, 5]].tobytes() + distortion + bytes(80) + _FISHEYE
 
 
 def square_poses(
@@ -104,15 +129,18 @@ def square_poses(
     return out[:, :12].reshape(count, 2, 2, 3, 1), out[:, 12:16], out[:, 16:].reshape(count, 2, 4, 4)
 
 
-def camera_from_tag(vectors: bytes, tag_size_m: float, field_to_tag: bytes) -> tuple[np.ndarray, int]:
+def camera_from_tag(
+    vectors: bytes, tag_size_m: float, field_to_tag: bytes, camera: bytes | None = None
+) -> tuple[np.ndarray, int]:
     """The camera's two poses in the field, ``(2, 4, 4)``, from a tag's two rotation vectors and translations.
 
-    The status is 1, 0 for a pose that is not finite or has the tag behind the camera, or -2 for a result not finite.
+    The status is 1, 0 for a pose that is not finite or has the tag behind the camera, or -2 for a result not finite. A
+    fisheye ``camera`` also sees tags past 90 degrees.
     """
 
-    _require(len(vectors) == 4 * _POINT and len(field_to_tag) == _POSE)
+    _require(len(vectors) == 4 * _POINT and len(field_to_tag) == _POSE and (camera is None or len(camera) == _CAMERA))
     poses = np.empty((2, 4, 4))
-    return poses, _library().napa_pose_from_tag(vectors, tag_size_m, field_to_tag, _written(poses))
+    return poses, _library().napa_camera_from_tag(vectors, tag_size_m, camera, field_to_tag, _written(poses))
 
 
 class CameraFit(NamedTuple):
@@ -286,7 +314,7 @@ def mirrored_pose(camera_from_points: bytes, points: bytes, pixels: bytes, camer
 
 
 def tag_angles(pixels: bytes, camera: bytes) -> tuple[np.ndarray, np.ndarray]:
-    """Viewing angles of each tag's corners, ``(N, 4, 2)``, and their means, ``(N, 2)``."""
+    """Viewing angles of each tag's corners, ``(N, 4, 2)``, and their means, ``(N, 2)``; NaN from 90 degrees on."""
 
     count = len(pixels) // _CORNERS
     _require(len(pixels) == count * _CORNERS and len(camera) == _CAMERA)

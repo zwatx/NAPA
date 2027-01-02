@@ -497,6 +497,7 @@ def reprojection_covariances(
     corner_noise_px: float,
     *,
     opencv_from_camera: np.ndarray | None = None,
+    lens_model: str = "brown_conrady",
 ) -> list[np.ndarray | None]:
     """Linearized covariances of poses that map ``points`` into the camera frame, one per pose.
 
@@ -508,7 +509,7 @@ def reprojection_covariances(
 
     poses = np.asarray(camera_from_points, dtype=np.float64).reshape(-1, 4, 4)
     points = np.asarray(points, dtype=np.float64)
-    camera = _packed_camera(camera_matrix, distortion_coefficients)
+    camera = _packed_camera(camera_matrix, distortion_coefficients, lens_model)
     axes = None if opencv_from_camera is None else _pose_core.numbers("opencv_from_camera", opencv_from_camera, 3, 3)
     fits = [
         _pose_core.path_mixture(
@@ -527,10 +528,12 @@ def reprojection_covariances(
     return [None if fit is None else fit.covariances[0] for fit in fits]
 
 
-def _packed_camera(camera_matrix: np.ndarray, distortion_coefficients: np.ndarray | None) -> bytes:
+def _packed_camera(
+    camera_matrix: np.ndarray, distortion_coefficients: np.ndarray | None, lens_model: str = "brown_conrady"
+) -> bytes:
     """``_pose_core.packed_camera``, or the error OpenCV gives for a camera it refuses."""
 
-    camera = _pose_core.packed_camera(camera_matrix, distortion_coefficients)
+    camera = _pose_core.packed_camera(camera_matrix, distortion_coefficients, lens_model)
     if camera is None:
         _import_cv2().projectPoints(
             np.ones((1, 1, 3)), np.zeros(3), np.zeros(3), camera_matrix, distortion_coefficients
@@ -632,6 +635,7 @@ def mirror_path_pose(
     opencv_from_camera: np.ndarray | None = None,
     iterations: int = 3,
     inverse: bool = False,
+    lens_model: str = "brown_conrady",
 ) -> PoseWithCovariance | None:
     """A planar target's pose, with a covariance that follows its error surface toward the mirror solution.
 
@@ -649,7 +653,7 @@ def mirror_path_pose(
         None if mirror is None else numbers("mirror", mirror, 4, 4),
         numbers("points", points, count, 3),
         None if image_points is None else numbers("image_points", image_points, count, 2),
-        _packed_camera(camera_matrix, distortion_coefficients),
+        _packed_camera(camera_matrix, distortion_coefficients, lens_model),
         corner_noise_px,
         opencv_from_camera=None
         if opencv_from_camera is None
@@ -665,12 +669,14 @@ def center_angle_covariances(
     camera_matrix: np.ndarray,
     distortion_coefficients: np.ndarray,
     corner_noise_px: float,
+    *,
+    lens_model: str = "brown_conrady",
 ) -> np.ndarray:
     """2x2 covariances of tags' mean corner angles, from ``(T, 4, 2)`` undistorted corner angles in radians."""
 
     angles = np.asarray(corner_angles, dtype=np.float64).reshape(-1, 4, 2)
     return _pose_core.tag_angle_covariances(
-        angles.tobytes(), _packed_camera(camera_matrix, distortion_coefficients), corner_noise_px
+        angles.tobytes(), _packed_camera(camera_matrix, distortion_coefficients, lens_model), corner_noise_px
     )
 
 
@@ -680,12 +686,15 @@ def camera_pose_covariance(
     camera_matrix: np.ndarray,
     distortion_coefficients: np.ndarray,
     corner_noise_px: float = DEFAULT_CORNER_NOISE_PX,
+    *,
+    lens_model: str = "brown_conrady",
 ) -> PoseWithCovariance | None:
     """Covariance of a camera pose estimated from the image corners of ``field_points``.
 
     Uses Napa's pose conventions: ``field_to_camera`` is the camera's 4x4 pose in the field, with WPILib camera axes
     (+X forward, +Y left, +Z up), and ``field_points`` is ``(K, 3)`` in the field frame, for example from
-    ``geometry.tag_field_corners``. Returns ``None`` when the points don't constrain all six degrees of freedom.
+    ``geometry.tag_field_corners``. Pass a calibration's ``lens_model`` along with its coefficients. Returns ``None``
+    when the points don't constrain all six degrees of freedom.
     """
 
     return mirror_path_pose(
@@ -698,4 +707,5 @@ def camera_pose_covariance(
         validate_corner_noise(corner_noise_px),
         opencv_from_camera=WPILIB_TO_OPENCV_ROTATION,
         inverse=True,
+        lens_model=lens_model,
     )

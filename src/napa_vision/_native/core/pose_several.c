@@ -8,7 +8,9 @@
  * Perspective-n-Point Problem", ECCV 2020): least is the sum of (u z - x)^2 + (v z - y)^2 over the points (x, y, z) in the
  * camera's frame, seen at (u, v). With the best translation for each rotation that is r'Ar, for r the rotation's 9 numbers.
  * There can be several lowest points, as for a wall seen from afar. SQPnP starts from A's eigenvectors. Here each tag's own
- * two poses are cheaper starts, and Newton's method on the rotation does the rest. */
+ * two poses are cheaper starts, and Newton's method on the rotation does the rest. Through a fisheye, which has points at
+ * and past z = 0, least is instead the sum of their squared distances from the lines they were seen along, and pose_polish
+ * goes on from there. */
 
 #define SEVERAL_ROUNDS 30
 #define SEVERAL_TAGS 16 /* as many tags give a start */
@@ -17,21 +19,34 @@
 
 typedef struct {
     double A[81], shift[27], middle[3]; /* the best translation is -shift r - R middle */
+    double rays[3], toward[9]; /* fisheye: the sums of the rays d, and of d X' over the points X from their middle */
 } several_terms;
 
 /* 0 when the points do not fix a translation. */
 static int several_init(several_terms *s, const pose_camera *lens, const double *points, const double *pixels, size_t count) {
-    /* Sums over the points of 1, u, v and u^2 + v^2 times: one, the point, the point's square. */
-    double w[4] = {0}, m[4][3] = {{0}}, M[4][9] = {{0}};
+    /* Sums over the points of 1, u, v and u^2 + v^2 times: one, the point, the point's square. A fisheye's have the six
+     * parts of I - d d' instead. */
+    const int sums = lens->fisheye ? 6 : 4;
+    double w[6] = {0}, m[6][3] = {{0}}, M[6][9] = {{0}};
     memset(s, 0, sizeof *s);
     for (size_t i = 0; i < count; i++)
         for (int r = 0; r < 3; r++) s->middle[r] += points[3 * i + r] / (double)count;
     for (size_t i = 0; i < count; i++) {
-        double q[2];
-        pose_undistort(lens, pixels + 2 * i, q);
-        const double by[4] = {1, q[0], q[1], q[0] * q[0] + q[1] * q[1]};
         const double X[3] = {points[3 * i] - s->middle[0], points[3 * i + 1] - s->middle[1], points[3 * i + 2] - s->middle[2]};
-        for (int k = 0; k < 4; k++) {
+        double by[6] = {1};
+        if (lens->fisheye) {
+            double d[3];
+            pose_ray(lens, pixels + 2 * i, d);
+            by[0] = 1 - d[0] * d[0], by[1] = -d[0] * d[1], by[2] = -d[0] * d[2];
+            by[3] = 1 - d[1] * d[1], by[4] = -d[1] * d[2], by[5] = 1 - d[2] * d[2];
+            for (int k = 0; k < 9; k++) s->toward[k] += d[k / 3] * X[k % 3];
+            for (int r = 0; r < 3; r++) s->rays[r] += d[r];
+        } else {
+            double q[2];
+            pose_undistort(lens, pixels + 2 * i, q);
+            by[1] = q[0], by[2] = q[1], by[3] = q[0] * q[0] + q[1] * q[1];
+        }
+        for (int k = 0; k < sums; k++) {
             w[k] += by[k];
             for (int r = 0; r < 3; r++) {
                 m[k][r] += by[k] * X[r];
@@ -39,15 +54,17 @@ static int several_init(several_terms *s, const pose_camera *lens, const double 
             }
         }
     }
-    for (int k = 0; k < 4; k++) M[k][3] = M[k][1], M[k][6] = M[k][2], M[k][7] = M[k][5];
+    for (int k = 0; k < sums; k++) M[k][3] = M[k][1], M[k][6] = M[k][2], M[k][7] = M[k][5];
     /* Each point's weight [1, 0, -u; 0, 1, -v; -u, -v, u^2 + v^2], by which of the four sums and its sign. */
-    static const int sum[9] = {0, -1, 1, -1, 0, 2, 1, 2, 3};
-    static const double sign[9] = {1, 0, -1, 0, 1, -1, -1, -1, 1};
+    static const int plane_sum[9] = {0, -1, 1, -1, 0, 2, 1, 2, 3}, ray_sum[9] = {0, 1, 2, 1, 3, 4, 2, 4, 5};
+    static const double plane_sign[9] = {1, 0, -1, 0, 1, -1, -1, -1, 1}, ray_sign[9] = {1, 1, 1, 1, 1, 1, 1, 1, 1};
+    const int *sum = lens->fisheye ? ray_sum : plane_sum;
+    const double *sign = lens->fisheye ? ray_sign : plane_sign, points_seen = (double)count;
     double Q[9], inverse[9], of[27] = {0};
     for (int k = 0; k < 9; k++) Q[k] = sum[k] < 0 ? 0 : sign[k] * w[sum[k]];
     cross3(Q + 3, Q + 6, inverse), cross3(Q + 6, Q, inverse + 3), cross3(Q, Q + 3, inverse + 6);
     const double det = dot3(Q, inverse);
-    if (!(det > 1e-14 * w[0] * w[0] * w[0])) return 0;
+    if (!(det > 1e-14 * points_seen * points_seen * points_seen)) return 0;
     for (int k = 0; k < 9; k++) inverse[k] /= det; /* of a symmetric matrix */
     for (int a = 0; a < 3; a++)
         for (int b = 0; b < 3; b++)
@@ -144,6 +161,20 @@ static void several_shift(const several_terms *s, const double R[9], double t[3]
     }
 }
 
+/* How far ahead of the camera the points lie, summed up: along z, or through a fisheye along their rays. */
+static double several_depth(const several_terms *s, const pose_camera *lens, const double R[9], const double t[3]) {
+    if (!lens->fisheye) return t[2];
+    return dot3(s->rays, t) + dot3(s->toward, R) + dot3(s->toward + 3, R + 3) + dot3(s->toward + 6, R + 6);
+}
+
+/* Whether a point in the camera's frame is ahead of it, and for a fisheye on the side its pixel was seen. */
+static int several_ahead(const pose_camera *lens, const double p[3], const double pixel[2]) {
+    double ray[3];
+    if (!lens->fisheye) return p[2] > 0;
+    pose_ray(lens, pixel, ray);
+    return dot3(ray, p) > 0 && pose_ahead(lens, p);
+}
+
 /* The direction the points spread least in. */
 static void several_normal(const double *points, const double middle[3], size_t count, double normal[3]) {
     double scatter[9] = {0}, V[9];
@@ -162,7 +193,7 @@ static void half_turn(const double v[3], double R[9]) {
 }
 
 /* The pose, in OpenCV's axes on both sides, that puts points where they were seen best. 0 when no pose has them in front. */
-static int several_pose(const pose_camera *lens, const double *points, const double *pixels, int tags, double *pose) {
+static int several_pose(pose_camera *lens, const double *points, const double *pixels, int tags, double *pose) {
     several_terms s;
     double start[2 * SEVERAL_TAGS][9], cost[2 * SEVERAL_TAGS], Ar[9], least = HUGE_VAL;
     int starts = 0, used[2 * SEVERAL_TAGS] = {0};
@@ -172,6 +203,7 @@ static int several_pose(const pose_camera *lens, const double *points, const dou
     for (int i = 0; i < tags && starts < 2 * SEVERAL_TAGS; i++) {
         const double *corner = points + 12 * i;
         double q[4][2], R[2][9], t[2][3], axes[9];
+        pose_aim(lens, pixels + 8 * i, 4);
         for (int k = 0; k < 4; k++) pose_undistort(lens, pixels + 8 * i + 2 * k, q[k]);
         for (int r = 0; r < 3; r++) axes[r] = corner[3 + r] - corner[r], axes[3 + r] = corner[r] - corner[9 + r];
         /* Right angles to the last digit, whatever the corners': each start's are kept to the end. */
@@ -183,6 +215,7 @@ static int several_pose(const pose_camera *lens, const double *points, const dou
         }
         if (!square_poses((const double (*)[2])q, side / 2, R, t)) continue;
         for (int k = 0; k < 2; k++) {
+            if (lens->fisheye) pose_unturn_rotation(lens, R[k]);
             product3(R[k], axes, start[starts + k]);
             cost[starts + k] = several_cost(&s, start[starts + k], Ar);
         }
@@ -215,7 +248,7 @@ static int several_pose(const pose_camera *lens, const double *points, const dou
         }
         double reached = several_refine(&s, R);
         several_shift(&s, R, t);
-        if (t[2] < 0) { /* settled behind the camera: on from its twin in front, a flat target's points through the lens */
+        if (several_depth(&s, lens, R, t) < 0) { /* settled behind the camera: on from its twin in front, a flat target's points through the lens */
             double twin[9];
             product3(R, facing, twin), memcpy(R, twin, sizeof twin);
             reached = several_refine(&s, R);
@@ -229,9 +262,14 @@ static int several_pose(const pose_camera *lens, const double *points, const dou
             own[4 * r + 3] = t[r] - dot3(R + 3 * r, s.middle);
         }
         own[15] = 1;
-        for (size_t i = 0; i < 4 * (size_t)tags && ahead; i++) ahead = dot3(own + 8, points + 3 * i) + own[11] > 0;
+        for (size_t i = 0; i < 4 * (size_t)tags && ahead; i++) {
+            double p[3];
+            for (int r = 0; r < 3; r++) p[r] = dot3(own + 4 * r, points + 3 * i) + own[4 * r + 3];
+            ahead = several_ahead(lens, p, pixels + 2 * i);
+        }
         if (ahead && all_finite(own, 16)) least = reached, memcpy(pose, own, sizeof own);
     }
+    if (least < HUGE_VAL && lens->fisheye) (void)pose_polish(lens, points, pixels, 4 * tags, pose);
     return least < HUGE_VAL;
 }
 
@@ -252,7 +290,7 @@ int napa_pose_camera(const double *points, const double *pixels, int tags, const
             for (int r = 0; r < 3; r++) p[r] = dot3(pose + 4 * r, points + 3 * k) + pose[4 * r + 3], from[r] += p[r] / 4;
             pose_project(&lens, p, at, NULL);
             const double x = at[0] - pixels[2 * k], y = at[1] - pixels[2 * k + 1];
-            sum += p[2] > 0 ? x * x + y * y : HUGE_VAL;
+            sum += pose_ahead(&lens, p) ? x * x + y * y : HUGE_VAL;
         }
         errors[i] = sum / 4, *distance += sqrt(dot3(from, from)) / tags;
     }
@@ -266,7 +304,13 @@ int napa_tag_angles(const double *pixels, int count, const double *camera, doubl
     for (size_t i = 0; i < (size_t)count; i++, out += 10) {
         out[8] = out[9] = 0;
         for (int k = 0; k < 8; k++) {
-            if (k % 2 == 0) pose_undistort(&lens, pixels + 8 * i + k, out + k);
+            if (k % 2 == 0 && lens.fisheye) { /* a corner at 90 degrees, give or take rounding, or past it has no such angles */
+                double ray[3];
+                pose_ray(&lens, pixels + 8 * i + k, ray);
+                for (int j = 0; j < 2; j++) out[k + j] = ray[2] > 1e-9 ? ray[j] / ray[2] : NAN;
+            } else if (k % 2 == 0) {
+                pose_undistort(&lens, pixels + 8 * i + k, out + k);
+            }
             out[8 + k % 2] += (out[k] = portable_atan2(out[k], 1)) / 4;
         }
     }
