@@ -20,16 +20,19 @@
 #define NAPA_BLUR_OUTER 8          /* pixels per cell along an outer edge ... */
 #define NAPA_BLUR_INNER 4          /* ... and an interior one, in turn on it and either side of it */
 #define NAPA_BLUR_ASIDE_SD 0.8     /* how far aside, in blur sds across the edge */
-#define NAPA_BLUR_ROUNDS 6         /* most Gauss-Newton steps ... */
+#define NAPA_BLUR_ROUNDS 8         /* most Gauss-Newton steps ... */
 #define NAPA_BLUR_EARLY 4          /* ... of which this many at most may be thin ones, reading one four of pixels in */
-#define NAPA_BLUR_THIN 5           /* ... this many with at most ... */
-#define NAPA_BLUR_THIN_NODES 4     /* ... this many streak nodes, ... */
-#define NAPA_BLUR_THIN_SETTLED_PX 0.05 /* ... until a round moves no corner further */
+#define NAPA_BLUR_THIN 5           /* ... this many, ... */
+#define NAPA_BLUR_THIN_SMALL 3     /* ... or of small cells' pixels, which are fewer, ... */
+#define NAPA_BLUR_THIN_NODES 4     /* ... with at most this many streak nodes */
+#define NAPA_BLUR_THIN_CLOSE_PX 0.1 /* a thin round that moves no corner further is the last if the fit holds: while it
+                                    * does not, blur and light may have far to go though the corners hardly move */
 #define NAPA_BLUR_THIN_OVER 1.1    /* rms over its limit that refuses the fit after the last thin round, ... */
 #define NAPA_BLUR_THIN_NEAR_PX 0.3 /* ... if that moved no corner further: a fit still on its way reads worse */
 #define NAPA_BLUR_THIN_FAR_PX 1.0  /* a move in the last thin round that refuses it too: two more will not settle it */
 #define NAPA_BLUR_SETTLED_PX 0.2   /* a full round that moves no corner further ends the fit; a fit that never gets
                                     * there is refused */
+#define NAPA_BLUR_RANGE_SETTLED 0.3 /* tone range step past which the tone curve is not settled */
 #define NAPA_BLUR_STREAK 0.2       /* least streak variance, over the Gaussian's: less is no streak */
 #define NAPA_BLUR_NODE_SD 6        /* streak length per node of its sum, in sds of the Gaussian */
 #define NAPA_BLUR_GAMMA (1 / 2.2)  /* the camera's encoding power, sRGB-like */
@@ -810,7 +813,7 @@ static NAPA_NOINLINE int fit_tag_blur(const edge_frame *init, const image_view *
     for (int round = 0; round < NAPA_BLUR_ROUNDS && !settled; round++) {
         double A[BLUR_PARAMS][BLUR_PARAMS + 1], step[BLUR_PARAMS], pull[EDGE_LINES] = {0}, hold[EDGE_LINES] = {0};
         thin = thin && round < NAPA_BLUR_EARLY;
-        const int every = thin ? NAPA_BLUR_THIN : 1;
+        const int every = thin ? small ? NAPA_BLUR_THIN_SMALL : NAPA_BLUR_THIN : 1;
         edge_lines ls;
         blur_shape shape;
         tag_edge_lines(f.G, &ls);
@@ -876,6 +879,7 @@ static NAPA_NOINLINE int fit_tag_blur(const edge_frame *init, const image_view *
         blur_spread(V, &step[8]);
         const double tone = step[13] < NAPA_BLUR_RANGE_STEP ? step[13] : NAPA_BLUR_RANGE_STEP;
         dark += step[11], contrast += step[12], slope_x += step[14], slope_y += step[15];
+        const double before = range;
         range += tone > -NAPA_BLUR_RANGE_STEP ? tone : -NAPA_BLUR_RANGE_STEP;
         range = range < NAPA_BLUR_TONE ? range > -NAPA_BLUR_TONE ? range : -NAPA_BLUR_TONE : NAPA_BLUR_TONE;
         const vec2 was[4] = {corner[0], corner[1], corner[2], corner[3]};
@@ -886,8 +890,10 @@ static NAPA_NOINLINE int fit_tag_blur(const edge_frame *init, const image_view *
             const double by = blur_moved(&f, was[k], corner[k]);
             if (by > by_most) by_most = by;
         }
-        if (every == 1) settled = by_most <= NAPA_BLUR_SETTLED_PX;
-        else if (round && by_most <= NAPA_BLUR_THIN_SETTLED_PX) thin = 0; /* on to every pixel */
+        const int toned = fabs(range - before) <= NAPA_BLUR_RANGE_SETTLED;
+        /* Lines may seem astray only because the tone curve is still on its way. */
+        if (every == 1) settled = by_most <= NAPA_BLUR_SETTLED_PX && (toned || stray <= blur_astray(V));
+        else if (by_most <= NAPA_BLUR_THIN_CLOSE_PX && over <= 1) thin = 0; /* on to every pixel */
         /* Few pixels already tell most fits the checks below refuse, before the full rounds, which cost the most. */
         if (every > 1 && (!thin || round == NAPA_BLUR_EARLY - 1) &&
             (by_most > NAPA_BLUR_THIN_FAR_PX || (by_most <= NAPA_BLUR_THIN_NEAR_PX && over > NAPA_BLUR_THIN_OVER)))
